@@ -1,9 +1,10 @@
 "use client";
 
-import dynamic from "next/dynamic";
+import { AREAS, areaOf, nextStep, type Area } from "./areas";
 import Link from "next/link";
 import { AlertTriangle, CheckCircle2, ChevronDown, CircleAlert, HelpCircle, RefreshCw } from "@/lib/icons";
 import { useEffect, useState } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 import { AdminSectionTabs, opsLabel, opsLine } from "@/components/ops-helpers";
 import { eastern } from "@/lib/format";
 import { Pending } from "@/components/ui/skeleton";
@@ -18,35 +19,22 @@ import { cn } from "@/lib/cn";
 import { humanizeIsoTimestamps, problemParts } from "@/lib/format";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 
-const LearningHealthCard = dynamic(
+const LearningHealthCard = fastLazy(
   () => import("@/components/ui/learning-health-card").then((m) => m.LearningHealthCard),
-  { loading: () => <Pending label="Loading learning health" /> },
+  () => <Pending label="Loading learning health" />,
 );
-const SpendSection = dynamic(() => import("./spend").then((m) => m.SpendSection), {
-  loading: () => <Pending label="Loading spend" />,
-});
-
-type Area = "Data freshness" | "Services" | "Postgres" | "Machine" | "Backups" | "Other";
-const AREAS: Area[] = ["Data freshness", "Services", "Postgres", "Machine", "Backups", "Other"];
-
-function areaOf(key: string): Area {
-  const k = String(key ?? "");
-  if (k.startsWith("unit:") || k.startsWith("units:") || k === "ingest_start" || k.startsWith("jobq_")) return "Services";
-  if (k.startsWith("capture:") || k.startsWith("delta_") || k === "pg_follow" || k.endsWith("_last_pass") || k === "search_follow_last_pass") return "Data freshness";
-  if (k.startsWith("pg_")) return "Postgres";
-  if (k.startsWith("disk_") || k.startsWith("memory_")) return "Machine";
-  if (k === "backup" || k === "restore_test") return "Backups";
-  return "Other";
-}
-
-const NEXT: Record<Area, string> = {
-  "Data freshness": "Ask IT to check the data refresh and the capture it names",
-  Services: "Ask IT to read the job's log and restart it once the cause is fixed",
-  Postgres: "Ask IT to close the idle database sessions",
-  Machine: "Ask IT to free disk space or stop the largest job",
-  Backups: "Ask IT to check the backup log and run the backup again",
-  Other: "Ask IT to look at it; the details say what stopped",
-};
+const SpendSection = fastLazy(
+  () => import("./spend").then((m) => m.SpendSection),
+  () => <Pending label="Loading spend" />,
+);
+const WaitingSection = fastLazy(
+  () => import("./held").then((m) => m.WaitingSection),
+  () => <Pending label="Loading waiting items" />,
+);
+const QualitySection = fastLazy(
+  () => import("./held").then((m) => m.QualitySection),
+  () => <Pending label="Loading quality" />,
+);
 
 function span(fromIso?: string | null, toIso?: string | null): string {
   const from = fromIso ? Date.parse(fromIso) : NaN;
@@ -150,6 +138,7 @@ const AREA_TONE: Record<Area, string> = {
   Postgres: "text-late",
   Services: "text-risk",
   "Data freshness": "text-risk",
+  "Data quality": "text-risk",
   Backups: "text-muted",
   Other: "text-muted",
 };
@@ -225,6 +214,8 @@ function plainCardCopy(i: OpsIncident): { headline: string; ownerLabel: string; 
     techNotes.push(rawHead);
   }
   if (parts.more) techNotes.push(humanizeIsoTimestamps(parts.more));
+  // the same job's other alarms (its timer, a late output), grouped under this one by the API
+  for (const a of i.also ?? []) if (a.line) techNotes.push(humanizeIsoTimestamps(opsLine(a.key, a.line)));
   if (ownerRaw && ownerRaw !== ownerLabel) techNotes.push(`Owner note: ${humanizeIsoTimestamps(ownerRaw)}`);
   if (i.known?.why) techNotes.push(humanizeIsoTimestamps(i.known.why));
   return { headline, ownerLabel, techNotes };
@@ -360,7 +351,7 @@ export default function OpsPage() {
                 <div className="min-w-0 bg-bg px-5 py-3.5 tabular-nums">
                   <dt className="text-[12px] font-medium text-muted">Acknowledged / Parked</dt>
                   <dd className="mt-1 text-[22px] leading-7 font-semibold tracking-[-0.02em] text-fg">
-                    {(alarms.known?.length ?? 0) + (alarms.paused?.length ?? 0)}
+                    {(alarms.known?.length ?? 0) + (alarms.waiting?.length ?? 0) + (alarms.paused?.length ?? 0)}
                   </dd>
                 </div>
                 <div className="min-w-0 bg-bg px-5 py-3.5 tabular-nums">
@@ -472,9 +463,11 @@ export default function OpsPage() {
                               )}
                             </div>
                           </div>
-                          <p className="mt-1 min-w-0 break-words text-[12.5px] leading-5 text-muted">
-                            {copy.ownerLabel ? `With ${copy.ownerLabel}.` : NEXT[area]}
-                          </p>
+                          {!copy.ownerLabel && (
+                            <p className="mt-1 min-w-0 break-words text-[12.5px] leading-5 text-muted">
+                              {nextStep(i.key)}
+                            </p>
+                          )}
                           {copy.techNotes.length > 0 && (
                             <details className="mt-2 min-w-0 text-[12.5px] text-muted" data-testid={`ops-card-tech-${i.key}`}>
                               <summary className="cursor-pointer font-medium text-muted hover:text-fg">Technical diagnostics</summary>
@@ -530,7 +523,7 @@ export default function OpsPage() {
                             </div>
                           </div>
                           <p className="mt-1 min-w-0 break-words text-[12.5px] leading-5 text-muted">
-                            With {copy.ownerLabel}; it shows as a problem again after {eastern(i.known?.until)} if still open.
+                            This will need attention again after {eastern(i.known?.until)} if it remains open.
                           </p>
                           {copy.techNotes.length > 0 && (
                             <details className="mt-2 min-w-0 text-[12.5px] text-muted" data-testid={`ops-known-tech-${i.key}`}>
@@ -548,6 +541,10 @@ export default function OpsPage() {
                   </ul>
                 </div>
               )}
+
+              <WaitingSection items={alarms.waiting} />
+
+              <QualitySection items={alarms.quality} />
 
               <LearningHealthCard
                 data={learningHealth}
@@ -690,7 +687,7 @@ export default function OpsPage() {
                                 <span className="block text-[12px] text-muted">since {eastern(i.opened_at)}</span>
                               </td>
                               <td className="py-2.5 pl-3 text-[12.5px] text-muted max-md:hidden">
-                                {i.known ? `${i.known.why} With ${i.known.owner}.` : NEXT[areaOf(i.key)]}
+                                {i.known ? `${i.known.why} With ${i.known.owner}.` : nextStep(i.key)}
                               </td>
                             </tr>
                           ))}

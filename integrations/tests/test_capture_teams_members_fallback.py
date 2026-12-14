@@ -71,7 +71,7 @@ class FallbackCase(base.CaptureCase):
                         "staff:teams-outsider": ["outsider@petrasoap.com"],
                         "staff:group-member": [f"group:{TEAM}"]})
         self.store = open_store(self.tmp.name, self.audience)
-        api, self.transport = graph_read.build_graph(ENV, sender=self.graph)
+        api, self.transport = graph_read.build_graph(ENV, sender=self.graph, capture=True)
         self.capture = TeamsCapture(self.store, api, self.audience, CAPTURE)
 
     def visible(self, actor: Actor, thread: str) -> list[dict]:
@@ -161,30 +161,32 @@ class MembersFallbackTests(FallbackCase):
         self.assert_sees_nothing(GROUP_READER, handles)
         self.assert_sees_nothing(OUTSIDER, handles)
 
-    def test_a_member_the_guard_cannot_decide_holds_that_channel_back_not_the_run(self):
+    def test_a_member_the_guard_cannot_decide_holds_nothing_back(self):
         """2026-11-12: a member address in the tenant's domain that no listed user holds
-        may be a distribution list; with no groups listing the guard cannot decide it and
-        raised, ending every Teams run. Now that channel alone is held back for the run
-        (no message read, a members_unread gap) and the rest is captured."""
-        self.graph.channel_members[PRIVATE] = [(U_VINCE, VINCE),
-                                               ("0d0d0d0d-0000-4000-8000-00000000dd01",
-                                                "maybe-a-list@petrasoap.com")]
+        may be a distribution list; the old guard could not decide it and held that channel
+        back (a members_unread gap). Owner 2026-12-13: an undecided participant withholds
+        nothing; the channel is read, its members (that address included) are its ACL."""
+        undecided = ("0d0d0d0d-0000-4000-8000-00000000dd01", "maybe-a-list@petrasoap.com")
+        self.graph.channel_members[PRIVATE] = [(U_VINCE, VINCE), undecided]
         by_kind = self.by_kind(self.capture.run(scope()))
         private = by_kind["channel:private"]
         self.assertEqual((private["status"], private["reasons"], private["acl_source"]),
-                         ("incomplete", ["members_unread"], None), private)
-        self.assertEqual(private["counts"]["messages_read"], 0)
+                         ("complete", [], "channel_members"), private)
+        self.assertEqual(private["counts"]["members"], 2)
+        self.assertEqual(private["counts"]["messages_read"], 1)
         self.assertEqual(by_kind["channel:standard"]["status"], "complete")
-        self.assertFalse(any("/channels/" + PRIVATE + "/messages" in unquote(u)
-                             for u in self.graph.gets()))
+        from integrations.capture_teams import CHANNEL_KIND, Conversation
+        acl = self.store.unit_acl(CHANNEL_KIND.name,
+                                  Conversation("channel", PRIVATE, TEAM, "private").unit)
+        self.assertLessEqual({U_VINCE, VINCE, *undecided}, set(acl["identities"]), acl)
+        self.assertEqual(self.visible(COS_ONLY, PRIVATE), [])   # not a member: not shown
 
-    def test_a_sender_id_the_guard_cannot_decide_drops_that_message_not_the_run(self):
-        """2026-11-12 21:21 UTC, after the members fix: Graph gives some senders'
-        ``from.user.id`` without dashes (32 hex) and a few in other shapes. Put to the
-        guard as is, such an id raised in a capture thread and failed the whole run once
-        every other conversation was read. A dashless id is decided as the object id it
-        is (an excluded person's message is still never stored); any other id the guard
-        cannot decide drops that one message (counted, fail closed)."""
+    def test_every_sender_id_shape_keeps_its_message(self):
+        """2026-11-12 21:21 UTC: Graph gives some senders' ``from.user.id`` without dashes
+        (32 hex) and a few in other shapes; put to the old guard as is, such an id raised in
+        a capture thread and failed the whole run. Owner 2026-12-13: who sent a message
+        decides nothing: a cleared user's, the excluded person's and an id that is no
+        object id are all kept, and the run completes."""
         excluded = ENV["PLX_EXCLUDED_PEOPLE_OIDS"].split(",")[0]
         senders = {"1003": U_VINCE.replace("-", "").upper(),   # a cleared user, dashless
                    "1004": excluded.replace("-", ""),         # the excluded one, dashless
@@ -195,19 +197,16 @@ class MembersFallbackTests(FallbackCase):
         run = self.capture.run(scope())
         general = self.by_kind(run)["channel:standard"]
         self.assertEqual((general["status"], general["counts"]["people_dropped"]),
-                         ("complete", 2), general)
+                         ("complete", 0), general)
         bodies = {r["row"]["body_text"] for r in self.visible(MEMBER, GENERAL)}
-        self.assertIn("text 1003", bodies)
-        self.assertFalse({"text 1004", "text 1005"} & bodies)
+        self.assertLessEqual({"text 1003", "text 1004", "text 1005"}, bodies)
         self.assertEqual(self.by_kind(run)["channel:private"]["status"], "complete")
 
-    def test_a_census_member_the_guard_cannot_decide_drops_the_stored_membership(self):
-        """A conversation the census cannot clear (a member the guard cannot decide)
-        loses the membership an earlier capture stored, as the content path drops it:
-        none of its versions is served until a run clears it again. On the census
-        threads the store is not touched (its sqlite connection is this thread's): the
-        memberships are dropped after, here. A team the census cannot clear drops its
-        standard channels' membership; a private channel keeps its own."""
+    def test_a_census_member_the_guard_cannot_decide_keeps_the_stored_membership(self):
+        """Owner 2026-12-13 (until 2026-12-14 a member the guard could not decide made the
+        census refuse the conversation and drop the membership an earlier capture stored):
+        such a member clears like any, on the census threads too, and every stored
+        membership stays served."""
         from integrations.capture_teams import CHANNEL_KIND, Conversation
         self.capture.run(scope())
         units = {name: Conversation("channel", thread, TEAM, membership).unit
@@ -216,21 +215,15 @@ class MembersFallbackTests(FallbackCase):
         held = lambda: {n: self.store.unit_acl(CHANNEL_KIND.name, u) is not None
                         for n, u in units.items()}
         self.assertEqual(held(), {"general": True, "private": True})
-        self.assertTrue(self.visible(COS_ONLY, GENERAL))
         undecided = ("0d0d0d0d-0000-4000-8000-00000000dd01", "maybe-a-list@petrasoap.com")
         self.capture.workers = 4   # the census reads on its threads
         self.graph.channel_members[PRIVATE] = [(U_VINCE, VINCE), undecided]
-        census, _private = self.capture.census(scope(), [])
-        self.assertEqual(census["channels_refused"]["members_unread"], 1, census)
-        self.assertEqual(held(), {"general": True, "private": False})
-        self.graph.channel_members[PRIVATE] = [(U_VINCE, VINCE)]
-        self.capture.run(scope())
-        self.assertEqual(held(), {"general": True, "private": True})
         self.graph.team_members = [*self.graph.team_members, undecided]
         census, _private = self.capture.census(scope(), [])
-        self.assertEqual(census["teams_refused"]["members_unread"], 1, census)
-        self.assertEqual(held(), {"general": False, "private": True})
-        self.assertEqual(self.visible(COS_ONLY, GENERAL), [])
+        self.assertEqual((census["channels_refused"]["members_unread"],
+                          census["teams_refused"]["members_unread"]), (0, 0), census)
+        self.assertEqual(held(), {"general": True, "private": True})
+        self.assertTrue(self.visible(COS_ONLY, GENERAL))
 
 
 class FallbackSpecTests(unittest.TestCase):

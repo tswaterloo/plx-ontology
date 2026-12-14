@@ -98,26 +98,30 @@ BUDGET_SECONDS = 2100
 
 
 def synthetic_entitlement(tenant: str, object_id: str, role: str, department: str, *,
-                          portal_confirms: bool = True) -> ep.EmployeeEntitlement:
+                          portal_confirms: bool = True,
+                          departments: Any = None) -> ep.EmployeeEntitlement:
     """An employee resolved by the real resolver from synthetic Portal and Entra reads;
     the Portal confirms the Entra department's membership unless ``portal_confirms``
-    is false (then no membership was read)."""
+    is false (then no membership was read). ``departments``: the Portal's department
+    catalogue (``operating.portal_departments``; None: the host mirror's)."""
     policy = ep.EmployeePermissionPolicy.from_json({
         "schema": ep.POLICY_SCHEMA, "tenant": tenant, "entra_tenant_id": _TENANT_ID,
         "clearance_by_access_level": {level: "restricted" for level in portal.ACCESS_LEVELS},
         "principals": {}})
     name = f"synthetic-{object_id[-4:]}"
+    from operating import portal_departments
+    code = portal_departments.resolve(department, departments).code
     user = ep.PortalAccessRead(
         user_id=name, email=f"{name}@example.invalid",
         role=role, access_level=portal.LEGACY_ROLE_BOOTSTRAP[role], is_active=True,
         verified_identity=True, entra_tenant_id=_TENANT_ID, entra_object_id=object_id,
         source="synthetic:portal", read_at="synthetic",
-        clearance_departments=frozenset(filter(None, [ep.PORTAL_DEPARTMENT_CODES.get(
-            department.casefold())])) if portal_confirms else None)
+        clearance_departments=frozenset(filter(None, [code])) if portal_confirms else None)
     directory = ep.EntraDirectoryRead("read", object_id, department=department,
                                       source="synthetic:directory", read_at="synthetic")
     resolver = ep.EmployeePermissionResolver(policy, lambda principal: user,
-                                             directory=lambda principal: directory)
+                                             directory=lambda principal: directory,
+                                             departments=departments)
     return resolver.resolve(ep.EmployeePrincipal(_TENANT_ID, object_id))
 
 
@@ -210,10 +214,14 @@ def _check(args: argparse.Namespace, state: Path, deadline: float | None, *,
             page_failures[f"pages.{cause}"] += 1   # libraries whose page read left it unread
     failures.update(page_failures)
     classes = Counter(taxonomy.file_security_class(r)[0] for r in records)
-    uncleared = synthetic_entitlement(audience.tenant, _UNCLEARED_OID, "ADMIN", "Operations")
-    cleared = synthetic_entitlement(audience.tenant, _CLEARED_OID, "STAFF", "Finance")
+    from operating import portal_departments
+    departments = portal_departments.provider()   # the host's Portal catalogue (PLX_STATE_DIR)
+    uncleared = synthetic_entitlement(audience.tenant, _UNCLEARED_OID, "ADMIN", "Operations",
+                                      departments=departments)
+    cleared = synthetic_entitlement(audience.tenant, _CLEARED_OID, "STAFF", "Finance",
+                                    departments=departments)
     unconfirmed = synthetic_entitlement(audience.tenant, _UNCONFIRMED_OID, "STAFF", "Finance",
-                                        portal_confirms=False)
+                                        portal_confirms=False, departments=departments)
     not_open = [r for r in records if taxonomy.file_security_class(r)[0]
                 not in ("STANDARD", "CUSTOMER_ORIGINAL")]
     finance = [r for r in records if taxonomy.file_security_class(r)[0] == "FINANCE"]

@@ -136,18 +136,48 @@ class FullReadGrantTest(unittest.TestCase):
         self.assertIsNone(other.full_read_code())
         self.assertNotEqual(vince.fingerprint, other.fingerprint)
 
-    def test_grant_opens_meetings_items_by_their_derived_acl_and_never_an_excluded_one(self):
+    def test_grant_opens_meetings_items_by_their_derived_acl_and_an_excluded_calendar_never(self):
+        """An excluded person's own calendar stays out; a Planner task or transcript an
+        excluded person took part in is read like any other,
+        fresh or past the capture-age
+        bound; an unusable exclusion still grants nothing."""
         vince = self.resolver().resolve(ep.EmployeePrincipal(TID, VINCE))
         other = self.resolver().resolve(ep.EmployeePrincipal(TID, OTHER))
-        for scheme, kind in (("calendar-event", "mailbox_owner"),
-                             ("planner-task", "plan_people"),
-                             ("meeting-transcript", "meeting_participants")):
+        for scheme, kind, theirs in (("calendar-event", "mailbox_owner", False),
+                                     ("planner-task", "plan_people", True),
+                                     ("meeting-transcript", "meeting_participants", True)):
             with self.subTest(scheme):
                 acl = {"status": "derived", "kind": kind, "identities": [BOX]}
                 self.assertTrue(vince.full_read_allows(scheme, acl))
                 self.assertFalse(other.full_read_allows(scheme, acl))
-                self.assertFalse(vince.full_read_allows(scheme, dict(acl, identities=[
-                    BOX, EXCLUDED])))
+                named = dict(acl, identities=[BOX, EXCLUDED])
+                self.assertEqual(vince.full_read_allows(scheme, named), theirs)
+                self.assertEqual(vince.full_read_stale_allows(scheme, named), theirs)
+                self.assertFalse(other.full_read_allows(scheme, named))
+        # an excluded person's own mailbox: never, fresh or stale, and a list of no known
+        # kind is decided as a mailbox owner's (fail closed)
+        own = {"status": "derived", "kind": "mailbox_owner", "identities": [EXCLUDED]}
+        self.assertFalse(vince.full_read_allows("graph-mail", own))
+        self.assertFalse(vince.full_read_stale_allows("graph-mail", own))
+        self.assertFalse(vince.full_read_stale_allows(
+            "graph-mail", {"status": "derived", "identities": [BOX, EXCLUDED]}))
+        # a mail or calendar item carrying a participant kind (forged or misread) is still its
+        # mailbox owner's: the kind must be the scheme's own
+        for scheme in ("graph-mail", "calendar-event"):
+            for kind in ("plan_people", "meeting_participants"):
+                forged = {"status": "derived", "kind": kind, "identities": [EXCLUDED]}
+                self.assertFalse(vince.full_read_stale_allows(scheme, forged), (scheme, kind))
+                self.assertFalse(vince.full_read_allows(scheme, forged), (scheme, kind))
+        for guard in (PeopleExclusion([]),
+                      PeopleExclusion(unavailable="excluded_people_unresolved")):
+            held = self.resolver(exclusion=guard).resolve(ep.EmployeePrincipal(TID, VINCE))
+            self.assertFalse(held.full_read_allows("planner-task", {
+                "status": "derived", "kind": "plan_people", "identities": [BOX, EXCLUDED]}))
+        # their mail still feeds no tuning, eval or learning (the one bar, tuning_barred)
+        from operating.excluded_people import guard_clear, tuning_barred
+        clear = guard_clear(PeopleExclusion([EXCLUDED]))
+        self.assertTrue(tuning_barred(clear, {"from": EXCLUDED, "to": [BOX]}))
+        self.assertFalse(tuning_barred(clear, {"from": BOX, "to": [BOX]}))
         # each scheme only with its own ACL kind
         self.assertFalse(vince.full_read_allows("planner-task", {
             "status": "derived", "kind": "meeting_participants", "identities": [BOX]}))
@@ -172,8 +202,9 @@ class FullReadGrantTest(unittest.TestCase):
 
     def test_meetings_units_open_to_their_own_reader_and_the_full_read_owner_only(self):
         """Calendar, organizer and plan units are decided, never left to default deny: a
-        reader sees their own calendar only, the full-read owner every calendar and plan,
-        nobody an excluded person's calendar or organizer unit, and
+        reader sees their own calendar only, the full-read owner every calendar, organizer
+        and plan, nobody but the owner an excluded person's calendar (the transcripts of a
+        meeting they organised are read like any, owner 2026-12-13), and
         nobody any calendar when the exclusion is not loaded (fail closed); a malformed
         meetings unit never."""
         keys = [f"meetings:calendar:{VINCE}", f"meetings:calendar:{OTHER}",
@@ -181,7 +212,7 @@ class FullReadGrantTest(unittest.TestCase):
                 f"meetings:organizer:{BOX}", f"meetings:organizer:{EXCLUDED}",
                 "meetings:plan:PlanOne", "meetings:other:x", "meetings:calendar:not-an-oid",
                 "meetings:plan:*", "meetings:plan:Plan One"]
-        excluded = {f"meetings:calendar:{EXCLUDED}", f"meetings:organizer:{EXCLUDED}"}
+        excluded = {f"meetings:calendar:{EXCLUDED}"}
         seen = self.meetings_seen((VINCE, OTHER), keys)
         # the owner (full read over every mailbox): every calendar, organizer and plan
         # (a unit id outside its grammar, ``meetings:plan:*`` included, is never granted:
@@ -191,7 +222,7 @@ class FullReadGrantTest(unittest.TestCase):
             "meetings:plan:Plan One"})
         # another employee: their own calendar and the plan (its tasks per record) only
         self.assertEqual(seen[OTHER], {f"meetings:calendar:{OTHER}", "meetings:plan:PlanOne"})
-        # an excluded person's calendar and transcripts: nobody
+        # an excluded person's calendar: nobody (their organizer unit: as any)
         for oid in (VINCE, OTHER):
             self.assertFalse(seen[oid] & excluded, oid)
         # no loaded exclusion: no calendar or organizer unit for anyone
@@ -325,8 +356,8 @@ class FullReadGrantTest(unittest.TestCase):
     def test_planner_tasks_stay_decided_per_record_inside_a_granted_plan(self):
         """A plan unit granted on the audience opens no task by itself: each task is
         decided by its own captured people (``plan_people``): a reader the task names
-        reads it, another does not, the full-read owner does unless an excluded person is
-        among its people, and a task with no derived ACL is read by nobody."""
+        reads it, another does not, the full-read owner does (an excluded person among its
+        people decides nothing), and a task with no derived ACL is read by nobody."""
         resolver = self.resolver()
         vince = resolver.resolve(ep.EmployeePrincipal(TID, VINCE))
         other = resolver.resolve(ep.EmployeePrincipal(TID, OTHER))
@@ -340,7 +371,10 @@ class FullReadGrantTest(unittest.TestCase):
         self.assertFalse(visible(other, [BOX]))
         self.assertTrue(visible(other, [OTHER]))
         self.assertTrue(visible(vince, [BOX]))
-        self.assertFalse(visible(vince, [BOX, EXCLUDED]))
+        # an excluded person among its people decides nothing (owner 2026-11-21/23), as
+        # for staff (tests.test_staff_scope PlannerTests)
+        self.assertTrue(visible(vince, [BOX, EXCLUDED]))
+        self.assertFalse(visible(other, [BOX, EXCLUDED]))
         self.assertFalse(visible(vince, [BOX], status="unreadable"))
         self.assertFalse(visible(other, [OTHER], status="unreadable"))
 
@@ -349,9 +383,10 @@ class FullReadGrantTest(unittest.TestCase):
         excluded_box = {"source_acl": mail_acl(EXCLUDED, "gone@example.com")}
         self.assertEqual(self.denial(resolver, VINCE, "graph-mail", excluded_box),
                          ep.MAILBOX_ACCESS_UNDETERMINED)
+        # a chat they are in is read like any other (f2262700e6); their own mailbox above is not
         chat = {"status": "read", "identities": [EXCLUDED, BOX]}
         vince = resolver.resolve(ep.EmployeePrincipal(TID, VINCE))
-        self.assertFalse(vince.full_read_allows("teams-chat", chat))
+        self.assertTrue(vince.full_read_allows("teams-chat", chat))
         # A mail ACL without the mailbox's object id cannot be decided: denied.
         self.assertFalse(vince.full_read_allows(
             "graph-mail", {"status": "derived", "kind": "mailbox_owner",
@@ -369,10 +404,10 @@ class FullReadGrantTest(unittest.TestCase):
             ep.EmployeePrincipal(TID, VINCE))
         self.assertIsNone(held.full_read)
 
-    def test_the_unrestricted_owner_never_reads_an_excluded_persons_mailbox_or_files(self):
-        """Owner-open keeps ``PLX_EXCLUDED_PEOPLE_OIDS`` fail-closed: the unrestricted
-        reader opens no mailbox of an excluded person, no file an excluded person created
-        (even under a read permission list that does not name them), no chat they are in;
+    def test_the_unrestricted_reader_never_reads_an_excluded_persons_mailbox(self):
+        """Owner-open keeps ``PLX_EXCLUDED_PEOPLE_OIDS`` fail-closed for their own data: the
+        unrestricted reader opens no mailbox of an excluded person; a file they created and
+        a chat they are in are read like any other;
         an exclusion that cannot be decided leaves nobody unrestricted."""
         resolver = self.resolver()
         vince = resolver.resolve(ep.EmployeePrincipal(TID, VINCE))
@@ -381,11 +416,8 @@ class FullReadGrantTest(unittest.TestCase):
                                      {"source_acl": mail_acl(EXCLUDED, "gone@example.com")}),
                          ep.MAILBOX_ACCESS_UNDETERMINED)
         theirs = dict(SP_RECORD, created_by=EXCLUDED, last_modified_by=BOX)
-        self.assertEqual(self.denial(resolver, VINCE, "sharepoint", theirs),
-                         EMPLOYEE_ACL_DENIED)
-        self.assertIsNone(self.denial(resolver, VINCE, "sharepoint",
-                                      dict(theirs, created_by=BOX)))
-        self.assertFalse(vince.full_read_allows(
+        self.assertIsNone(self.denial(resolver, VINCE, "sharepoint", theirs))
+        self.assertTrue(vince.full_read_allows(
             "teams-chat", {"status": "read", "identities": [BOX, EXCLUDED]}))
         for guard in (PeopleExclusion([]),
                       PeopleExclusion(unavailable="excluded_people_unresolved")):
@@ -551,18 +583,16 @@ class FullReadGrantTest(unittest.TestCase):
         # The admin grantee (a QC document reader) opens it.
         self.assertIsNone(self.denial(self.resolver(), VINCE, "sharepoint", QC_RECORD))
 
-    def test_unread_sharepoint_permissions_open_only_with_cleared_creator_and_modifier(self):
+    def test_unread_sharepoint_permissions_open_for_a_full_reader_whoever_made_the_file(self):
+        """A full reader's file decides by nothing its people say (2026-11-21 and 2026-11-23): an unread permission list, an unknown or
+        excluded creator or modifier open the same."""
         resolver = self.resolver()
         unread = dict(SP_RECORD, source_acl={"status": "unreadable"})
-        self.assertEqual(self.denial(resolver, VINCE, "sharepoint", unread), EMPLOYEE_ACL_DENIED)
-        named = dict(unread, created_by=BOX, last_modified_by=SHARED)
-        self.assertIsNone(self.denial(resolver, VINCE, "sharepoint", named))
-        for record in (dict(unread, last_modified_by=SHARED),          # creator unknown
+        for record in (unread, dict(unread, created_by=BOX, last_modified_by=SHARED),
+                       dict(unread, last_modified_by=SHARED),
                        dict(unread, created_by=BOX, last_modified_by=EXCLUDED),
-                       # an address an unbound guard cannot decide: withheld, not blind
                        dict(unread, created_by=BOX, last_modified_by="x@example.com")):
-            self.assertEqual(self.denial(resolver, VINCE, "sharepoint", record),
-                             EMPLOYEE_ACL_DENIED)
+            self.assertIsNone(self.denial(resolver, VINCE, "sharepoint", record))
 
     def test_a_changed_exclusion_list_applies_without_a_restart(self):
         from integrations.people_exclusion import ReloadingExclusion

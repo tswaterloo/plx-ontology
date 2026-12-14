@@ -1,0 +1,11 @@
+# 30 minutes after the last run ended (a long first copy never overlaps the next run).
+[Unit]
+Description=PLX source systems' rows copied into Postgres every 30 minutes
+
+[Timer]
+OnBootSec=20min
+OnUnitInactiveSec=30min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

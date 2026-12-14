@@ -1,0 +1,386 @@
+"""Saving a made file to SharePoint or OneDrive (``operator_api.sharepoint_save``), at the
+routes: the directory a person browses (theirs only), the live check of the folder they
+pick, and the save, whose every outcome is a typed reason (never a silent failure), which
+never overwrites and writes only where a grant naming the person holds write.
+Evidence: injected-transport (a fake Graph read client and a fake SharePoint write)."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+from urllib.parse import unquote, urlsplit
+
+from integrations import capture_sharepoint as cs
+from integrations import live_source_guard as guard
+from integrations.live_source_guard import SourceNotFound, SourceUnavailable
+from operator_api.tests.test_instruct import ANA, BEN, Desk
+
+SITE_DRIVE = "b!site-ops-drive"
+FIN_DRIVE = "b!finance-drive"
+ANA_ONEDRIVE = "b!ana-onedrive"
+BEN_ONEDRIVE = "b!ben-onedrive"
+ROOT, QUOTES, Q2026 = "01ROOT", "01QUOTES", "01Q2026"
+NOW = "2026-12-09T12:00:00Z"
+
+
+def _grant(roles, *who, inherited=True):
+    return {"roles": list(roles), "identities": list(who), "inherited": inherited}
+
+
+def _store(state, extra_folders=0):
+    """A capture: the Operations site's library (Quotes/2026 under it, ``extra_folders``
+    more under the root), a Finance-class library, Ana's and Ben's OneDrives."""
+    store = cs.SharePointCaptureStore(state)
+    db: sqlite3.Connection = store.db
+    libs = [(SITE_DRIVE, "Operations", 0, "Documents"), (FIN_DRIVE, "Finance", 0, "Documents"),
+            (ANA_ONEDRIVE, None, 1, "OneDrive"), (BEN_ONEDRIVE, None, 1, "OneDrive")]
+    for drive, site, personal, name in libs:
+        db.execute("INSERT INTO planned_libraries VALUES (?,?,?,?,?,?,?)",
+                   (drive, "host,a,b", site, "host", personal, name, NOW))
+        db.execute("INSERT INTO root_walks VALUES (?,?,?)", (drive, "/", NOW))
+        db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                   (drive, ROOT + drive[-3:], "/", "/", None, None, 0))
+    root = ROOT + SITE_DRIVE[-3:]
+    db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+               (SITE_DRIVE, QUOTES, "/", "/Quotes", "Quotes", root, 1))
+    db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+               (SITE_DRIVE, Q2026, "/", "/Quotes/2026", "2026", QUOTES, 2))
+    for i in range(extra_folders):
+        db.execute("INSERT INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                   (SITE_DRIVE, f"01X{i:05d}", "/", f"/Box {i:05d}", f"Box {i:05d}", root, 1))
+    db.execute("INSERT INTO drive_classes VALUES (?,?,?)", (FIN_DRIVE, "FINANCE", NOW))
+    for drive, owner in ((ANA_ONEDRIVE, ANA[0]), (BEN_ONEDRIVE, BEN[0])):
+        acl = {"status": "read", "grants": [_grant(("owner",), owner)], "identities": [owner]}
+        db.execute("INSERT INTO items (l1_handle, drive_id, item_id, etag, root_path, path, "
+                   "record, resources, source_acl, digest, content_status, text_status, "
+                   "recorded_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (f"sharepoint://{drive}/f1@e", drive, "f1", "e", "/", "/a.docx", "{}",
+                    "[]", json.dumps(acl), "d", "read", "read", NOW, NOW))
+    db.commit()
+    store.close()
+
+
+class Graph:
+    """The GET-only Graph client as the save reads it: folders (id -> path), each
+    folder's permissions as Graph answers them, the files present (path -> size)."""
+
+    def __init__(self):
+        self.folders = {QUOTES: "/Quotes", Q2026: "/Quotes/2026"}
+        self.perms = {}
+        self.files = {}
+        self.down = False
+        self.gets = []
+
+    def get_json(self, url, **_kw):
+        self.gets.append(url)
+        if self.down:
+            raise SourceUnavailable("graph down")
+        path = unquote(urlsplit(url).path)
+        if "/root:" in path:
+            wanted = path.split("/root:", 1)[1].rstrip(":")
+            if wanted in self.files:
+                return {"id": "NEWITEM", "size": self.files[wanted],
+                        "webUrl": "https://host/sites/ops" + wanted}
+            raise SourceNotFound("no such file")
+        item = path.rsplit("/items/", 1)[1]
+        if item not in self.folders:
+            raise SourceNotFound("no such folder")
+        return {"id": item, "folder": {"childCount": 0},
+                "webUrl": "https://host/sites/ops" + self.folders[item]}
+
+    def get_pages(self, url, *, max_pages, max_items, **_kw):
+        if self.down:
+            raise SourceUnavailable("graph down")
+        item = unquote(urlsplit(url).path).split("/items/", 1)[1].split("/")[0]
+        return list(self.perms.get(item, ())), {"complete": True}
+
+
+def _user(roles, email):
+    return {"roles": list(roles), "grantedToV2": {"user": {"email": email, "id": "x"}}}
+
+
+def _site_group(roles, name):
+    return {"roles": list(roles), "grantedToV2": {"siteGroup": {"id": "5", "loginName": name}}}
+
+
+class SharePointSaveTest(Desk):
+    def setUp(self):
+        super().setUp()
+        from operating import autopilot_write as aw
+        from operating import autopilot_write_adapters as wa
+        _store(self.tmp)
+        self.graph = Graph()
+        b = self.backend
+        b.sharepoint_capture_dir = str(self.tmp)
+        b._graph = lambda: self.graph
+        self.sent = []
+        self.answers = []
+
+        def transport(request, key):
+            # the write as it would leave: one of the approved write shapes, checked by
+            # the live guard itself (SharePoint opened)
+            guard.check_write_request(request["method"], request["url"],
+                                      request.get("headers") or {}, b"x",
+                                      environ={guard.WRITES_FLAG: "sharepoint"})
+            self.sent.append(dict(request))
+            status, body = self.answers.pop(0) if self.answers else (201, {"id": "NEWITEM"})
+            if 200 <= status < 300:
+                name = unquote(urlsplit(request["url"]).path).split(":/", 1)[1].split(":/")[0]
+                self.graph.files[self.graph.folders[Q2026] + "/" + name] = request["body_bytes"]
+            return status, body
+        b.autopilot_adapters = {"sharepoint_write": wa.SharePointAdapter(transport, environ={})}
+        b.writes_environ = {**b.writes_environ, aw.APPROVED_ENV: "sharepoint_write"}
+        self.graph.perms[Q2026] = [_user(("write",), ANA[0])]
+        self.body = {"title": "Lavender plan", "format": "docx", "drive_id": SITE_DRIVE,
+                     "folder_id": Q2026, "content_markdown": "# Lavender plan\n\nShip 4 Nov.",
+                     "confirm": True}
+
+    def save(self, client=None, **change):
+        got = (client or self.ana).post("/api/artifacts/sharepoint-upload",
+                                        json={**self.body, **change})
+        self.assertEqual(got.status_code, 200, got.text)
+        return got.json()
+
+    # ---- the directory ----------------------------------------------------------------
+
+    def test_each_person_browses_only_their_libraries_folders_and_search(self):
+        """Business sites for everyone; a Finance-class library not for staff without
+        finance reading; of the OneDrives only one's own, in the list, a folder read and a
+        search alike (Ben never sees Ana's OneDrive)."""
+        libs = self.ana.get("/api/sharepoint/browse").json()
+        self.assertEqual([(d["site"], d["drive_id"]) for d in libs["libraries"]],
+                         [("OneDrive", ANA_ONEDRIVE), ("Operations", SITE_DRIVE)])
+        # a team site says before any pick that saving there needs the person's own
+        # Microsoft sign-in (pending admin approval); their OneDrive carries no such note
+        self.assertEqual([(d["personal"], bool(d["note"])) for d in libs["libraries"]],
+                         [(True, False), (False, True)])
+        ben = self.ben.get("/api/sharepoint/browse").json()["libraries"]
+        self.assertEqual({d["drive_id"] for d in ben}, {BEN_ONEDRIVE, SITE_DRIVE})
+        for path in (f"/api/sharepoint/browse?drive_id={ANA_ONEDRIVE}",
+                     f"/api/sharepoint/browse?drive_id={FIN_DRIVE}",
+                     f"/api/sharepoint/check?drive_id={ANA_ONEDRIVE}&folder_id="
+                     f"{ROOT + ANA_ONEDRIVE[-3:]}&name=a.docx"):
+            self.assertEqual(self.ben.get(path).status_code, 404, path)
+        self.assertEqual(self.ben.post("/api/artifacts/sharepoint-upload", json={
+            **self.body, "drive_id": ANA_ONEDRIVE,
+            "folder_id": ROOT + ANA_ONEDRIVE[-3:]}).status_code, 404)
+        legacy = self.ben.get("/api/sharepoint/folders").json()["folders"]
+        self.assertEqual({f["drive_id"] for f in legacy}, {BEN_ONEDRIVE, SITE_DRIVE})
+        # a folder: its sub-folders and the trail from the library's root
+        quotes = self.ana.get(f"/api/sharepoint/browse?drive_id={SITE_DRIVE}"
+                              f"&folder_id={QUOTES}").json()
+        self.assertEqual([f["name"] for f in quotes["folders"]], ["2026"])
+        self.assertEqual([t["name"] for t in quotes["trail"]], ["Documents", "Quotes"])
+        self.assertEqual(quotes["folders"][0]["location"], "Operations › Documents › Quotes › 2026")
+        found = self.ana.get("/api/sharepoint/browse?q=quotes 2026").json()
+        self.assertEqual([(f["drive_id"], f["folder_id"]) for f in found["folders"]],
+                         [(SITE_DRIVE, Q2026)])
+
+    def test_every_folder_is_reached_page_by_page(self):
+        """No cut-off: 1, 10 and 450 folders under a root all come back, each once, a
+        display page at a time (``next_offset``), in a folder read and a search."""
+        for n in (1, 10, 450):
+            with self.subTest(n=n):
+                shutil.rmtree(self.tmp / "sharepoint-capture")
+                _store(self.tmp, extra_folders=n)
+                for query in (f"drive_id={SITE_DRIVE}", "q=box"):
+                    seen, offset = [], 0
+                    while offset is not None:
+                        page = self.ana.get(f"/api/sharepoint/browse?{query}&offset={offset}").json()
+                        seen += [f["folder_id"] for f in page["folders"]]
+                        offset = page["next_offset"]
+                    boxes = [s for s in seen if s.startswith("01X")]
+                    self.assertEqual((len(boxes), len(set(boxes)), page["total"]),
+                                     (n, n, n + (1 if query.startswith("drive") else 0)))
+
+    # ---- the live check -----------------------------------------------------------------
+
+    def test_the_folder_is_checked_live_for_write_access_and_the_name(self):
+        def check(name="Lavender plan.docx"):
+            return self.ana.get(f"/api/sharepoint/check?drive_id={SITE_DRIVE}"
+                                f"&folder_id={Q2026}&name={name}").json()
+        self.assertEqual((check()["status"], check()["taken"]), ("ok", False))
+        self.graph.files["/Quotes/2026/Lavender plan.docx"] = 10
+        self.graph.files["/Quotes/2026/Lavender plan (2).docx"] = 10
+        self.assertEqual((check()["taken"], check()["free_name"]),
+                         (True, "Lavender plan (3).docx"))
+        cases = {
+            # only a site group holds write on a team site: whether Ana is in it is not
+            # read with the app's token; her own Microsoft sign-in is needed (not yet approved)
+            "needs_signin": [_site_group(("write",), "ops members"),
+                                  _user(("read",), ANA[0])],
+            "no_write": [_user(("write",), BEN[0]), _user(("read",), ANA[0])],
+        }
+        for reason, perms in cases.items():
+            with self.subTest(reason):
+                self.graph.perms[Q2026] = perms
+                got = check()
+                self.assertEqual((got["status"], got["reason"], got["retry"]),
+                                 (reason, reason, False))
+                self.assertTrue(got["message"])
+        # on her own OneDrive the same group-only grant stays "not confirmed": no sign-in
+        # would change what the permission list shows there
+        ana_root = ROOT + ANA_ONEDRIVE[-3:]
+        self.graph.folders[ana_root] = "/"
+        self.graph.perms[ana_root] = [_site_group(("write",), "someone's group")]
+        own = self.ana.get(f"/api/sharepoint/check?drive_id={ANA_ONEDRIVE}&folder_id="
+                           f"{ana_root}&name=a.docx").json()
+        self.assertEqual((own["status"], own["folder"]["personal"]),
+                         ("write_unconfirmed", True))
+        # a OneDrive reads once ("OneDrive", not "OneDrive › OneDrive")
+        self.assertEqual(own["folder"]["location"], "OneDrive")
+        self.graph.perms[ana_root] = [_user(("owner",), ANA[0])]
+        own = self.ana.get(f"/api/sharepoint/check?drive_id={ANA_ONEDRIVE}&folder_id="
+                           f"{ana_root}&name=a.docx").json()
+        self.assertEqual((own["status"], own["taken"]), ("ok", False))
+        self.graph.perms[Q2026] = [_user(("write",), ANA[0])]
+        del self.graph.folders[Q2026]
+        self.assertEqual(check()["reason"], "folder_gone")
+        self.graph.folders[Q2026] = "/Quotes/2026"
+        self.graph.down = True
+        got = check()
+        self.assertEqual((got["reason"], got["retry"]), ("sharepoint_unreachable", True))
+        self.assertEqual(self.ana.get(f"/api/sharepoint/check?drive_id=bad%2Fid&folder_id="
+                                      f"{Q2026}&name=a.docx").status_code, 422)
+
+    # ---- the save -----------------------------------------------------------------------
+
+    def test_a_confirmed_save_writes_one_new_file_and_reads_it_back(self):
+        self.assertEqual(self.save(confirm=False)["reason"], "not_confirmed")
+        self.assertEqual(self.sent, [])
+        got = self.save()
+        self.assertEqual((got["status"], got["filename"]), ("saved", "Lavender plan.docx"))
+        self.assertEqual(got["web_url"], "https://host/sites/ops/Quotes/2026/Lavender plan.docx")
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0]["method"], "PUT")
+        self.assertTrue(self.sent[0]["url"].endswith(
+            f"/items/{Q2026}:/Lavender%20plan.docx:/content"
+            "?@microsoft.graph.conflictBehavior=fail"))
+        # the same name again: never overwritten, the next free name offered
+        again = self.save()
+        self.assertEqual((again["status"], again["free_name"]),
+                         ("name_taken", "Lavender plan (2).docx"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.save(name="Lavender plan (2).docx")["status"], "saved")
+
+    def test_every_failure_is_a_reason_the_person_reads(self):
+        """No silent failure: each refusal or SharePoint answer is a typed outcome with
+        its sentence; retry offered only where a retry cannot overwrite."""
+        scripted = {"name_taken": (409, {"code": "nameAlreadyExists"}),
+                    "locked": (423, {"code": "resourceLocked"}),
+                    "denied": (403, {"code": "accessDenied"}),
+                    "uncertain": (500, {})}
+        for i, (reason, answer) in enumerate(scripted.items()):
+            with self.subTest(reason):
+                self.answers.append(answer)
+                got = self.save(name=f"Plan {i}.docx")
+                self.assertEqual(got["status"], reason)
+                self.assertTrue(got["message"])
+                self.assertEqual(got["retry"], reason in ("locked", "uncertain"))
+        self.graph.perms[Q2026] = [_site_group(("owner",), "ops owners")]
+        before = len(self.sent)
+        self.assertEqual(self.save(name="Plan x.docx")["status"], "needs_signin")
+        self.assertEqual(self.save(name="Bad: name.docx")["status"], "name_refused")
+        self.assertEqual(len(self.sent), before)
+        # writes not opened on this server: said, with what is missing; nothing sent
+        self.graph.perms[Q2026] = [_user(("write",), ANA[0])]
+        self.backend.writes_environ = {k: v for k, v in self.backend.writes_environ.items()
+                                       if "APPROVED" not in k}
+        closed = self.save(name="Plan y.docx")
+        self.assertEqual(closed["status"], "writes_closed")
+        self.assertTrue(closed["missing"])
+        self.assertEqual(len(self.sent), before)
+
+    def test_a_file_over_the_upload_limit_is_refused_with_its_reason(self):
+        from operating import autopilot_write_adapters as wa
+        from unittest import mock
+        with mock.patch.object(wa.SharePointAdapter, "MAX_BYTES", 10):
+            got = self.save()
+        self.assertEqual((got["status"], got["retry"]), ("too_large", False))
+        self.assertEqual(self.sent, [])
+
+    def test_only_the_readers_own_made_file_is_saved(self):
+        self.assertEqual(self.ana.post("/api/artifacts/sharepoint-upload", json={
+            **self.body, "content_markdown": "",
+            "source_url": "/api/instruct/files/f_" + "0" * 24}).status_code, 404)
+        got = self.ana.post("/api/artifacts/sharepoint-upload",
+                            json={**self.body, "content_markdown": ""})
+        self.assertEqual((got.status_code, got.json()["error"]["code"]),
+                         (422, "nothing_to_save"))
+        # an unknown format is refused, never quietly made as another one
+        got = self.ana.post("/api/artifacts/sharepoint-upload", json={**self.body, "format": "odt"})
+        self.assertEqual(got.status_code, 422)
+        self.assertEqual(self.sent, [])
+
+    def test_a_chat_answer_is_saved_as_its_own_words_and_downloadable(self):
+        """A chat artifact with no made file is saved as the answer's own text (never a
+        stand-in), and the file is downloadable whatever the save's outcome."""
+        import base64
+        import io
+        import zipfile
+
+        class Log:
+            def events(self, *, reader=None, thread=None, limit=50, offset=0):
+                if thread == "ask:conv-42" and offset == 0:
+                    return ([{"detail": json.dumps({"direct_answer":
+                                                    "Late PO exposure is $142,500."})}], 1)
+                return ([], 1)
+        self.backend.work_log = Log()
+        got = self.save(content_markdown="", artifact_id="chat:conv-42")
+        self.assertEqual(got["status"], "saved")
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(self.sent[0]["body_b64"]))) as z:
+            self.assertIn("$142,500", z.read("word/document.xml").decode())
+        self.graph.perms[Q2026] = [_user(("read",), ANA[0])]
+        refused = self.save(content_markdown="", artifact_id="chat:conv-42", name="B.docx")
+        self.assertEqual(refused["status"], "no_write")
+        self.assertEqual(self.ana.get(refused["download_url"]).status_code, 200)
+
+    def test_a_view_as_session_saves_nothing(self):
+        """The owner viewing as a person sees their screens but writes nothing in their
+        name: the save route and the save itself refuse a view-as session (403), even with
+        the confirm, and no write leaves (the app's view-as gate refuses every write method
+        before this; this is the route's own guard behind it)."""
+        from types import SimpleNamespace
+        from fastapi import Request
+        from operator_api.errors import UserFacing
+        app = self.ana.app
+        route = next(r for r in app.routes
+                     if getattr(r, "path", "") == "/api/artifacts/sharepoint-upload")
+        signed_in = next(d.call for d in route.dependant.dependencies
+                         if getattr(d.call, "__name__", "") == "reader")
+
+        def viewing(request):
+            real = signed_in(request)
+            return SimpleNamespace(key=real.key, session=SimpleNamespace(view_as=True))
+        viewing.__annotations__ = {"request": Request}   # a real class: this module's are strings
+        app.dependency_overrides[signed_in] = viewing
+        try:
+            got = self.ana.post("/api/artifacts/sharepoint-upload", json=self.body)
+        finally:
+            app.dependency_overrides.pop(signed_in, None)
+        self.assertEqual(got.status_code, 403, got.text)
+        self.assertEqual(got.json()["error"]["code"], "view_as_read_only")
+        with self.assertRaises(UserFacing) as caught:
+            self.backend.sharepoint_upload_artifact(
+                SimpleNamespace(key=ANA[0], session=SimpleNamespace(view_as=True)),
+                title="Lavender plan", fmt="docx", drive_id=SITE_DRIVE, folder_id=Q2026,
+                confirm=True, content_markdown="# Lavender plan")
+        self.assertEqual(caught.exception.status, 403)
+        self.assertEqual(self.sent, [])
+        # the same body from Ana herself saves: the refusal is the view-as, nothing else
+        self.assertEqual(self.save()["status"], "saved")
+
+    def test_the_routes_need_a_signed_in_reader(self):
+        from fastapi.testclient import TestClient
+        from operator_api.app import create_app
+        from operator_api.auth import DevAuth
+        from operating.session_identity import fixture_session
+        anon = TestClient(create_app(self.backend, DevAuth(lambda: fixture_session(
+            "plx", ["staff:x"]), mode="mock"), secure_cookie=False), base_url="http://testserver")
+        for method, path in (("get", "/api/sharepoint/browse"), ("get", "/api/sharepoint/folders"),
+                             ("get", f"/api/sharepoint/check?drive_id={SITE_DRIVE}&folder_id="
+                                     f"{Q2026}&name=a.docx"),
+                             ("post", "/api/artifacts/sharepoint-upload")):
+            got = getattr(anon, method)(path, **({"json": self.body} if method == "post" else {}))
+            self.assertEqual(got.status_code, 401, path)
+        self.assertEqual(self.sent, [])

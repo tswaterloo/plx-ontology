@@ -1,4 +1,4 @@
-"""The Insights tiles' stamps (``insights_cache.door_stamp``, ``insights_fast.Fast.stamp``)
+"""The Insights tiles' stamps (``insights_cache.door_stamp``)
 are read once for the tiles that ask at the same moment, and never answered from a read
 that started before the caller asked (a door or exclusion change made before the ask is
 always seen). Evidence label: ``isolated-fixture`` (stand-in connections, no server)."""
@@ -11,7 +11,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
-from operator_api import insights_cache, insights_fast
+from operator_api import insights_cache
 from operator_api.shared_read import SharedRead
 
 
@@ -107,37 +107,6 @@ class TileStampTests(unittest.TestCase):
         with mock.patch("operating.pg.door.check", lambda pg, schema: (41, False)):
             stamp = insights_cache.door_stamp(lambda: _Conn([]))
             self.assertEqual(self._burst(stamp, 10), [None] * 10)
-
-    def test_the_exclusion_stamp_is_shared_and_an_unreadable_one_is_unserved(self):
-        reads = []
-
-        def exclusion(pg):
-            reads.append(1)
-            time.sleep(0.02)
-            return ("x", 3)
-        fast = insights_fast.Fast(lambda: _Conn([]), lambda: [])
-        with mock.patch.object(insights_fast, "exclusion_stamp", exclusion), \
-                mock.patch.object(insights_fast, "hidden_json", lambda: "[]"):
-            got = self._burst(fast.stamp, 22)
-            self.assertEqual(len(set(got)), 1)
-            self.assertEqual(len(got), 22)
-            self.assertLessEqual(len(reads), 2)
-        with mock.patch.object(insights_fast, "exclusion_stamp",
-                               mock.Mock(side_effect=OSError("gone"))):
-            with self.assertRaises(insights_fast.Unserved):
-                fast.stamp()
-        with mock.patch.object(insights_fast, "exclusion_stamp", lambda pg: None):
-            with self.assertRaises(insights_fast.Unserved):
-                fast.stamp()
-
-    def test_the_hidden_digest_follows_the_set(self):
-        a, b = '["o1"]', '["o1","o2"]'
-        self.assertEqual(insights_fast.hidden_digest(a), insights_fast.hidden_digest(a))
-        self.assertNotEqual(insights_fast.hidden_digest(a), insights_fast.hidden_digest(b))
-        same_text_new_object = "".join(['["o1"', "]"])
-        self.assertEqual(insights_fast.hidden_digest(same_text_new_object),
-                         insights_fast.hidden_digest(a))
-
 
 if __name__ == "__main__":
     unittest.main()

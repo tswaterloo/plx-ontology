@@ -338,7 +338,7 @@ def _entity_clear(entity: Entity, exclusion: Exclusion,
             checks.append(val.strip())
     if not checks:
         return False
-    return all(exclusion.identity_clear(v) for v in dict.fromkeys(checks))
+    return all(exclusion.participant_clear(v) for v in dict.fromkeys(checks))
 
 
 def _readonly_layer_shard(task: tuple[dict[str, Any], int, int]) -> dict[str, Any]:
@@ -414,6 +414,10 @@ def _compute_layer(conn: Any, source: Any, projection_arg: str | Path, state: Pa
         if deadline is not None and begun + last >= deadline:
             report["partial"] = {"slices_done": number, "slices": len(slices)}
             partial_out = {"done": number}
+            # A prior writer can have committed only the first chunks of this
+            # slice. A retry that ran out of time must still force its replay.
+            if interrupted == number:
+                partial_out["started"] = number
             break
         part = slices[number]
         held = set() if interrupted == number else set(conn.execute(
@@ -534,17 +538,46 @@ class _LocalWorkerHost:
     def __init__(self, name: str, argv: Sequence[str], *, env: Mapping[str, str] | None = None):
         import subprocess
         from . import remote
+        import tempfile
         self.name = name
-        self._log = subprocess.DEVNULL
+        # the worker's stderr is kept (a private temp file, gone on close): a worker that dies
+        # before its hello says why (12-13: 15 of ~20 follow runs ended "pipe_ended" with the
+        # cause discarded, so it could not be found)
+        self._log = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL, env=env)
+                                     stderr=self._log, env=env)
         self.hello: dict[str, Any] = {}
         self.texts = 0
         self.seconds_busy = 0.0
         self._delegate = remote.Host
 
     def start(self) -> dict[str, Any]:
-        return self._delegate.start(self)
+        from . import remote
+        try:
+            return self._delegate.start(self)
+        except remote.HostFailed as error:
+            raise remote.HostFailed(f"{error} ({self.why_ended()})") from error
+
+    def why_ended(self) -> str:
+        """The worker's exit status and the last lines of its stderr (startup only: before
+        its hello no document text has been sent), at most 400 characters."""
+        import subprocess
+        try:
+            code = self.proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            code = None
+        try:
+            self._log.flush()
+            self._log.seek(0, 2)
+            size = self._log.tell()
+            self._log.seek(max(0, size - 4096))
+            text = self._log.read().decode("utf-8", "replace")
+        except (OSError, ValueError):
+            text = ""
+        lines = [ln.strip() for ln in text.replace("\r", "\n").splitlines()
+                 if ln.strip() and "it/s]" not in ln]
+        said = " | ".join(lines[-3:])[-400:] or "no stderr"
+        return f"exit {code if code is not None else 'still running'}: {said}"
 
     def _header(self) -> dict[str, Any]:
         return self._delegate._header(self)
@@ -620,6 +653,44 @@ def _collect_pending_texts(conn: Any, model: str, chunks_rows: Sequence[Sequence
     return ordered[:max_hashes] if max_hashes is not None else ordered
 
 
+def _standby_conflict(exc: BaseException) -> bool:
+    """The cursor's cleanup can fail on the connection WAL replay just terminated."""
+    from psycopg.errors import SerializationFailure
+    seen: set[int] = set()
+    error: BaseException | None = exc
+    while error is not None and id(error) not in seen:
+        if isinstance(error, SerializationFailure):
+            return True
+        seen.add(id(error))
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def _read_connection(dsn: str) -> Any:
+    conn = st.connect(dsn)
+    try:
+        conn.read_only = True
+        st.require_schema(conn)
+        conn.commit()
+        return conn
+    except BaseException:
+        conn.close()
+        raise
+
+
+def _layer_attempt(*args: Any, **kw: Any) -> Any:
+    """Stage just this layer. A cancelled snapshot must leave no rows or removals."""
+    outputs = {key: value for key, value in kw.items() if key.startswith("out_")}
+    local = {key: type(value)() for key, value in outputs.items()}
+    result = _compute_layer(*args, **{**kw, **local})
+    for key, dest in outputs.items():
+        if isinstance(dest, list):
+            dest.extend(local[key])
+        else:
+            dest.update(local[key])
+    return result
+
+
 def compute(args: Any, state: Path) -> dict[str, Any]:
     """Read-only Spark compute: chunks unindexed delta layers against the standby Postgres
     (or local SQLite in tests) and embeds pending texts on the Spark GPU/CPU, exporting
@@ -645,10 +716,7 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
         return report
 
     dsn = values.get("PLX_PG_DSN") or config.DEFAULT_DSN
-    conn = st.connect(dsn)
-    conn.read_only = True
-    st.require_schema(conn)
-    conn.commit()   # never idle in a transaction across the Spark compute (role timeout 5 min)
+    conn = _read_connection(dsn)
     pg_proj: PgProjection | None = None
     try:
         pending_layers: list[str] = list(manifest["pending_layers"])
@@ -706,13 +774,29 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
             try:
                 progress = ({k: v for k, v in partial.items() if k != "layer"}
                             if partial.get("layer") == layer else {})
-                res, slice_partial = _compute_layer(
-                    conn, source, projection_arg, state, exclusion, list(info["owned"]),
-                    deadline=deadline, progress=progress, workers=args.chunk_workers,
-                    values=values, dsn=dsn, ctx_file=ctx_file if ctx_file.is_file() else None,
-                    out_chunks=chunks_out, out_entities=entities_out,
-                    out_purge=purge_ids, out_other_versions=other_versions,
-                    out_replaced=replaced_ops, out_withheld_units=withheld_units)
+                # Only the current layer is replayed. Older complete layers stay in
+                # memory. Keep the original deadline, progress and access context.
+                import psycopg
+                for attempt in range(2):
+                    try:
+                        res, slice_partial = _layer_attempt(
+                            conn, source, projection_arg, state, exclusion, list(info["owned"]),
+                            deadline=deadline, progress=progress, workers=args.chunk_workers,
+                            values=values, dsn=dsn, ctx_file=ctx_file if ctx_file.is_file() else None,
+                            out_chunks=chunks_out, out_entities=entities_out,
+                            out_purge=purge_ids, out_other_versions=other_versions,
+                            out_replaced=replaced_ops, out_withheld_units=withheld_units)
+                        break
+                    except psycopg.Error as exc:
+                        if attempt or not use_pg or not _standby_conflict(exc):
+                            raise
+                        assert pg_proj is not None
+                        pg_proj.close()
+                        conn.close()
+                        conn = _read_connection(dsn)
+                        pg_proj = PgProjection(dsn)
+                        source = pg_proj
+                        report["layer_read_retries"] = report.get("layer_read_retries", 0) + 1
             finally:
                 if not use_pg:
                     source.close()
@@ -746,7 +830,22 @@ def compute(args: Any, state: Path) -> dict[str, Any]:
                 max_hashes: int | None = None
                 if isinstance(wb, dict) and "bytes_left" in wb:
                     max_hashes = max(batch_size * 4, min(2048, int(wb["bytes_left"] // 2048)))
-                todo = _collect_pending_texts(conn, model, chunks_out, max_hashes)
+                from psycopg.errors import SerializationFailure
+
+                try:
+                    todo = _collect_pending_texts(conn, model, chunks_out, max_hashes)
+                except SerializationFailure:
+                    # WAL replay can cancel this read after chunking has finished.
+                    # Start a fresh read-only snapshot, keeping the in-memory layers.
+                    # A second conflict aborts before writing an export or advancing the cursor.
+                    # A recovery conflict may also terminate the session. Reconnect
+                    # instead of attempting ROLLBACK on a dead connection.
+                    conn.close()
+                    conn = _read_connection(dsn)
+                    if st.column_dim(conn) != dim:
+                        raise ValueError("embedding_dimension_changed_during_retry")
+                    report["pending_read_retries"] = 1
+                    todo = _collect_pending_texts(conn, model, chunks_out, max_hashes)
                 if not todo:
                     embed_report = {"on": "spark", "model": model, "dim": dim,
                                     "texts_encoded": 0}

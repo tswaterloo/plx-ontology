@@ -49,7 +49,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
 from operating.crypto.classes import DataClass
 from operating.crypto.errors import CryptoError
@@ -76,7 +76,7 @@ _TABLE = re.compile(r"^[a-z_][a-z0-9_]*\.([a-z_][a-z0-9_]*|\*)$")
 TABLE_FIELDS = {"db", "what", "via", "by", "built", "class", "convert", "seal", "tokenise",
                 "blind_index", "drop", "keep", "drop_table", "same_as", "rebuild"}
 CONVERT_FIELDS = {"key", "scope", "period", "parts", "workers", "tablespace", "views_sql",
-                  "keyring", "batch_rows", "min_free_gb", "constraints_sql"}
+                  "keyring", "batch_rows", "min_free_gb", "constraints_sql", "label"}
 SEAL_FIELDS = {"class", "only_where", "target", "fields", "built", "by", "keys"}   # built/by: per column
 # ``keys`` (a jsonb column sealed in place): only the string values under these keys are sealed,
 # the rest of the object (join keys, ids) stays plain (operating/crypto/app_seal.py json_keys)
@@ -88,6 +88,20 @@ FIELD_KINDS = ("email", "phone", "person_name", "address", "text")
 VALUE_FIELDS_TABLE = "ontology.value_fields"
 TOKEN_FIELDS = {"kind", "shape", "keys", "by"}
 SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
+
+
+def key_class(treatment: str, data_class: Optional[str] = None) -> DataClass:
+    """The class whose key will protect a value of this treatment (``classes.py``): a sealed
+    value its declared class (comms when none, as ``envelope_sql``); a tokenised one the
+    identity vault's; a blind-index source and a drop-and-rebuild copy (word indexes,
+    embeddings, derived and leftover copies) the search class's, whose service rebuilds them."""
+    if treatment == "seal":
+        return DataClass(data_class or DataClass.COMMS.value)
+    if treatment == "tokenise":
+        return DataClass.IDENTITY
+    if treatment in ("blind_index", "drop_rebuild_sealed"):
+        return DataClass.SEARCH
+    raise CoverageError(f"treatment {treatment!r} has no key class")
 
 
 class CoverageError(CryptoError):
@@ -189,7 +203,7 @@ class Manifest:
         drops = [e.column for e in self.entries_of(table)
                  if e.treatment == "drop_rebuild_sealed" and e.column]
         out = {"table": name, "key": conv["key"], "columns": cols,
-               "keyring": conv.get("keyring", "production")}
+               "keyring": conv.get("keyring", "production"), "label": conv["label"]}
         if drops:
             out["drop_columns"] = drops
         for k in ("parts", "workers", "tablespace", "views_sql", "batch_rows", "min_free_gb",
@@ -355,6 +369,9 @@ def load(path: Path = MANIFEST_PATH) -> Manifest:
             if set(conv) - CONVERT_FIELDS or not keys or \
                     not all(_IDENT.match(str(k or "")) for k in keys):
                 raise CoverageError(f"{table}: convert needs a key and known fields")
+            if "label" not in conv:   # convert.load_spec: bound to the row's label, or null
+                raise CoverageError(f"{table}: convert needs \"label\" (the row's access "
+                                    "label the values are bound to, or null)")
             if via != "convert":
                 raise CoverageError(f"{table}: a convert block needs via convert")
         if spec.get("drop_table"):
@@ -607,10 +624,16 @@ def plain_predicate(entry: Entry, col: str, typ: str) -> Optional[str]:
 
 # ------------------------------------------------------------------------------ the check
 
-def _sample_from(table: str, info: dict, sample: int, full: bool) -> tuple[str, str]:
+UNSIZED_WHOLE_BYTES = 64 * 2**20
+
+
+def _sample_from(table: str, info: dict, sample: int, full: bool,
+                 full_below: int = 0) -> tuple[str, str]:
     name = ".".join(_q(p) for p in table.split("."))
     rows = info["rows"]
-    if full:
+    # never analyzed (no row estimate): read whole when its size is that of a small table
+    unsized_small = rows < 0 and full_below > 0 and info.get("bytes", 0) <= UNSIZED_WHOLE_BYTES
+    if full or 0 <= rows <= full_below or unsized_small:
         return name, "every row"
     if rows < 0 or rows <= sample * 20:
         return f"(SELECT * FROM {name} LIMIT {int(sample)})", f"first {sample} rows"
@@ -620,14 +643,17 @@ def _sample_from(table: str, info: dict, sample: int, full: bool) -> tuple[str, 
 
 
 def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 200,
-          full: bool = False) -> dict:
-    """The live check over one database (see the module text). Counts only."""
+          full: bool = False, full_below: int = 0) -> dict:
+    """The live check over one database (see the module text). Counts only. ``full_below``:
+    a table the catalog estimates at no more rows than that is read whole (exact counts)."""
     cat = catalog(db)
     idx = indexes_by_column(db)
     subset = bool(manifest.raw.get("databases", {}).get(database, {}).get("subset_of"))
     findings: list[dict] = []
     # ok = values read and all treated; empty = nothing to judge in what was read
     summary = {t: {"checked": 0, "ok": 0, "empty": 0, "findings": 0} for t in TREATMENTS}
+    # the plaintext meter per data class (counts of values read, never a value)
+    by_class: dict[str, dict[str, int]] = {}
     absent: list[str] = []
     read: dict[str, str] = {}
     treated: list[str] = []   # columns whose values read were all in their treated form
@@ -654,7 +680,9 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
                 summary["drop_rebuild_sealed"]["checked"] += 1
                 summary["drop_rebuild_sealed"]["findings"] += 1
                 findings.append({"where": t, "treatment": "drop_rebuild_sealed",
-                                 "found": "table still exists", "bytes": cat[t]["bytes"]})
+                                 "found": "table still exists", "bytes": cat[t]["bytes"],
+                                 "table_rows": cat[t]["rows"],
+                                 "class": key_class("drop_rebuild_sealed").value})
             continue
         info = cat.get(table)
         entries = manifest.entries_of(table, database)
@@ -668,7 +696,8 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
             summary[e.treatment]["checked"] += 1
             summary[e.treatment]["findings"] += 1
             findings.append({"where": table, "treatment": e.treatment, "found": "table still exists",
-                             "bytes": info["bytes"], "why": e.reason})
+                             "bytes": info["bytes"], "why": e.reason, "table_rows": info["rows"],
+                             "class": key_class(e.treatment, e.data_class).value})
             continue
         tests = []
         for e in entries:
@@ -688,7 +717,7 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
             tests.append((e, col, typ, "source"))
         if not tests:
             continue
-        source, how = _sample_from(table, info, sample, full)
+        source, how = _sample_from(table, info, sample, full, full_below)
         read[table] = how
         exprs = []
         for e, col, typ, role in tests:
@@ -708,11 +737,23 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
                           "WHERE s_.x #>> '{}' <> '')")
             exprs.append(f"count(*) FILTER (WHERE {scope} AND {filled})")
             exprs.append(f"count(*) FILTER (WHERE {scope} AND {filled} AND {pred})")
-        row = db.rows(f"SELECT count(*), {', '.join(exprs)} FROM {source} s")[0]
+        try:
+            row = db.rows(f"SELECT count(*), {', '.join(exprs)} FROM {source} s")[0]
+        except CoverageError as error:   # this table unread (a role without SELECT): a finding
+            findings.append({"where": table, "found": "could not be read", "error": str(error),
+                             "columns": [f"{e.treatment}:{col}" for e, col, _, _ in tests]})
+            continue
         n = int(row[0])
         for i, (e, col, typ, role) in enumerate(tests):
             filled, plain = int(row[1 + 2 * i]), int(row[2 + 2 * i])
             summary[e.treatment]["checked"] += 1
+            cls = by_class.setdefault(e.data_class or "unset", {
+                "columns": 0, "columns_with_plaintext": 0, "values_read": 0,
+                "plaintext_values": 0})
+            cls["columns"] += 1
+            cls["values_read"] += filled
+            cls["plaintext_values"] += plain if e.treatment != "drop_rebuild_sealed" else filled
+            cls["columns_with_plaintext"] += int(bool(plain) or e.treatment == "drop_rebuild_sealed")
             found = None
             if e.treatment == "drop_rebuild_sealed":
                 found = "column still exists"
@@ -727,6 +768,8 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
                 findings.append({"where": f"{table}.{col}", "treatment": e.treatment,
                                  "found": found, "rows_read": n, "read": how, "filled": filled,
                                  "untreated": plain, "by": e.by, "built": e.built,
+                                 "table_rows": info["rows"], "every_row": how == "every row",
+                                 "class": key_class(e.treatment, e.data_class).value,
                                  **({"indexes": copies} if copies else {})})
             else:
                 summary[e.treatment]["ok" if filled else "empty"] += 1
@@ -751,7 +794,7 @@ def check(db: Db, manifest: Manifest, *, database: str = "plx", sample: int = 20
     return {"ok": not findings, "database": database, "sample": "full" if full else sample,
             "tables_in_catalog": len(cat), "unclassified": {"tables": len(unclassified_tables),
                                                            "columns": unclassified_columns},
-            "by_treatment": summary, "absent_manifest_tables": len(absent), "read": read,
+            "by_treatment": summary, "by_class": by_class, "absent_manifest_tables": len(absent), "read": read,
             "treated": treated,
             "settings": settings, "findings": findings}
 
@@ -771,34 +814,61 @@ def _setting_ok(s: dict, got: Optional[str]) -> bool:
     raise CoverageError(f"setting {s['name']}: unknown check {s['check']!r}")
 
 
-def check_files(manifest: Manifest, host: str) -> dict:
+UNREADABLE = b"\x00unreadable"   # a path this user may not look at: a finding, never "absent"
+
+
+def local_probe(path: str) -> Optional[bytes]:
+    """What ``check_files`` needs of one path on this host: None when it does not exist, b""
+    for anything but a regular file, else the file's first bytes."""
+    from operating.crypto.filestream import MAGIC
+    p = Path(os.path.expanduser(path))
+    try:
+        if not (p.exists() or p.is_symlink()):
+            return None
+        if not p.is_file():
+            return b""
+        with open(p, "rb") as handle:
+            return handle.read(len(MAGIC))
+    except PermissionError:
+        return UNREADABLE
+
+
+def check_files(manifest: Manifest, host: str,
+                probe: Optional[Callable[[Sequence[str]], Mapping[str, Optional[bytes]]]] = None
+                ) -> dict:
     """The file entries of ``host``: a drop entry whose path exists, a seal entry whose file is
     not a sealed file (``filestream`` magic) or whose seal is not checkable from the file
-    (per-row sealing inside a store): findings. Reads at most each file's first 4 bytes."""
+    (per-row sealing inside a store): findings. Reads at most each file's first 4 bytes.
+    ``probe`` answers ``local_probe`` for every path at once (another host's, over ssh)."""
     from operating.crypto.filestream import MAGIC
-    findings, checked = [], 0
-    for f in manifest.raw.get("files", []):
-        if f["host"] != host:
+    entries = [f for f in manifest.raw.get("files", []) if f["host"] == host]
+    looked = (probe([f["path"] for f in entries]) if probe is not None
+              else {f["path"]: local_probe(f["path"]) for f in entries})
+    findings = []
+    for f in entries:
+        if f["path"] not in looked:
+            raise CoverageError(f"{host}: the probe did not answer for {f['path']}")
+        head = looked[f["path"]]
+        if f["treatment"] == "keep_plaintext" or head is None:
             continue
-        checked += 1
-        path = Path(os.path.expanduser(f["path"]))
-        if f["treatment"] == "keep_plaintext" or not path.exists():
+        if head == UNREADABLE:
+            findings.append({"where": f["path"], "treatment": f["treatment"],
+                             "found": "could not be checked (no permission)", "by": f.get("by", "")})
             continue
         if f["treatment"] == "drop_rebuild_sealed":
             findings.append({"where": f["path"], "treatment": f["treatment"],
                              "found": "still exists", "by": f.get("by", "")})
             continue
-        if path.is_file() and f.get("form", "file") == "file":
-            with open(path, "rb") as handle:
-                if handle.read(len(MAGIC)) == MAGIC:
-                    continue
+        if head and f.get("form", "file") == "file":
+            if head[:len(MAGIC)] == MAGIC:
+                continue
             findings.append({"where": f["path"], "treatment": f["treatment"],
                              "found": "not a sealed file", "by": f.get("by", "")})
         else:
             findings.append({"where": f["path"], "treatment": f["treatment"],
                              "found": "plaintext store (sealing not verifiable from the file)",
                              "by": f.get("by", "")})
-    return {"host": host, "files_checked": checked, "findings": findings}
+    return {"host": host, "files_checked": len(entries), "findings": findings}
 
 
 # ------------------------------------------------------------------------------ static DDL

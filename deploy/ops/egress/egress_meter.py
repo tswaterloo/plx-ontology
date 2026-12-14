@@ -28,7 +28,10 @@ weeks before anyone looked. This makes the cost a number that is read every minu
   spark_run in its ancestry) is listed in ``exempt``, never ended. A scheduled job (any plx- service, listed or not) is never stopped: its bytes are
   needed anyway and a kill only delays them; over its budget or unlisted, it is named in
   ``over_budget`` and in the alarm. What
-  it stopped is in the status and in a critical alarm. ``--no-kill`` (or
+  it stopped is in the status and in a critical alarm. A stopped service is held, not
+  ended: once the 10-minute pace has stayed under the kill line for ``resume_after_minutes``
+  it is started again (``resume_held``; unless someone disabled it meanwhile), and said.
+  ``--no-kill`` (or
   ``PLX_EGRESS_NO_KILL=1``) measures and alarms only.
 
 Writes: ``<state>/samples.jsonl`` (the last 3 h of samples, root disk,
@@ -60,6 +63,8 @@ SOCKS = "127.0.0.1:1055"           # the Petra tailnet's SOCKS proxy (ts_petra_n
 STATE = Path(os.environ.get("PLX_EGRESS_STATE", "/var/lib/plx-ops/egress"))
 STATUS = Path(os.environ.get("PLX_EGRESS_STATUS", "/data/plx-state/egress/status.json"))
 TSV = Path(os.environ.get("PLX_EGRESS_TSV", "/data/scratch/egress-meter.tsv"))
+NET_DEV = Path("/proc/net/dev")
+HELD_FILE = "held.json"   # the services the kill switch stopped, until resume_held starts them
 REGISTRY = Path(__file__).resolve().parents[2] / "spark" / "egress_budget.json"
 UNIT_ALARM = os.environ.get("PLX_UNIT_ALARM", "/usr/local/lib/plx-ops/unit_alarm.py")
 KEEP_SECONDS = 3 * 3600
@@ -309,11 +314,50 @@ def runaways(charges: list[Mapping[str, Any]], now: float) -> list[dict[str, Any
             if covered and n / covered >= RUNAWAY_BPS and busy >= len(recent) - 1]
 
 
+HOURS_FILE = "unit_hours.json"   # bytes per unit per hour, the last DAY_HOURS + 1 hours
+DAY_HOURS = 24
+
+
+def add_hours(held: Mapping[str, Mapping[str, int]], charge_row: Mapping[str, Any],
+              now: float) -> dict[str, dict[str, int]]:
+    """``held`` ({hour start: {unit: bytes}}) with one charge's bytes added to its hour; hours
+    older than ``DAY_HOURS`` + 1 dropped."""
+    out = {h: dict(u) for h, u in held.items() if float(h) > now - (DAY_HOURS + 1) * 3600}
+    if charge_row:
+        hour = str(int(charge_row["t1"] // 3600 * 3600))
+        bucket = out.setdefault(hour, {})
+        for unit, n in charge_row["units"].items():
+            bucket[unit] = bucket.get(unit, 0) + n
+    return out
+
+
+def day_bytes(held: Mapping[str, Mapping[str, int]], now: float) -> dict[str, int]:
+    """Bytes per unit over the last ``DAY_HOURS`` hours (whole hours: the current one counts)."""
+    out: dict[str, int] = {}
+    for hour, units in held.items():
+        if float(hour) > now - DAY_HOURS * 3600:
+            for unit, n in units.items():
+                out[unit] = out.get(unit, 0) + n
+    return out
+
+
+def judged_by_day(entry: Optional[Mapping[str, Any]]) -> bool:
+    """A listed scheduled job whose bytes come in one nightly run (``"judge": "day"`` in its
+    registry entry): held to its own ``budget_gb_day`` over the last day, never to a pace
+    (12-10: the nightly dump restore test, 8.6 GB in ~50 min, read as $20/day for 50 min and
+    held the box alarm on every night while its day stayed inside its budget)."""
+    return bool(entry) and entry.get("judge") == "day"
+
+
 def decide(charges: list[Mapping[str, Any]], now: float, reg: Mapping[str, Any],
-           current: Mapping[str, Any], lineage: Callable[[int], str] = ancestry) -> dict[str, Any]:
-    """The status: paces, per-unit use against budgets, the alarm and what to stop."""
+           current: Mapping[str, Any], lineage: Callable[[int], str] = ancestry,
+           day: Optional[Mapping[str, int]] = None) -> dict[str, Any]:
+    """The status: paces, per-unit use against budgets, the alarm and what to stop. ``day``:
+    bytes per unit over the last day (``day_bytes``); None: what ``charges`` hold."""
     price = float(reg["price_usd_per_gb"])
     paths = reg["paths"]
+    if day is None:
+        day = window(charges, now, DAY_HOURS * 3600)[2]
     out: dict[str, Any] = {"checked_at": now, "price_usd_per_gb": price}
     for label, minutes in (("10m", 10), ("15m", 15), ("60m", 60)):
         b, cov, _, _ = window(charges, now, minutes * 60)
@@ -337,7 +381,23 @@ def decide(charges: list[Mapping[str, Any]], now: float, reg: Mapping[str, Any],
                                            if c["t1"] > now - 3600) / 1e6, 1)
     alarm_line = float(reg["alarm_usd_per_day"])
     out["alarm_usd_per_day"], out["kill_usd_per_day"] = alarm_line, float(reg["kill_usd_per_day"])
-    out["alarm"] = out["pace_15m"] is not None and out["pace_15m"] > alarm_line
+    # the box's pace without the jobs held to their own day (said beside the whole pace)
+    b15, cov15, units15, _ = window(charges, now, 15 * 60)
+    by_day = {u for u in units15 if judged_by_day(paths.get(template(u.split(":", 1)[-1])))}
+    paced = b15 - sum(units15[u] for u in by_day)
+    out["pace_15m_paced"] = (None if cov15 < 15 * 60 * 0.8 else
+                             round(usd_day(max(paced, 0) / cov15, price), 2))
+    judged = []
+    for unit, n in sorted(day.items()):
+        entry = paths.get(template(unit.split(":", 1)[-1]))
+        if judged_by_day(entry):
+            gb = n / 1e9
+            judged.append({"unit": unit, "gb_day": round(gb, 2),
+                           "budget_gb_day": float(entry["budget_gb_day"]),
+                           "over": gb > float(entry["budget_gb_day"])})
+    out["day_judged"] = judged
+    out["alarm"] = (out["pace_15m_paced"] is not None and out["pace_15m_paced"] > alarm_line) \
+        or any(j["over"] for j in judged)
     kill_line = float(reg["kill_usd_per_day"])
     out["kill_due"] = out["pace_10m"] is not None and out["pace_10m"] > kill_line
     stop: list[dict[str, Any]] = []
@@ -351,8 +411,12 @@ def decide(charges: list[Mapping[str, Any]], now: float, reg: Mapping[str, Any],
         rate_gb = n / cov60 * 86400 / 1e9 if cov60 else 0.0
         if entry is None and unit in tail60:
             flagged.append(f"{unit} sends to the Sparks and is not in the egress budget")
+        elif judged_by_day(entry):
+            continue   # held to its day below, never to its hour's pace
         elif entry is not None and rate_gb > float(entry["budget_gb_day"]) > 0:
             flagged.append(f"{unit} {rate_gb:.1f} GB/day over its budget {entry['budget_gb_day']}")
+    flagged += [f"{j['unit']} {j['gb_day']:.1f} GB over the last day, over its budget "
+                f"{j['budget_gb_day']:g} GB/day" for j in judged if j["over"]]
     out["over_budget"] = sorted(flagged)
     if out["kill_due"]:
         _, cov10, units10, tail10 = window(charges, now, 600)
@@ -395,9 +459,11 @@ def systemctl(args: list[str], user: bool = False) -> int:
 
 def enforce(status: dict[str, Any], current: Mapping[str, Any],
             run: Callable[..., int] = systemctl,
-            kill: Callable[[int, int], None] = os.kill) -> list[str]:
-    """Carry out ``status['stop']`` (the relay first, if it is back). A service is stopped;
-    a process outside a service (a session's scope) is never stopped as a whole: only its
+            kill: Callable[[int, int], None] = os.kill,
+            held: Optional[dict[str, Any]] = None, now: Optional[float] = None) -> list[str]:
+    """Carry out ``status['stop']`` (the relay first, if it is back). A service is stopped
+    and recorded in ``held`` (``resume_held`` starts it again once the box is calm); a
+    process outside a service (a session's scope) is never stopped as a whole: only its
     own ssh/nc/rsync/scp/socat processes sending to the tailnet get SIGTERM."""
     done: list[str] = []
     for unit in ALWAYS_STOP:
@@ -409,6 +475,9 @@ def enforce(status: dict[str, Any], current: Mapping[str, Any],
         if name.endswith(".service"):
             if run(["stop", name], user=unit.startswith("user:")) == 0:
                 done.append(f"stopped {unit}: {item['why']}")
+                if held is not None:
+                    held[unit] = {"at": time.time() if now is None else now,
+                                  "why": item["why"]}
             continue
         pid, comm = item.get("pid"), item.get("comm")
         if pid and comm in KILLABLE_COMMS:   # only that runaway process, never its session
@@ -418,6 +487,42 @@ def enforce(status: dict[str, Any], current: Mapping[str, Any],
             except OSError:
                 pass
     return done
+
+
+def resume_held(state: dict[str, Any], now: float, kill_due: bool, resume_s: float,
+                run: Callable[..., int] = systemctl) -> list[str]:
+    """Start again the services the kill switch stopped (``state['units']``) once the box has
+    been under the kill line for ``resume_s``. A kill is a pause, never a permanent stop: 12-13
+    and 12-14 near 5 AM ET it stopped plx-ask-standby-tunnel (Restart=always restarts an exit,
+    never a stop), and the Ask stayed on the box primary until a person noticed hours later.
+    A unit someone disabled meanwhile is left stopped and dropped; one already running is
+    dropped; a failed start stays held and is said every run. Mutates ``state``."""
+    units = state.setdefault("units", {})
+    if kill_due:
+        state["last_kill_due_at"] = now
+        return []
+    last = state.get("last_kill_due_at")
+    if not units or (last is not None and now - float(last) < resume_s):
+        return []
+    out = []
+    for unit, info in sorted(units.items()):
+        name, user = unit.split(":", 1)[-1], unit.startswith("user:")
+        stopped_min = (now - float(info.get("at") or now)) / 60
+        if run(["is-active", "--quiet", name], user=user) == 0:
+            units.pop(unit)
+            out.append(f"{unit} is running again (started by someone else)")
+        elif run(["is-enabled", "--quiet", name], user=user) != 0:
+            units.pop(unit)
+            out.append(f"left {unit} stopped: it is no longer enabled")
+        elif run(["start", name], user=user) == 0:
+            units.pop(unit)
+            out.append(f"started {unit} again after {stopped_min:.0f} min: the box has been "
+                       f"under the kill line for {resume_s / 60:g} min (stopped for: "
+                       f"{info.get('why')})")
+        else:
+            info["start_failed_at"] = now
+            out.append(f"could not start {unit} again (stopped {stopped_min:.0f} min ago)")
+    return out
 
 
 def load_samples(path: Path) -> list[dict[str, Any]]:
@@ -457,7 +562,7 @@ def run_once(no_kill: bool, registry: Path) -> dict[str, Any]:
     got = subprocess.run(["ss", "-tinpH", "state", "established"], capture_output=True,
                          text=True, timeout=60)
     led = ledgers(reg)
-    cur = sample(Path("/proc/net/dev").read_text(), got.stdout, now,
+    cur = sample(NET_DEV.read_text(), got.stdout, now,
                  ss_ok=got.returncode == 0, ledger=led)
     STATE.mkdir(parents=True, exist_ok=True)
     last_path, charges_path = STATE / "last.json", STATE / "charges.jsonl"
@@ -467,13 +572,41 @@ def run_once(no_kill: bool, registry: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         pass
     charges = [c for c in load_samples(charges_path) if c["t1"] > now - KEEP_SECONDS]
+    new_charge = None
     if prev and cur["tx"] >= prev["tx"] and 0 < now - prev["t"] < 900:
-        charges.append(charge(prev, cur))
+        new_charge = charge(prev, cur)
+        charges.append(new_charge)
     write_atomic(charges_path, "".join(json.dumps(c) + "\n" for c in charges), 0o600)
     write_atomic(last_path, json.dumps(cur), 0o600)
-    status = decide(charges, now, reg, cur)
+    hours_path = STATE / HOURS_FILE
+    try:
+        held = json.loads(hours_path.read_text())
+    except (OSError, ValueError):
+        held = None   # a first run (or a lost file): the day is what the charges hold, said
+    hours = add_hours(held or {}, new_charge or {}, now)
+    write_atomic(hours_path, json.dumps(hours), 0o600)
+    status = decide(charges, now, reg, cur, day=None if held is None else day_bytes(hours, now))
+    status["day_from"] = "charges (3 h)" if held is None else "hourly tally"
     status["ledger_missing"] = sorted(u for u, v in led.items() if v.get("missing"))
-    status["stopped"] = [] if no_kill or not status["kill_due"] else enforce(status, cur)
+    held_path = STATE / HELD_FILE
+    try:
+        held = json.loads(held_path.read_text())
+        if not isinstance(held, dict) or not isinstance(held.get("units", {}), dict):
+            raise ValueError(held_path)
+    except (OSError, ValueError):
+        held = {"units": {}}
+    held.setdefault("units", {})
+    status["stopped"] = [] if no_kill or not status["kill_due"] else \
+        enforce(status, cur, systemctl, held=held["units"], now=now)
+    # every run, kill or not: a unit the switch stopped comes back once the box is calm
+    if "resume_after_minutes" in reg:
+        status["resumed"] = resume_held(held, now, bool(status["kill_due"]),
+                                        float(reg["resume_after_minutes"]) * 60, systemctl)
+    else:   # an older registry beside this meter: hold, and say why nothing comes back
+        status["resumed"] = [f"{u} held: the registry has no resume_after_minutes"
+                             for u in sorted(held["units"])]
+    write_atomic(held_path, json.dumps(held), 0o600)
+    status["held"] = sorted(held["units"])
     prior = {}
     try:
         prior = json.loads(STATUS.read_text())
@@ -481,14 +614,18 @@ def run_once(no_kill: bool, registry: Path) -> dict[str, Any]:
         pass
     status["stopped_log"] = (status["stopped"] and
                              [{"at": now, "what": status["stopped"]}] or []) + \
+        (status["resumed"] and [{"at": now, "what": status["resumed"]}] or []) + \
         list(prior.get("stopped_log") or [])[:20]
     write_atomic(STATUS, json.dumps(status, indent=1))
-    if status["alarm"] or status["stopped"]:
-        msg = (f"box egress at ${status['pace_15m']}/day (15 min), over "
+    if status["alarm"] or status["stopped"] or status["resumed"]:
+        msg = (f"box egress at ${status['pace_15m_paced']}/day (15 min, without the jobs held to "
+               f"their own day budget; ${status['pace_15m']}/day with them), over "
                f"${reg['alarm_usd_per_day']}/day; top: "
                + ", ".join(f"{u['unit']} ${u['usd_day']}" for u in status["units"][:3]))
         if status["stopped"]:
             msg += "; kill switch: " + "; ".join(status["stopped"])
+        if status["resumed"]:
+            msg += "; after the kill switch: " + "; ".join(status["resumed"])
         if status["over_budget"]:
             msg += "; over budget or unlisted: " + "; ".join(status["over_budget"])
         subprocess.run([sys.executable, UNIT_ALARM, "raise", "egress-pace", msg],

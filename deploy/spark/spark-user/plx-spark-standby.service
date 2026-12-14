@@ -4,6 +4,8 @@ Description=PLX Spark hot standby (read-only copy of the box Postgres, streamed 
 ConditionPathExists=%h/plx-ai/pgdata/standby.signal
 
 [Service]
+# a full copy of the database: never a core dump (the Sparks pipe cores to apport, which honours it)
+LimitCORE=0
 Type=notify
 Environment=LD_LIBRARY_PATH=%h/plx-ai/pg17/usr/lib/aarch64-linux-gnu
 ExecStart=%h/plx-ai/pg17/usr/lib/postgresql/17/bin/postgres -D %h/plx-ai/pgdata -c config_file=%h/plx-ai/standby/postgresql.conf -c jit=off

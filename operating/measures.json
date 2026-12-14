@@ -35,9 +35,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -103,9 +103,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -162,9 +162,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -221,9 +221,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -276,9 +276,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoices.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -319,7 +319,7 @@
    ],
    "owner": "Sales",
    "version": "v5f68854d",
-   "defined_on": "2026-12-05",
+   "defined_on": "2026-12-09",
    "unit": "count",
    "definition": "Distinct sales orders by order date, every status, quotes left out (quotes_issued counts them), one per order record.",
    "plain": "Sales orders by order date, one per order, whatever their status. Quotes are not counted.",
@@ -340,6 +340,12 @@
    "ask": "How many orders did each salesperson book last month against the month before?",
    "parameters": [
     {
+     "id": "copy_of_record",
+     "default": false,
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'copy_of_record', '') = 'true'",
+     "says": "copies of an order of record, whatever their status (an order held only outside Sage that is the same order as one Sage order: same customer and customer PO; the Sage order is counted)"
+    },
+    {
      "id": "order_entry_forms",
      "default": false,
      "excludes_where": "coalesce(source_systems, '') = 'filemaker'",
@@ -359,9 +365,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ],
    "grain": "handle",
@@ -385,7 +391,7 @@
    ],
    "owner": "Sales",
    "version": "v54d91e09",
-   "defined_on": "2026-12-05",
+   "defined_on": "2026-12-09",
    "unit": "money",
    "definition": "Value of sales orders (not quotes) by order date. Breaking down by customer aggregates all locations/accounts sharing one customer name; use customer_handle for single-account grain or customer_chain for parent-company rollups.",
    "plain": "The value of sales orders (not quotes) by order date. By customer, all accounts that share one customer name are added together.",
@@ -406,6 +412,12 @@
    "ask": "What will order value booked look like over the next 3 months?",
    "parameters": [
     {
+     "id": "copy_of_record",
+     "default": false,
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'copy_of_record', '') = 'true'",
+     "says": "copies of an order of record, whatever their status (an order held only outside Sage that is the same order as one Sage order: same customer and customer PO; the Sage order is counted)"
+    },
+    {
      "id": "not_in_sage",
      "default": false,
      "excludes_where": "of_record IS NOT TRUE",
@@ -419,9 +431,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ],
    "grain": "row",
@@ -449,11 +461,11 @@
     "order book"
    ],
    "owner": "Customer Service",
-   "version": "vc6e28660",
-   "defined_on": "2026-12-05",
+   "version": "v0c26a10f",
+   "defined_on": "2026-12-08",
    "unit": "count",
-   "definition": "Sales orders open now and live (open_state='live': still being worked, decided from the order's own activity (its order, invoice and shipment dates) and its required date, the same way whether or not it has one), not quotes. By default leaves out open orders on the books that are not live (stale: no activity and no required date within the time closed orders take to finish; or nothing left to deliver; parameter not_live=true counts them), copies of record (copy_of_record=true), FileMaker order-entry forms (order_entry_forms=true) and test records. Live orders with no usable required date are counted and said beside (undated). When asked for open orders, report both this governed live figure and plain status='open' / excluded counts.",
-   "plain": "Sales orders open now and still being worked, not quotes. Orders the books show open that are no longer being worked, copies of record, FileMaker order-entry forms and test records are left out (the first three counted when asked for). Live orders with no usable required date are counted and said beside.",
+   "definition": "Sales orders open now with something still owed (open_state outstanding: no line states nothing left to ship), not quotes, however long since any activity: no open order is called stale or left out for being quiet; last_activity and days_since_activity state how long each has been quiet, and whether one is still being worked is judged from those facts when asked. By default leaves out open orders whose every line states nothing left to ship (parameter nothing_outstanding=true counts them), copies of record (copy_of_record=true), FileMaker order-entry forms (order_entry_forms=true) and test records. Orders with no usable required date are counted and said beside (undated). When asked for open orders, report both this figure and plain status='open' / excluded counts.",
+   "plain": "Sales orders open now with something still owed, not quotes, however long since anyone touched them (how long each has been quiet is shown beside it). Orders whose lines state nothing left to ship, copies of record, FileMaker order-entry forms and test records are left out (the first three counted when asked for). Orders with no usable required date are counted and said beside.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -488,10 +500,10 @@
      "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
     },
     {
-     "id": "not_live",
+     "id": "nothing_outstanding",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "open orders on the books that are not live (stale: no order, invoice or shipment activity and no required date within the time closed orders take to finish, dated or not; or nothing left to deliver)"
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', '') = 'nothing_outstanding'",
+     "says": "open orders whose every line states nothing left to ship (the header is open, nothing is owed)"
     },
     {
      "id": "test_records",
@@ -507,9 +519,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -522,11 +534,11 @@
     "late customer orders"
    ],
    "owner": "Customer Service",
-   "version": "v93daae19",
-   "defined_on": "2026-12-05",
+   "version": "vdc0a3700",
+   "defined_on": "2026-12-09",
    "unit": "count",
-   "definition": "Open live sales orders past their required date now (days_late > 0), not quotes and not copies of an order of record. Only an order with a usable required date can be late: undated orders (undated = true) are never late, and beside a late count say how many live open orders are undated. Orders held only in the Portal count like any other (Business Central pilot orders are left out unless asked for); a FileMaker order-entry form is a customer PO taken in, not an order.",
-   "plain": "Open sales orders still being worked that are past their required date now, not quotes and not copies of an order of record. Only an order with a usable required date can be late: orders without one are never late, and how many there are is said beside the late count. Orders held only in the Portal count like any other (Business Central pilot orders are left out unless asked for); a FileMaker order-entry form is a customer PO taken in, not an order.",
+   "definition": "Open sales orders with something still owed that are past their required date now (days_late > 0), not quotes and not copies of an order of record, however long since any activity (last_activity says it: whether an old one is really still late is judged from the facts, never cut by a rule). Only an order with a usable required date can be past it: undated orders (undated = true) are never counted, and beside a late count say how many open owed orders are undated. Orders held only in the Portal count like any other (Business Central pilot orders are counted in (flagged as pilot beside the count)); a FileMaker order-entry form is a customer PO taken in, not an order.",
+   "plain": "Open sales orders with something still owed that are past their required date now, not quotes and not copies of an order of record, however old (how long each has been quiet is shown beside it). Only an order with a usable required date can be past it: orders without one are never counted, and how many there are is said beside. Orders held only in the Portal count like any other (Business Central pilot orders are counted in (flagged as pilot beside the count)); a FileMaker order-entry form is a customer PO taken in, not an order.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -561,10 +573,10 @@
      "says": "FileMaker order-entry forms (a customer PO as it was taken in: no order number, date or value; the order is its Sage order)"
     },
     {
-     "id": "not_live",
+     "id": "nothing_outstanding",
      "default": false,
-     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') <> 'live'",
-     "says": "open orders on the books that are not live (stale: no order, invoice or shipment activity and no required date within the time closed orders take to finish, dated or not; or nothing left to deliver)"
+     "excludes_where": "coalesce(to_jsonb(sales_orders) ->> 'open_state', '') = 'nothing_outstanding'",
+     "says": "open orders whose every line states nothing left to ship (the header is open, nothing is owed)"
     },
     {
      "id": "test_records",
@@ -574,9 +586,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -638,9 +650,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -686,9 +698,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -741,9 +753,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -802,9 +814,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ],
    "version": "v58d98982",
@@ -868,9 +880,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(supplier_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot payable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot payable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -883,14 +895,14 @@
     "PO value"
    ],
    "owner": "Purchasing",
-   "version": "v31106aa7",
-   "defined_on": "2026-12-06",
+   "version": "ve619823d",
+   "defined_on": "2026-12-10",
    "unit": "money",
-   "definition": "Total of purchase orders by order_date (default days=30), drafts (status='draft') left out. Business Central pilot orders are left out unless asked for. Each order counts at its one value (total): the order's own stated total, else its priced lines; an order whose source states no price has no total and is counted as unread (unpriced), never as 0; an order whose header and lines disagree (header_lines_differ) is counted at its header and flagged. State the date window (or all-time scope), and how many orders are unpriced or in disagreement.",
-   "plain": "The value of purchase orders by order date, the last 30 days unless another period is named. Drafts are left out. Business Central pilot orders are left out unless asked for. Orders with no price on record are not counted as zero: they are said as unpriced. Orders whose lines disagree with the header are counted at the header and flagged.",
+   "definition": "Purchase orders' value before tax by order_date (default days=30), drafts (status='draft') left out: each order's lines summed as they state them (lines_total: a FileMaker line's quantity x item cost, the Portal's or BC's own line total), never a header figure chosen between systems (each system's header subtotal, tax and total is beside it on the order). An order whose lines state no price (a completed Sage order: Sage zeroes its line costs; its received_value is on the order) is counted as unread, never as 0. Orders whose sum includes migrated lines no origin line checks (lines_basis 'unverified': a figure may be an extended amount) are left out unless asked and counted beside. Business Central pilot orders are counted in (flagged as pilot beside the count). State the date window (or all-time scope), and how many orders are unread or left out.",
+   "plain": "The value of purchase orders before tax, from their lines, by order date, the last 30 days unless another period is named. Drafts are left out. Orders whose lines carry no price are not counted as zero: they are said as unread (a completed Sage order states what it received on the order instead). Orders with unchecked migrated lines are left out and said. Business Central pilot orders are counted in (flagged as pilot beside the count).",
    "view": "purchase_orders",
-   "value": "sum(total)",
-   "per": "total_currency",
+   "value": "sum(lines_total)",
+   "per": "lines_total_currency",
    "date": "order_date",
    "where": "status IS DISTINCT FROM 'draft'",
    "dimensions": [
@@ -904,7 +916,7 @@
    "grain": "row",
    "requires": [
     {
-     "column": "total",
+     "column": "lines_total",
      "reports_unfilled": true
     },
     {
@@ -912,22 +924,22 @@
      "min_fill": 0.5
     },
     {
-     "column": "total_currency",
-     "min_fill": 0.5
+     "column": "lines_total_currency",
+     "reports_unfilled": true
     }
    ],
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible; counted in by default, bc_pilot=false leaves them out)"
     },
     {
-     "id": "lines_differ",
-     "default": true,
-     "excludes_where": "coalesce((to_jsonb(purchase_orders) ->> 'header_lines_differ')::boolean, false)",
-     "says": "orders whose stated header total and priced lines disagree by more than 20% (header_lines_differ), counted at their header total and flagged, never chosen silently"
+     "id": "unverified_lines",
+     "default": false,
+     "excludes_where": "coalesce((to_jsonb(purchase_orders) ->> 'lines_basis') = 'unverified', false)",
+     "says": "orders whose lines sum includes a migrated line no origin line checks (lines_basis 'unverified', a figure that may be an extended amount), left out by default and counted beside (unverified_lines=true counts them in)"
     },
     {
      "id": "test_records",
@@ -946,11 +958,11 @@
     "purchase orders issued"
    ],
    "owner": "Purchasing",
-   "version": "ve1087df3",
-   "defined_on": "2026-12-05",
+   "version": "v5180fb72",
+   "defined_on": "2026-12-09",
    "unit": "count",
-   "definition": "Purchase orders by order date, one per purchase order record (two suppliers' orders that share a number count as two), drafts left out. Business Central pilot orders are left out unless asked for.",
-   "plain": "Purchase orders by order date, one per order (two suppliers' orders that share a number count as two). Drafts are left out. Business Central pilot orders are left out unless asked for.",
+   "definition": "Purchase orders by order date, one per purchase order record (two suppliers' orders that share a number count as two), drafts left out. Business Central pilot orders are counted in (flagged as pilot beside the count).",
+   "plain": "Purchase orders by order date, one per order (two suppliers' orders that share a number count as two). Drafts are left out. Business Central pilot orders are counted in (flagged as pilot beside the count).",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -978,9 +990,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -998,11 +1010,11 @@
     "overdue POs"
    ],
    "owner": "Purchasing",
-   "version": "v281b7aa6",
-   "defined_on": "2026-12-05",
+   "version": "v1a11322e",
+   "defined_on": "2026-12-09",
    "unit": "count",
-   "definition": "Open purchase orders with an unreceived line past that line's own expected date, else past the order's requested-by date, else the supplier's latest date (confirmation or mail); never one its mail says arrived. Orders with no date are said beside. Business Central pilot orders are left out unless asked for.",
-   "plain": "Open purchase orders where an unreceived line is past its own expected date, or else the order is past its requested-by date, or else past the supplier's latest promised date (from a confirmation or mail). An order its mail says arrived is never late. Orders with no date are listed beside. Business Central pilot orders are left out unless asked for.",
+   "definition": "Open purchase orders past a date a system stated: an unreceived line past that line's own expected date, else the order past its requested-by date, else past the supplier's latest date (confirmation or mail). No date is worked out from an order date plus a lead time: an order nobody stated a date for is undated and said beside. Never one its mail says arrived. No age or quiet cut: every such order counts however old; whether one is really late is judged from the facts. Business Central pilot orders are counted in (flagged as pilot beside the count).",
+   "plain": "Open purchase orders past a date a record or the supplier stated (a line's expected date, the requested-by date, or the supplier's promise). Orders with no stated date are listed beside, never given a made-up date. An order its mail says arrived is never late. Business Central pilot orders are counted in (flagged as pilot beside the count).",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1017,9 +1029,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1045,10 +1057,10 @@
     "POs on order"
    ],
    "owner": "Purchasing",
-   "version": "v71725f31",
-   "defined_on": "2026-12-05",
+   "version": "v96f1b7ee",
+   "defined_on": "2026-12-09",
    "unit": "count",
-   "definition": "Purchase orders open now, whatever their dates: late, due or with no date at all, one per purchase order record. Business Central pilot orders are left out unless asked for.",
+   "definition": "Purchase orders open now, whatever their dates: late, due or with no date at all, one per purchase order record. Business Central pilot orders are counted in (flagged as pilot beside the count).",
    "view": "purchase_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
@@ -1063,9 +1075,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(purchase_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1122,9 +1134,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1170,9 +1182,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "held_over_a_year",
@@ -1233,7 +1245,7 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(stock.record_class, '') = 'pilot'",
      "says": "items held only in Business Central"
     },
@@ -1401,9 +1413,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1454,9 +1466,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoice_lines.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1499,9 +1511,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_invoices.record_class, '') = 'pilot'",
-     "says": "invoices held only in Business Central"
+     "says": "invoices held only in Business Central (counted in by default; bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1562,9 +1574,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1653,9 +1665,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1705,9 +1717,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1761,9 +1773,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(batches.record_class, '') = 'pilot'",
-     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems), left out unless asked for"
+     "says": "Business Central pilot batches (BC issued them and no other system did; where each is held is its source_systems; counted in by default, bc_pilot=false leaves them out)"
     },
     {
      "id": "test_records",
@@ -1775,17 +1787,17 @@
   },
   {
    "id": "open_orders_not_live",
-   "name": "Open orders nobody is working",
+   "name": "Open orders with nothing left to ship",
    "owner": "Customer Service",
-   "version": "vc230f59b",
-   "defined_on": "2026-12-05",
+   "version": "va0550b73",
+   "defined_on": "2026-12-08",
    "unit": "count",
-   "definition": "Orders the books show open that are not live: every line has nothing left to ship, or nothing shows the order alive for longer than closed orders take to finish (no order, invoice or shipment activity and no required date within that time; an order with no required date is judged by its activity alone). Never counted as late.",
+   "definition": "Orders the books show open whose every line states nothing left to ship (open_state nothing_outstanding): the header is open, nothing is owed. Never counted as late. Before 12-08 this also counted orders quiet for longer than closed orders take (stale); that was a judgment, not a fact, and is no longer made: how long an order has been quiet is its last_activity.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "",
-   "where": "status = 'open' AND to_jsonb(sales_orders) ->> 'open_state' IN ('stale', 'nothing_outstanding') AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
+   "where": "status = 'open' AND to_jsonb(sales_orders) ->> 'open_state' = 'nothing_outstanding' AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
    "dimensions": [
     "customer",
     "customer_party",
@@ -1793,7 +1805,7 @@
     "salesperson",
     "order_type"
    ],
-   "ask": "How many open orders are stale, with nothing owed or nobody working them?",
+   "ask": "How many open orders have nothing left to ship?",
    "grain": "handle",
    "requires": [
     {
@@ -1816,9 +1828,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -1826,16 +1838,16 @@
    "id": "late_order_share",
    "name": "Share of open orders that are late",
    "owner": "Operations",
-   "version": "v1b957371",
-   "defined_on": "2026-12-02",
+   "version": "v370d173f",
+   "defined_on": "2026-12-08",
    "unit": "percent",
-   "definition": "Of the open customer orders still going (quotes, orders owing nothing and orders nobody has worked for longer than closed orders take are left out), the percent past their required date as they stand now (numerator: open live sales orders with days_late > 0; denominator: all open live sales orders).",
-   "plain": "Of the customer orders still open and being worked (quotes and orders with nothing left to ship are left out), the percent past their required date now.",
+   "definition": "Of the open customer orders with something still owed (quotes, orders owing nothing and copies of record are left out; quiet orders are not), the percent past their required date as they stand now (numerator: open owed sales orders with days_late > 0; denominator: all open owed sales orders).",
+   "plain": "Of the customer orders still open with something owed (quotes and orders with nothing left to ship are left out), the percent past their required date now.",
    "view": "sales_orders",
    "value": "count(DISTINCT handle)",
    "per": "",
    "date": "",
-   "where": "status = 'open' AND coalesce(to_jsonb(sales_orders) ->> 'open_state', 'live') = 'live' AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
+   "where": "status = 'open' AND coalesce(to_jsonb(sales_orders) ->> 'open_state', '') NOT IN ('nothing_outstanding', 'copy_of_record') AND order_type IS DISTINCT FROM 'quote' AND of_record IS NOT NULL",
    "rate_where": "days_late > 0",
    "dimensions": [
     "customer",
@@ -1852,7 +1864,7 @@
      "min_fill": 0.5
     }
    ],
-   "denominator": "Open live sales orders (status = 'open', open_state = 'live', excluding quotes, of_record IS NOT NULL), counted as distinct handles",
+   "denominator": "Open owed sales orders (status = 'open', open_state neither nothing_outstanding nor copy_of_record, excluding quotes, of_record IS NOT NULL), counted as distinct handles",
    "parameters": [
     {
      "id": "order_entry_forms",
@@ -1868,9 +1880,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -1917,9 +1929,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(customer_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot receivable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -1957,9 +1969,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(supplier_balances.record_class, '') = 'pilot'",
-     "says": "Business Central pilot payable documents (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot payable documents (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ],
    "dimensions": [
@@ -2260,9 +2272,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   },
@@ -2271,8 +2283,8 @@
    "name": "Purchases by category",
    "owner": "Purchasing",
    "unit": "money",
-   "definition": "Purchase order line amounts (purchase_order_lines: one row per line), by the category of the item the line is for (products, by product_handle), by the line's expected receipt date as Business Central states it (a date estimated from the supplier's lead time is no line date: such a line has none, and the date's fill says how many lines have one), drafts left out. Lines of Business Central pilot purchase orders are left out unless asked for.",
-   "plain": "Purchase order line amounts by the category of the item, by the line's date. Drafts are left out. Lines of Business Central pilot orders are left out unless asked for.",
+   "definition": "Purchase order line amounts (purchase_order_lines: one row per line), by the category of the item the line is for (products, by product_handle), by the line's expected receipt date as Business Central states it (a date estimated from the supplier's lead time is no line date: such a line has none, and the date's fill says how many lines have one), drafts left out. Lines of Business Central pilot purchase orders are counted in (flagged as pilot beside the count).",
+   "plain": "Purchase order line amounts by the category of the item, by the line's date. Drafts are left out. Lines of Business Central pilot orders are counted in (flagged as pilot beside the count).",
    "source": {
     "view": "purchase_order_lines",
     "columns": {
@@ -2310,9 +2322,9 @@
    "parameters": [
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(record_class, '') = 'pilot'",
-     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible), left out unless asked for"
+     "says": "Business Central pilot purchase orders (BC issued them and no other system did; where each is held is its source_systems, a Portal copy possible; counted in by default, bc_pilot=false leaves them out)"
     }
    ],
    "dimensions": [
@@ -2335,8 +2347,8 @@
      "min_fill": 0.5
     }
    ],
-   "version": "ve468b1cb",
-   "defined_on": "2026-12-06"
+   "version": "v6ff5d427",
+   "defined_on": "2026-12-09"
   },
   {
    "id": "awaiting_reply_by_person",
@@ -2387,8 +2399,8 @@
    "sql": "WITH st AS MATERIALIZED (SELECT person_id, name, department, email FROM staff), last AS MATERIALIZED (SELECT DISTINCT ON (mailbox, thread) mailbox, thread, sender, received_at, owner_role, is_bulk, owner_replied_at FROM email_copies WHERE thread IS NOT NULL AND received_at >= now() - interval '30 days' AND mailbox IN (SELECT person_id FROM st) ORDER BY mailbox, thread, received_at DESC, message_id DESC), cand AS MATERIALIZED (SELECT l.mailbox, l.thread, l.sender, l.received_at FROM last l WHERE l.owner_role = 'to' AND NOT l.is_bulk AND l.owner_replied_at IS NULL AND l.received_at < now() - interval '1 day'), wrote AS MATERIALIZED (SELECT DISTINCT mailbox, thread, sender FROM email_copies WHERE thread = ANY (ARRAY(SELECT thread FROM cand)) AND received_at >= now() - interval '91 days'), reply AS (SELECT s.name AS person, count(*) AS n FROM cand l JOIN st s ON s.person_id = l.mailbox WHERE l.sender <> s.email AND (l.mailbox, l.thread, s.email) IN (SELECT mailbox, thread, sender FROM wrote) GROUP BY s.name), late_so AS (SELECT coalesce(nullif(salesperson, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM sales_orders WHERE {where:late_orders} GROUP BY 1), late_po AS (SELECT coalesce(nullif(purchaser, ''), '(unassigned)') AS person, count(DISTINCT handle) AS n FROM purchase_orders WHERE {where:late_purchase_orders} GROUP BY 1), people AS (SELECT person FROM reply UNION SELECT person FROM late_so UNION SELECT person FROM late_po) SELECT p.person, coalesce(r.n, 0) + coalesce(so.n, 0) + coalesce(po.n, 0) AS open_alerts, coalesce(r.n, 0) AS reply_owed, coalesce(so.n, 0) AS late_sales_orders, coalesce(po.n, 0) AS late_purchase_orders FROM people p LEFT JOIN reply r ON r.person = p.person LEFT JOIN late_so so ON so.person = p.person LEFT JOIN late_po po ON po.person = p.person ORDER BY open_alerts DESC, p.person",
    "ask": "How many open operational alerts does each person have right now?",
    "grain": "person",
-   "version": "v8ebc8c0b",
-   "defined_on": "2026-12-06",
+   "version": "v70d07476",
+   "defined_on": "2026-12-09",
    "requires": [
     {
      "column": "thread",
@@ -2409,19 +2421,19 @@
    "name": "Purchase order count and value by supplier",
    "owner": "Purchasing",
    "unit": "money",
-   "definition": "Purchase order count (one per PO handle, never raw PO number) and total value per supplier and currency, drafts and test records (record_class = 'test') left out. Business Central pilot orders are left out of the count and value, their number said beside (pilot_po_count). Currencies are never added across.",
-   "plain": "Purchase orders counted once each, and their total value, per supplier and currency. Drafts and test records are left out; Business Central pilot orders are left out, with how many said beside; currencies are never added together.",
+   "definition": "Purchase order count (one per PO handle, never raw PO number) and value before tax per supplier and currency, drafts and test records (record_class = 'test') left out. The value is each order's lines summed as they state them (lines_total, as purchases_ordered); a sum that includes migrated lines no origin line checks is shown apart (po_value_unverified, po_unverified_count), never inside po_value; an order whose lines state no price is counted in po_unpriced (a completed Sage order: its received_value is on the order). Business Central pilot orders are counted (the pilot count says how many of them are). Currencies are never added across.",
+   "plain": "Purchase orders counted once each, and their value before tax from their lines, per supplier and currency. Drafts and test records are left out; Business Central pilot orders count (pilot_po_count says how many of them); orders whose lines carry no price are counted as unpriced; currencies are never added together.",
    "view": "purchase_orders",
    "value": "",
    "per": "",
    "date": "",
    "where": "",
    "dimensions": [],
-   "sql": "SELECT supplier, total_currency AS currency, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot') AS po_count, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') = 'pilot') AS pilot_po_count, sum(total) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot') AS po_value, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') <> 'pilot' AND total IS NULL) AS po_unpriced FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' AND coalesce(purchase_orders.record_class, '') <> 'test' GROUP BY supplier, total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
+   "sql": "SELECT supplier, lines_total_currency AS currency, count(DISTINCT handle) AS po_count, count(DISTINCT handle) FILTER (WHERE coalesce(purchase_orders.record_class, '') = 'pilot') AS pilot_po_count, sum(lines_total) FILTER (WHERE lines_basis IS DISTINCT FROM 'unverified') AS po_value, sum(lines_total) FILTER (WHERE lines_basis = 'unverified') AS po_value_unverified, count(DISTINCT handle) FILTER (WHERE lines_basis = 'unverified') AS po_unverified_count, count(DISTINCT handle) FILTER (WHERE lines_total IS NULL) AS po_unpriced FROM purchase_orders WHERE status IS DISTINCT FROM 'draft' AND coalesce(purchase_orders.record_class, '') <> 'test' GROUP BY supplier, lines_total_currency ORDER BY po_value DESC NULLS LAST, po_count DESC",
    "ask": "What is our purchase order count and total value by supplier?",
    "grain": "supplier",
-   "version": "v5a406cee",
-   "defined_on": "2026-12-06",
+   "version": "v72114f54",
+   "defined_on": "2026-12-10",
    "requires": [
     {
      "column": "handle",
@@ -2432,11 +2444,11 @@
      "min_fill": 0.5
     },
     {
-     "column": "total",
+     "column": "lines_total",
      "reports_unfilled": true
     },
     {
-     "column": "total_currency",
+     "column": "lines_total_currency",
      "min_fill": 0.5
     }
    ]
@@ -2531,9 +2543,9 @@
     },
     {
      "id": "bc_pilot",
-     "default": false,
+     "default": true,
      "excludes_where": "coalesce(sales_orders.record_class, '') = 'pilot'",
-     "says": "Business Central pilot orders (BC holds them and no other system issued them), left out unless asked for (record_class = 'pilot')"
+     "says": "Business Central pilot orders (BC holds them and no other system issued them; counted in by default, bc_pilot=false leaves them out)"
     }
    ]
   }

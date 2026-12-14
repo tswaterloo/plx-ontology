@@ -18,8 +18,9 @@ from __future__ import annotations
 import re
 from typing import Any, Iterable, Mapping
 
-# ``to_jsonb(p) ->> 'col'`` and ``to_jsonb(p) ? 'col'``
-_READ = re.compile(r"to_jsonb\(\s*([a-z_][a-z0-9_]*)\s*\)\s*(->>|\?)\s*'([a-z_][a-z0-9_]*)'")
+# ``to_jsonb(p) ->> 'col'``, ``to_jsonb(p) -> 'col'`` (a jsonb column: its value as it is)
+# and ``to_jsonb(p) ? 'col'``
+_READ = re.compile(r"to_jsonb\(\s*([a-z_][a-z0-9_]*)\s*\)\s*(->>|->|\?)\s*'([a-z_][a-z0-9_]*)'")
 # a relation the SQL reads and the name it gives it (``FROM purchase_orders p``)
 # words that follow a relation and are no alias of it
 _NOT_ALIAS = frozenset({
@@ -195,6 +196,10 @@ def _resolve_flat(sql: str, catalog: Mapping[str, Mapping[str, str]]) -> str:
         typ = cols.get(col)
         if op == "?":
             return "true" if typ is not None else "false"
+        if op == "->":   # the column as jsonb: only a jsonb column is that value as it is
+            if typ is None:
+                return "NULL::jsonb"
+            return f"{alias}.{col}" if typ == "jsonb" else m.group(0)
         if typ is None:
             return "NULL::text"
         if typ == "text":

@@ -14,8 +14,11 @@ Run hourly (``plx-exclusion-leak.timer``). Read-only. It counts:
   (``business_comms``) of an object of the set whose ``excluded`` flag reads false
   (every reader but the owner reads exactly the rows flagged false);
 * **an excluded person's own items outside the set**: served versions of their mailbox
-  (``graph-mail://<id>/``) or a Teams chat whose id holds their object id, at or below the
-  set's ``covered_ver`` (decided), that the set does not hold.
+  (``graph-mail://<id>/``) and of their own calendar (``calendar-event://<id>/``, captured
+  since 2026-12-14), at or below the set's ``covered_ver`` (decided) that the set does not
+  hold. A Teams chat they are in, and the transcripts of a meeting they organised, are not
+  theirs alone: their members, attendees and the full readers read them like any other
+  (owner 2026-12-13; until 2026-12-14 their 1:1 chats were counted here).
 
 No set state, or one of another exclusion list, is the finding itself (fails closed). The
 excluded ids come from the environment (``PeopleExclusion.from_env``); an unavailable list
@@ -128,21 +131,23 @@ def comms_unflagged(cur: Any) -> int:
     return total
 
 
+# Their own units by handle prefix (``people_excluded.OWN_PREFIXES``: ``mail:``,
+# ``meetings:calendar:``).
+OWN_SCHEMES = (("mailbox_versions", "graph-mail"), ("calendar_versions", "calendar-event"))
+
+
 def own_outside_set(cur: Any, ids: Sequence[str], covered: int) -> dict[str, int]:
-    """Decided versions of an excluded person's mailbox or 1:1 chats the set lacks."""
-    out = {"mailbox_versions": 0, "chat_versions": 0}
+    """Decided versions of an excluded person's mailbox or calendar the set lacks."""
+    out = {name: 0 for name, _scheme in OWN_SCHEMES}
     missing = ("AND v.ver <= %s AND NOT EXISTS (SELECT 1 FROM "
                "ontology.people_excluded_objects p WHERE p.l1_handle = v.l1_handle)")
     for oid in ids:
-        low, high = _prefix_range(f"graph-mail://{oid}/")
-        cur.execute("SELECT count(*) FROM ontology.object_versions v WHERE "
-                    "v.l1_handle >= %s AND v.l1_handle < %s " + missing, (low, high, covered))
-        out["mailbox_versions"] += int(cur.fetchone()[0])
-    if ids:
-        cur.execute("SELECT count(*) FROM ontology.object_versions v WHERE v.l1_handle >= "
-                    "'teams-chat://' AND v.l1_handle < 'teams-chat:/0' AND v.l1_handle ~* %s "
-                    + missing, ("(" + "|".join(sorted(ids)) + ")", covered))
-        out["chat_versions"] = int(cur.fetchone()[0])
+        for name, scheme in OWN_SCHEMES:
+            low, high = _prefix_range(f"{scheme}://{oid}/")
+            cur.execute("SELECT count(*) FROM ontology.object_versions v WHERE "
+                        "v.l1_handle >= %s AND v.l1_handle < %s " + missing,
+                        (low, high, covered))
+            out[name] += int(cur.fetchone()[0])
     return out
 
 

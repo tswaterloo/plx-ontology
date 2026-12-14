@@ -71,7 +71,7 @@ blockquote q cite figure figcaption table caption colgroup col thead tbody tfoot
 abbr time mark details summary label wbr meta""".split())
 SVG_TAGS = frozenset("""svg g defs title desc rect circle ellipse line polyline polygon path
 text tspan lineargradient radialgradient stop marker clippath pattern use symbol""".split())
-VOID = frozenset({"br", "hr", "wbr", "col", "meta", "input"})
+VOID = frozenset({"br", "hr", "wbr", "col", "meta", "input", "img"})
 DROP_TAGS = frozenset({"meta"})          # allowed, but never kept (the page has its own head)
 FORBIDDEN = frozenset("""script iframe frame frameset object embed img image picture video
 audio source track canvas form input button select textarea link base applet noscript
@@ -399,16 +399,21 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
          typed: Optional[Callable[[str], list[str]]] = None,
          theme_colours: Optional[Mapping[str, str]] = None,
          extras: bool = True, letterhead: Sequence[str] = (),
+         logo: Optional[Mapping[str, Any]] = None,
          internal: bool = True, dated: bool = False) -> tuple[Node, Filled]:
     """``markup`` sanitised and filled from ``sources``: references printed, tables and
     charts drawn, sources said; ``typed(text)``: the figures typed in the words that may
     not be (``typed_check``: each a text, or a pair of it and why); ``dated``: a document
-    issued on a date (a quote, a letter) that must print it (``{{today}}``)."""
+    issued on a date (a quote, a letter) that must print it (``{{today}}``); ``letterhead``
+    and ``logo`` (``company_logo.load``): the company's own, printed where the page puts
+    ``data-plx-letterhead`` (the logo as a ``data:`` image the host writes after the page
+    is sanitised: the model never writes an image)."""
     from operator_api import ask_refs
     out = Filled()
     root = parse(markup)
     out.problems += sanitise(root)
     r = rl._Resolver(sources, clean, today)
+    r.customer = not internal
     if found is not None:
         r.found = dict(found)
 
@@ -520,15 +525,18 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
             used_in(node, r.used)
     for node in root.walk():   # the company's own letterhead, from its own sent documents
         if node.has("data-plx-letterhead"):
-            if not letterhead:
+            if not letterhead and not logo:
                 out.problems.append("data-plx-letterhead: no letterhead of the company's own "
                                     "documents is on record here; write the page without it")
                 continue
             lines = "".join(f'<span class="plx-lh-line">{html.escape(t)}</span>'
                             for t in letterhead[1:])
+            name = (f'<strong class="plx-lh-name">{html.escape(letterhead[0])}</strong>'
+                    if letterhead else "")
+            mark = (f'<img class="plx-lh-logo" alt="{html.escape(letterhead[0] if letterhead else "")}"'
+                    f' src="{html.escape(str(logo["data_uri"]), quote=True)}">' if logo else "")
             node.children = []
-            _insert(node, 0, f'<strong class="plx-lh-name">{html.escape(letterhead[0])}</strong>'
-                             f"{lines}")
+            _insert(node, 0, f"{mark}{name}{lines}")
     for node in root.walk():
         # a field the writer marked as one the document cannot go without (a quote's date,
         # its customer): printed empty, the page is refused, never made with a blank
@@ -540,6 +548,19 @@ def fill(markup: str, sources: Mapping[str, rl.Source], *, found: Optional[Mappi
                                     "records (a reference) or, if the records do not hold "
                                     "it, leave the mark off and say so in your answer")
             node.drop("data-plx-required")
+    if r.customer and r.currencies:
+        # a customer document is in one currency, said on it: amounts in several are
+        # refused (one document per currency), and the one it is in is printed on it
+        if len(r.currencies) > 1:
+            out.problems.append("the amounts on this document are in different currencies ("
+                                + ", ".join(sorted(r.currencies)) + " by their records): a "
+                                "customer document is in one currency: make one per currency")
+        else:
+            code = next(iter(r.currencies))
+            if not re.search(rf"(?<![A-Za-z]){code}(?![A-Za-z])", _said(root)):
+                out.problems.append(f"the amounts are in {code} (their records' currency) and "
+                                    f"the page never says {code}: print it (the currency "
+                                    "column, bound) beside the totals or in the heading")
     if dated and not r.dated:
         out.problems.append("a quote or letter carries the date it is issued: write it as "
                             "{{today}} (the host prints today's date, Eastern time)")
@@ -884,7 +905,8 @@ text-decoration:underline;text-underline-offset:3px}
 .plx-more:checked~.more-l .open{display:none}
 .plx-note,.plx-sources,.plx-asof{font-size:12px;opacity:.75;margin-top:8px}
 td.n,th.n{text-align:right;font-variant-numeric:tabular-nums} td.w{white-space:nowrap}
-.plx-lh-name,.plx-lh-line{display:block}
+.plx-lh-name,.plx-lh-line{display:block} .plx-lh-logo{display:block;height:18mm;width:auto;
+max-width:80mm;margin:0 0 2mm}
 .legend{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12.5px;margin:0 0 8px}
 .legend i{display:inline-block;width:10px;height:10px;margin-right:6px;vertical-align:-1px}
 figure svg{display:block;width:100%%;height:auto;overflow:visible}
@@ -967,6 +989,13 @@ def slides_document(root: Node, theme: str = "light") -> str:
     return doc.replace("</head>", f"<style>{SLIDE_CSS}</style></head>", 1)
 
 
+def _said(node: Any) -> str:
+    """Every text a reader reads on the page (drawings' too), word by word."""
+    if isinstance(node, str):
+        return node
+    return "" if node.tag == "style" else " ".join(_said(c) for c in node.children)
+
+
 def _words(node: Any) -> str:
     if isinstance(node, str):
         return node
@@ -1023,22 +1052,14 @@ def kept(root: Node, out: Filled, slides_root: Optional[Node], sources: Mapping[
 
 
 def letterhead_lines(state_dir: Any) -> list[str]:
-    """The company's letterhead as its own most recent sent quotation prints it (the mined
-    template of Petra's sent documents, ``doc_style``): the fixed lines at the top left, from
-    the first row down to the first gap of two rows, a label and its value joined ("Phone:
+    """The company's letterhead as its own most recent sent quotation prints it (the house
+    quotation layout, ``doc_layout.house``): the fixed lines at the top left, from the
+    first row down to the first gap of two rows, a label and its value joined ("Phone:
     905-..."). Read from the record by position, never from the words. Empty: none on record."""
-    from pathlib import Path
-    path = Path(str(state_dir or "")) / "doc-style" / "templates.json"
-    try:
-        got = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError):
+    from operator_api import doc_layout
+    best = doc_layout.house(state_dir, "quote")
+    if best is None:
         return []
-    quotes = [t for t in got.get("templates") or () if isinstance(t, dict)
-              and t.get("kind") == "quote" and t.get("format") == "pdf"
-              and len(t.get("members") or ()) >= 3]   # a layout the company sent repeatedly
-    if not quotes:
-        return []
-    best = max(quotes, key=lambda t: str((t.get("exemplar") or {}).get("sent") or ""))
     rows: dict[int, dict[int, str]] = {}
     for u in best.get("units") or ():
         if u.get("role") == "fixed" and isinstance(u.get("row"), int) and u.get("col") in (-1, 0, 1):

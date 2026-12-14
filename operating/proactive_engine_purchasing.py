@@ -221,7 +221,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
                 # "found, unverified" only to a reader who may open one of the found
                 # confirmations (``_shown``); never "none"
                 confirmation="found_unverified", confirmation_cites=[c[0] for c in found],
-                due_basis=basis))
+                due_basis=basis, event=_due_event(need, basis, need_cites)))
             continue
         reused = [] if links else src.reused_links(
             [*members, *(t for t in po.date_twins if t not in members)])
@@ -239,7 +239,8 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
                 priority=_doubt_priority("medium", po.need.doubt), about=("PurchaseOrder", "expected_date"),
                 groups=[need_cites, *status_cites], extra=number + found,
                 days_late=(as_of - need).days, confirmation=po_status.NEEDS_CHECK,
-                confirmation_cites=[c[0] for c in found], due_basis=basis))
+                confirmation_cites=[c[0] for c in found], due_basis=basis,
+                event=_due_event(need, basis, need_cites)))
             continue
         if not links:
             if need <= as_of:
@@ -254,7 +255,8 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
                     priority=_doubt_priority("high", po.need.doubt), about=("PurchaseOrder", "expected_date"),
                     groups=[need_cites, *status_cites], extra=number,
                     days_late=(as_of - need).days if late_now else None,
-                    confirmation="none_found", due_basis=basis))
+                    confirmation="none_found", due_basis=basis,
+                    event=_due_event(need, basis, need_cites)))
             continue
         if late_now:   # late on the requested-by date alone, whatever was confirmed
             order_gap(_gap(
@@ -266,7 +268,8 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
                 priority=_doubt_priority("medium", po.need.doubt), about=("PurchaseOrder", "expected_date"),
                 groups=[need_cites, *status_cites], extra=number + _link_cites(src, settled),
                 days_late=(as_of - need).days, confirmation="confirmed",
-                confirmation_cites=[c[0] for c in _link_cites(src, settled)], due_basis=basis))
+                confirmation_cites=[c[0] for c in _link_cites(src, settled)], due_basis=basis,
+                event=_due_event(need, basis, need_cites)))
             continue
         if any(link["tier"] not in CONFIRMING for link in links):
             skip("confirmation_unsettled", *linked)
@@ -350,9 +353,7 @@ def _late_or_unconfirmed_po(st: _Store, as_of: date) -> dict[str, Any]:
 
 # where an order's due date comes from (``po_status.Need.basis``), as a gap words it
 _DUE_WORDS = {"requested": "its need date",
-              "vendor_eta": "the supplier's confirmed date",
-              "lead_time": "its lead-time due date",
-              "supplier_lead_time": "the date expected from the supplier's lead time"}
+              "vendor_eta": "the supplier's confirmed date"}
 
 
 PO_ACTIVITY = ("order_date", "portal_created_at", "fm_created_at", *active.EDIT_TIME_PROPS)
@@ -381,6 +382,15 @@ def _historic_orders(st: _Store, as_of: date, order_of: Mapping[str, Any]) -> se
         po_status.OPEN, as_of=as_of, dates=dates.get(order, ())) == active.HISTORIC}
 
 
+def _due_event(need: date, basis: str, cites: Sequence[Any]) -> dict[str, Any]:
+    """The due date a late or unconfirmed purchase-order finding was judged on, as a fact with
+    its citation (the need date's own record, a group of the finding): readers of the
+    finding (``proactive_suggestions``) take the date from here, never from its summary's
+    words (which say the day without its year, ``_say``)."""
+    return {"due_date": need.isoformat(), "due_basis": basis,
+            "due_cite": cites[0][0] if cites else None}
+
+
 def _say(day: date) -> str:
     """A day in words for a sentence ("2 Dec"): ``time_window.day_words``, the one wording."""
     from operating.time_window import day_words
@@ -406,9 +416,7 @@ def _late_summary(basis: str, need: date, doubt: str | None = None) -> str:
 
 
 def _unconfirmed_summary(basis: str, need: date, doubt: str | None = None) -> str:
-    due = ("needed by" if basis == "requested" else "due by its lead time on"
-           if basis == "lead_time" else "expected by the supplier's lead time on"
-           if basis == "supplier_lead_time" else "due by")
+    due = "needed by" if basis == "requested" else "due by"
     return (f"An open purchase order {due} {_say(need)} has no supplier confirmation"
             + _doubt_words(doubt))
 

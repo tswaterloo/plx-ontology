@@ -86,6 +86,7 @@ function BriefPageInner() {
         parent={{ label: "Meetings", href: "/meetings" }}
         actions={
           <Link
+            prefetch={false}
             href="/ask?port=1"
             onClick={openInAsk}
             data-testid="brief-open-in-ask"
@@ -106,6 +107,7 @@ function BriefPageInner() {
                 You can build this meeting brief directly in Ask chat and add custom sections as you go.
               </p>
               <Link
+                prefetch={false}
                 href="/ask?port=1"
                 onClick={openInAsk}
                 className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-md bg-fg px-3 text-[12.5px] font-medium text-bg hover:opacity-90"

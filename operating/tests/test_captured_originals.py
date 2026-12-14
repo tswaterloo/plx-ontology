@@ -388,18 +388,20 @@ class ContentSearchTests(CapturedOriginalsCase):
         runtime, _server = self.runtime_server(
             QUALITY, guard=PeopleExclusion(unavailable="excluded_people_oids_absent"))
         self.assertFalse(runtime._captured_original_exclusion_clear(None))
-        # A guard with a list but no directory binding cannot decide an owner offline,
-        # nor a chat's people (addresses need the bound guard).
+        # A guard with a list but no directory binding cannot decide an owner offline.
         runtime, _server = self.runtime_server(QUALITY, guard=PeopleExclusion([EXCLUDED_OID]))
         self.assertFalse(runtime._captured_original_exclusion_clear(
             "someone_else_example-plx_com"))
-        self.assertFalse(runtime._captured_original_exclusion_clear(
+        # A chat's people decide nothing (f2262700e6): not undecidable ones under that unbound guard, not an excluded one by
+        # id or address; only the OneDrive owner (their own data) withholds.
+        self.assertTrue(runtime._captured_original_exclusion_clear(
             None, [{"identities": ["someone@example-plx.com"]}]))
-        # A chat's people: cleared only when none of them is excluded, by id or address.
         self.assertTrue(clear(None, [{"identities": ["someone@example-plx.com"]},
                                      {"user": {"id": "0000aaaa-0000-0000-0000-000000000001"}}]))
-        self.assertFalse(clear(None, [{"user": {"id": EXCLUDED_OID}}]))
-        self.assertFalse(clear(None, [{"identities": [EXCLUDED_UPN.upper()]}]))
+        self.assertTrue(clear(None, [{"user": {"id": EXCLUDED_OID}}]))
+        self.assertTrue(clear(None, [{"identities": [EXCLUDED_UPN.upper()]}]))
+        self.assertFalse(clear("excluded_person_example-plx_com",
+                               [{"identities": ["someone@example-plx.com"]}]))
 
     def test_text_hits_of_unopenable_originals_never_use_the_gate_checks(self):
         # Sales may open none of the "z" notes (01FILEC); their text, not their name,
@@ -900,16 +902,15 @@ class TeamsChatAttachmentTests(tct.CaptureCase):
         self.assertEqual(runtime.captured_originals.search(
             tct.MEMBER, 50, words=["grants"])["withheld"], {})
 
-    def test_an_excluded_chat_participant_hides_the_attachment_and_its_count(self):
-        # The chat's guest is excluded: the member no longer opens the file, and neither
-        # the member nor an outsider learns that a matching original exists.
+    def test_an_excluded_chat_participant_changes_nothing(self):
+        # The chat's guest is excluded: the member still opens the file and finds it, an
+        # outsider is still refused by the chat's own gate
         runtime = self.attachment_runtime(bound_guard(tct.U_OTHER, tct.OTHER))
-        with self.assertRaises(CitationUnresolvable):
-            runtime.resolve_citation(f"original://{CHAT}", tct.MEMBER)
-        for actor in (tct.MEMBER, tct.OUTSIDER, OUTSIDER):
-            with self.subTest(actor=actor):
-                found = runtime.captured_originals.search(actor, 50, words=["grants"])
-                self.assertEqual((found["found"], found["withheld"]), ([], {}))
+        runtime.resolve_citation(f"original://{CHAT}", tct.MEMBER)
+        found = runtime.captured_originals.search(tct.MEMBER, 50, words=["grants"])
+        self.assertEqual(len(found["found"]), 1, found)
+        self.assertEqual(runtime.captured_originals.search(
+            tct.OUTSIDER, 50, words=["grants"])["withheld"], {"source_gate_denied": 1})
 
     def test_teams_refusals_are_decided_and_teams_failures_are_not(self):
         runtime = self.attachment_runtime(bound_guard())
@@ -917,9 +918,9 @@ class TeamsChatAttachmentTests(tct.CaptureCase):
         self.assertIsNone(runtime.original_refusal_kind(handle, tct.MEMBER))
         # not a member of the chat: the capture's gate refused this reader
         self.assertEqual(runtime.original_refusal_kind(handle, tct.OUTSIDER), co.REFUSED)
-        # the chat's guest is excluded: decided by a usable guard
+        # the chat's guest is excluded: nothing refused for it
         excluded = self.attachment_runtime(bound_guard(tct.U_OTHER, tct.OTHER))
-        self.assertEqual(excluded.original_refusal_kind(handle, tct.MEMBER), co.REFUSED)
+        self.assertIsNone(excluded.original_refusal_kind(handle, tct.MEMBER))
         # a guard that cannot decide refuses every captured message: a failure
         undecided = self.attachment_runtime(
             PeopleExclusion(unavailable="excluded_people_oids_absent"))
@@ -930,11 +931,15 @@ class TeamsChatAttachmentTests(tct.CaptureCase):
         for actor in (tct.MEMBER, tct.OUTSIDER):
             self.assertEqual(runtime.original_refusal_kind(handle, actor), co.FAILED)
 
-    def test_a_chat_whose_people_cannot_be_decided_counts_nothing(self):
-        # An unbound guard decides ids only, not the chat's addresses: fail closed.
+    def test_a_chat_whose_people_cannot_be_decided_is_decided_by_its_own_gate(self):
+        # An unbound guard decides ids only, not the chat's addresses; the chat's people
+        # decide nothing (f2262700e6), so the chat's own gate
+        # does: the member finds the file, an outsider is refused by that gate.
         runtime = self.attachment_runtime(PeopleExclusion.from_env(tct.ENV))
-        self.assertEqual(runtime.captured_originals.search(
-            tct.OUTSIDER, 50, words=["grants"])["withheld"], {})
+        found = runtime.captured_originals.search(tct.MEMBER, 50, words=["grants"])
+        self.assertEqual(len(found["found"]), 1, found)
+        out = runtime.captured_originals.search(tct.OUTSIDER, 50, words=["grants"])
+        self.assertEqual((out["found"], out["withheld"]), ([], {"source_gate_denied": 1}))
 
 
 class CardReportTests(unittest.TestCase):

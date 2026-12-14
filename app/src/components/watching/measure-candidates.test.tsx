@@ -90,10 +90,9 @@ describe("MeasureCandidates review queue", () => {
     expect(card).toHaveTextContent("From accepted answer");
     expect(card).toHaveTextContent("Views: sales_invoice_lines");
 
-    // SQL is behind the query toggle and expands cleanly.
-    const toggle = screen.getByTestId("candidate-sql-mc-1");
-    fireEvent.click(screen.getByText("Show query"));
-    expect(toggle).toHaveTextContent("SELECT customer, sum(revenue)");
+    // the statement itself is never shown (owner 12-09)
+    expect(screen.queryByTestId("candidate-sql-mc-1")).toBeNull();
+    expect(card).not.toHaveTextContent("SELECT customer");
 
     // Owner edits details and approves.
     fireEvent.click(screen.getByText("Edit details"));

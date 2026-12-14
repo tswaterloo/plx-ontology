@@ -21,6 +21,10 @@ function back() {
 function SourceReader() {
   const params = useSearchParams();
   const handle = (params.get("handle") ?? "").trim();
+  return <SourceSession key={handle} handle={handle} params={params} />;
+}
+
+function SourceSession({ handle, params }: { handle: string; params: ReturnType<typeof useSearchParams> }) {
   const originalParam = (params.get("original") ?? "").trim() || null;
   const cited = params.getAll("field");
   const quote = params.get("quote");

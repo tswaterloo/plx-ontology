@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vitest";
@@ -91,7 +91,8 @@ describe("De-bloated AskStart and compact Scope dropdown", () => {
 
     const strip = await screen.findByTestId("ask-quick-jump");
     expect(strip).toHaveTextContent("/revenue-why");
-    expect(strip).toHaveTextContent("Monthly revenue by customer");
+    // Recent chats load after the (now lazily loaded) strip mounts, so they join the skills a moment later.
+    await waitFor(() => expect(strip).toHaveTextContent("Monthly revenue by customer"));
 
     await userEvent.click(screen.getByRole("button", { name: /\/revenue-why/ }));
     expect(onAsk).toHaveBeenCalledWith(expect.stringContaining("Explain the monthly revenue change"));

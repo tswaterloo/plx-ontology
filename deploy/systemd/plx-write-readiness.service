@@ -19,7 +19,7 @@ WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=-/etc/plx/workbench-api.env
 # the same app credentials the API writes with (BC_*, AZURE_*, MC_*): without them
 # every system would read as blocked, whatever was granted
-EnvironmentFile=-@PLX_HOME@/.config/plx/plx.env
+EnvironmentFile=-@PLX_SECRETS@/plx.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PLX_WRITE_ENV_FILES=/etc/plx/vince-*.env
 ExecStart=/data/venv/bin/python3 -m operating.autopilot_write_readiness probe --state /data/plx-state/autopilot-write

@@ -1435,10 +1435,11 @@ class DependencyTests(Mixin, unittest.TestCase):
                              ("undecided", [(None, "WH", "dependency_not_pegged"),
                                             ((ids["pos"] + ids["bc_pos"])[0], "WH",
                                              "dependency_unproven")]), world)
-        # every stage owner is a Portal Department code, never a role such as MANAGER
-        from operating.employee_permissions import PORTAL_DEPARTMENT_CODES
-        departments = set(PORTAL_DEPARTMENT_CODES.values())
-        self.assertEqual(set(ontology_tools_process_graphs.load_format()["$defs"]["owner_role"]["enum"]), departments)
+        # every stage owner is a Portal Department code (app_department.code; the live
+        # catalogue is checked by the portal_departments alarm), never a role such as MANAGER
+        from operating.tests.portal_departments_fixture import CATALOGUE
+        departments = set(ontology_tools_process_graphs.load_format()["$defs"]["owner_role"]["enum"])
+        self.assertLessEqual(departments, set(CATALOGUE.names))
         owners = {s["owner_role"] for g in GRAPHS.values() for s in g["stages"]}
         self.assertLessEqual(owners, departments)
         self.assertNotIn("MANAGER", owners)

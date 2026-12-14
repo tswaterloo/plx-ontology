@@ -110,6 +110,25 @@ class BackupRestoreTest(unittest.TestCase):
         self.assertNotIn(self.dsn, result.stdout + result.stderr)
         return result.returncode, json.loads(result.stdout)
 
+    def test_v1_dump_and_state_restore_without_config(self) -> None:
+        code, out = self.run_script("backup.sh")
+        self.assertEqual(code, 0, out)
+        daily = self.tmp / "backups" / "daily"
+        path = next(daily.glob("manifest-*.json"))
+        body = json.loads(path.read_text())
+        stamp = body["stamp"]
+        legacy = {k: body[k] for k in ("stamp", "table_counts", "state_files", "state_problems")}
+        legacy["format"] = "plx-backup/v1"
+        legacy["files"] = {name: body["files"][name] for name in
+                           (f"plx-{stamp}.dump", f"state-{stamp}.tar.gz")}
+        path.write_text(json.dumps(legacy))
+        self.assertTrue(plx_backup._healthy(daily, stamp))
+        code, out = self.run_script("restore_test.sh")
+        self.assertEqual((code, out["problems"]), (0, []), out)
+        legacy["files"].pop(f"state-{stamp}.tar.gz")
+        path.write_text(json.dumps(legacy))
+        self.assertFalse(plx_backup._healthy(daily, stamp))
+
     def test_backup_then_restore_test_round_trip(self) -> None:
         code, out = self.run_script("backup.sh")
         self.assertEqual(code, 0, out)
@@ -139,6 +158,49 @@ class BackupRestoreTest(unittest.TestCase):
         code, out = self.run_script("restore_test.sh")
         self.assertEqual(code, 1)
         self.assertIn(f"digest_mismatch:{dump.name}", out["problems"])
+
+    def test_newer_failed_attempts_never_displace_the_restorable_set(self) -> None:
+        """12-14: three attempts failed on a pg_dump DDL race and each left a set with no dump,
+        newer than the good one; the restore test restored the newest (tables 0) and failed.
+        It restores the newest set holding a whole dump, names every set it passed over, and
+        holds that set to the age bound."""
+        code, out = self.run_script("backup.sh")
+        self.assertEqual(code, 0, out)
+        good = out["stamp"]
+        daily = self.tmp / "backups" / "daily"
+        made = plx_backup._stamp_time(good)
+        for n in (1, 10):
+            with self.subTest(failed_attempts=n):
+                failed = [(made + dt.timedelta(minutes=10 * (i + 1))).strftime("%Y%m%dT%H%M%SZ")
+                          for i in range(n)]
+                for stamp in failed:
+                    state = daily / f"state-{stamp}.tar.gz"
+                    shutil.copyfile(daily / f"state-{good}.tar.gz", state)
+                    (daily / f"manifest-{stamp}.json").write_text(json.dumps({
+                        "format": "plx-backup/v2", "stamp": stamp, "table_counts": {},
+                        "pg_problem": "ddl_race: relation vanished", "state_problems": [],
+                        "state_files": {}, "files": {state.name: {
+                            "bytes": state.stat().st_size, "sha256": plx_backup._sha256(state)}}}))
+                code, out = self.run_script("restore_test.sh")
+                self.assertEqual((code, out["stamp"], out["problems"]), (0, good, []), out)
+                self.assertGreater(out["tables"], 0)
+                self.assertEqual([s["stamp"] for s in out["skipped_newer"]],
+                                 sorted(failed, reverse=True))
+                for s in out["skipped_newer"]:
+                    self.assertEqual(s["why"][0], "no_dump: ddl_race: relation vanished", s)
+                record = json.loads((self.tmp / "backups" / "restore-test.json").read_text())
+                self.assertEqual((record["ok"], record["stamp"], record["skipped_newer"]),
+                                 (True, good, sorted(failed, reverse=True)))
+                for stamp in failed:
+                    for path in plx_backup._set_files(daily, stamp):
+                        path.unlink(missing_ok=True)
+        # the bound holds the tested set, not the newest attempt: a run of failed nights fails
+        (daily / f"manifest-{(made + dt.timedelta(hours=1)).strftime('%Y%m%dT%H%M%SZ')}.json"
+         ).write_text(json.dumps({"format": "plx-backup/v2", "pg_problem": "x", "files": {}}))
+        code, out = self.run_script("restore_test.sh", PLX_BACKUP_MAX_AGE_HOURS="0")
+        self.assertEqual((code, out["stamp"]), (1, good), out)
+        self.assertTrue(any(p.startswith("set_too_old:") for p in out["problems"]), out)
+        self.assertEqual(out["skipped_newer"][0]["why"], ["invalid_backup_manifest"])
 
     def test_sealed_set_holds_no_plaintext_and_restores_whole(self) -> None:
         """PLX_BACKUP_ENCRYPT=on: dump, state and config archives are sealed for the backup
@@ -313,6 +375,10 @@ class BackupRestoreTest(unittest.TestCase):
         code, out = self.run_script("backup.sh", PLX_BACKUP_DIR=str(self.tmp / "backups"))
         self.assertEqual(code, 7, out)
         self.assertEqual([Path(p).name for p in out["restore_files_missing"]], ["zz-pg.conf"])
+        code, restored = self.run_script("restore_test.sh")
+        self.assertEqual(code, 1)
+        self.assertIn("restore_files_missing", restored["problems"])
+        self.assertNotIn("zz-pg.conf", json.dumps(restored))
 
     def test_rotation_keeps_four_daily_and_four_weekly(self) -> None:
         root = self.tmp / "rot"
@@ -345,7 +411,7 @@ class HealthTest(unittest.TestCase):
     """OPS-001/008: a set the backup could not take whole fails the restore test, and the
     newest healthy set is never rotated or capped away behind failed ones."""
 
-    def set(self, directory: Path, stamp: str, **manifest) -> None:
+    def set(self, directory: Path, stamp: str, *, state_only: bool = False, **manifest) -> None:
         import tarfile
         directory.mkdir(parents=True, exist_ok=True)
         state = directory / f"state-{stamp}.tar.gz"
@@ -355,7 +421,129 @@ class HealthTest(unittest.TestCase):
                 "pg_problem": None, "state_files": {}, "state_problems": [],
                 "files": {state.name: {"bytes": state.stat().st_size,
                                        "sha256": plx_backup._sha256(state)}}, **manifest}
+        if not state_only:
+            for name in (f"plx-{stamp}.dump", f"config-{stamp}.tar.gz"):
+                member = directory / name
+                member.write_bytes(b"fixture")
+                body["files"][name] = {"bytes": member.stat().st_size,
+                                       "sha256": plx_backup._sha256(member)}
         (directory / f"manifest-{stamp}.json").write_text(json.dumps(body))
+
+    def test_damaged_latest_backup_cannot_displace_the_last_intact_set(self) -> None:
+        first, last = "20260901T023000Z", "20260902T023000Z"
+        for issue in ("missing", "short", "symlink", "no_state", "no_dump", "no_config",
+                      "files_list", "metadata_list", "bad_hash", "bad_bytes", "unsafe", "stamp"):
+            with self.subTest(issue=issue), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                daily = root / "daily"
+                for stamp in (first, last):
+                    self.set(daily, stamp)
+                path = daily / f"manifest-{last}.json"
+                body = json.loads(path.read_text())
+                dump = daily / f"plx-{last}.dump"
+                files = body["files"]
+                if issue == "missing":
+                    dump.unlink()
+                elif issue == "short":
+                    dump.write_bytes(b"f")
+                elif issue == "symlink":
+                    dump.unlink()
+                    dump.symlink_to(daily / f"plx-{first}.dump")
+                elif issue == "no_dump":
+                    files.pop(dump.name)
+                elif issue == "no_state":
+                    files.pop(f"state-{last}.tar.gz")
+                elif issue == "no_config":
+                    files.pop(f"config-{last}.tar.gz")
+                elif issue == "files_list":
+                    body["files"] = [1]
+                elif issue == "metadata_list":
+                    files[dump.name] = [1]
+                elif issue == "bad_hash":
+                    files[dump.name]["sha256"] = "not a digest"
+                elif issue == "bad_bytes":
+                    files[dump.name]["bytes"] = True
+                elif issue == "unsafe":
+                    files["../escape"] = files[dump.name]
+                else:
+                    body["stamp"] = first
+                path.write_text(json.dumps(body))
+                self.assertFalse(plx_backup._healthy(daily, last))
+                self.assertTrue(plx_backup._healthy(daily, first))
+                with mock.patch.dict(os.environ, {"PLX_BACKUP_MAX_GB": "0"}):
+                    plx_backup.rotate(root, last, keep_daily=1)
+                self.assertEqual(plx_backup._sets(daily), [first, last])
+
+    def test_invalid_version_or_missing_encrypted_component_cannot_be_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            daily = Path(tmp)
+            stamp = "20260901T023000Z"
+            for extra in ({"format": None}, {"format": "other"}, {"format": []},
+                          {"config": {"secrets": "encrypted"}},
+                          {"config": {"root_staged": ["fixture"]}}):
+                with self.subTest(extra=extra):
+                    self.set(daily, stamp, **extra)
+                    self.assertFalse(plx_backup._healthy(daily, stamp))
+
+    def test_recent_intact_dump_and_state_survive_lost_config_then_lost_dump(self) -> None:
+        first, middle, last = (f"2026090{i}T023000Z" for i in (1, 2, 3))
+        for missing in (True, False):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                daily = root / "daily"
+                self.set(daily, first)
+                self.set(daily, middle)
+                self.set(daily, last, pg_problem="no_dump")
+                config = daily / f"config-{middle}.tar.gz"
+                if missing:
+                    config.unlink()
+                else:
+                    config.write_bytes(b"x")
+                self.assertFalse(plx_backup._healthy(daily, middle))
+                self.assertTrue(plx_backup._healthy(daily, middle, allow_partial_config=True))
+                with mock.patch.dict(os.environ, {"PLX_BACKUP_MAX_GB": "0"}):
+                    plx_backup.rotate(root, last, keep_daily=1)
+                self.assertEqual(plx_backup._sets(daily), [first, middle, last])
+
+    def test_required_config_missing_preserves_last_whole_set_under_both_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            daily = root / "daily"
+            first, second, third = (f"2026090{i}T023000Z" for i in (1, 2, 3))
+            self.set(daily, first, config={"restore_files_missing": []})
+            for stamp in (second, third):
+                self.set(daily, stamp, config={"restore_files_missing": ["required.conf"]})
+                plx_backup.rotate(root, stamp, keep_daily=1)
+                self.assertEqual(plx_backup._sets(daily), [first, stamp])
+            with mock.patch.dict(os.environ, {"PLX_BACKUP_MAX_GB": "0"}):
+                plx_backup.rotate(root, third, keep_daily=1)
+            self.assertEqual(plx_backup._sets(daily), [first, third])
+
+    def test_mixed_failures_keep_both_recent_dump_and_last_whole_weekly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            daily = root / "daily"
+            first, second, third = (f"2026090{i}T023000Z" for i in (1, 2, 3))
+            self.set(daily, second, config={"restore_files_missing": ["required.conf"]})
+            self.set(daily, third, pg_problem="no_dump")
+            plx_backup.rotate(root, third, keep_daily=1)
+            self.assertEqual(plx_backup._sets(daily), [second, third])
+            self.set(root / "weekly", first)
+            plx_backup._cap(root, third, cap=0)
+            self.assertEqual(plx_backup._sets(daily), [second, third])
+            self.assertIn(first, plx_backup._sets(root / "weekly"))
+
+    def test_malformed_config_fails_restore_and_cannot_replace_a_healthy_set(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stamp = "20260901T023000Z"
+            for config in ("invalid", {"restore_files_missing": None}):
+                with self.subTest(config=config), mock.patch.dict(os.environ, {"PLX_BACKUP_DIR": tmp}):
+                    self.set(root / "daily", stamp, state_only=True, config=config)
+                    self.assertFalse(plx_backup._healthy(root / "daily", stamp))
+                    code, out = plx_backup.restore_test()
+                    self.assertEqual(code, 1)
+                    self.assertIn("restore_config_invalid", out["problems"])
 
     def test_a_set_missing_state_files_fails_and_the_last_healthy_set_stays(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -365,13 +553,27 @@ class HealthTest(unittest.TestCase):
                       for d in range(12)]
             self.set(root / "daily", stamps[0])                 # the one healthy set
             for stamp in stamps[1:]:
-                self.set(root / "daily", stamp, state_problems=["state_missing:x.sqlite"])
+                self.set(root / "daily", stamp, state_only=True, state_problems=["state_missing:x.sqlite"])
                 plx_backup.rotate(root, stamp, keep_daily=7)
             self.assertEqual(plx_backup._sets(root / "daily"), [stamps[0]] + stamps[-7:])
-            with mock.patch.dict(os.environ, {"PLX_BACKUP_DIR": str(root)}):
+            # no real restore of the fixture's fake dump: a full disk skips it (a named problem)
+            admin = mock.MagicMock()
+            admin.__enter__.return_value = admin
+            admin.execute.return_value = mock.Mock(fetchall=lambda: [])
+            with mock.patch.dict(os.environ, {"PLX_BACKUP_DIR": str(root)}), \
+                    mock.patch.object(plx_backup.shutil, "disk_usage",
+                                      return_value=mock.Mock(free=1)), \
+                    mock.patch.object(plx_backup.psycopg, "connect", return_value=admin):
                 code, out = plx_backup.restore_test()
+            self.assertTrue(any(p.startswith("restore_skipped:disk_guard") for p in out["problems"]))
+            # the newer sets hold no dump: the test restores the healthy one (and fails it
+            # for its age) and names every set it passed over, with what each could not take
             self.assertEqual(code, 1)
-            self.assertIn("state_missing:x.sqlite", out["problems"])
+            self.assertEqual(out["stamp"], stamps[0])
+            self.assertTrue(any(p.startswith("set_too_old:") for p in out["problems"]), out)
+            self.assertEqual([s["stamp"] for s in out["skipped_newer"]], stamps[-7:][::-1])
+            for s in out["skipped_newer"]:
+                self.assertIn("state_missing:x.sqlite", s["why"])
             # over the byte cap: the newest and the last healthy set stay
             with mock.patch.dict(os.environ, {"PLX_BACKUP_MAX_GB": "0"}):
                 plx_backup.rotate(root, stamps[-1], keep_daily=7)
@@ -419,8 +621,11 @@ class GuardAndAgeTest(unittest.TestCase):
         with tarfile.open(daily / f"state-{self.stamp}.tar.gz", "w:gz"):
             pass
         (daily / f"plx-{self.stamp}.dump").write_bytes(b"x" * 7_000_000)
+        # A skipped dump still publishes the state member with its size and hash.
+        state = daily / f"state-{self.stamp}.tar.gz"
         (daily / f"manifest-{self.stamp}.json").write_text(json.dumps(
-            {"files": {}, "state_files": {}, "table_counts": {}, "pg_problem": "skipped"}))
+            {"files": {state.name: {"bytes": state.stat().st_size, "sha256": plx_backup._sha256(state)}},
+             "state_files": {}, "table_counts": {}, "pg_problem": "skipped"}))
         old = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
         os.environ["PLX_BACKUP_DIR"] = str(self.tmp)
@@ -492,8 +697,10 @@ class GuardAndAgeTest(unittest.TestCase):
         # a too-full disk: the throwaway database is never created, and the run is a failure
         # (the only statement is the look for a killed run's leftover, which frees space)
         manifest = self.tmp / "daily" / f"manifest-{self.stamp}.json"
-        manifest.write_text(json.dumps({"files": {dump.name: {"sha256": plx_backup._sha256(dump)}},
-                                        "state_files": {}, "table_counts": {}}))
+        state = self.tmp / "daily" / f"state-{self.stamp}.tar.gz"
+        files = {f.name: {"bytes": f.stat().st_size, "sha256": plx_backup._sha256(f)}
+                 for f in (dump, state)}
+        manifest.write_text(json.dumps({"files": files, "state_files": {}, "table_counts": {}}))
         statements: list[str] = []
         admin = mock.MagicMock()
         admin.__enter__.return_value = admin
@@ -507,6 +714,17 @@ class GuardAndAgeTest(unittest.TestCase):
         self.assertIn("SELECT datname FROM pg_database", statements[0])
         self.assertEqual(code, 1)
         self.assertTrue(any(p.startswith("restore_skipped:disk_guard") for p in out["problems"]), out)
+
+    def test_invalid_manifest_never_starts_the_restore(self) -> None:
+        from unittest import mock
+        manifest = self.tmp / "daily" / f"manifest-{self.stamp}.json"
+        dump = self.tmp / "daily" / f"plx-{self.stamp}.dump"
+        for files in ({}, {dump.name: {"sha256": plx_backup._sha256(dump)}}):
+            with self.subTest(files=tuple(files)), mock.patch.object(plx_backup.psycopg, "connect") as connect:
+                manifest.write_text(json.dumps({"files": files}))
+                code, out = plx_backup.restore_test(now=plx_backup._stamp_time(self.stamp))
+                self.assertEqual((code, out["problems"]), (1, ["invalid_backup_manifest"]))
+                connect.assert_not_called()
 
     def test_the_restore_test_fails_a_set_older_than_36_hours(self) -> None:
         made = plx_backup._stamp_time(self.stamp)

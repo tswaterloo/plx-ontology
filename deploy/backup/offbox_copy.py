@@ -467,6 +467,71 @@ done
 
 # ---------------------------------------------------------------- sources
 
+def pg_artifacts_valid(manifest: Any, stamp: str, directory: Path | None = None, *,
+                       require_complete: bool = True, dump_and_state_only: bool = False) -> bool:
+    """Check a dated file map before rotation, offsite selection or digest checks.
+
+    Older, unversioned records can have a different layout. A v2 set always
+    contains dump, state and config. A manifest restored on its own can only
+    be checked structurally. The restore still verifies every recorded hash.
+    """
+    if not isinstance(manifest, dict) or manifest.get("stamp", stamp) != stamp:
+        return False
+    files = manifest.get("files")
+    if not isinstance(files, dict) or not files:
+        return False
+    versioned = "format" in manifest
+    if versioned and (manifest["format"] not in ("plx-backup/v1", "plx-backup/v2")
+                      or manifest.get("stamp") != stamp):
+        return False
+    data = {f"plx-{stamp}.dump", f"state-{stamp}.tar.gz"}
+    if dump_and_state_only:
+        # This is only a secondary protection against rotation. It can never
+        # qualify a set for upload, restore verification or a complete verdict.
+        if not data.issubset(files):
+            return False
+        files = {name: files[name] for name in data}
+    elif manifest.get("format") == "plx-backup/v1":
+        if files.keys() != data:
+            return False
+    elif versioned:
+        required = data | {f"config-{stamp}.tar.gz"}
+        encrypted = f"secrets-{stamp}.tar.gpg"
+        if not files.keys() <= required | {encrypted}:
+            return False
+        config = manifest.get("config")
+        if isinstance(config, dict) and (config.get("secrets") == "encrypted"
+                                         or config.get("root_staged")):
+            required.add(encrypted)
+        if require_complete and not required.issubset(files):
+            return False
+    for name, info in files.items():
+        if (not isinstance(name, str) or not name or name in (".", "..") or
+                Path(name).name != name or "\x00" in name or not isinstance(info, dict)):
+            return False
+        size = info.get("bytes")
+        digest = info.get("sha256")
+        if (type(size) is not int or size < 0 or (versioned and size == 0)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            return False
+        if directory is not None:
+            try:
+                found = (directory / name).lstat()
+            except (OSError, ValueError):
+                return False
+            if not stat.S_ISREG(found.st_mode) or found.st_size != size:
+                return False
+    return True
+
+
+def _pg_complete(manifest: Any) -> bool:
+    """Reject partial runs, including exit 7. Legacy sets can lack config metadata."""
+    if not isinstance(manifest, dict) or manifest.get("pg_problem") or manifest.get("state_problems"):
+        return False
+    config = manifest.get("config", {})
+    return isinstance(config, dict) and config.get("restore_files_missing", []) == []
+
+
 def _healthy_set(directory: Path) -> tuple[str | None, list[dict[str, Any]], list[str]]:
     """The newest healthy nightly set: (stamp, files, problems)."""
     stamps = sorted((m.group(1) for p in (directory.iterdir() if directory.is_dir() else [])
@@ -474,17 +539,20 @@ def _healthy_set(directory: Path) -> tuple[str | None, list[dict[str, Any]], lis
     for stamp in stamps:
         mpath = directory / f"manifest-{stamp}.json"
         try:
+            if not stat.S_ISREG(mpath.lstat().st_mode):
+                continue
             manifest = json.loads(mpath.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(manifest, dict) or not manifest.get("files") \
-                or manifest.get("pg_problem") or manifest.get("state_problems"):
+        if not _pg_complete(manifest) or not pg_artifacts_valid(manifest, stamp, directory):
             continue
         items = [{"group": "pg", "rel": f"daily/{name}", "path": str(directory / name),
                   "sha256": info["sha256"], "bytes": info["bytes"]}
                  for name, info in sorted(manifest["files"].items())]
         secrets = directory / f"secrets-{stamp}.tar.gpg"
-        if secrets.is_file():  # encrypted already; listed under the config secrets
+        if secrets.is_symlink():
+            continue
+        if secrets.name not in manifest["files"] and secrets.is_file():  # legacy unlisted archive
             items.append({"group": "pg", "rel": f"daily/{secrets.name}", "path": str(secrets),
                           "sha256": None, "bytes": secrets.stat().st_size})
         items.append({"group": "pg", "rel": f"daily/{mpath.name}", "path": str(mpath),

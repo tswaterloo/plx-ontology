@@ -81,7 +81,7 @@ vi.mock("./api", () => ({
 }));
 
 import { ApiError } from "./errors";
-import { RUN_INTERRUPTED_ERROR, resetThreadStoreForTests, useAskRunning, useThread } from "./thread";
+import { RUN_INTERRUPTED_ERROR, STOPPED_ERROR, resetThreadStoreForTests, useAskRunning, useThread } from "./thread";
 import { resetSessionCaches } from "./session-cache";
 
 describe("useThread persistent lifecycle", () => {
@@ -340,6 +340,7 @@ describe("useThread persistent lifecycle", () => {
     expect(result.current.turns).toHaveLength(3);
     expect(result.current.turns[1].phase).toBe("error");
     expect(result.current.turns[1].error).toContain("Stopped");
+    expect(result.current.turns[1].stopped).toBe(true);
     expect(result.current.turns[2].question).toBe("Actually only show overdue CAD orders");
     expect(result.current.turns[2].phase).toBe("thinking");
 
@@ -569,7 +570,8 @@ describe("useThread persistent lifecycle", () => {
     // User clicks Stop while getWorkThread recovery is still in-flight
     act(() => result.current.stop());
     expect(result.current.turns[0].phase).toBe("error");
-    expect(result.current.turns[0].error).toBe("Stopped. Ask again whenever you're ready.");
+    expect(result.current.turns[0].error).toBe(STOPPED_ERROR);
+    expect(result.current.turns[0].stopped).toBe(true);
 
     // Late getWorkThread response arrives with an answer — must NOT overwrite the stopped turn
     await act(async () => {
@@ -600,7 +602,8 @@ describe("useThread persistent lifecycle", () => {
     });
 
     expect(result.current.turns[0].phase).toBe("error");
-    expect(result.current.turns[0].error).toBe("Stopped. Ask again whenever you're ready.");
+    expect(result.current.turns[0].error).toBe(STOPPED_ERROR);
+    expect(result.current.turns[0].stopped).toBe(true);
   });
 
   it("rejects an already-owned prior turn answer on repeated-question SSE 404 and offers Resend", async () => {

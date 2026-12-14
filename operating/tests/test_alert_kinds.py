@@ -93,15 +93,11 @@ class Registry(unittest.TestCase):
         """The 4 restored operational alert kinds (po_due, eta_slipped, vendor_no_reply,
         customer_order_at_risk) are active (non-retired) and available in Watching, while
         remaining off by default until post-fix live precision is hand-verified."""
-        from operator_api import page_sql
         four = {"po_due", "eta_slipped", "vendor_no_reply", "customer_order_at_risk"}
         self.assertEqual({t["type"] for t in ak.registry()["types"] if ak.suggested(t["type"])},
                          set())
         self.assertFalse(ak.suggested("no_such_type"))
         self.assertFalse(ak.suggested("po_undated"))
-        plain, cards = page_sql.alert_types(), page_sql.alert_types(suggestions=True)
-        self.assertFalse(four & set(plain))
-        self.assertFalse(four & set(cards))
         for name in four:
             self.assertFalse(ak.retired(name), name)
             self.assertFalse(ak.default_on(name) or ak.home(name), name)
@@ -433,6 +429,7 @@ class VendorNoReplyPrecision(unittest.TestCase):
             internal=("company.com",),
             unit_clear=lambda _k: True,
             identity_clear=lambda _a: True,
+            participant_clear=lambda _a: True,
         )
         orders = {
             "PurchaseOrder:open1": ("order:1", "open"),

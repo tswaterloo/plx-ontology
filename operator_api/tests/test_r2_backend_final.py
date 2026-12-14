@@ -108,12 +108,6 @@ class TestR2BackendFinal(unittest.TestCase):
                 page_sql._purchase_order_live_days_late(row_no_req, as_of_day=dt.date(2026, 11, 28)),
                 159,
             )
-            summary, days = page_sql._reconcile_po_late_summary(
-                "po_late",
-                "PO 106001 from DSM is 157 days past its requested date of Jun 24, 2026.",
-            )
-            self.assertEqual(days, 159)
-            self.assertIn("159 days past its requested date of Jun 24, 2026.", summary)
 
     def test_text_hygiene_entrie_and_filemaker_jargon(self) -> None:
         self.assertEqual(

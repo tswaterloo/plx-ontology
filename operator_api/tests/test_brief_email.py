@@ -216,7 +216,10 @@ class BriefEmailTest(unittest.TestCase):
             self.assertEqual(allowed.json()["status"], "sent")
             self.assertEqual(len(self.sender.sent), 1)
 
-    def test_untrusted_chart_fields_and_title_citations_are_scrubbed_and_rechecked(self):
+    def test_untrusted_chart_fields_and_title_citations_are_scrubbed_of_secrets_only(self):
+        """Secrets are scrubbed from every field; a person named in the brief (excluded or
+        not) stays in the draft, its file and the people the file names, and naming them
+        never withholds the draft card."""
         import io
         import zipfile
         vince = self._client("staff:vince", "vince@plx.example", VINCE_OID)
@@ -284,16 +287,14 @@ class BriefEmailTest(unittest.TestCase):
             })
             self.assertEqual(res.status_code, 200, res.text)
             draft = res.json()
-            self.assertNotIn("excluded@plx.example", draft["subject"])
-            self.assertNotIn("excluded@plx.example", draft["body"])
+            self.assertIn("excluded@plx.example", draft["subject"])
             self.assertNotIn("sk_test_", draft["body"])
             self.assertEqual(len(captured_charts), 1)
             scrubbed_chart = captured_charts[0]
             for field in ("sql", "x_label", "y_label", "y2_label",
                           "open_period", "first_period", "currency", "as_of"):
-                self.assertNotIn("excluded@plx.example", scrubbed_chart[field])
-            self.assertNotIn("excluded@plx.example", scrubbed_chart["measure"]["definition"])
-            self.assertNotIn("excluded@plx.example", scrubbed_chart["measure"]["owner"])
+                self.assertIn("excluded@plx.example", scrubbed_chart[field])
+            self.assertIn("excluded@plx.example", scrubbed_chart["measure"]["definition"])
 
             upload = self.backend._uploads().get("staff:vince", draft["upload_id"])
             self.assertIsNotNone(upload)
@@ -302,9 +303,9 @@ class BriefEmailTest(unittest.TestCase):
                 "owner-x@outside.example",
                 "title-bob@outside.example",
                 "cite-bob@outside.example",
+                "excluded@plx.example",
             ):
                 self.assertIn(expected_addr, upload["people"])
-            self.assertNotIn("excluded@plx.example", upload["people"])
 
             data = self.backend._uploads().file("staff:vince", upload["file_id"])
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
@@ -313,15 +314,17 @@ class BriefEmailTest(unittest.TestCase):
                     for name in zf.namelist()
                     if name.endswith(".xml")
                 )
-            self.assertNotIn("excluded@plx.example", all_xml)
+            self.assertIn("excluded@plx.example", all_xml)
+            self.assertNotIn("sk_test_", all_xml)
 
-        # Post-draft exclusion: adding bob to the exclusion list blocks preview & attachment
+        # bob, named in the brief but not a recipient, excluded after the draft: the
+        # reader's draft card still opens (a mention is not bob's data)
         self.backend._instruct_guard = guard_with_bob
         with mock.patch("operating.card_actions.exclusion_for", side_effect=lambda *_: guard_with_bob()):
             prev = vince.post("/api/actions/preview", json={
                 "card_id": draft["card_id"], "kind": "send_email",
             })
-            self.assertEqual(prev.status_code, 404)
+            self.assertEqual(prev.status_code, 200, prev.text)
 
     def test_malformed_chart_returns_422_not_500(self):
         vince = self._client("staff:vince", "vince@plx.example", VINCE_OID)
@@ -360,3 +363,43 @@ class BriefEmailTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AnswerDraftedEmail(BriefEmailTest):
+    """The answer's own drafted email (owner 12-09): Draft email opens exactly its
+    recipients, copies, subject and body, never the person themself with the question as
+    the subject and the whole answer as the body."""
+
+    def test_the_drafted_email_is_what_the_preview_holds(self):
+        vince = self._client("staff:vince", "vince@plx.example", VINCE_OID)
+        body = "Hi Dana,\n\nCould you confirm the ship date for PO 4500?\n\nThanks,\nVince"
+        with mock.patch("operating.card_actions.exclusion_for", return_value=_guard()):
+            res = vince.post("/api/email-draft", json={
+                "title": "PO 4500 ship date", "summary": "the whole answer, not sent",
+                "to": "dana@supplier.example", "also_to": ["ops@supplier.example"],
+                "cc": ["ana@plx.example", "Dana@supplier.example"], "body": body})
+            self.assertEqual(res.status_code, 200, res.text)
+            got = res.json()
+            self.assertEqual((got["to"], got["also_to"], got["cc"]),
+                             ("dana@supplier.example", ["ops@supplier.example"],
+                              ["ana@plx.example"]))       # a copy of a recipient is dropped
+            prev = vince.post("/api/actions/preview", json={
+                "card_id": got["card_id"], "kind": "send_email"}).json()
+            payload = prev["payload"]
+            self.assertEqual(payload["to"], ["dana@supplier.example", "ops@supplier.example"])
+            self.assertEqual(payload["cc"], ["ana@plx.example"])
+            self.assertEqual(payload["subject"], "PO 4500 ship date")
+            self.assertEqual(payload["body"], body)
+            self.assertNotIn("whole answer", payload["body"])
+
+            # no address on record: nobody is proposed, never the person themself
+            bare = vince.post("/api/email-draft", json={
+                "title": "Ship date", "body": "Hi,\nwhen will it ship?"}).json()
+            self.assertIsNone(bare["to"])
+            # a recipient that is not one address is refused, never dropped
+            self.assertEqual(vince.post("/api/email-draft", json={
+                "title": "x", "body": "y", "cc": ["Ross"]}).status_code, 422)
+            # the main recipient is held to the same rule (local part, domain, no spaces)
+            for bad in ("Ross", "ross@", "@plx.example", "ross smith@plx.example"):
+                self.assertEqual(vince.post("/api/email-draft", json={
+                    "title": "x", "body": "y", "to": bad}).status_code, 422, bad)

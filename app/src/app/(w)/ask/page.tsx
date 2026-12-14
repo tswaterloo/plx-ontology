@@ -1,10 +1,12 @@
 "use client";
 
-import dynamic from "next/dynamic";
+import { fastLazy } from "@/lib/fast-lazy";
 import { stripFocusPrefix } from "@/components/answer-format";
-import { ArrowUp, Clock, MessagesSquare, PanelLeftOpen, PanelRightClose, PanelRightOpen, SquarePen, X } from "@/lib/icons";
+import { ArrowUp, Clock, MessagesSquare, BookOpen, PanelLeftClose, PanelLeftOpen, PanelRightClose, PanelRightOpen, SquarePen, X } from "@/lib/icons";
+import { AskWorkspace } from "@/lib/ask-workspace";
+import { AskReader } from "@/components/ask-reader";
 import { useRouter, useSearchParams } from "next/navigation";
-import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AskBox, type Pin as AskPin } from "@/components/ask-box";
 import type { AskDrawerFile } from "@/components/ask-chats";
 import { type AskOptionalityState } from "@/components/ask-command-bar";
@@ -24,6 +26,8 @@ import {
 } from "@/lib/ask-commands";
 import { isAttachmentOnlyFallback, type Attachment } from "@/lib/attachments";
 import { AttachmentTiles, fromAttachments } from "@/components/attachment-tiles";
+import { TurnSections } from "@/components/turn-sections";
+import { AskQuestionActions } from "@/components/ask-question-actions";
 import {
   askPortKindLabel,
   clearAskPort,
@@ -36,15 +40,16 @@ import {
 import { artifactsFromAnswer, isSimple, knownAnswerRecords, type CanvasArtifact } from "@/components/ask-answer-helpers";
 
 const loadAnswerCard = () => import("@/components/answer-card");
-const AnswerCard = dynamic(() => loadAnswerCard().then((m) => m.AnswerCard));
-const AskSidePanelContent = dynamic(() => import("@/components/ask-side-panel").then((m) => m.AskSidePanelContent));
-const AskNote = dynamic(() => import("@/components/ask-note").then((m) => m.AskNote));
-const ClarifyPart = dynamic(() => import("@/components/clarify-part").then((m) => m.ClarifyPart));
-const AskPersonCard = dynamic(() => import("@/components/ask-person-card").then((m) => m.AskPersonCard));
-const AskPortCard = dynamic(() => import("@/components/ask-port-card").then((m) => m.AskPortCard));
-const AskChatList = dynamic(() => import("@/components/ask-chats").then((m) => m.AskChatList), {
-  loading: () => <div className="h-full w-full p-3" data-testid="ask-chats-skeleton" />,
-});
+const AnswerCard = fastLazy(() => loadAnswerCard().then((m) => m.AnswerCard));
+const AskSidePanelContent = fastLazy(() => import("@/components/ask-side-panel").then((m) => m.AskSidePanelContent));
+const AskNote = fastLazy(() => import("@/components/ask-note").then((m) => m.AskNote));
+const ClarifyPart = fastLazy(() => import("@/components/clarify-part").then((m) => m.ClarifyPart));
+const AskPersonCard = fastLazy(() => import("@/components/ask-person-card").then((m) => m.AskPersonCard));
+const AskPortCard = fastLazy(() => import("@/components/ask-port-card").then((m) => m.AskPortCard));
+const AskChatList = fastLazy(
+  () => import("@/components/ask-chats").then((m) => m.AskChatList),
+  () => <div className="h-full w-full p-3" data-testid="ask-chats-skeleton" />,
+);
 import { PageIntro } from "@/components/ui/page-intro";
 import { ErrorNotice } from "@/components/ui/notice";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
@@ -52,10 +57,13 @@ import { Sheet } from "@/components/ui/sheet";
 import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { cn } from "@/lib/cn";
+import { followTargetOf } from "@/lib/ask-scroll";
 import { useShortcut } from "@/lib/platform";
 import { takePending } from "@/lib/pending";
 import { askUrlKey, conversationOf, lastActiveAskId, useThread, type AskRunExtra } from "@/lib/thread";
-import { askOptionality, getWorkThread } from "@/lib/api";
+import { useAnswerOnScreen } from "@/components/feedback-dialog";
+import { useDesktopShell } from "@/components/mobile-chrome";
+import { askOptionality, getWorkThread, peekAskChats } from "@/lib/api";
 import { FINAL_ERRORS, plainError } from "@/lib/errors";
 import type { Pick as AnswerPick, Turn } from "@/components/answer-card";
 import type { ClarifyReply } from "@/components/clarify-part";
@@ -306,15 +314,43 @@ function Ask() {
   } = useThread();
   const started = useRef<string | null>(null);
   const scroller = useRef<HTMLDivElement>(null);
+  const dock = useRef<HTMLDivElement>(null);
   const lastTurn = useRef<HTMLElement>(null);
   const lastQueued = useRef<HTMLDivElement>(null);
   const [spaceId, setSpaceId] = useState<AskSpaceId>("all");
   const [draftQuery, setDraftQuery] = useState("");
   const [activeArtifact, setActiveArtifact] = useState<CanvasArtifact | null>(null);
-  const [panelWidth, setPanelWidth] = useState(560);
-  const resizing = useRef(false);
+  const desktop = useDesktopShell();
+  const reading = !!desktop && !!activeArtifact;
+  const readerOrigin = useRef<{ element: HTMLElement | null; top: number } | null>(null);
+  const openArtifact = useCallback((artifact: CanvasArtifact) => {
+    const element = document.activeElement;
+    readerOrigin.current = {
+      element: element instanceof HTMLElement ? element : null,
+      top: scroller.current?.scrollTop ?? 0,
+    };
+    setActiveArtifact(artifact);
+  }, []);
+
+  // Keep the thread mounted at its original width, including the unsent composer draft.
+  useLayoutEffect(() => {
+    if (!activeArtifact && readerOrigin.current) {
+      const saved = readerOrigin.current;
+      readerOrigin.current = null;
+      if (!desktop || !saved.element?.isConnected) return;
+      if (scroller.current) scroller.current.scrollTop = saved.top;
+      saved.element.focus({ preventScroll: true });
+    }
+  }, [desktop, activeArtifact]);
   const [ported, setPorted] = useState<AskPortPayload | null>(null);
   const [portPrefill, setPortPrefill] = useState<{ key: string; text: string } | null>(null);
+  // a question asked earlier, put back in the box to change and send again (its own key, so
+  // the same question edited twice is put back twice)
+  const editSeq = useRef(0);
+  const editQuestion = useCallback((text: string) => {
+    editSeq.current += 1;
+    setPortPrefill({ key: `edit:${editSeq.current}`, text });
+  }, []);
   const handledPortRef = useRef<string | null>(null);
   const activeSpace = spaceById(spaceId);
   const portedPrefix = ported ? formatPortedContextForAsk(ported) : "";
@@ -580,6 +616,16 @@ function Ask() {
   const liveConversationId = conversationId ?? conversationOf(turns);
   const current = resumeId ?? liveConversationId;
 
+  // the newest answer shown: feedback given on this page is about it
+  const shownAnswer = useMemo(() => {
+    for (let i = turns.length - 1; i >= 0; i--) {
+      const id = turns[i].answer?.answer_id;
+      if (id) return { answer_id: id, question: turns[i].question };
+    }
+    return null;
+  }, [turns]);
+  useAnswerOnScreen(shownAnswer);
+
   // Sync a newly started conversation's ?c=<id> into the URL once it receives an ID so reloading
   // preserves it, while NEVER overwriting a user-initiated navigation to a different ?c=<otherId>.
   useEffect(() => {
@@ -643,17 +689,18 @@ function Ask() {
       return;
     }
     prevTurnsLenRef.current = turns.length;
+    if (reading) return;
     if (queued.length > 0) {
       lastQueued.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     } else if (prevLen > 0 && turns.length > prevLen && autoScrolledChatRef.current === chatKey) {
       stickToBottomRef.current = true;
       lastTurn.current?.scrollIntoView({ block: "start", behavior: "smooth" });
     }
-  }, [current, liveConversationId, resuming, turns.length, queued.length]);
+  }, [current, liveConversationId, resuming, turns.length, queued.length, reading]);
 
   useEffect(() => {
     const chatKey = liveConversationId ?? current ?? null;
-    if (!chatKey || resuming || turns.length === 0) return;
+    if (reading || !chatKey || resuming || turns.length === 0) return;
     if (autoScrolledChatRef.current === chatKey) return;
     autoScrolledChatRef.current = chatKey;
     stickToBottomRef.current = true;
@@ -665,22 +712,25 @@ function Ask() {
     scrollToBottom();
     const raf = requestAnimationFrame(scrollToBottom);
     return () => cancelAnimationFrame(raf);
-  }, [liveConversationId, current, resuming, turns.length]);
+  }, [liveConversationId, current, resuming, turns.length, reading]);
 
   const latestTurnForScroll = turns[turns.length - 1];
   const latestStreamLen = latestTurnForScroll?.streamed?.length ?? 0;
   const latestStepsLen = latestTurnForScroll?.steps?.length ?? 0;
   useEffect(() => {
-    if (!busy || !stickToBottomRef.current) return;
+    if (reading || !busy || !stickToBottomRef.current) return;
     const el = scroller.current;
     if (!el || typeof el.scrollTo !== "function") return;
     if (streamScrollRafRef.current) cancelAnimationFrame(streamScrollRafRef.current);
     streamScrollRafRef.current = requestAnimationFrame(() => {
       streamScrollRafRef.current = 0;
-      const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
-      if (dist > 12 && dist < 480) {
-        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-      }
+      // the newest question held at the top while its answer fits under it, then the
+      // answer's last line kept in view (12-09 walk: following the bottom of the turn's empty
+      // room scrolled the question away before a word came); only ever forward, and checked
+      // again here since the reader may have scrolled up since the words came
+      if (!stickToBottomRef.current) return;
+      const target = followTargetOf(el, lastTurn.current);
+      if (target - el.scrollTop > 1) el.scrollTop = target;
     });
     return () => {
       if (streamScrollRafRef.current) {
@@ -688,7 +738,7 @@ function Ask() {
         streamScrollRafRef.current = 0;
       }
     };
-  }, [busy, latestStreamLen, latestStepsLen, latestTurnForScroll?.phase]);
+  }, [reading, busy, latestStreamLen, latestStepsLen, latestTurnForScroll?.phase]);
 
   const { priorEvidenceByTurn, priorRecordsByTurn } = useMemo(() => {
     const evOut: (NonNullable<Turn["answer"]>["evidence"] | undefined)[] = [];
@@ -713,53 +763,27 @@ function Ask() {
   }, [resumeId]);
   const [isCompactViewport, setIsCompactViewport] = useState(false);
   const [railOpen, setRailOpen] = useState(false);
-  // the chat list steps aside while a side panel is open (the thread keeps its width) and comes back after,
-  // but never auto-re-expands below 1280px (Tailwind xl:) so compact viewports keep full reading room
-  const railBefore = useRef<boolean | null>(null);
   useEffect(() => {
-    if (activeArtifact && railBefore.current === null) {
-      railBefore.current = railOpen;
-      setRailOpen(false);
-    }
-    if (!activeArtifact && railBefore.current !== null) {
-      const shouldRestore = railBefore.current && !isCompactViewport && (typeof window === "undefined" || window.innerWidth >= 1280);
-      if (shouldRestore) setRailOpen(true);
-      railBefore.current = null;
-    }
-  }, [activeArtifact, isCompactViewport]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
     const mq = window.matchMedia("(max-width: 1279px)");
     const sync = () => {
       setIsCompactViewport(mq.matches);
-      if (mq.matches) {
-        railBefore.current = null;
-        setRailOpen(false);
-      }
+      if (mq.matches) setRailOpen(false);
     };
     sync();
     mq.addEventListener?.("change", sync);
     return () => mq.removeEventListener?.("change", sync);
   }, []);
 
-  // Never render the Ask Side Panel simultaneously with the shell's Record Drawer (prevents 4th-column chat crush).
+  // Compact sheets share the shell drawer. The desktop reader stays behind a record
+  // so a failed lookup or closing the record cannot discard the evidence view.
   useEffect(() => {
-    if (typeof document === "undefined" || typeof window === "undefined") return;
-    const closePanel = () => setActiveArtifact(null);
-    const onRecordEvent = () => closePanel();
-    window.addEventListener("workbench:open-record", onRecordEvent);
+    if (desktop || !activeArtifact) return;
     const obs = new MutationObserver(() => {
-      if (document.documentElement.hasAttribute("data-record-open")) {
-        closePanel();
-      }
+      if (document.documentElement.hasAttribute("data-record-open")) setActiveArtifact(null);
     });
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-record-open"] });
-    return () => {
-      window.removeEventListener("workbench:open-record", onRecordEvent);
-      obs.disconnect();
-    };
-  }, []);
+    return () => obs.disconnect();
+  }, [desktop, activeArtifact]);
 
   const latestArtifact = useMemo(() => {
     for (let i = turns.length - 1; i >= 0; i--) {
@@ -795,9 +819,9 @@ function Ask() {
   }, [turns, liveConversationId]);
 
   const handleOpenDrawerFile = useCallback((artifact: CanvasArtifact) => {
-    setActiveArtifact(artifact);
+    openArtifact(artifact);
     setChatsOpen(false);
-  }, []);
+  }, [openArtifact]);
 
   const handleOpenDrawerChat = useCallback(
     (id: string) => {
@@ -806,29 +830,6 @@ function Ask() {
     },
     [router],
   );
-
-  // Drag resize for the desktop Split Canvas Panel.
-  useEffect(() => {
-    const onMove = (e: PointerEvent) => {
-      if (!resizing.current) return;
-      const maxWidth = Math.min(760, Math.floor(window.innerWidth * 0.5));
-      const next = Math.min(maxWidth, Math.max(380, window.innerWidth - e.clientX));
-      setPanelWidth(next);
-    };
-    const stopResize = () => {
-      resizing.current = false;
-    };
-    window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", stopResize);
-    window.addEventListener("pointercancel", stopResize);
-    window.addEventListener("blur", stopResize);
-    return () => {
-      window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", stopResize);
-      window.removeEventListener("pointercancel", stopResize);
-      window.removeEventListener("blur", stopResize);
-    };
-  }, []);
 
   const handleDetachPort = useCallback(() => {
     if (ported) clearAskPort(ported.id);
@@ -867,6 +868,13 @@ function Ask() {
     setActiveArtifact(null);
     router.replace("/ask");
   }, [ported, rawResumeId, reset, router]);
+
+  // the sidebar's Ask clicked while on Ask (``ASK_NEW_CHAT_HREF``): a new chat; a run still
+  // going in the chat left keeps going
+  const wantsNew = params.get("new") === "1";
+  useEffect(() => {
+    if (wantsNew) newChat();
+  }, [wantsNew, newChat]);
 
   // Cmd/Ctrl+Shift+O starts a fresh chat cleanly from anywhere on /ask.
   useEffect(() => {
@@ -949,11 +957,49 @@ function Ask() {
     }
   };
 
+  // the last question as it reads in the thread (no scope or ported-context prefix): Up in the
+  // empty box puts it back
+  const lastQ = turns[turns.length - 1]?.question ?? "";
+  const lastAsked = useMemo(() => {
+    if (!lastQ) return undefined;
+    const portStripped = stripPortedContextPrefix(lastQ);
+    return stripFocusPrefix(portStripped.cleanQuestion).text || portStripped.cleanQuestion || lastQ;
+  }, [lastQ]);
+
+  // Scroll the history under the glass, reserving the same measured space at
+  // the end. Keep status, clarification and port cards in the normal flow.
+  const floating = !!desktop && !empty && !resuming && !resumeErrorOnly && !busy && !activeClarify && !ported;
+  useLayoutEffect(() => {
+    const thread = scroller.current;
+    const bar = dock.current;
+    if (!floating || !thread || !bar || typeof ResizeObserver === "undefined") return;
+    let height = bar.offsetHeight;
+    const sync = () => {
+      const next = bar.offsetHeight;
+      // Flex layout has already shortened the history by this growth when the
+      // observer fires. Check the old end so a reader above it stays put.
+      const growth = next - height;
+      const atEnd = thread.scrollHeight - thread.clientHeight - thread.scrollTop <= growth + 1;
+      height = next;
+      thread.style.setProperty("--ask-dock-height", height + "px");
+      if (atEnd) thread.scrollTop = thread.scrollHeight;
+    };
+    sync();
+    const observer = new ResizeObserver(sync);
+    observer.observe(bar);
+    return () => {
+      observer.disconnect();
+      thread.style.removeProperty("--ask-dock-height");
+    };
+  }, [floating]);
+
   const composer = (
     <AskBox
       size={empty ? "lg" : "md"}
+      inlineComposer={!!desktop}
       dropUp={!empty}
       prefill={portPrefill}
+      recall={lastAsked}
       optionality={optionality}
       onOptionalityChange={setOptionality}
       optionalitySkills={optionalitySkills}
@@ -978,16 +1024,34 @@ function Ask() {
             : ported
               ? `Ask about ${ported.title}, @ for customers, POs, or orders...`
               : turns.length
-                ? `Ask a follow-up${activeSpace.id !== "all" ? ` in ${activeSpace.label}` : ""}`
-                : activeSpace.id !== "all"
+                ? isCompactViewport && activeSpace.id !== "all" ? `Ask a follow-up in ${activeSpace.label}` : "Ask a follow-up"
+                : isCompactViewport && activeSpace.id !== "all"
                   ? `Ask ${activeSpace.label}, @ for customers, POs, or orders...`
                   : "Ask a question, @ for customers, POs, or orders..."
       }
     />
   );
 
+  const savedChat = desktop && current && !switchingChat
+    ? peekAskChats()?.chats.find((chat) => chat.conversation_id === current)
+    : undefined;
+  const threadTitle = empty || switchingChat ? "Ask" : savedChat?.title.trim() || liveChats[0]?.title || "Ask";
+  const iconButton = "size-8 justify-center px-0 rounded-lg hover:bg-black/5 [&_svg]:size-4";
+  const pinThread = current && !empty && (
+    <SidebarPinButton
+      id={`ask:${current}`}
+      label={(stripFocusPrefix(stripPortedContextPrefix(firstTurnQuestion).cleanQuestion).text || stripPortedContextPrefix(firstTurnQuestion).cleanQuestion || "Ask thread").slice(0, 72)}
+      href={`/ask?c=${encodeURIComponent(current)}`}
+      kind="ask"
+      compact
+      iconOnly={!!desktop}
+      className={desktop ? cn(iconButton, "border-0 bg-transparent") : undefined}
+      testId="pin-ask-thread"
+    />
+  );
+
   return (
-    <div className="flex h-[calc(100dvh-20px)] max-h-[calc(100dvh-20px)] min-h-0 flex-1 flex-col overflow-hidden bg-bg" data-own-scroll>
+    <div className="ask-workspace relative flex h-[calc(100dvh-20px)] max-h-[calc(100dvh-20px)] min-h-0 flex-1 flex-col overflow-hidden bg-bg" data-own-scroll>
       <Sheet open={chatsOpen} onOpenChange={setChatsOpen} title="Chats" bodyClassName="p-0">
         <AskChatList
           current={current}
@@ -1000,12 +1064,12 @@ function Ask() {
           className="h-full"
         />
       </Sheet>
-      {activeArtifact && isCompactViewport && (
+      {activeArtifact && !desktop && (
         <Sheet open={!!activeArtifact} onOpenChange={(v) => { if (!v) setActiveArtifact(null); }} title={activeArtifact.title} bodyClassName="p-0">
           <AskSidePanelContent artifact={activeArtifact} />
         </Sheet>
       )}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden" data-testid="ask-thread-workspace" inert={reading}>
         {railOpen && (
           <aside className="ask-rail hidden w-[264px] shrink-0 md:flex" data-testid="ask-chats-rail">
             <AskChatList
@@ -1016,28 +1080,55 @@ function Ask() {
               onNew={newChat}
               onOpenFile={handleOpenDrawerFile}
               onOpenChat={handleOpenDrawerChat}
-              onCollapse={() => setRailOpen(false)}
+              onCollapse={desktop ? undefined : () => setRailOpen(false)}
               className="w-full"
             />
           </aside>
         )}
         <div className="ask-main relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+          {desktop ? (
+            <header className="flex h-14 shrink-0 items-center gap-2 bg-transparent px-5" data-testid="ask-desktop-header">
+              <ToolbarButton
+                onClick={() => setRailOpen((open) => !open)}
+                aria-expanded={railOpen}
+                aria-label={railOpen ? "Hide chats" : "Show chats"}
+                title={railOpen ? "Hide chats" : "Show chats"}
+                data-testid={railOpen ? "collapse-ask-chats" : "expand-ask-chats"}
+                className={cn(iconButton, "shrink-0")}
+              >
+                {railOpen ? <PanelLeftClose aria-hidden /> : <PanelLeftOpen aria-hidden />}
+              </ToolbarButton>
+              <h1 className="min-w-0 flex-1 truncate text-[15px] font-medium tracking-[-0.015em] text-[#403c36]" title={threadTitle}>
+                {threadTitle}
+              </h1>
+              <div className="flex shrink-0 items-center gap-1">
+                {!empty && latestArtifact && (
+                  <ToolbarButton
+                    onClick={() => openArtifact(latestArtifact)}
+                    title={`Open ${latestArtifact.title}`}
+                    aria-label={`Open ${latestArtifact.title}`}
+                    data-testid="toggle-side-panel"
+                    className={iconButton}
+                  >
+                    <BookOpen aria-hidden />
+                  </ToolbarButton>
+                )}
+                {pinThread}
+                {!empty && !railOpen && (
+                  <ToolbarButton onClick={newChat} title={`New chat (${newChatShortcut})`} aria-label="New chat" data-testid="ask-header-new-chat" className={iconButton}>
+                    <SquarePen aria-hidden />
+                  </ToolbarButton>
+                )}
+              </div>
+            </header>
+          ) : (
           <Toolbar
             className="ask-bar"
             title="Ask"
             pin={false}
             actions={
               <>
-                {current && !empty && (
-                  <SidebarPinButton
-                    id={`ask:${current}`}
-                    label={(stripFocusPrefix(stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion).text || stripPortedContextPrefix(turns[0]?.question || "").cleanQuestion || "Ask thread").slice(0, 72)}
-                    href={`/ask?c=${encodeURIComponent(current)}`}
-                    kind="ask"
-                    compact
-                    testId="pin-ask-thread"
-                  />
-                )}
+                {pinThread}
                 {!empty && latestArtifact && (
                   <ToolbarButton
                     onClick={() => setActiveArtifact((cur) => (cur ? null : latestArtifact))}
@@ -1076,15 +1167,19 @@ function Ask() {
               </>
             }
           />
+          )}
           {/* relative: the thread's screen-reader lines (absolute) belong to this scroller, so they
               never stretch the page under it and make it scroll as a whole on a phone */}
           <div
             ref={scroller}
-            className="relative min-h-0 flex-1 overflow-y-auto scroll-pb-44"
+            className="ask-thread-scroll relative min-h-0 flex-1 overflow-y-auto scroll-pb-44"
             onScroll={(e) => {
               const el = e.currentTarget;
               (el.closest(".ask-main") as HTMLElement | null)?.toggleAttribute("data-scrolled", el.scrollTop > 24);
-              stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 140;
+              // following while at the bottom or at (or under) where the follow holds the
+              // newest question; scrolled up past it, the reader is reading and is left there
+              stickToBottomRef.current =
+                el.scrollHeight - el.scrollTop - el.clientHeight < 140 || el.scrollTop >= followTargetOf(el, lastTurn.current) - 140;
             }}
           >
             {resuming ? (
@@ -1109,6 +1204,7 @@ function Ask() {
                   <ErrorNotice className="mb-6" message={`This conversation couldn't be opened. ${resumeFailed}`} onRetry={FINAL_ERRORS.has(resumeFailed) ? undefined : () => setResumeTry((n) => n + 1)} />
                 )}
                 <AskStart
+                  heading={desktop ? "h2" : "h1"}
                   spaceId={spaceId}
                   onSpaceChange={setSpaceId}
                   draftQuery={draftQuery}
@@ -1147,11 +1243,11 @@ function Ask() {
               <div
                 className={cn(
                   streamFrame,
-                  "min-w-0 space-y-8 pt-6 pb-44",
+                  "min-w-0 space-y-8 pt-6 pb-44 lg:pb-3",
                 )}
                 aria-live="off"
               >
-                <h1 className="sr-only">Ask</h1>
+                {!desktop && <h1 className="sr-only">Ask</h1>}
                 {turns.map((t, i) => {
                   const portStripped = stripPortedContextPrefix(t.question);
                   const stripped = stripFocusPrefix(portStripped.cleanQuestion);
@@ -1169,7 +1265,7 @@ function Ask() {
                       i === turns.length - 1 && turns.length > 1 && queued.length === 0 && "min-h-[calc(100dvh-320px)]",
                     )}
                   >
-                    <div className={cn("flex flex-col items-stretch", streamColumn)}>
+                    <div className={cn("group/q relative flex flex-col items-stretch", streamColumn)}>
                       {spaceBadge && (
                         <span
                           className="mb-1.5 inline-flex self-start items-center rounded-md border border-border bg-surface px-2 py-0.5 text-[11px] font-medium text-muted"
@@ -1194,6 +1290,11 @@ function Ask() {
                           {displayQ}
                         </h2>
                       )}
+                      {desktop && t.phase === "done" && !t.stopped && isSimple(t) && t.answer &&
+                        !t.answer.clarify && !t.answer.assistant_unavailable && (
+                          <TurnSections key={t.answer.answer_id} onJump={() => { stickToBottomRef.current = false; }} />
+                        )}
+                      {showQuestionHeading && <AskQuestionActions text={displayQ} onEdit={editQuestion} />}
                     </div>
                     <SafeBoundary label="Answer" resetKey={t.id}>
                       <MemoTurnAnswer
@@ -1204,7 +1305,7 @@ function Ask() {
                         onFollowUp={followUp}
                         onDeeper={deeper}
                         spaceOpts={spaceOpts}
-                        onOpenArtifact={setActiveArtifact}
+                        onOpenArtifact={openArtifact}
                         activeArtifactId={activeArtifact?.id ?? null}
                         noteRecord={t.request?.objectId ?? scope ?? undefined}
                         hideClarify={activeClarify?.answer_id === t.answer?.answer_id && i === turns.length - 1}
@@ -1273,6 +1374,8 @@ function Ask() {
           {!empty && !resuming && !resumeErrorOnly && (
             <div
               className="ask-dock relative z-20 shrink-0 pt-3 pb-[max(14px,env(safe-area-inset-bottom))]"
+              ref={dock}
+              data-floating={floating || undefined}
               data-testid="composer-dock"
             >
               <div className={streamFrame}>
@@ -1327,32 +1430,15 @@ function Ask() {
             </div>
           )}
         </div>
-        {activeArtifact && !isCompactViewport && (
-          <>
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize side panel"
-              data-testid="side-panel-resize-handle"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                resizing.current = true;
-              }}
-              className="group relative hidden w-1.5 shrink-0 touch-none select-none cursor-col-resize bg-border/50 transition-colors hover:bg-accent/55 xl:flex xl:items-center xl:justify-center"
-            >
-              <span className="h-8 w-0.5 rounded bg-border-strong/80 transition-colors group-hover:bg-accent" aria-hidden />
-            </div>
-            <aside
-              style={{ width: `${panelWidth}px` }}
-              className="ask-panel glass hidden min-h-0 shrink-0 flex-col plx-drawer-animate xl:flex"
-              aria-label="Deliverable preview"
-              data-testid="ask-side-panel"
-            >
-              <AskSidePanelContent artifact={activeArtifact} onClose={() => setActiveArtifact(null)} />
-            </aside>
-          </>
-        )}
       </div>
+      {activeArtifact && reading && (
+        <AskReader
+          title={activeArtifact.kind === "context" && activeArtifact.context ? undefined : activeArtifact.title}
+          onReturn={() => setActiveArtifact(null)}
+        >
+          <AskSidePanelContent artifact={activeArtifact} />
+        </AskReader>
+      )}
     </div>
   );
 }
@@ -1360,7 +1446,7 @@ function Ask() {
 export default function AskPage() {
   return (
     <Suspense fallback={null}>
-      <Ask />
+      <AskWorkspace.Provider value><Ask /></AskWorkspace.Provider>
     </Suspense>
   );
 }

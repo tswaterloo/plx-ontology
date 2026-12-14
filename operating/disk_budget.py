@@ -20,6 +20,7 @@ import argparse
 import contextlib
 import fcntl
 import json
+import math
 import os
 import shutil
 import sys
@@ -56,6 +57,8 @@ def floor_gb(environ: Mapping[str, str] = os.environ) -> float:
         value = float(raw) if raw else FLOOR_GB
     except ValueError:
         raise RuntimeError(f"PLX_DISK_FLOOR_GB_DATA must be a number of GB, not {raw!r}")
+    if not math.isfinite(value) or value < 0:
+        raise RuntimeError("PLX_DISK_FLOOR_GB_DATA must be finite and non-negative")
     return value
 
 
@@ -78,23 +81,33 @@ def _locked(environ: Mapping[str, str] = os.environ) -> Iterator[dict[str, Any]]
         try:
             fh.seek(0)
             raw = fh.read()
-            state = json.loads(raw) if raw.strip() else {}
+            state = json.loads(raw) if raw.strip() else {"reservations": {}}
             if not isinstance(state, dict) or not isinstance(state.get("reservations"), dict):
-                state = {"reservations": {}}
+                raise ValueError("invalid disk reservation ledger")
             now = time.time()
-            state["reservations"] = {j: r for j, r in state["reservations"].items()
-                                     if float(r.get("until", 0)) > now}
+            for job, held in list(state["reservations"].items()):
+                if not isinstance(held, dict) or not math.isfinite(float(held.get("until", "nan"))):
+                    raise ValueError("invalid disk reservation expiry")
+                if float(held["until"]) <= now:
+                    del state["reservations"][job]
+                elif not math.isfinite(float(held.get("gb", "nan"))) or float(held["gb"]) < 0:
+                    raise ValueError("invalid disk reservation size")
             yield state
+            encoded = json.dumps(state, sort_keys=True, allow_nan=False)
+            if encoded == raw:
+                return
             fh.seek(0)
             fh.truncate()
-            fh.write(json.dumps(state, sort_keys=True))
+            fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
         finally:
             fcntl.flock(fh, fcntl.LOCK_UN)
 
 
-def _available(state: Mapping[str, Any], free: float, floor: float, but: str = "") -> float:
+def _available(state: Mapping[str, Any], free: float, floor: float, but: str | None = None) -> float:
+    if not math.isfinite(free) or free < 0:
+        raise ValueError("invalid free space measurement")
     held = sum(float(r["gb"]) for j, r in state["reservations"].items() if j != but)
     return free - floor - held
 
@@ -103,7 +116,7 @@ def reserve(job: str, gb: float, ttl_s: int = DEFAULT_TTL_S, path: str = PATH,
             environ: Mapping[str, str] = os.environ) -> Granted:
     """Reserve ``gb`` for ``job`` (its own earlier reservation is replaced) or raise
     ``Refused`` with the need and what is available."""
-    if gb < 0 or ttl_s <= 0:
+    if not math.isfinite(gb) or gb < 0 or not math.isfinite(ttl_s) or ttl_s <= 0:
         raise ValueError("a reservation is a positive size for a positive time")
     floor = floor_gb(environ)
     with _locked(environ) as state:
@@ -131,7 +144,12 @@ def status(path: str = PATH, environ: Mapping[str, str] = os.environ) -> dict[st
 
 
 def check(gb: float, path: str = PATH, environ: Mapping[str, str] = os.environ) -> bool:
-    return status(path, environ)["available_gb"] >= gb
+    # Admission uses the same unrounded balance as reserve. Status is for display.
+    if not math.isfinite(gb) or gb < 0:
+        raise ValueError("invalid disk request")
+    floor = floor_gb(environ)
+    with _locked(environ) as state:
+        return _available(state, free_gb(path), floor) >= gb
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,7 +167,8 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("gb", type=float)
     args = ap.parse_args(argv)
     if args.cmd == "floor":
-        print(f"{floor_gb():.0f}")
+        # Whole-GiB shell lines must never round below a fractional reserve.
+        print(math.ceil(floor_gb()))
         return 0
     if args.cmd == "status":
         print(json.dumps(status()))

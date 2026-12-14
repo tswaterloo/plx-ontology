@@ -384,6 +384,44 @@ class Readers(Base):
         row = self.rows.get((table, record))
         return {c: row.get(c) for c in columns} if row else None
 
+    def test_old_portal_previews_expire_and_reprepare_without_a_blind_undo(self):
+        from unittest.mock import patch
+        portal = wa.PortalAdapter(self.fake, environ={})
+        desk = pw.Desk(self.state, lambda: self.executor(self.env, portal_write=portal),
+                       may=lambda p, a: None)
+        request = {"system": "portal", "operation": "activity.note",
+                   "target": {"record_type": "sales_order", "record_id": "so_9"},
+                   "change": {"content": "Customer confirmed."}, "reason": "Keep a record."}
+        with patch.object(pw, "PORTAL_CONTRACT", "legacy"):
+            previous = desk.prepare(ME, request, now=NOW)
+            pid = previous["prepared_id"]
+            old_hash = desk.preview(ME, pid, now=NOW)["preview_hash"]
+        self.assertEqual(desk.card(ME, pid, now=NOW)["state"], "expired")
+        with self.assertRaises(pw.Refused):
+            desk.confirm(ME, pid, preview_hash=old_hash, confirm=True, now=NOW)
+        current = desk.prepare(ME, request, now=NOW)
+        self.assertNotEqual(current["prepared_id"], pid)
+        self.assertEqual(current["state"], "prepared")
+        self.assertFalse(self.fake.calls)
+
+    def test_portal_child_reads_require_the_correct_undeleted_customer(self):
+        from operating.prepared_read import Unreadable
+        reader = SystemReader(self.env, {}, portal=self.replica)
+        for entity, table, child in (("contact", "app_customer_contact", "contact_id"),
+                                     ("location", "app_customer_location", "location_id")):
+            action = {"kind": "portal_write", "operation": f"customer-{entity}.update",
+                      "target": {"customer_id": "c1", child: "child"}, "payload": {"phone": "2"}}
+            record = {"id": "child", "customer_id": "c1", "phone": "1", "updated_at": NOW}
+            self.rows[(table, "child")] = record
+            parent = {"id": "c1", "deleted_at": None}
+            self.rows[("app_customer", "c1")] = parent
+            self.assertEqual(reader(ME, action)["values"], {"phone": "1"})
+            for cid, deleted in (("c2", None), ("c1", NOW)):
+                record["customer_id"] = cid
+                parent["deleted_at"] = deleted
+                with self.assertRaises(Unreadable):
+                    reader(ME, action)
+
     def test_portal_order_edit_reads_the_replica_and_goes_to_the_staff_route(self):
         from datetime import datetime, timezone
         seen = datetime(2026, 11, 18, 14, 0, tzinfo=timezone.utc)
@@ -392,6 +430,7 @@ class Readers(Base):
             "required_date": datetime(2026, 11, 20, tzinfo=timezone.utc),
             "updated_at": seen}
         portal = wa.PortalAdapter(self.fake, environ={})
+        self.flag("portal")
         self.env[aw.APPROVED_ENV] += ",portal_write"
         desk = pw.Desk(self.state, lambda: self.executor(self.env, portal_write=portal),
                        may=lambda p, a: None, read=SystemReader(
@@ -411,13 +450,22 @@ class Readers(Base):
         self.assertEqual([o["status"] for o in done["outcome"]], ["done"], done["outcome"])
         sent = self.fake.calls[-1][0]
         self.assertEqual((sent["method"], sent["url"]), ("PATCH", "/api/mrp/sales-orders/so_9"))
-        self.assertEqual(sent["body"], {"poReference": "PO-2", "requiredDate": "2026-11-27",
-                                        "expectedUpdatedAt": seen.isoformat()})
-        # the undo puts the values as read back
-        self.fake.answers = [(200, {"id": "so_9"})]
-        desk.undo(ME, card["prepared_id"], now=NOW)
-        self.assertEqual(self.fake.calls[-1][0]["body"],
-                         {"poReference": "PO-1", "requiredDate": "2026-11-20"})
+        self.assertEqual(sent["body"], {"poReference": "PO-2", "requiredDate": "2026-11-27"})
+        self.assertEqual(sent["headers"]["X-Workbench-Confirmed-By"], ME.email)
+        self.assertGreaterEqual(len(self.replica_reads), 2)
+        self.assertFalse(done["outcome"][0].get("inverse"))
+        record = self.rows[("app_sales_order", "so_9")]
+        baseline = dict(record)
+        for i, delta in enumerate(({"updated_at": NOW}, {"po_reference": "other"}, {"id": None})):
+            record.update(baseline)
+            changed = desk.prepare(ME, {"system": "portal", "operation": "sales-order.update",
+                                         "target": {"id": "so_9"}, "change": {"poReference": f"R{i}"},
+                                         "reason": "Update the reference."}, now=NOW)
+            record.update(delta)
+            blocked = self.confirm(desk, changed)
+            self.assertEqual(blocked["outcome"][0]["status"], "refused")
+            self.assertEqual(len(self.fake.calls), 1)
+        record.update(baseline)
         # no such row, or no replica configured: the edit is refused, never shown blind
         for reader in (SystemReader(self.env, {"portal_write": portal}, portal=self.replica),
                        SystemReader({}, {"portal_write": portal})):

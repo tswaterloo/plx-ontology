@@ -63,8 +63,17 @@ MAILBOXES = [  # the captured directory: mailbox object id, UPN and every SMTP a
     {"mailbox_id": BOB, "upn": f"bob@{DOMAIN}", "identities": [f"bob@{DOMAIN}"]},
     {"mailbox_id": VINCE, "upn": f"vince@{DOMAIN}", "identities": [f"vince@{DOMAIN}"]},
     {"mailbox_id": DAN, "upn": f"dan@{DOMAIN}", "identities": [f"dan@{DOMAIN}"]}]
+# Who took part decides nothing (business rule 2026-11-21): an excluded person resolves as the
+# person they are. What the engine still keeps out is an identity it cannot tell apart: Vince's
+# address and object id, and Carol's address, are each recorded by several mailboxes here, so
+# no one person owns them (``undecided``); the plain directory is ``PLAIN``.
+PLAIN = list(MAILBOXES)
+CAROL = f"carol@{DOMAIN}"       # an address several captured mailboxes record: no one's
+SHARED = [f"vince@{DOMAIN}", VINCE, CAROL]
+MAILBOXES = [*PLAIN,
+             {"mailbox_id": oid("8"), "upn": f"shared8@{DOMAIN}", "identities": SHARED},
+             {"mailbox_id": oid("9"), "upn": f"shared9@{DOMAIN}", "identities": SHARED}]
 REP = "rep@acme-chem.example"   # the supplier's contact (its website's domain)
-CAROL = f"carol@{DOMAIN}"       # a tenant address no captured mailbox holds
 REVIEWER = "employee:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 FULL = Actor("plx", frozenset({"staff:ops", "staff:mail", "staff:dan", "staff:pii"}),
              "restricted")
@@ -323,9 +332,10 @@ class World:
         return table
 
 
-def directory(guard: PeopleExclusion | None = None, **options) -> pg.PeopleDirectory:
+def directory(guard: PeopleExclusion | None = None, *, mailboxes=None, **options
+              ) -> pg.PeopleDirectory:
     guard = PeopleExclusion([VINCE]) if guard is None else guard
-    return pg.PeopleDirectory(guard, MAILBOXES, withheld=[VINCE], **options)
+    return pg.PeopleDirectory(guard, MAILBOXES if mailboxes is None else mailboxes, **options)
 
 
 class PeopleGraphTests(unittest.TestCase):
@@ -441,16 +451,14 @@ class PeopleGraphTests(unittest.TestCase):
         self.assertFalse([n for n in named if n.startswith("task_assignee")])
         self.assertTrue([n for n in named if n.startswith("task_owner")])
         self.assertFalse([v for v in out["values"] if "vince" in json.dumps(v)])
-        gap = next(g for g in out["gaps"] if g["reason"] == "participants_not_cleared")
+        gap = next(g for g in out["gaps"] if g["reason"] == "participants_undecided")
         self.assertNotRegex(gap["detail"], r"\d")   # no count of the withheld
-        # With a guard bound to the tenant directory, Carol is cleared and named.
-        bound = PeopleExclusion([VINCE])
-        bound._bound, bound._addresses = True, frozenset({f"vince@{DOMAIN}"})
-        cleared = self.ask("F18", PO, FULL, lambda: directory(bound))
-        self.assertIn(CAROL, self.people(cleared))
-        self.assertIn(handle(MAIL["M4"]), json.dumps(cleared))
-        self.assertNotIn("vince", json.dumps(cleared))
-        self.assertNotIn(handle(MAIL["M10"]), json.dumps(cleared))
+        # An excluded person who is one person in the directory is served: named, with
+        # every message they sent or were copied on.
+        served = self.ask("F18", PO, FULL, lambda: directory(mailboxes=PLAIN))
+        self.assertIn(f"vince@{DOMAIN}", self.people(served))
+        self.assertIn(handle(MAIL["M6"]), json.dumps(served))
+        self.assertIn(handle(MAIL["M10"]), json.dumps(served))
 
     def test_a_restricted_reader_sees_no_person_edge_through_a_mailbox_it_may_not_read(self):
         out = self.ask("F18", PO, NO_DAN)
@@ -528,18 +536,16 @@ class PeopleGraphTests(unittest.TestCase):
         named = {e["name"]: e for e in out["answer"]}
         self.assertEqual(named["last_said"]["basis"], [email_id(MAIL["M5"])])
         self.assertNotIn("PO100234 final terms", json.dumps(out))
-        self.assertIn("participants_not_cleared", out["answerability"]["reasons"])
+        self.assertIn("participants_undecided", out["answerability"]["reasons"])
         self.assertNotEqual(out["answerability"]["state"], "answerable")
-        # Cleared by a guard bound to the tenant directory, M11 is the latest.
-        bound = PeopleExclusion([VINCE])
-        bound._bound, bound._addresses = True, frozenset({f"vince@{DOMAIN}"})
-        cleared = self.ask("F19", SUPPLIER, FULL, lambda: directory(bound))
+        # Where the address is one person's, M11 is the latest.
+        cleared = self.ask("F19", SUPPLIER, FULL, lambda: directory(mailboxes=PLAIN))
         named = {e["name"]: e for e in cleared["answer"]}
         self.assertEqual(named["last_said"]["basis"], [email_id(MAIL["M11"])])
-        self.assertNotIn("participants_not_cleared", cleared["answerability"]["reasons"])
+        self.assertNotIn("participants_undecided", cleared["answerability"]["reasons"])
         # F18 alike: an uncleared participant makes "who works on it" partial.
         people = self.ask("F18", PO, FULL)
-        self.assertIn("participants_not_cleared", people["answerability"]["reasons"])
+        self.assertIn("participants_undecided", people["answerability"]["reasons"])
 
     def test_a_loosely_matched_twins_website_is_not_the_partys_domain(self):
         """Engine boundary: only the root's website and those of twins an identity-tier
@@ -645,9 +651,10 @@ class PeopleGraphTests(unittest.TestCase):
                     return None
             found = pg.PeopleDirectory.from_runtime(Runtime())
             self.assertEqual(found.address(f"asmith@{DOMAIN}").key, f"mailbox:{ALICE}")
-            self.assertEqual(found.address(f"vince@{DOMAIN}").state, pg.WITHHELD)
-            self.assertEqual(found.object_id(VINCE).state, pg.WITHHELD)
+            self.assertEqual(found.address(f"vince@{DOMAIN}").state, pg.UNDECIDED)   # shared
+            self.assertEqual(found.object_id(VINCE).state, pg.UNDECIDED)
             self.assertEqual(found.address(CAROL).state, pg.UNDECIDED)
+            self.assertEqual(found.address(f"dan@{DOMAIN}").state, pg.PERSON)
             self.assertEqual(found.address(REP).state, pg.EXTERNAL)
             self.assertEqual(found.address("not an address").state, pg.UNDECIDED)
             Runtime.people_exclusion = PeopleExclusion(["not-an-oid"])
@@ -798,8 +805,7 @@ class PeopleGraphTests(unittest.TestCase):
                     for n in range(count)]
             world = World(rows, assignee=None)
             self.addCleanup(world.close)
-            people = pg.PeopleDirectory(PeopleExclusion([VINCE]), [*MAILBOXES, *boxes],
-                                        withheld=[VINCE])
+            people = pg.PeopleDirectory(PeopleExclusion([VINCE]), [*MAILBOXES, *boxes])
             senders = {f"p{n}@{DOMAIN}" for n in range(count)}
             if count <= 10:
                 out = self.ask("F18", PO, FULL, lambda: people, world=world)

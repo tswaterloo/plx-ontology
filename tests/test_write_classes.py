@@ -136,7 +136,14 @@ class Classes(Base):
                                               ("mc", "task_note")], 100):
                 got = ex.run(write_item(n, system, op), NOW)[0]
                 with self.subTest(clean=(system, op)):
-                    self.assertEqual(got["status"], "done", got)    # the harness does perform
+                    if system == "portal":
+                        # Even a class A note needs the actual human confirmer on
+                        # every request under the TASK-5405 Portal contract.
+                        self.assertEqual((got["status"], got["reasons"]),
+                                         ("dry_run", ["portal_needs_live_approval"]), got)
+                        self.assertEqual(self.stubs["portal_write"].performed, [])
+                    else:
+                        self.assertEqual(got["status"], "done", got)
 
     def test_a_person_approving_a_class_b_write_lets_it_go(self):
         ex = self.live()

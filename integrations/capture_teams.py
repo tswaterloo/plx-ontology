@@ -30,7 +30,13 @@ them, a conversation before its name or messages, and a chat whose id embeds an 
 person's object id (a one-on-one chat) is refused before any request naming it. Once
 refused, a team, channel or chat is not requested again in the run. ``RequestLog``
 checks each GET the client sends against the guard and the refused set and counts the
-ones that name either (``coverage.excluded_requested``: 0, or the run is not ok).
+ones that name either (``coverage.excluded_requested``: 0, or the run is not ok). The
+guard a capture reads with (``graph_read.build_graph(capture=True)``:
+``people_capture.capture_guard``, owner 2026-12-13) excludes nobody: a team, channel or
+chat an excluded person is in, their one-on-one chats and the messages they sent are
+read and kept like anyone's, and who may read them is the conversation's own members
+and the full readers. Without the exclusion list the guard still fails closed (nothing
+is read, ``teams.people_exclusion``). Until 2026-12-14 the capture refused them.
 
 Reads, per ``TeamsCapture.run`` over a capture scope (``plx-teams-capture-scope/v1``; the
 CLI passes only the confirmed scope):
@@ -877,15 +883,96 @@ def _party(value: Any, kinds: Sequence[str] = ("user", "application", "device")
     return None
 
 
+# Adaptive Card (and connector/hero card) properties that lay a card out and hold no
+# words a person wrote (the card schema's layout and wiring, adaptivecards.io/explorer):
+# their values are left out of a card's text, never out of the card (``content`` keeps
+# every property as received).
+CARD_LAYOUT_KEYS = frozenset({
+    "type", "id", "$schema", "version", "style", "color", "size", "weight", "spacing",
+    "horizontalAlignment", "verticalAlignment", "verticalContentAlignment", "height",
+    "width", "minHeight", "imageSize", "fontType", "isSubtle", "wrap", "separator",
+    "isVisible", "url", "iconUrl", "contentUrl", "backgroundImage", "selectAction",
+    "msteams", "targetElements", "mode", "fallback", "rtl", "bleed", "pixelWidth",
+    "pixelHeight", "associatedInputs", "isEnabled", "role", "themeColor", "@type",
+    "@context", "refresh", "authentication", "correlationId", "isMultiSelect",
+    "isRequired", "maxLength", "regex", "min", "max", "valueOn", "valueOff", "isMultiline",
+    "horizontalCellContentAlignment", "verticalCellContentAlignment", "showGridLines",
+    "gridStyle", "firstRowAsHeaders", "targetWidth"})
+
+
+def card_text(content: Any) -> str:
+    """The words of a card (an Adaptive, hero or connector card's JSON, as Graph gives it
+    in an attachment's ``content``): every string value in document order except the
+    layout and wiring properties (:data:`CARD_LAYOUT_KEYS`), so a card's title, its text
+    blocks, its facts (``title``/``value``), its inputs' labels and its buttons' titles
+    are all read. Content that is not JSON is its own text. Empty when there is none."""
+    if not isinstance(content, str) or not content.strip():
+        return ""
+    try:
+        tree = json.loads(content)
+    except ValueError:
+        return content.strip()
+    words: list[str] = []
+
+    def walk(node: Any, key: str | None) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                if k not in CARD_LAYOUT_KEYS:
+                    walk(v, k)
+        elif isinstance(node, list):
+            for v in node:
+                walk(v, key)
+        elif isinstance(node, str):
+            text = html_text(node) if "<" in node and ">" in node else node.strip()
+            if text and not text.startswith(("https://", "http://", "data:")):
+                words.append(text)
+    walk(tree, None)
+    return "\n".join(words)
+
+
 def _attachment(raw: Any) -> dict[str, Any] | None:
+    """A message attachment as Graph gives it: a file or link is a reference (its URL;
+    the file itself is SharePoint's capture); a card (``application/vnd.microsoft.card.*``,
+    an approval, a form, a connector post) keeps its whole ``content`` as received and
+    its words (:func:`card_text`), because the card is the message."""
     if not isinstance(raw, Mapping):
         return None
     url = raw.get("contentUrl")
-    return {"id": _text(raw.get("id"), 300), "content_type": _text(raw.get("contentType"), 200),
-            "name": _text(raw.get("name")),
-            "content_url": url if isinstance(url, str) and url.startswith("https://")
-            and len(url) <= MAX_URL else None,
-            "captured": "reference_only"}
+    content = raw.get("content") if isinstance(raw.get("content"), str) else None
+    row = {"id": _text(raw.get("id"), 300), "content_type": _text(raw.get("contentType"), 200),
+           "name": _text(raw.get("name")),
+           "content_url": url if isinstance(url, str) and url.startswith("https://")
+           and len(url) <= MAX_URL else None,
+           "captured": "content" if content else "reference_only"}
+    if content:
+        row["content"] = content
+        words = card_text(content)
+        if words:
+            row["content_text"] = words
+    for key, name in (("teamsAppId", "teams_app_id"), ("thumbnailUrl", "thumbnail_url")):
+        if isinstance(raw.get(key), str) and raw[key]:
+            row[name] = raw[key]
+    return row
+
+
+def _reaction(raw: Any) -> dict[str, Any] | None:
+    """One reaction (a like, an emoji) with who gave it and when."""
+    if not isinstance(raw, Mapping):
+        return None
+    return {"reaction_type": _text(raw.get("reactionType"), 200),
+            "display_name": _text(raw.get("displayName"), 200),
+            "created_at": _text(raw.get("createdDateTime"), 40),
+            "by": _party(raw.get("user"))}
+
+
+# The chatMessage fields ``message_row`` holds in its own shape; every other field Graph
+# gives (event detail, summary, policy violation, on-behalf-of, message history, channel
+# identity, locale, ...) is kept as received under ``source_fields`` (OData annotations
+# aside), so nothing the source says is dropped by a list of what we know today.
+_SHAPED_FIELDS = frozenset({
+    "id", "replyToId", "messageType", "createdDateTime", "lastModifiedDateTime",
+    "lastEditedDateTime", "deletedDateTime", "subject", "importance", "from", "body",
+    "attachments", "mentions", "webUrl", "reactions", "etag"})
 
 
 def _mention(raw: Any) -> dict[str, Any] | None:
@@ -906,6 +993,12 @@ def message_row(conversation: Conversation, raw: Mapping[str, Any]) -> dict[str,
     content = body.get("content") if isinstance(body.get("content"), str) else ""
     content_type = "html" if str(body.get("contentType") or "").lower() == "html" else "text"
     text = html_text(content) if content_type == "html" else content
+    attachments = [a for a in map(_attachment, raw.get("attachments") or []) if a]
+    # A card is what the person sees of a card message (its body is often only the
+    # attachment's placeholder): its words follow the body's in ``body_text``.
+    cards = [a["content_text"] for a in attachments if a.get("content_text")]
+    if cards:
+        text = "\n".join([text, *cards]) if text.strip() else "\n".join(cards)
     where = ({"team_id": conversation.team, "channel_id": conversation.thread}
              if conversation.kind == "channel" else {"chat_id": conversation.thread})
     return {
@@ -920,8 +1013,13 @@ def message_row(conversation: Conversation, raw: Mapping[str, Any]) -> dict[str,
         "from": _party(raw.get("from")), "body_content_type": content_type,
         "body_content": content[:MAX_BODY_CHARS], "body_text": text[:MAX_BODY_CHARS],
         "body_truncated": len(content) > MAX_BODY_CHARS or len(text) > MAX_BODY_CHARS,
-        "attachments": [a for a in map(_attachment, raw.get("attachments") or []) if a],
+        "attachments": attachments,
         "mentions": [m for m in map(_mention, raw.get("mentions") or []) if m],
+        "reactions": [r for r in map(_reaction, raw.get("reactions") or []) if r],
+        "card_text_in_body": bool(cards),
+        "source_fields": {k: v for k, v in raw.items()
+                          if k not in _SHAPED_FIELDS and not k.startswith("@")
+                          and v is not None},
         "original_url": _text(raw.get("webUrl"), MAX_URL)}
 
 

@@ -79,6 +79,11 @@ class People:
     def identity_clear(self, who: str) -> bool:
         return who not in self.barred
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
 
 MAIL = {"event_type": "message.received", "object_id": "Email:1", "sender": "sup@vendor.example",
         "cleared": True, "channel": "mail", "subject": "PO 77 confirmation",
@@ -739,6 +744,12 @@ class RegistryRules(unittest.TestCase):
                                                               **wrong}]})
         ap.validate_registry({**base, "autopilots": [
             {**jobs[0], "id": "job_ok", "standing": "approval_recommendation"}]})
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

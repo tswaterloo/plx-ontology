@@ -535,6 +535,10 @@ def build():
     o5p = so(s, "portal.app_sales_order", "o5", "SO-5", None, status="SHIPPED")
     s.link("tw-o5", "SalesOrder.same_record_as", o5p, o5s, "verified")
     so(s, "portal.sage_oe_order_header", "q6", "SQ-6", None, sage="1", order_type="4")
+    # the same closed order held in Sage and, unlinked, in the Portal (same customer and
+    # customer PO, one of each): the Portal copy is that order's copy, counted once
+    so(s, "portal.sage_oe_order_header", "c960", "OR-960", beta, sage="5", po="PO-960")
+    so(s, "portal.app_sales_order", "p960", "SO-960P", beta, status="Closed", po="PO-960")
     # the Portal copy links a customer no merge rule joined to the Sage account the Sage
     # copy links: the system of record's customer, not unstated
     ocfp = so(s, "portal.app_sales_order", "ocf", "SO-CF", acme_p, status="OPEN")
@@ -952,13 +956,16 @@ class BusinessViews(unittest.TestCase):
     def test_each_customer_once_and_source_deleted_left_out(self):
         out = self.call({"view": "customers", "select": ["name", "customer_code"],
                          "limit": 200})
-        names = sorted(self.text(r["values"]["name"]["value"]) for r in out["rows"])
-        # Acme's two copies are one row (the Portal app copy speaks for it); a lead-tier
+        names = sorted((self.text(r["values"]["name"]["value"]) for r in out["rows"]),
+                       key=lambda n: (n is None, n or ""))
+        # Acme's two copies are one row (their names agree, case aside); Orbit's copies name
+        # it differently, so its name is every copy's joined (value_copies lists each); a lead-tier
         # link between copies stating one code and name joins them (Lead Co once); the
         # party rule's refusals stay apart (party_fixture); the source-deleted one is gone
         self.assertEqual(names, ["Acme Ltd", "Beta Inc", "Branch Co", "Bulk 1", "Bulk 10",
                                  "Bulk 60", "Dup Name", "Dup Name", "Dup Name", "Lead Co",
-                                 "Nat Store", "North Co", ORBIT, "Parent Co", "South Co",
+                                 "Nat Store", "North Co", "Orbit Foods (K9) / Orbit Foods",
+                                 "Parent Co", "South Co",
                                  "TAKE 5 -Summerville", "TAKE 5 -Waverly", "Take 5 - Dallas",
                                  "Twin Store", "Twin Store"])
         acme = next(r for r in out["rows"]
@@ -974,17 +981,26 @@ class BusinessViews(unittest.TestCase):
 
     def test_one_customer_row_per_real_customer(self):
         # six copies of one customer (Sage, Portal, two BC companies, a BC copy under a
-        # new code, FileMaker) are one row keeping every system's code, Sage's code first
+        # new code, FileMaker) are one row keeping every system's code
+        # its copies name it differently, so the row is found by a code, its name empty
         rows = [r for r in self.rows_of("customers", ["name", "customer_code", "codes",
                                                        "merged_by", "handle", "currency"])
-                if r["name"] == ORBIT]
+                if "sage:ORB12" in (r["codes"] or "")]
         self.assertEqual(len(rows), 1, rows)
         orbit = rows[0]
         copies = [r["copies"] for r in self.rows_of("lineage", ["handle", "copies"])
                   if r["handle"] == orbit["handle"]]
-        self.assertEqual((copies, orbit["customer_code"]), ([6], "ORB12"))
-        # the Sage account speaks for the currency (AR's system of record), not the Portal
-        self.assertEqual(orbit["currency"], "USD")
+        # its copies state three codes (ORB12, BC's new C00910, FileMaker's OK): none
+        # picked, every one shown (by system, then text), codes lists all
+        self.assertEqual((copies, orbit["customer_code"]), ([6], "C00910 / ORB12 / OK"))
+        # its copies state different currencies: none is picked (the Sage account's is not
+        # preferred), every copy's currency is on the row (value_copies)
+        self.assertIsNone(orbit["currency"])
+        listed = self.rows_of("customers", ["handle", "value_copies"])
+        said = next(r["value_copies"] for r in listed if r["handle"] == orbit["handle"])
+        currencies = {(c["system"], c["value"]) for c in said["currency"]}
+        self.assertIn(("sage", "USD"), currencies)
+        self.assertGreater(len({v for _s, v in currencies}), 1, currencies)
         self.assertEqual(orbit["codes"], "bc:C00910, bc:ORB12, filemaker:OK, portal:ORB12, sage:ORB12")
         self.assertEqual(orbit["merged_by"],
                          "identity_link, same_code_and_name, same_name, stored_key")
@@ -993,10 +1009,10 @@ class BusinessViews(unittest.TestCase):
                                                           "customer_code"])
                  if r["order_number"] == "SO-ORB"]
         self.assertEqual(order, [{"order_number": "SO-ORB", "customer_handle": orbit["handle"],
-                                  "customer_code": "ORB12"}])
+                                  "customer_code": "C00910 / ORB12 / OK"}])
 
     def test_party_merge_refusals(self):
-        names = sorted(r["name"] for r in self.rows_of("customers", ["name"]))
+        names = [r["name"] for r in self.rows_of("customers", ["name"])]
         # two Sage accounts are two customers whatever a lead says; a lead between two
         # names joins nothing; a copy lead-linked to two same-named parties joins neither
         self.assertEqual(names.count("Twin Store"), 2)
@@ -1030,7 +1046,7 @@ class BusinessViews(unittest.TestCase):
             "purchase_order_lines", ["po_handle"])}, pos)
         # a Sage AP document reaches its supplier through its vendor's settled link
         croda = next(r["handle"] for r in self.rows_of("suppliers", ["name", "handle"])
-                     if r["name"] == "Croda Canada")
+                     if r["name"] == "Croda Canada / CRODA")   # its copies' names differ
         self.assertEqual({r["supplier_handle"] for r in self.rows_of(
             "supplier_balances", ["supplier_handle"])}, {croda})
 
@@ -1255,13 +1271,14 @@ class BusinessViews(unittest.TestCase):
                                                                        "2025-11-30"]},
                 {"field": "customer_chain", "op": "is_null"}]
 
-    def test_sales_invoices_sage_first_pilot_left_out(self):
+    def test_sales_invoices_sage_first_pilot_counted_and_flagged(self):
         args = {"view": "sales_invoices", "where": self.nov(),
                 "measures": [{"fn": "sum", "field": "total"}, {"fn": "count"}]}
         out = self.call(args)
-        # incl. tax, per currency; the source-deleted invoice and the BC pilot one left out
-        self.assertEqual(self.sums(out), {"CAD": "4557.44", "USD": "250"})
-        self.assertIn("pilot_rows_left_out", [g["reason"] for g in out["gaps"]])
+        # incl. tax, per currency; the source-deleted invoice left out, the BC pilot one (5000)
+        # counted: every row is read, record_class and pilot are columns the reader decides on
+        self.assertEqual(self.sums(out), {"CAD": "9557.44", "USD": "250"})
+        self.assertNotIn("pilot_rows_left_out", [g["reason"] for g in out["gaps"]])
         pilot = self.call(dict(args, where=self.nov() + [
             {"field": "pilot", "op": "=", "value": True}]))
         self.assertEqual(self.sums(pilot), {"CAD": "5000"})
@@ -1332,6 +1349,38 @@ class BusinessViews(unittest.TestCase):
         for n in (1, 10, 60):   # every line once, none lost or doubled
             out, _g = self.lines(f"IL-{n}")
             self.assertEqual(len(out["rows"]), n)
+
+    def test_invoice_reconciliation_null_units_and_zero(self):
+        import psycopg
+        from operating import measures, ops_alarms_invoices as inv
+        from operating.pg import row_reads
+
+        with psycopg.connect(self.dsn) as c:
+            c.execute("CREATE TEMP TABLE sales_invoices (handle text, invoice_number text, "
+                      "record_class text, subtotal numeric, subtotal_currency text)")
+            c.execute("CREATE TEMP TABLE sales_invoice_lines (invoice_handle text, revenue numeric, "
+                      "revenue_currency text)")
+            c.execute("""INSERT INTO pg_temp.sales_invoices VALUES
+                ('a','a','real',0,'CAD'), ('b','b','pilot',NULL,NULL),
+                ('c','c','real',10,'CAD'), ('d','d','real',10,'CAD'),
+                ('e','e','real',10,'CAD'), ('f','f','real',-10,'CAD'),
+                ('g','g','real',10,NULL)""")
+            c.execute("""INSERT INTO pg_temp.sales_invoice_lines VALUES
+                ('a',0,'CAD'), ('b',0,'CAD'), ('c',10,'CAD'), ('c',NULL,NULL),
+                ('d',5,'CAD'), ('d',5,'USD'), ('e',5,'CAD'), ('e',5,NULL), ('f',-10,'CAD'),
+                ('g',10,NULL)""")
+            sql = measures.fill(inv.SQL).replace("biz.", "pg_temp.")
+            rows = c.execute(row_reads.resolve_on(c, sql, "pg_temp")).fetchall()
+            self.assertEqual(len(rows), 6)
+            self.assertTrue(all(r[0] == 7 for r in rows))
+            bad = {r[1]: r for r in rows if r[1] is not None}
+            self.assertEqual(set(bad), {"b", "c", "d", "e", "g"})
+            self.assertTrue(bad["b"][3])
+            self.assertIsNone(bad["g"][5])
+            self.assertEqual(bad["c"][6:8], (2, 1))
+            self.assertEqual(bad["d"][9], 2)
+            self.assertIsNone(bad["e"][10])
+            self.assertTrue(all(bad[k][8] is None for k in ("c", "d", "e")))
 
     def test_sales_invoice_lines_reconcile_to_the_header_subtotal(self):
         def revenue(number, actor=FULL):
@@ -1414,28 +1463,36 @@ class BusinessViews(unittest.TestCase):
             "limit": 200}, actor)
         return out, {self.text(r["values"]["order_number"]["value"]): r for r in out["rows"]}
 
-    def test_sales_orders_of_record_by_default(self):
-        # Sage is the system of record for orders: an order only the Portal, FileMaker or
-        # BC holds is left out unless asked for, with a gap saying so
-        out = self.call({"view": "sales_orders", "where": [
-            {"field": "status", "op": "=", "value": "open"}], "select": ["order_number"]})
-        self.assertEqual(sorted(self.text(r["values"]["order_number"]["value"])
-                                for r in out["rows"]), ["OR-900", "OR-901", "OR-902", "OR-903",
-                                                        "SO-1", "SO-5", "SO-CF", "SO-T5"])
-        self.assertIn("not_of_record_rows_left_out", [g["reason"] for g in out["gaps"]])
-        count = self.call({"view": "sales_orders", "group_by": ["of_record"], "where": [
-            {"field": "status", "op": "=", "value": "open"}], "measures": [{"fn": "count"}]})
-        self.assertEqual({g["key"]["of_record"]: g["measures"][0]["value"]
-                          for g in count["groups"]}, {True: "8", False: "5"})
-        self.assertNotIn("not_of_record_rows_left_out", [g["reason"] for g in count["gaps"]])
+    def test_sales_orders_of_record_and_not_read_alike(self):
+        # an order no Sage record carries (held in the Portal, FileMaker or BC) is read by
+        # default with every other order, never left out (audit 12-08 D4: 1,360 orders, 151
+        # open, were hidden from Ask); its of_record column says which it is
+        open_ = {"field": "status", "op": "=", "value": "open"}
+
+        def numbers(where):
+            got = self.call({"view": "sales_orders", "where": where,
+                             "select": ["order_number"], "limit": 200})
+            return got, sorted(self.text(r["values"]["order_number"]["value"])
+                               for r in got["rows"])
+        out, default = numbers([open_])
+        _t, of_record = numbers([open_, {"field": "of_record", "op": "=", "value": True}])
+        _f, not_of_record = numbers([open_, {"field": "of_record", "op": "=", "value": False}])
+        self.assertEqual(of_record, ["OR-900", "OR-901", "OR-902", "OR-903", "SO-1", "SO-5",
+                                     "SO-CF", "SO-T5"])
+        self.assertEqual(len(not_of_record), 5)
+        self.assertEqual(default, sorted(of_record + not_of_record))
+        self.assertNotIn("not_of_record_rows_left_out", [g["reason"] for g in out["gaps"]])
         _o, rows = self.order_rows()
         # a Portal copy joined to its Sage twin is of record; a Portal-only order is not
         self.assertEqual((rows["SO-1"]["values"]["of_record"]["value"],
                           rows["SO-4"]["values"]["of_record"]["value"]), (True, False))
         lines = self.call({"view": "sales_order_lines", "group_by": ["order_number"],
                            "measures": [{"fn": "count"}], "limit": 200})
-        self.assertEqual(sorted(self.text(g["key"]["order_number"]) for g in lines["groups"]),
-                         ["SO-1", "SO-2", "SO-T5"])
+        every = self.call({"view": "sales_order_lines", "group_by": ["order_number"],
+                           "where": [self.EVERY], "measures": [{"fn": "count"}],
+                           "limit": 200})
+        self.assertEqual(lines["groups"], every["groups"])
+        self.assertIn("SO-1", [self.text(g["key"]["order_number"]) for g in lines["groups"]])
         for value in ("maybe", 2):   # a flag is true or false, anything else fails closed
             self.assertEqual(self.call({"view": "sales_orders", "where": [
                 {"field": "of_record", "op": "=", "value": value}]})["error"]["code"],
@@ -1447,10 +1504,127 @@ class BusinessViews(unittest.TestCase):
                                                        "SO-B1", "SO-B10", "SO-B60",
                                                        "SO-DUPA", "SO-DUPB", "SO-ORB"])
 
+    def test_a_reader_keeps_a_row_whose_copies_disagree_and_says_them(self):
+        # review 12-09: a column empty because its copies differ is never a silent drop: the
+        # readers' SQL (operating.pg.copies_sql) finds the row by any copy and says each one
+        import psycopg
+        from operating.pg import copies_sql as cs
+        rows = [(None, [{"system": "portal", "value": "M-1"}, {"system": "filemaker",
+                                                               "value": "MO-1"}]),
+                # a text column shows every copy's code joined: still no one copy's
+                ("M-1 / MO-1", [{"system": "portal", "value": "M-1"},
+                                {"system": "filemaker", "value": "MO-1"}]),
+                (None, [{"system": "portal", "value": "Realized"},
+                        {"system": "filemaker", "value": " realized "}]),   # case/space aside
+                ("MO-3", [{"system": "portal", "value": "MO-3"}]),
+                (None, None)]
+        sql = (f"SELECT {cs.disputed('a', 'col', 'code')}, "
+               f"{cs.disagreement('a', 'col', 'code')}, "
+               f"{cs.some_copy('a', 'code', 'v = %s')} "
+               "FROM (SELECT %s::text AS col, %s::jsonb AS value_copies) a")
+        with psycopg.connect(self.dsn) as c:
+            got = [c.execute(sql, ("MO-1", col, None if cp is None else json.dumps({"code": cp})))
+                   .fetchone() for col, cp in rows]
+        self.assertEqual(got, [(True, "systems disagree: filemaker MO-1 vs portal M-1", True),
+                               (True, "systems disagree: filemaker MO-1 vs portal M-1", True),
+                               (False, None, False), (False, None, False),
+                               (False, None, False)])
+        with self.assertRaises(ValueError):   # names only, never request text
+            cs.disputed("a; DROP", "col", "code")
+        # a code is matched on any copy's value of a joined text column, never on a part of
+        # one copy's code; a plain column as before
+        probe = (f"SELECT {cs.one_of('a.col', '%(v)s')}, {cs.one_of_any('a.col', '%(vs)s')} "
+                 "FROM (SELECT %(col)s::text AS col) a")
+        with psycopg.connect(self.dsn) as c:
+            got = [c.execute(probe, {"v": v, "vs": [v], "col": col}).fetchone()
+                   for col, v in (
+                ("M-1 / MO-1", "MO-1"), ("M-1 / MO-1", "M-1"), ("M-1 / MO-1", "M"),
+                ("MO-3", "MO-3"), ("MO-3", "MO"), (None, "MO-3"))]
+        self.assertEqual(got, [(True, True), (True, True), (False, False), (True, True),
+                               (False, False), (None, None)])
+        with self.assertRaises(ValueError):
+            cs.one_of("col; DROP", "%s")
+        # every built customers row: an empty currency with differing copies is said
+        with psycopg.connect(self.dsn) as c:
+            said = c.execute(f"SELECT count(*) FILTER (WHERE {cs.disputed('c', 'currency', 'currency')}), "
+                             f"count(*) FILTER (WHERE {cs.disagreement('c', 'currency', 'currency')} "
+                             f"IS NOT NULL), count(*) FILTER (WHERE c.currency IS NOT NULL AND "
+                             f"{cs.disputed('c', 'currency', 'currency')}) "
+                             "FROM biz.customers c").fetchone()
+        self.assertEqual(said[0], said[1])
+        self.assertEqual(said[2], 0)
+
+    def test_a_copy_of_an_order_of_record_counts_once_whatever_its_status(self):
+        # review 12-09: without Sage-only reading, a Portal copy of a Sage order was counted
+        # beside it (twice the order); a Portal-only order (SO-4) is still counted
+        def numbers(where=()):
+            got = self.call({"view": "sales_orders", "where": [
+                {"field": "customer_po", "op": "=", "value": "PO-960"}, *where],
+                "select": ["order_number", "copy_of_record", "of_record"], "limit": 200})
+            return got, {self.text(r["values"]["order_number"]["value"]): (
+                r["values"]["copy_of_record"]["value"], r["values"]["of_record"]["value"])
+                for r in got["rows"]}
+        out, default = numbers()
+        self.assertEqual(default, {"OR-960": (False, True)})
+        self.assertIn("copies_of_orders_of_record_left_out", [g["reason"] for g in out["gaps"]])
+        _o, every = numbers([{"field": "copy_of_record", "op": "in", "value": [True, False]}])
+        self.assertEqual(every, {"OR-960": (False, True), "SO-960P": (True, False)})
+        count = self.call({"view": "sales_orders", "where": [
+            {"field": "customer_po", "op": "=", "value": "PO-960"}],
+            "measures": [{"fn": "count"}]})
+        self.assertEqual(count["groups"][0]["measures"][0]["value"], "1")
+        portal_only = self.call({"view": "sales_orders", "where": [
+            {"field": "order_number", "op": "=", "value": "SO-4"}],
+            "measures": [{"fn": "count"}]})
+        self.assertEqual(portal_only["groups"][0]["measures"][0]["value"], "1")
+
+    def test_the_booked_measures_count_a_copied_order_once(self):
+        # review 12-09: copy_of_record now marks closed copies too; the booked measures leave
+        # them out by default like the open ones (a Sage order + its Portal copy: one order)
+        import psycopg
+        from operating import measures as ms
+        for mid in ("orders_booked", "order_value_booked"):
+            self.assertEqual(ms.parameters_of(ms.measures()[mid])[0]["id"], "copy_of_record")
+            where = ms.effective_where(ms.measures()[mid], {"not_in_sage": True})
+            with psycopg.connect(self.dsn) as c:
+                c.execute("SET search_path = biz")
+                got = c.execute(f"SELECT array_agg(order_number ORDER BY order_number) FROM "
+                                f"sales_orders WHERE customer_po = 'PO-960' AND {where}"
+                                ).fetchone()[0]
+            self.assertEqual(got, ["OR-960"], mid)
+
+    def test_a_view_built_before_a_default_filter_column_reads_and_says_so(self):
+        # deploy order (review 12-09): between the release switch and the rebuild the built
+        # sales_orders has no copy_of_record yet: plx.business still answers, without that
+        # filter, and says so in its gaps; after the rebuild the filter applies again
+        import psycopg
+        from operating import ontology_tools_business as tb
+        request = {"view": "sales_orders", "where": [
+            {"field": "customer_po", "op": "=", "value": "PO-960"}],
+            "measures": [{"fn": "count"}]}
+        tb._LIVE_HAS.clear()
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("ALTER TABLE biz.sales_orders RENAME COLUMN copy_of_record TO _was_copy")
+        try:
+            with self.assertLogs("operating.ontology_tools_business", "WARNING"):
+                out = self.call(request)
+            self.assertEqual(out["groups"][0]["measures"][0]["value"], "2")
+            gaps = [g for g in out["gaps"] if g["reason"] == "default_filter_not_applied"]
+            self.assertEqual(len(gaps), 1)
+            self.assertIn("copy_of_record", json.dumps(gaps))
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute("ALTER TABLE biz.sales_orders RENAME COLUMN _was_copy TO "
+                          "copy_of_record")
+            tb._LIVE_HAS.clear()
+        out = self.call(request)
+        self.assertEqual(out["groups"][0]["measures"][0]["value"], "1")
+        self.assertNotIn("default_filter_not_applied", [g["reason"] for g in out["gaps"]])
+
     def test_sales_orders_once_status_and_value(self):
         _out, rows = self.order_rows()
         self.assertEqual(sorted(rows), ["903/904", "OR-900", "OR-901", "OR-902", "OR-903",
-                                        "PO900-03", "SO-1", "SO-2", "SO-4", "SO-5", "SO-B1",
+                                        "OR-960", "PO900-03", "SO-1", "SO-2", "SO-4", "SO-5", "SO-B1",
                                         "SO-B10", "SO-B60", "SO-CF", "SO-DUPA", "SO-DUPB",
                                         "SO-ORB", "SO-T5", "SQ-6"])
         one = rows["SO-1"]
@@ -1473,14 +1647,15 @@ class BusinessViews(unittest.TestCase):
         # not the missing lines; a Sage quote is never an open order
         basis = ("status", "status_reason", "status_basis", "order_type")
         self.assertEqual(got("SO-5", *basis), ("open", None, "sage", "order"))
-        # a required date equal to the order's own day promises nothing: never late
-        self.assertEqual(got("SO-5", "required_date", "days_late"), (None, None))
+        # a required date equal to the order's own day is kept as the source states it; the
+        # note says it equals the order day, and whether it is a promise is the reader's call
+        self.assertEqual(got("SO-5", "required_date", "days_late"), ("2026-10-01", None))   # no lateness asserted
         late = self.call({"view": "sales_orders", "where": [
             self.EVERY, {"field": "days_late", "op": ">", "value": 0}],
             "select": ["order_number", "required_date_note"]})
-        # (OR-901: open, late by the date of the one submission covering it)
+        # (OR-901 states its own day: kept, no lateness asserted from it)
         self.assertEqual(sorted(self.text(r["values"]["order_number"]["value"])
-                                for r in late["rows"]), ["OR-901", "SO-1"])
+                                for r in late["rows"]), ["SO-1"])
         self.assertEqual(rows["SO-5"]["copies"], 2)
         self.assertEqual(got("SQ-6", *basis), ("closed", "sage_order_type_4", "sage", "quote"))
         self.assertEqual(got("SO-2", *basis), ("closed", None, "sage", None))
@@ -1514,17 +1689,19 @@ class BusinessViews(unittest.TestCase):
                    if self.text(r["values"]["order_number"]["value"]) == "PO900-03")
         self.assertEqual(rows["PO900-03"]["covers"], "OR-901, OR-902, OR-903")
         self.assertIsNone(rows["OR-900"]["covered_by"])           # another customer's PO
-        # the one covering submission's entered date: OR-901 is open, so late by it
+        # OR-901 states a date equal to its own day: kept as stated (the note says so; the
+        # covering submission's own date is on its row, linked by covered_by), never replaced
         self.assertEqual([rows["OR-901"][c] for c in ("required_date", "required_date_basis",
-                                                      "covered_by", "days_late")],
-                         ["2026-11-10", "covered_by", "PO900-03", "7"])
+                                                      "required_date_note", "covered_by",
+                                                      "days_late")],
+                         ["2026-10-01", "own", "required_date_own_day", "PO900-03", None])
         self.assertEqual(rows["OR-901"]["covered_by_handle"], sub["handle"])
         # its own entered date stands; two covering submissions carry nothing
         self.assertEqual([rows["OR-902"][c] for c in ("required_date", "required_date_basis")],
                          ["2026-12-01", "own"])
         self.assertEqual([rows["OR-903"][c] for c in ("required_date", "required_date_note",
                                                       "covered_by", "covered_by_handle")],
-                         [None, "required_date_own_day", "PO900-03, 903/904", None])
+                         ["2026-10-01", "required_date_own_day", "PO900-03, 903/904", None])
         # never merged: each order its own row and status (the submission holds no line)
         self.assertEqual(rows["PO900-03"]["status"], "unknown")
         self.assertEqual(rows["OR-901"]["status"], "open")
@@ -1536,15 +1713,34 @@ class BusinessViews(unittest.TestCase):
         self.assertNotIn("PO900-03", json.dumps(ops))
         self.assertNotIn("2026-11-10", json.dumps(ops))
         self.assertNotIn(sub["handle"], json.dumps(ops))
-        # nor, asked for alone, that its date came from a covering submission: the basis
-        # is read from the submission with its date
+        # nor, asked for alone, that a date came from a covering submission: none does now (a
+        # stated date is never replaced), so the basis read for OR-901 is its own
         basis = self.call({"view": "sales_orders", "where": [
             self.EVERY, {"field": "order_number", "op": "in", "value": ["OR-901", "OR-902"]}],
             "select": ["order_number", "required_date_basis"]}, OPS)
         self.assertEqual([self.text(r["values"]["required_date_basis"]["value"])
                           for r in basis["rows"]
                           if self.text(r["values"]["order_number"]["value"]) == "OR-901"
-                          and self.text(r["values"]["required_date_basis"]["value"])], [])
+                          and self.text(r["values"]["required_date_basis"]["value"])], ["own"])
+
+    def test_a_required_date_equal_to_the_order_day_is_kept_with_its_note(self):
+        """Business rule 12-09: a stated date is never blanked by rule (63,714 of 76,857 live
+        orders were): every order whose note says the date equals its own day still has it."""
+        out = self.call({"view": "sales_orders", "where": [
+            self.EVERY, {"field": "required_date_note", "op": "=",
+                         "value": "required_date_own_day"}],
+            "select": ["order_number", "order_date", "required_date", "required_date_note",
+                       "days_late"], "limit": 200})
+        self.assertGreaterEqual(len(out["rows"]), 3)
+        for r in out["rows"]:
+            v = r["values"]
+            self.assertIsNotNone(v["required_date"]["value"], v)
+            self.assertIsNone(v["days_late"]["value"], v)   # no lateness asserted from it
+        empty = self.call({"view": "sales_orders", "where": [
+            self.EVERY, {"field": "required_date", "op": "is_null"},
+            {"field": "required_date_note", "op": "=", "value": "required_date_own_day"}],
+            "measures": [{"fn": "count"}]})
+        self.assertEqual(empty["groups"][0]["measures"][0]["value"], "0")
 
     def test_sales_order_lines_once_per_order(self):
         out = self.call({"view": "sales_order_lines", "group_by": ["order_number"],
@@ -1565,40 +1761,48 @@ class BusinessViews(unittest.TestCase):
     def po_rows(self, actor=FULL):
         out = self.call({"view": "purchase_orders", "select": [
             "po_number", "supplier", "status", "verdict", "days_late", "total",
-            "requested_date"], "limit": 200}, actor)
+            "portal_total", "sage_total", "requested_date"], "limit": 200}, actor)
         return {self.text(r["values"]["po_number"]["value"]): r for r in out["rows"]}
 
     def test_purchase_orders_once_with_the_late_verdict(self):
         rows = self.po_rows()
-        # BC pilot orders (PO100-PL, PO100-MG) are left out unless asked for
+        # BC pilot orders (PO100-PL, PO100-MG) are listed with the rest (no default exclusion)
         # a BC posting of an order another system issued is listed under the order of
         # record's number (PO-BT, never the posting's PO100-BT: on served data BC's PO100439
         # is the Portal's PO100553 while the Portal's own PO100439 is another supplier's)
         self.assertEqual(sorted(rows), ["PO-1", "PO-2", "PO-3", "PO-B1", "PO-B10", "PO-B60",
                                         "PO-BT", "PO-DR", "PO-DUPA", "PO-DUPB", "PO-FIN",
-                                        "PO-HL", "PO-LN", "PO-NP", "PO-RC"])
+                                        "PO-HL", "PO-LN", "PO-NP", "PO-RC", "PO100-MG / PO2-MG",
+                                        "PO100-PL"])
 
         def got(n, *cols):
             return tuple(rows[n]["values"][c]["value"] for c in cols)
         one = rows["PO-1"]
         self.assertEqual(one["copies"], 2)
-        # late by the PO reader; the Portal copy's zeroed total skipped for the Sage one's
+        # late by the PO reader; its copies state different totals (the Portal's 0, Sage's
+        # 500): the order's total holds neither, each system's own is beside it (owner 12-10:
+        # a view never chooses one system's value over another's)
         self.assertEqual(got("PO-1", "status", "verdict", "days_late", "total"),
-                         ("open", "late", "38", "500"))
-        self.assertEqual(self.text(one["values"]["supplier"]["value"]), "Croda Canada")
+                         ("open", "late", "38", None))
+        self.assertEqual(got("PO-1", "portal_total", "sage_total"), ("0", "500"))
+        # names differ: every one shown, none picked
+        self.assertEqual(self.text(one["values"]["supplier"]["value"]), "Croda Canada / CRODA")
         # not yet due, the supplier's promise later than the requested date: at risk
         self.assertEqual(got("PO-2", "verdict", "days_late"), ("at_risk", None))
         self.assertEqual(got("PO-3", "status"), ("closed",))
         late = self.call({"view": "purchase_orders", "where": [
             {"field": "verdict", "op": "=", "value": "late"}],
             "measures": [{"fn": "count"}]}, OPS)
-        self.assertEqual(late["groups"][0]["measures"][0]["value"], "1")   # PO-FIN hidden
+        # PO-FIN hidden; the BC pilot orders (PO100-PL, PO100-MG) are counted late too
+        self.assertEqual(late["groups"][0]["measures"][0]["value"], "3")
         self.assertNotIn("PO-FIN", json.dumps(self.po_rows(OPS)))
         out = self.call({"view": "purchase_orders",
                          "measures": [{"fn": "sum", "field": "total"}]})
-        # PO-LN worth its lines 112.50, PO-HL its own header 130, PO-BT its own 120 (never
-        # its BC posting's 46.2M); the pilot PO100-PL's 664,210 counts nowhere
-        self.assertEqual(self.sums(out), {"CAD": "862.5", "USD": "70", None: None})  # unpriced POs carry NULL total + NULL currency
+        # each order at the total its copies agree on: PO-HL its header 130, PO-LN its stated
+        # 0 (never its lines' 112.50), the pilot PO100-PL's 664,210 (record_class says);
+        # PO-1 and PO-BT, whose copies differ, are in no sum (never one copy's figure, never
+        # the BC posting's 46.2M)
+        self.assertEqual(self.sums(out), {"CAD": "664340", "USD": "70", None: None})
         lines = self.call({"view": "purchase_order_lines", "group_by": ["po_number"],
                            "measures": [{"fn": "count"}], "limit": 200})
         counts = {self.text(g["key"]["po_number"]): g["measures"][0]["value"]
@@ -1608,13 +1812,13 @@ class BusinessViews(unittest.TestCase):
                          {"PO-1": "1", "PO-B1": "1", "PO-B10": "10", "PO-B60": "60",
                           "PO-GONE": None})
 
-    def test_a_zeroed_header_is_worth_its_lines_said_as_such(self):
+    def test_a_header_states_its_own_total_beside_its_lines_sum(self):
         """Served 11-18: 81 of 109 open Portal POs state a header total of 0 while their
-        lines are priced (the page said Total $0). No copy stating a total above 0: the
-        lines' sum, total_basis 'lines'; a header's own total stands beside a lines total
-        that differs; one unpriced line leaves no lines total; a reader without a priced
-        line's marking never reads the lines-derived amounts."""
-        cols = ["po_number", "total", "total_basis", "lines_total", "header_lines_differ"]
+        lines are priced. Owner 12-10: the view keeps what each source states and decides
+        nothing: the header's stated 0 stays 0 (never replaced by the lines' sum) and the
+        lines' sum is its own column beside it; one unpriced line leaves no lines total; a
+        reader without a priced line's marking never reads the lines-derived amounts."""
+        cols = ["po_number", "total", "portal_total", "lines_total"]
 
         def rows(actor):
             out = self.call({"view": "purchase_orders", "select": cols, "where": [
@@ -1626,11 +1830,11 @@ class BusinessViews(unittest.TestCase):
         def v(cell):
             return None if cell is None else cell.get("value")
         got = rows(FULL)
-        # a stated 0 with no priced line is no price (NULL, never 0); header 130 vs lines 100 is flagged
-        self.assertEqual({k: (v(x["total"]), v(x["total_basis"]), v(x["lines_total"]),
-                              v(x["header_lines_differ"])) for k, x in got.items()},
-                         {"PO-LN": ("112.5", "lines", "112.5", False), "PO-HL": ("130", "header", "100", True),
-                          "PO-NP": (None, None, None, None)})
+        # each figure as stated: the header's (the Portal's own) and the lines' sum apart
+        self.assertEqual({k: (v(x["total"]), v(x["portal_total"]), v(x["lines_total"]))
+                          for k, x in got.items()},
+                         {"PO-LN": ("0", "0", "112.5"), "PO-HL": ("130", "130", "100"),
+                          "PO-NP": ("0", "0", None)})
         # a reader without the finance line never reads its sum, nor a part of it (the
         # order's status is read from its lines too: the row is that line's class)
         ops = rows(OPS)
@@ -1638,7 +1842,8 @@ class BusinessViews(unittest.TestCase):
         self.assertEqual(v(ops["PO-HL"]["total"]), "130")
         self.assertNotIn("112.5", json.dumps(ops))
         sup = self.rows_of("suppliers", ["name", "blocked"])
-        self.assertIn({"name": "Croda Canada", "blocked": None}, sup)
+        # Croda: its names differ, every one shown
+        self.assertIn({"name": "Croda Canada / CRODA", "blocked": None}, sup)
 
     def test_copy_still_open_in_bc_is_a_receipt_note_of_its_readers(self):
         """Reproduced served case (BC PO100040, posted from Portal PO4166 which received
@@ -1683,11 +1888,15 @@ class BusinessViews(unittest.TestCase):
         never speak for it."""
         from operating import measures
         cols = ["po_number", "pilot", "verdict", "status", "status_reason", "total",
-                "line_count", "source_systems"]
+                "portal_total", "line_count", "source_systems"]
         out = self.call({"view": "purchase_orders", "select": cols, "limit": 200, "where": [
             {"field": "pilot", "op": "in", "value": [True, False]}]})
         rows = {self.text(r["values"]["po_number"]["value"]): {
             c: r["values"][c]["value"] for c in cols[1:]} for r in out["rows"]}
+        # PO100-MG's BC number and its Portal draft's number differ: no number picked, both
+        # shown
+        self.assertNotIn("PO100-MG", rows)
+        rows["PO100-MG"] = rows.pop("PO100-MG / PO2-MG")
         self.assertEqual({n: (rows[n]["pilot"], rows[n]["verdict"]) for n in (
             "PO100-PL", "PO100-MG", "PO-DR", "PO-RC", "PO-BT", "PO-1")},
             {"PO100-PL": (True, "late"), "PO100-MG": (True, "late"),
@@ -1698,18 +1907,31 @@ class BusinessViews(unittest.TestCase):
         self.assertEqual({n: self.text(rows[n]["source_systems"]) for n in ("PO100-PL", "PO100-MG")},
                          {"PO100-PL": "bc", "PO100-MG": "bc,portal"})
         bt = rows["PO-BT"]
-        self.assertEqual((bt["status"], bt["status_reason"], bt["total"], bt["line_count"]),
-                         ("closed", "received_in_full", "120", "1"))
+        # its copies state different totals (the Portal's 120, the BC posting's finance-marked
+        # 46.2M): no total is chosen, the Portal's own is beside it
+        self.assertEqual((bt["status"], bt["status_reason"], bt["total"], bt["portal_total"],
+                          bt["line_count"]), ("closed", "received_in_full", None, "120", "1"))
         self.assertEqual(rows["PO-1"]["status_reason"], None)   # open: no reason
-        # the finance-marked BC posting's own total reaches no reader: not the row, not a sum
-        for actor in (FULL, OPS):
-            for ask in ({"select": ["po_number", "total"], "limit": 200},
-                        {"measures": [{"fn": "sum", "field": "total"}]}):
-                got = self.call({"view": "purchase_orders", **ask}, actor)
-                self.assertNotIn("46200000", json.dumps(got), (actor, ask))
-        # asked without the pilot filter, the pilot orders are left out and said so
+        # the finance-marked BC posting's own total is BC's figure (bc_total), never the
+        # order's total: a reader holding finance reads it as BC's and in no sum of total; a
+        # reader without finance reads it nowhere (not the row, its disputes or any sum)
+        full = self.call({"view": "purchase_orders", "select": ["po_number", "total",
+                          "bc_total"], "where": [{"field": "po_number", "op": "=",
+                                                  "value": "PO-BT"}]}, FULL)
+        self.assertEqual([(r["values"]["total"]["value"], r["values"]["bc_total"]["value"])
+                          for r in full["rows"]], [(None, "46200000")])
+        summed = self.call({"view": "purchase_orders",
+                            "measures": [{"fn": "sum", "field": "total"}]}, FULL)
+        self.assertNotIn("46200000", json.dumps(summed))
+        for ask in ({"select": ["po_number", "total", "bc_total", "value_disputes"],
+                     "limit": 200},
+                    {"measures": [{"fn": "sum", "field": "total"}]},
+                    {"measures": [{"fn": "sum", "field": "bc_total"}]}):
+            got = self.call({"view": "purchase_orders", **ask}, OPS)
+            self.assertNotIn("46200000", json.dumps(got), ask)
+        # asked without the pilot filter, the pilot orders are read too (record_class says)
         plain = self.call({"view": "purchase_orders", "select": ["po_number"], "limit": 200})
-        self.assertNotIn("PO100-PL", json.dumps(plain))
+        self.assertIn("PO100-PL", json.dumps(plain))
         import psycopg
         with psycopg.connect(self.dsn) as c:
             late = c.execute("SELECT po_number FROM biz.purchase_orders WHERE "
@@ -1719,7 +1941,22 @@ class BusinessViews(unittest.TestCase):
                 "SELECT received_quantity FROM biz.purchase_order_lines l JOIN "
                 "biz.purchase_orders p ON p.handle = l.po_handle WHERE p.po_number = "
                 "'PO-BT'").fetchall()
-        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN"])
+        self.assertEqual([r[0] for r in late], ["PO-1", "PO-FIN", "PO100-MG / PO2-MG", "PO100-PL"])
+        # the nightly invariant over the built rows: no system's figure on an order that
+        # system holds no copy of, no stated amount without its currency
+        from operating import numbers_check, numbers_invariants
+
+        class Db:
+            def q(_self, sql, params=()):
+                with psycopg.connect(self.dsn) as c:
+                    return c.execute(sql, params or None).fetchall()
+        ctx = numbers_check.Ctx(None, Db(), dt.datetime.now(dt.timezone.utc))
+        list(numbers_invariants.po_value(ctx))
+        self.assertEqual({k: v["count"] for k, v in ctx.disagreements.items()},
+                         {"po_value.unverified_line_unstated": 0,
+                          "po_value.system_value_without_copy": 0,
+                          "po_value.amount_without_currency": 0})
+        self.assertGreater(ctx.disagreements["po_value.system_value_without_copy"]["of"], 10)
         self.assertEqual([str(r[0]) for r in pbt_lines], ["4"])   # the Portal's lines
 
     def test_copies_stating_different_statuses_are_named_on_the_row(self):
@@ -1749,7 +1986,8 @@ class BusinessViews(unittest.TestCase):
             got = self.call({"view": "purchase_orders", **ask}, OPS)
             self.assertNotIn("Draft", json.dumps(got), ask)
             if "measures" in ask and "where" in ask:
-                self.assertEqual(got["groups"][0]["measures"][0]["value"], "0")
+                # the pilot order's own copy statuses are readable: it is counted, no default cut
+                self.assertEqual(got["groups"][0]["measures"][0]["value"], "1")
         import psycopg
         with psycopg.connect(self.dsn) as c:
             (col_objects,) = c.execute(
@@ -1934,10 +2172,74 @@ class BusinessViews(unittest.TestCase):
         self.assertTrue(all(before.values()), {n: len(v) for n, v in before.items()})
         seconds = {"sales_orders": 270, "customers": 16, "products": 7}
         got, failed = par.build(self.dsn, names, schema=SCHEMA, as_of=AS_OF, seconds=seconds,
-                                workers=3)
+                                workers=3, budget=(None, "side by side whatever the memory"))
         self.assertEqual(failed, {})
         self.assertEqual(sorted(g["view"] for g in got), sorted(names))
         self.assertEqual(dump(), before)
+        # each view's worker peak is kept for the next refresh's worker count (12-10)
+        with psycopg.connect(self.dsn) as c:
+            peaks = dict(c.execute(f"SELECT view, (notes->>'{par.PEAK_NOTE}')::int FROM "
+                                   f"{bv.SCHEMA}.state WHERE view = ANY(%s)", (names,)))
+        self.assertEqual(sorted(peaks), sorted(names))
+        self.assertTrue(all(isinstance(p, int) and p > 0 for p in peaks.values()), peaks)
+
+    def test_workers_are_as_many_as_the_measured_peaks_fit_in_the_memory_budget(self):
+        """12-10 live: two workers at ~4.9 and ~4.1 GB passed the unit's 8 GB MemoryHigh; the
+        kernel held both at ~0.1% of a core and the watchdog stopped nine runs in a row. The
+        largest measured peaks decide how many workers run side by side; said in the run."""
+        import contextlib
+        import io
+        import json
+        import tempfile
+        from operating.pg import business_views_parallel as par
+        names = ["sales_invoice_lines", "sales_order_lines", "staff"]
+        peaks = {"sales_invoice_lines": 4900, "sales_order_lines": 4100, "staff": 200}
+        calls, err = [], io.StringIO()
+        with mock.patch.object(par, "_each", side_effect=lambda dsn, n, *a: calls.append(
+                list(n)) or ([], {})), contextlib.redirect_stderr(err):
+            par.build("dsn", names, workers=2, peaks=peaks, budget=(8192, "unit/memory.high"))
+        self.assertEqual(len(calls), 1)            # one process builds them all, in turn
+        self.assertEqual(sorted(calls[0]), sorted(names))
+        said = json.loads(err.getvalue().strip().splitlines()[-1])["view_workers"]
+        self.assertEqual((said["configured"], said["used"], said["memory_budget_mb"]),
+                         (2, 1, 8192))
+        self.assertEqual(par.fitting_workers(2, names, peaks, 9500)[0], 2)
+        self.assertEqual(par.fitting_workers(4, names, peaks, 9000)[0], 2)
+        # a view not measured (or junk) counts as the largest measured; none measured: one
+        # worker until they are; no budget: as configured; each said
+        got, why = par.fitting_workers(2, names, {"staff": 4200}, 8192)
+        self.assertEqual(got, 1)
+        self.assertRegex(why, "2 not measured, counted as 4200 MB")
+        self.assertEqual(par.fitting_workers(2, names, {"staff": 300}, 8192)[0], 2)
+        for junk in ({}, {"staff": "big", "sales_order_lines": True, "x": -1}):
+            got, why = par.fitting_workers(2, names, junk, 8192)
+            self.assertEqual((got, why), (1, "no view's peak measured yet: one worker until "
+                                              "they are"))
+        got, why = par.fitting_workers(2, names, peaks, None)
+        self.assertEqual(got, 2)
+        self.assertRegex(why, "as configured")
+        # the budget: the smallest memory.high (else memory.max) over the unit and its parents
+        with tempfile.TemporaryDirectory() as root:
+            unit = "plx.slice/bg.slice/views.service"
+            for where, knobs in (("plx.slice", {"memory.high": "max", "memory.max": "max"}),
+                                 ("plx.slice/bg.slice", {"memory.high": str(16 << 30)}),
+                                 (unit, {"memory.high": "max", "memory.max": str(12 << 30)})):
+                os.makedirs(f"{root}/{where}", exist_ok=True)
+                for knob, value in knobs.items():
+                    with open(f"{root}/{where}/{knob}", "w") as f:
+                        f.write(value + "\n")
+            cg = f"{root}/cgroup"
+            with open(cg, "w") as f:
+                f.write(f"0::/{unit}\n")
+            self.assertEqual(par.memory_budget_mb(root, cg), (12288, f"{unit}/memory.max"))
+            with open(f"{root}/{unit}/memory.high", "w") as f:
+                f.write(str(8 << 30))
+            self.assertEqual(par.memory_budget_mb(root, cg), (8192, f"{unit}/memory.high"))
+            with open(cg, "w") as f:
+                f.write("0::/plx.slice\n")
+            mb, why = par.memory_budget_mb(root, cg)
+            self.assertIsNone(mb)
+            self.assertRegex(why, "no memory.high or memory.max")
 
     def test_side_by_side_plan_and_workers_setting(self):
         from operating.pg import business_views_parallel as par
@@ -1958,10 +2260,18 @@ class BusinessViews(unittest.TestCase):
 
     def test_suppliers_once(self):
         out = self.call({"view": "suppliers", "select": ["name"]})
-        self.assertEqual([(self.text(r["values"]["name"]["value"]), r["copies"])
-                          for r in out["rows"]], [("Croda Canada", 3),
-                                                  ("CRODA CANADA (EFT)", 1), ("FreightCom Inc", 1),
-                                                  ("Other Chem", 1)])
+        got = [(self.text(r["values"]["name"]["value"]), r["copies"]) for r in out["rows"]]
+        # Croda's three copies name it differently: no name picked, every one shown
+        # (value_copies lists them)
+        self.assertEqual(sorted(got, key=lambda g: (g[0] is None, g[0] or "")),
+                         [("CRODA CANADA (EFT)", 1), ("Croda Canada / CRODA", 3),
+                          ("FreightCom Inc", 1), ("Other Chem", 1)])
+        # the late-PO list keeps its supplier (owner 12-09: it showed none)
+        pos = self.call({"view": "purchase_orders", "select": ["po_number", "supplier"]})
+        sup = {self.text(r["values"]["po_number"]["value"]):
+               self.text(r["values"]["supplier"]["value"]) for r in pos["rows"]}
+        self.assertEqual((sup.get("PO-1"), sup.get("PO-2")),
+                         ("Croda Canada / CRODA", "Croda Canada / CRODA"))
 
     def test_supplier_balances_and_invoices(self):
         out = self.call({"view": "supplier_balances",
@@ -1982,14 +2292,14 @@ class BusinessViews(unittest.TestCase):
                                                                   "supplier"]})
         self.assertEqual(sorted(self.text(r["values"]["document_number"]["value"])
                                 for r in docs["rows"]),
-                         ["V-INV-1", "V-INV-2", "V-PAID-4", "V-PAY-6", "V-PRE-3"])
+                         ["PILOT-INV", "V-INV-1", "V-INV-2", "V-PAID-4", "V-PAY-6", "V-PRE-3"])
         # Sage AP holds payments and prepayments beside the bills: the source's own type
         # tells them apart, and the catalog says how an invoice count reads it
         kinds = self.call({"view": "supplier_invoices", "group_by": ["document_type"],
                            "measures": [{"fn": "count"}]})
         self.assertEqual({self.text(g["key"]["document_type"]): g["measures"][0]["value"]
                           for g in kinds["groups"]},
-                         {"invoice": "3", "payment": "1", "prepayment": "1"})
+                         {"invoice": "4", "payment": "1", "prepayment": "1"})   # the pilot one counts
         # E03: Sage's vendor group rides with every vendor's document, said to be how the vendor
         # is booked and paid, never a trade flag
         grouped = self.call({"view": "supplier_balances", "select": ["document_number",
@@ -2000,7 +2310,7 @@ class BusinessViews(unittest.TestCase):
         self.assertIn("NOT a trade flag", about["vendor_group"])
         self.assertIn("document_type = 'invoice'", about["document_type"])
         self.assertIn("payment", about["document_type"])
-        self.assertIn("pilot_rows_left_out", [g["reason"] for g in docs["gaps"]])
+        self.assertNotIn("pilot_rows_left_out", [g["reason"] for g in docs["gaps"]])
         pilot = self.call({"view": "supplier_invoices", "where": [
             {"field": "pilot", "op": "=", "value": True}], "measures": [
             {"fn": "sum", "field": "original_amount"}]})
@@ -2126,7 +2436,8 @@ class BusinessViews(unittest.TestCase):
         out = self.call({"view": "batches", "where": [
             {"field": "batch_code", "op": "starts_with", "value": "BC-"}], "select": [
             "batch_code", "product", "item_code", "quality_status", "on_hold",
-            "released_date", "realized_date", "produced_quantity", "qc_ph_24h"],
+            "released_date", "realized_date", "produced_quantity", "qc_ph_24h",
+            "value_disputes"],
             "limit": 200})
         rows = {self.text(r["values"]["batch_code"]["value"]): r for r in out["rows"]}
         self.assertEqual(sorted(rows), ["BC-1A", "BC-2A", "BC-3A", "BC-SECRET"])
@@ -2134,18 +2445,28 @@ class BusinessViews(unittest.TestCase):
         def got(code, *cols):
             return tuple(self.text(rows[code]["values"][c]["value"]) for c in cols)
         one = rows["BC-1A"]
-        # the Portal copy speaks for the batch: its On-Hold, not FileMaker's Released
+        # the Portal copy says On-Hold, FileMaker Released: no copy speaks for the batch
+        # (both said, no hold verdict read from either)
         self.assertEqual(one["copies"], 2)
         self.assertEqual(got("BC-1A", "product", "item_code", "quality_status", "on_hold",
                              "produced_quantity", "qc_ph_24h", "released_date"),
-                         ("Shampoo Base", "SB-1", "On-Hold", True, "990.5", "5.6",
+                         ("Shampoo Base", "SB-1", "Released / On-Hold", None, "990.5", "5.6",
                           "2026-11-03"))
+        # never a silent blank: the empty flag and the joined status list each copy with its
+        # system, read by the Ask beside the NULL (no hold chosen)
+        from operating.pg.copies_sql import said
+        disputes = one["values"]["value_disputes"]["value"]
+        disputes = json.loads(disputes) if isinstance(disputes, str) else disputes
+        self.assertEqual(sorted(disputes), ["on_hold", "quality_status"])
+        self.assertEqual(said({"value_disputes": disputes}, "on_hold"),
+                         "Portal: On-Hold; FileMaker: Released")
+        self.assertIsNone(rows["BC-2A"]["values"]["value_disputes"]["value"])
         # a released time read as its US Eastern day; an unknown QC word is no verdict
         self.assertEqual(got("BC-2A", "on_hold", "released_date"), (False, "2026-11-04"))
         self.assertEqual(got("BC-3A", "on_hold"), (None,))
         held = self.call({"view": "batches", "where": [
             {"field": "on_hold", "op": "=", "value": True}], "measures": [{"fn": "count"}]})
-        self.assertEqual(held["groups"][0]["measures"][0]["value"], "1")
+        self.assertEqual(held["groups"][0]["measures"][0]["value"], "0")   # BC-1A: no word
         for n in (1, 10, 60):   # every batch once, none lost or doubled
             bulk = self.call({"view": "batches", "where": [
                 {"field": "po_number", "op": "=", "value": f"BULK-{n}"}],
@@ -2899,3 +3220,123 @@ class PurchaseOrderIdentity(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JoinedText(unittest.TestCase):
+    """Owner 12-09: a column whose copies state different values never picks one and never
+    hides them: a text column shows every copy's text joined (late-PO lists kept their
+    supplier "Croda Canada / CRODA"); a number, day or currency stays empty (joined it would
+    break a sum). Checked at the built row (``fill`` and the view's ``joined_rows``)."""
+
+    @staticmethod
+    def thing(*copies):
+        recs = []
+        for binding, key, cells in copies:
+            h = f"api://{binding}/{key}"
+            rec = bv.Rec(f"Supplier:{binding}:{key}", "Supplier", binding, f"aud:{key}",
+                         handles={h: "[]"})
+            for prop, value in cells.items():
+                num = value if isinstance(value, Decimal) else None
+                rec.cells[prop] = [bv.Cell(str(value), num, None, prop, None, "[]", h)]
+            recs.append(rec)
+        return bv.Thing(recs)
+
+    @staticmethod
+    def built(thing, text_cols=("name", "code", "supplier")):
+        """One view row of ``thing`` (and a line inheriting its name), as the view yields
+        them; what the builder read from ``fill`` is kept beside."""
+        def rows(_rd, _as_of):
+            head = bv.Row(thing)
+            saw = {"name": bv.fill(head, thing, "name", "name"),
+                   "code": bv.fill(head, thing, "code", "code"),
+                   "qty": bv.fill(head, thing, "qty", "qty", bv.to_decimal),
+                   "currency": bv.fill(head, thing, "currency", "currency")}
+            # a fallback property never fills a contested column
+            saw["fallback"] = bv.fill(head, thing, "name", "other_name")
+            head.values["saw"] = saw
+            line = bv.Row()
+            line.inherit(head, [("supplier", "name")])
+            yield head
+            yield line
+        return list(bv.joined_rows(rows, text_cols)(None, None))
+
+    CRODA = (("portal.app_supplier", "cro", {"name": "Croda Canada", "code": "CRO",
+                                             "qty": Decimal(5), "currency": "CAD",
+                                             "other_name": "Other"}),
+             ("portal.fm_supplier", "cro", {"name": "CRODA", "code": "CRO-FM",
+                                            "qty": Decimal(7), "currency": "USD"}),
+             ("bc.vendors", "cro", {"name": "Croda Canada", "code": "CRO"}))
+
+    def test_text_columns_show_every_copy_numbers_and_currency_stay_empty(self):
+        head, line = self.built(self.thing(*self.CRODA))
+        self.assertEqual(head.values["name"], "Croda Canada / CRODA")
+        self.assertEqual(head.values["code"], "CRO / CRO-FM")
+        self.assertEqual(line.values["supplier"], "Croda Canada / CRODA")
+        # a number and a currency (not a text column of the view) stay empty
+        self.assertIsNone(head.values["qty"])
+        self.assertIsNone(head.values["currency"])
+        # the builder's own logic read every contested column as empty, as before
+        self.assertEqual(head.values["saw"], {"name": None, "code": None, "qty": None,
+                                              "currency": None, "fallback": None})
+        # one fixed order whatever the copies' order: the same text either way
+        again, _ = self.built(self.thing(*reversed(self.CRODA)))
+        self.assertEqual((again.values["name"], again.values["code"]),
+                         ("Croda Canada / CRODA", "CRO / CRO-FM"))
+
+    def test_a_joined_column_is_read_from_every_copy_it_joins(self):
+        # its class is every joined copy's (a reader who may not read one copy never sees
+        # its text inside the joined value); the line inheriting it carries the same
+        head, line = self.built(self.thing(*self.CRODA))
+        oids = {f"Supplier:{b}:{k}" for b, k, _c in self.CRODA}
+        self.assertEqual(set(head.col_reads["name"]), oids)
+        self.assertEqual(set(line.col_reads["supplier"]), oids)
+
+    def test_agreeing_copies_and_a_column_the_view_does_not_call_text(self):
+        same = self.thing(("portal.app_supplier", "a", {"name": "Acme Ltd", "code": "A1"}),
+                          ("bc.vendors", "a", {"name": "Acme Ltd", "code": "A1"}))
+        head, _line = self.built(same)
+        self.assertEqual((head.values["name"], head.values["code"]), ("Acme Ltd", "A1"))
+        self.assertEqual(head.joined_text, {})
+        # a view that declares the column no text keeps it empty
+        head, line = self.built(self.thing(*self.CRODA), text_cols=("code",))
+        self.assertEqual((head.values["name"], head.values["code"], line.values["supplier"]),
+                         (None, "CRO / CRO-FM", None))
+
+    def test_a_linked_name_still_takes_an_agreed_fallback(self):
+        # a linked record's code (``name_linked``) does not settle the column: its agreed
+        # erp_code still fills it as it always did (live 12-09: 69,503 order lines kept their
+        # Sage code), and only a column left empty shows the copies joined
+        copies = [(b, k, {**c, "erp_code": "SAGE-1"}) for b, k, c in self.CRODA]
+        thing = self.thing(*copies)
+
+        def rows(_rd, _as_of):
+            row = bv.Row()
+            row.add_thing(thing)
+            bv.fill(row, thing, "item_code", "code", settle=False)
+            if row.values.get("item_code") is None:
+                bv.fill(row, thing, "item_code", "erp_code")
+            bv.fill(row, thing, "name", "name", settle=False)
+            yield row
+        row, = bv.joined_rows(rows, ("item_code", "name"))(None, None)
+        self.assertEqual((row.values["item_code"], row.values["name"]),
+                         ("SAGE-1", "Croda Canada / CRODA"))
+        self.assertNotIn("item_code", row.col_reads)   # its class is not widened
+
+    def test_a_line_keeps_its_own_code_when_the_linked_codes_differ(self):
+        # live 12-09 (DVS-2014's Sage order lines): the linked product's code and erp_code
+        # both differ between copies; the line's own Sage code still fills the column as
+        # before, never replaced by the product's joined codes
+        copies = [(b, k, {**c, "erp_code": f"E-{k}-{b}"}) for b, k, c in self.CRODA]
+        thing = self.thing(*copies)
+        line = self.thing(("portal.sage_oe_order_detail", "l1", {"sage_item_code": "DVS-2014"}))
+
+        def rows(_rd, _as_of):
+            row = bv.Row(line)
+            bv.fill(row, thing, "item_code", "code", settle=False)
+            if row.values.get("item_code") is None:
+                bv.fill(row, thing, "item_code", "erp_code", settle=False)
+            if row.values.get("item_code") is None:
+                bv.fill(row, line, "item_code", "sage_item_code")
+            yield row
+        row, = bv.joined_rows(rows, ("item_code",))(None, None)
+        self.assertEqual(row.values["item_code"], "DVS-2014")

@@ -47,6 +47,12 @@ def _to_v1(c, s, name, into=None):
     c.execute(f"ALTER TABLE {into}.{name}__v1 RENAME TO {name}")
 
 
+
+def _order(value):
+    """A sort key for a column's cells: an empty cell (copies that differ) last."""
+    return (value is None, str(value))
+
+
 def _cell(value):
     return value["untrusted_text"] if isinstance(value, dict) else value
 
@@ -157,87 +163,20 @@ class SqlDoor(unittest.TestCase):
         with mock.patch.object(sqlt.SqlTool, "MEANING_WINDOW", -1):
             self.assertIn("meanings", self.sql("SELECT name FROM customers"))
 
-    def test_a_filter_on_another_class_has_not_decided_the_pilot_rows(self):
-        # WHERE record_class <> 'test' decides the test rows only; a
-        # hand revenue sum over it still holds the pilot invoices and is told so
-        from operating import measures
-        cond = measures.readable_condition(measures.bc_pilot_sql("sales_invoice_lines"),
-                                           "sales_invoice_lines")
-        cols = ["record_class", "pilot"]
-        self.assertFalse(measures.decides(cond, cols, "record_class <> 'test'"))
-        self.assertTrue(measures.decides(cond, cols, "record_class <> 'pilot'"))
-        self.assertTrue(measures.decides(cond, cols, "l.record_class = 'real'"))
-        self.assertTrue(measures.decides(cond, cols, "NOT pilot"))
-        self.assertFalse(measures.decides(cond, cols, "customer = 'pilot'"))
-
-    def test_a_read_by_hand_is_told_the_measures_exclusions_it_did_not_decide(self):
-        """HARD20 h18 (12-03): a revenue sum written by hand over sales_invoice_lines held
-        970,679.49 CAD of BC pilot invoices the revenue measure leaves out (CAD 7,726,412.12
-        against the governed 6,755,732.63); h19 left the two pilot late POs out unnamed. A
-        statement over a view the measures govern that decides none of their stated
-        exclusions is told each one, from the measure registry (one definition): the
-        condition, what it says, the measures and what to do. A statement whose WHERE names
-        the column has decided it and is told nothing; the note comes once in the window;
-        an unreadable registry is said, never silent; a restricted reader gets the same
-        rule and no row of data in it."""
-        from operating import measures
-        sqlt.SqlTool._told.clear()
+    def test_a_read_by_hand_is_told_nothing_of_the_measures(self):
+        """12-09 (owner: the model decides what a term means from the evidence): a statement
+        over a view the measures catalogue covers comes back with its rows and nothing of
+        the catalogue's exclusions (until then a ``governed`` note named the rows the saved
+        measures leave out). Every reader alike; the rows are the statement's own."""
         sql = "SELECT revenue_currency, sum(revenue) AS v FROM sales_invoice_lines GROUP BY 1"
-        got = self.sql(sql)
-        self.assertNotIn("error", got, got)
-        said = {(g["view"], g["leaves_out"]): g for g in got.get("governed") or ()}
-        # the condition is told as the one definition writes it (``measures.bc_pilot_sql``),
-        # plain: its column, never a whole-row read
-        cond = measures.readable_condition(
-            measures.bc_pilot_sql("sales_invoice_lines"), "sales_invoice_lines")
-        self.assertEqual(cond, "coalesce(record_class, '') = 'pilot'")
-        pilot = said[("sales_invoice_lines", cond)]
-        rule = [p for m in ("revenue", "gross_margin")
-                for p in measures.parameters_of(measures.measures()[m])
-                if f"({p['excludes_where']})" == measures.bc_pilot_sql("sales_invoice_lines")]
-        self.assertTrue(rule)
-        self.assertEqual(pilot["says"], rule[0]["says"])
-        self.assertTrue({"revenue", "gross_margin"} <= set(pilot["measures"]), pilot)
-        self.assertIn(f"NOT ({cond})", pilot["note"])
-        self.assertNotIn("to_jsonb", pilot["note"])
-        self.assertIn("source_systems", pilot["note"])   # a fact, never a rule (owner 12-08)
-        self.assertNotIn("the same way", pilot["note"])
-        # told once in the window; a statement that decides it is told nothing either way
-        self.assertNotIn("governed", self.sql(sql))
-        sqlt.SqlTool._told.clear()
-        for decided in (sql.replace(" GROUP BY", " WHERE record_class <> 'pilot' GROUP BY"),
-                        sql.replace(" GROUP BY", " WHERE l.record_class = 'real' GROUP BY")
-                           .replace("sales_invoice_lines", "sales_invoice_lines l"),
-                        sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"),
-                        sql.replace(" GROUP BY", " WHERE l.pilot IS TRUE GROUP BY")
-                           .replace("sales_invoice_lines", "sales_invoice_lines l")):
-            sqlt.SqlTool._told.clear()
-            out = self.sql(decided)
-            self.assertNotIn("error", out, out)
-            self.assertFalse([g for g in out.get("governed") or ()
-                              if g.get("leaves_out") == cond], decided)
-        # a view no measure governs: nothing said
-        self.assertNotIn("governed", self.sql("SELECT name FROM customers"))
-        # the registry unreadable: said on the result, the rows still served
-        sqlt.SqlTool._told.clear()
-        with mock.patch.object(measures, "governed_exclusions", side_effect=OSError("gone")):
-            out = self.sql(sql)
-        self.assertTrue(out["rows"])
-        self.assertEqual([(g["view"], g["status"]) for g in out["governed"]],
-                         [("sales_invoice_lines", "unknown")])
-        # a statement the reader cannot read for its conditions decides nothing: told
-        sqlt.SqlTool._told.clear()
-        from operating import sql_work
-        with mock.patch.object(sql_work, "work", return_value=None):
-            out = self.sql(sql.replace(" GROUP BY", " WHERE NOT pilot GROUP BY"))
-        self.assertIn(cond, {g.get("leaves_out") for g in out.get("governed") or ()})
-        # a restricted reader: the same rule, and no value of any row in it
-        sqlt.SqlTool._told.clear()
-        ops = sqlt.SqlTool(self.base()).call("plx.sql", {"sql": sql}, OPS)
-        theirs = {g["leaves_out"] for g in ops.get("governed") or ()}
-        self.assertIn(cond, theirs)
-        cells = {str(c) for r in got["rows"] for c in r["cells"] if c is not None}
-        self.assertFalse(cells & {str(v) for g in ops["governed"] for v in g.values()})
+        for actor in (FULL, OPS):
+            for _ in range(2):   # no window: nothing said the first time or after
+                got = sqlt.SqlTool(self.base()).call("plx.sql", {"sql": sql}, actor)
+                self.assertNotIn("error", got, got)
+                self.assertNotIn("governed", got)
+                self.assertNotIn("excluded", got)
+                self.assertNotIn("measure", got)
+        self.assertTrue(self.sql(sql)["rows"])
 
     def test_names_runs_on_the_real_views_and_counts_what_a_name_names(self):
         """``{"names": ...}`` (``operating.name_finder``) read as the door reads any statement:
@@ -248,7 +187,7 @@ class SqlDoor(unittest.TestCase):
         for _kind, view, _labels, status, blocked, active in nf.ENTITIES:
             for col in (*status, *blocked, *active):
                 self.assertEqual(bv.VIEWS[view].col(col).kind, "text", (view, col))
-        word = sorted(self.names())[0].split()[0]
+        word = sorted(n for n in self.names() if n)[0].split()[0]
         # each kind's matches are read from its own table first (12-02: every match's
         # '%word%' was read as a placeholder there, so every names call fell back to
         # reading through the door alone, 17 s live; said only in a warning)
@@ -276,7 +215,7 @@ class SqlDoor(unittest.TestCase):
     def business(self, view, field, actor):
         out = tb.BusinessTool(self.base()).call(
             "plx.business", {"view": view, "select": [field], "limit": 200}, actor)
-        return sorted(_cell(r["values"][field]["value"]) for r in out["rows"])
+        return sorted((_cell(r["values"][field]["value"]) for r in out["rows"]), key=_order)
 
     def raw(self, statement, settings, prepare=(), role=None):
         """``statement`` as ``role`` (the AI's reader role by default) with ``settings``
@@ -316,7 +255,7 @@ class SqlDoor(unittest.TestCase):
                                      tb.DEFAULT_FILTERS if name in cols)
                 ours = sorted(self.column(self.sql(
                     f"SELECT {field} FROM {view}" + (f" WHERE {where}" if where else ""),
-                    actor)))
+                    actor)), key=_order)
                 self.assertEqual(ours, self.business(view, field, actor), (actor, view))
         self.assertEqual(self.column(self.sql("SELECT count(*) FROM customers", NOBODY)), ["0"])
         self.assertNotIn("SECRET-FIN", json.dumps(self.sql(
@@ -449,9 +388,17 @@ class SqlDoor(unittest.TestCase):
             self.assertIn(out.get("error", {}).get("code"), ("invalid_sql", "invalid_request"),
                           (statement, out))
         for args in ({}, {"sql": "SELECT 1", "describe": True}, {"bogus": 1},
-                     {"sql": "SELECT 1", "as_reader": "owner"}, {"describe": "nope"}):
+                     {"sql": "SELECT 1", "as_reader": "owner"}, {"describe": "nope"},
+                     # the person's description goes with a statement only, as words
+                     {"describe": True, "about": "every customer"},
+                     {"page": "sql://" + "0" * 20, "offset": 0, "about": "x"},
+                     {"sql": "SELECT 1", "about": "   "}, {"sql": "SELECT 1", "about": 7}):
             out = sqlt.SqlTool(self.base()).call("plx.sql", args, FULL)
             self.assertIn("error", out, args)
+        described = sqlt.SqlTool(self.base()).call(
+            "plx.sql", {"sql": "SELECT count(*) FROM customers",
+                        "about": "Every customer on record, counted once."}, FULL)
+        self.assertNotIn("error", described)
         self.assertEqual(self.sql("SELECT count(*) FROM customers"), {
             **before, "result": mock.ANY, "rows": mock.ANY, "seconds": mock.ANY,
             "data_as_of": mock.ANY})   # read on the primary: as of the moment of the read
@@ -667,7 +614,9 @@ class SqlDoor(unittest.TestCase):
                 self.assertTrue(mcp_server.value_shown_fits(out, "plx.sql"))
             out = sqlt.SqlTool(self.base()).call("plx.sql", {"describe": True}, FULL)
             self.assertIn(" status, ", out["views"]["purchase_orders"])
-            self.assertIn("team_responsiveness", out["insights"])    # the tiles, ready to reuse
+            # 12-09: no built-in tile statement is offered as the way to count
+            self.assertNotIn("insights", out)
+            self.assertNotIn("insights_more", out)
             self.assertLessEqual(mcp_server._envelope_bytes(out), MAX_RESULT_BYTES)
             self.assertTrue(mcp_server.value_shown_fits(out, "plx.sql"))
         finally:

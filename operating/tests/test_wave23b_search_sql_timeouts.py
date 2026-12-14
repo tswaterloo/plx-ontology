@@ -153,9 +153,11 @@ class InteractiveSqlReadTimeoutTests(unittest.TestCase):
         tool = sqlt.SqlTool(None)
         seen_seconds: list[float] = []
 
-        def fake_scoped(conn, door, work, *, role=True, extra=None, after=None, full=False, seconds=None):
+        def fake_scoped(conn, door, work, *, role=True, extra=None, after=None, full=False,
+                        seconds=None, **_kw):   # raw, wide (c9965fef9e and later)
             seen_seconds.append(seconds)
-            return (["n"], [[1]], False, None, {}, {"rows": 1, "exact": True}, {"read_from": "primary"}), []
+            return ((["n"], [[1]], False, None, {}, {"rows": 1, "exact": True},
+                     {"read_from": "primary"}), ([], None))   # (read), (sources, built)
 
         with mock.patch.dict("os.environ", {"PLX_SQL_READ_TIMEOUT_MS": "25000"}), \
                 mock.patch.object(tool, "_full", return_value=True), \
@@ -200,13 +202,16 @@ class InteractiveSqlReadTimeoutTests(unittest.TestCase):
             raise psycopg.errors.QueryCanceled("canceling statement due to statement timeout")
 
         with mock.patch("operating.crypto.comms.keys_needed", return_value=False), \
-                mock.patch("operating.pg.rls.active", return_value=False):
+                mock.patch("operating.pg.rls.active", return_value=False), \
+                mock.patch("operating.runaway.on_primary", return_value=(False, None)):
             with self.assertRaises(ToolError) as ctx:
                 sqlt.scoped_read(_FakePg(), None, cancel_work, 25.0, as_role=True)
-        self.assertEqual(ctx.exception.code, "timeout")
-        self.assertIn("25 s", ctx.exception.message)
-        self.assertIn("plx.search", ctx.exception.hint)
-        self.assertIn("date", ctx.exception.hint)
+        # said plainly as a cut at the safety ceiling, never "nothing found", and never advice
+        # to narrow the read (owner 11-23/12-08: no limit on what a read covers; cut_short)
+        self.assertEqual(ctx.exception.code, "query_timeout")
+        self.assertIn("safety ceiling (25 s)", ctx.exception.message)
+        self.assertIn("not in this answer", ctx.exception.message)
+        self.assertIn("say so in the answer", ctx.exception.hint)
 
 
 if __name__ == "__main__":

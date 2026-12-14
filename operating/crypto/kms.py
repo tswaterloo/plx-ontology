@@ -171,6 +171,14 @@ class AwsKmsProvider:
         self._expect_key(data, kek_id)
         return base64.b64decode(data["Plaintext"])
 
+    def encrypt(self, kek_id: str, plaintext: bytes, context: Mapping[str, str]) -> bytes:
+        """``plaintext`` (a data key moving from another provider) wrapped under ``kek_id``."""
+        data = self._call("Encrypt", {"KeyId": kek_id,
+                                      "Plaintext": base64.b64encode(plaintext).decode("ascii"),
+                                      "EncryptionContext": dict(context)})
+        self._expect_key(data, kek_id)
+        return base64.b64decode(data["CiphertextBlob"])
+
     def reencrypt(self, source_kek_id: str, wrapped: bytes, context: Mapping[str, str],
                   dest_kek_id: str) -> bytes:
         data = self._call("ReEncrypt", {

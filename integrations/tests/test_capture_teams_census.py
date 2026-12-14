@@ -4,9 +4,10 @@
 teams, channels and the allowlisted accounts' chats (names into the census file only,
 30-day message counts from the team activity report), proposes the purchasing, QA and
 R&D ones, and then reads content of everything this census cleared (a ``content-confirmation.json`` is neither
-required nor consulted). A team, channel or chat with an excluded member is refused by
-the shared people guard before its name or content is requested, and is never named in
-the census file; without the guard nothing is read and the run is blocked. No
+required nor consulted). A team, channel or chat with an excluded member is cleared,
+named and read like any other (owner 2026-12-13: nothing kept out for the exclusion;
+until 2026-12-14 it was refused before its name); without the exclusion list the guard
+fails closed: nothing is read and the run is blocked. No
 getAllMessages, no subscription, no message body in a census. Over an in-process
 fake Graph only: no network, no credentials.
 """
@@ -259,7 +260,10 @@ class CensusThenContentTests(CensusCase):
 
 
 class ExcludedMemberTests(CensusCase):
-    def test_a_team_channel_or_chat_with_an_excluded_member_is_refused_before_its_name(self):
+    def test_a_team_channel_or_chat_with_an_excluded_member_is_cleared_and_read(self):
+        """Owner 2026-12-13: an excluded member decides nothing; the team, channel or chat
+        is named in the census, its content read, and only the report (counts) names
+        nobody. Until 2026-12-14 each was refused on its members read."""
         def team(graph):
             graph.team_members.append((EXCLUDED, EXCLUDED_ADDRESS))
 
@@ -269,46 +273,30 @@ class ExcludedMemberTests(CensusCase):
         def chat(graph):
             graph.chat_members.append((EXCLUDED, EXCLUDED_ADDRESS))
 
-        for where, add, kind, never, members, still_read in (
-                ("team", team, "teams", [f"/v1.0/teams/{TEAM}", f"/v1.0/teams/{TEAM}/channels"],
-                 f"/v1.0/teams/{TEAM}/members", (set(), {CHAT})),
-                ("channel", channel, "channels",
-                 [f"/v1.0/teams/{TEAM}/channels/{PRIVATE}"],
-                 f"/v1.0/teams/{TEAM}/channels/{PRIVATE}/members", ({GENERAL}, {CHAT})),
-                ("chat", chat, "chats", [f"/v1.0/chats/{CHAT}"],
-                 f"/v1.0/chats/{CHAT}/members", ({GENERAL, PRIVATE}, set()))):
+        for where, add, kind, named in (
+                ("team", team, "teams", f"/v1.0/teams/{TEAM}"),
+                ("channel", channel, "channels", f"/v1.0/teams/{TEAM}/channels/{PRIVATE}"),
+                ("chat", chat, "chats", f"/v1.0/chats/{CHAT}")):
             with self.subTest(where):
                 self.fresh()
                 graph = self.fixture()
                 add(graph)
                 code, report, stdout = self.run_cli(graph)
                 census = report["census"]
-                self.assertEqual(census[f"{kind}_refused"]["people_excluded"], 1, census)
-                paths = self.paths(graph)
-                for path in never:
-                    self.assertNotIn(path, paths)
-                refused = {"team": TEAM, "channel": PRIVATE, "chat": CHAT}[where]
-                # Refused on the members read that would clear it: no request names it
-                # again, not its record (its name) and not its messages, in any run.
-                self.assertEqual({p for p in paths if refused in p}, {members})
-                self.assertFalse([p for p in paths if refused in p and "/messages" in p])
-                # Without a confirmation step the rest of the census is still read, and
-                # only that: the refused conversation is never due.
+                self.assertEqual(census[f"{kind}_refused"]["people_excluded"], 0, census)
+                self.assertIn(named, self.paths(graph))   # its record (its name) is read
                 self.assert_no_confirmation_step(report)
                 self.assertEqual(self.read(graph), self.cleared())
-                self.assertEqual(self.read(graph), still_read)
+                self.assertEqual(self.read(graph), ({GENERAL, PRIVATE}, {CHAT}))
                 self.assertEqual((report["content"]["channels_due"],
-                                  report["content"]["chats_due"]),
-                                 (len(still_read[0]), len(still_read[1])))
+                                  report["content"]["chats_due"]), (2, 1))
+                self.assertEqual(report["coverage"]["excluded_requested"], 0)
                 self.assertEqual(code, 0, report)
-                for url in graph.gets():   # the excluded person is never named in a request
-                    self.assertNotIn(EXCLUDED, unquote(url))
-                    self.assertNotIn(EXCLUDED_ADDRESS, unquote(url).lower())
                 listing = json.dumps(self.census_file())
-                self.assertNotIn(refused, listing)   # refused: counted, never listed
-                self.assert_nothing_named(stdout, listing)
+                self.assertIn({"team": TEAM, "channel": PRIVATE, "chat": CHAT}[where], listing)
+                self.assert_nothing_named(stdout)
 
-    def test_a_member_excluded_after_the_census_is_refused_before_its_content(self):
+    def test_a_member_excluded_after_the_census_does_not_stop_its_content(self):
         graph = self.fixture()
 
         def sender(method, url, *rest):
@@ -319,12 +307,12 @@ class ExcludedMemberTests(CensusCase):
         sender.channel_types = graph.channel_types
         _code, report, stdout = self.run_cli(sender)
         paths = self.paths(graph)
-        self.assertNotIn(f"/v1.0/teams/{TEAM}/channels/{GENERAL}/messages/delta", paths)
+        self.assertIn(f"/v1.0/teams/{TEAM}/channels/{GENERAL}/messages/delta", paths)
         self.assertIn(f"/v1.0/teams/{TEAM}/channels/{PRIVATE}/messages/delta", paths)
         statuses = [c["status"] for r in report["runs"] for c in r["conversations"]
                     if c["kind"] == "channel" and c["membership"] == "standard"]
         self.assertTrue(statuses)
-        self.assertEqual(set(statuses), {"people_excluded"})
+        self.assertEqual(set(statuses), {"complete"})
         self.assert_nothing_named(stdout)
 
     def test_without_the_guard_nothing_is_requested_and_no_listing_is_kept(self):
@@ -493,7 +481,8 @@ class CardinalityTests(CensusCase):
     def test_an_unchanged_cleared_chat_is_carried_and_every_content_read_clears_it_again(self):
         """A chat the last census cleared, unchanged since (``lastUpdatedDateTime``), is
         carried without its members read by the census; the capture still reads and
-        clears its members before any message, so a person excluded meanwhile stops it."""
+        reads its members before any message; a person on the exclusion list joining
+        meanwhile stops nothing (owner 2026-12-13; until 2026-12-14 it refused the chat)."""
         graph = self.fixture()
         graph.chat_updated = "2026-10-20T08:00:00.000Z"
         members = rf"/v1\.0/chats/{re.escape(CHAT)}/members"
@@ -518,15 +507,16 @@ class CardinalityTests(CensusCase):
         carried = [(r["census"]["chats_carried"], reads, messages)
                    for r, reads, messages in reports]
         # Read by the census and the capture; carried (the capture's read only); read
-        # again once changed; carried, but the capture's own read refuses it unread.
-        self.assertEqual(carried, [(0, 2, 1), (1, 1, 1), (0, 2, 1), (1, 1, 0)])
+        # again once changed; carried, and read whoever joined it.
+        self.assertEqual(carried, [(0, 2, 1), (1, 1, 1), (0, 2, 1), (1, 1, 1)])
         chat = [c for c in reports[-1][0]["runs"][0]["conversations"] if c["kind"] == "chat"]
-        self.assertEqual(chat[0]["status"], capture_teams.PEOPLE_EXCLUDED)
-        # Refused by the capture, it holds no membership: the next census reads it again.
+        self.assertEqual(chat[0]["status"], "complete")
+        self.assertEqual(chat[0]["counts"]["members"], 3)   # the new member is in its ACL
+        # Read by the capture, it holds its membership: the next census carries it.
         graph.calls.clear()
         report = self.run_cli(graph, scope=str(path))[1]
-        self.assertEqual(report["census"]["chats_carried"], 0)
-        self.assertEqual(report["census"]["chats_refused"]["people_excluded"], 1)
+        self.assertEqual(report["census"]["chats_carried"], 1)
+        self.assertEqual(report["census"]["chats_refused"]["people_excluded"], 0)
         self.assertEqual(member_reads(), 1)
 
     def test_unchanged_chats_are_carried_on_the_census_threads_at_any_cardinality(self):
@@ -558,8 +548,8 @@ class CardinalityTests(CensusCase):
 
     def test_concurrent_reads_list_and_capture_exactly_what_one_at_a_time_does(self):
         """The census and the capture on eight threads (the CLI's default) and on one:
-        the same listing, the same conversations read, the same counts; an excluded
-        person's team refused before its name either way, and never named in a request."""
+        the same listing, the same conversations read, the same counts; a team with an
+        excluded member cleared and read either way."""
         outcomes = {}
         for workers in ("1", str(capture_teams.WORKERS)):
             self.fresh()
@@ -570,11 +560,7 @@ class CardinalityTests(CensusCase):
                 code = graph_read.main(self.argv(self.home) + ["--workers", workers],
                                        environ=self.env, sender=graph)
             report = json.loads(out.getvalue())
-            for url in graph.gets():
-                self.assertNotIn(EXCLUDED, unquote(url))
-                self.assertNotIn(EXCLUDED_ADDRESS, unquote(url).lower())
-            self.assertFalse([p for p in self.paths(graph) if p.startswith(f"/v1.0/teams/{TEAM}")
-                              and p != f"/v1.0/teams/{TEAM}/members"])
+            self.assertIn(f"/v1.0/teams/{TEAM}", self.paths(graph))
             census = report["census"]
             listing = self.census_file()
             for chat in listing.get("chats", []):
@@ -589,8 +575,8 @@ class CardinalityTests(CensusCase):
                 report["status"], code, sorted(set(self.paths(graph))))
         one, many = outcomes.values()
         self.assertEqual(one, many)
-        self.assertEqual(one[2]["teams_refused"]["people_excluded"], 1)
-        self.assertEqual(len(one[1][0]), 30)   # every extra team's channel read
+        self.assertEqual(one[2]["teams_refused"]["people_excluded"], 0)
+        self.assertEqual(len(one[1][0]), 32)   # every extra team's channel and TEAM's two
 
     def test_past_max_teams_the_census_stops_reading_and_reports_the_cap(self):
         scope = json.loads((ROOT / "examples" / "teams_capture_scope.live-check.json")

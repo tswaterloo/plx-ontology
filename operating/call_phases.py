@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import contextvars
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Iterator, Mapping, Optional, Sequence
 
 META_KEY = "phases"
@@ -44,6 +44,26 @@ def phase(name: str) -> Iterator[None]:
             entry = held.setdefault(str(name)[:40], [0, 0])
             entry[0] += 1
             entry[1] += round((time.perf_counter() - started) * 1000)
+
+
+# Only the Ask search callback opts in. Sibling search legs share the
+# parent record but run in separate contexts.
+_DOCUMENTS: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "plx_ask_documents", default=False)
+
+
+@contextmanager
+def documents_leg(ask: bool) -> Iterator[None]:
+    token = _DOCUMENTS.set(ask and _CURRENT.get() is not None)
+    try:
+        yield
+    finally:
+        _DOCUMENTS.reset(token)
+
+
+def document_phase(name: str) -> Any:
+    """Fixed phase labels only. No arguments, source names or result data."""
+    return phase("documents." + name) if _DOCUMENTS.get() else nullcontext()
 
 
 def waited(event: Mapping[str, Any]) -> Optional[int]:

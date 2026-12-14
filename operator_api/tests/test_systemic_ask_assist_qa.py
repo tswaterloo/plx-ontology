@@ -251,9 +251,9 @@ class Invariant06IndexedAssistHandlesSqlTests(unittest.TestCase):
             self.assertNotIn("= ANY(f.handles)", sql)
 
     def test_assist_matters_and_waits_avoid_any_handles_spills(self) -> None:
+        from operating import assist_settle as st
         sql_blocks = {
-            "matters._noise_readings_sql": am._noise_readings_sql(),
-            "matters._open_for_noise_sql": am._open_for_noise_sql(),
+            "settle.messages_sql": st.messages_sql(),
             "matters._backfill_teams_sql": am._backfill_teams_sql(),
             "matters._conversations_sql": am._conversations_sql(),
             "waits._candidates_sql": aw._candidates_sql(),
@@ -513,36 +513,21 @@ class Invariant10SourceLinksSafetyTests(unittest.TestCase):
 class Invariant11LiveAssistAndNeedsYouHygieneTests(unittest.TestCase):
     """Invariant 11: zero blank Prepared titles, zero ops/Power Automate bot spam, zero blocked MC PR approvals."""
 
-    def test_automated_ops_systemd_and_power_automate_alerts_are_filtered(self) -> None:
-        noise_cases = [
+    def test_ops_and_power_automate_mail_is_never_dropped_by_its_words(self) -> None:
+        """Audit 12-08 F4: these were dropped by a sender list and subject/body regexes; what
+        they are (and whether anyone must act) is the reading model's call."""
+        for case in (
             {"sender": "ops@acme.example", "subject": "ALERT: plx-assist-readings-fresh.service failed",
              "message": "Check status page at https://workbench.example/ops"},
-            {"sender": "monitor@acme.example", "subject": "Host disk alert",
-             "message": "disk_used:vol0 exceeded 90% on plx-source-coverage.service"},
             {"sender": "microsoft-noreply@microsoft.com",
              "subject": "Power Automate disabled one of your flows",
              "summary": "Power Automate disabled one of your flows due to inactivity. No reply is needed."},
-            {"sender": "no-reply@alerts.example",
-             "subject": "Automated ops alert: systemd unit failed",
-             "message": "plx-worker.service entered failed state"},
-        ]
-        for case in noise_cases:
+        ):
             with self.subTest(case=case["subject"]):
-                self.assertTrue(ar.is_automated_system_alert(**case), case)
-                self.assertEqual(
-                    ap._dead_or_noise_card_reason({"kind": "job", "summary": case.get("summary", ""), "jobs": []}, case),
-                    "system_noise",
-                )
+                self.assertIsNone(ap._dead_or_noise_card_reason(
+                    {"kind": "job", "summary": case.get("summary", "") or case["subject"], "jobs": []}, case))
 
-        # Legitimate business email from a vendor portal must NOT be filtered as system noise.
-        legit = {
-            "sender": "orders@supplier.example",
-            "subject": "PO 90412 delivery date confirmed for 12 Dec",
-            "message": "Your purchase order 90412 ships Tuesday via LTL.",
-        }
-        self.assertFalse(ar.is_automated_system_alert(**legit))
-
-    def test_blank_prepared_title_and_model_noop_cards_are_blocked_or_filled(self) -> None:
+    def test_blank_prepared_title_is_filled_and_a_dead_card_is_refused(self) -> None:
         # Blank summary + todos fills non-empty title instead of "Prepared for you: ".
         title = ap._prepared_card_title(
             "Prepared for you",
@@ -551,51 +536,11 @@ class Invariant11LiveAssistAndNeedsYouHygieneTests(unittest.TestCase):
         )
         self.assertEqual(title, "Prepared for you: Confirm PO 90412 ship date")
         self.assertFalse(title.endswith(":"))
-
         # Completely blank empty-jobs card is refused from queueing.
         self.assertEqual(
             ap._dead_or_noise_card_reason({"kind": "job", "summary": "", "jobs": [], "todos": []}, {"subject": ""}),
             "empty_card",
         )
-
-        # Model self-noop conclusion ("No reply is needed.") with empty jobs is refused.
-        self.assertEqual(
-            ap._dead_or_noise_card_reason(
-                {"kind": "job", "summary": "Flow disabled notification. No reply is needed.", "jobs": []},
-                {"sender": "alerts@partner.example", "subject": "Status update"},
-            ),
-            "nothing_to_do",
-        )
-        self.assertTrue(assist_routes._is_automated_bot_or_noop_matter({
-            "subject": "Prepared for you: ",
-            "summary": "",
-            "body": "",
-            "options": [],
-            "todos": [],
-        }))
-        self.assertTrue(assist_routes._is_automated_bot_or_noop_matter({
-            "subject": "Power Automate disabled one of your flows",
-            "summary": "Power Automate disabled one of your flows. No reply is needed.",
-            "body": "",
-            "options": [],
-            "todos": [{"what": "Review flow"}],
-        }))
-
-    def test_blocked_mc_job_approval_cards_are_excluded_from_home_and_assist(self) -> None:
-        mc_matter = {
-            "item_id": "ap_dead_mc_1",
-            "autopilot": "job_approval",
-            "kind_of_matter": "record",
-            "sources_detail": {"autopilot": "job_approval"},
-            "subject": "PR merge approval for repo#100",
-            "summary": "Approve merge gate",
-        }
-        self.assertTrue(home_needs._mc_approval_matter(mc_matter))
-        self.assertTrue(assist_routes._is_mc_approval_spam(mc_matter))
-        self.assertTrue(home_needs._mc_approval_alert(types.SimpleNamespace(
-            event_type="approval.requested", alert_kind="", autopilot="job_approval",
-            object_type="", object_id="",
-        )))
 
 
 if __name__ == "__main__":

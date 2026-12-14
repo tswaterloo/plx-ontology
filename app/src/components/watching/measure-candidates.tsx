@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { QueryToggle } from "@/components/query-work";
 import { approveMeasureCandidate, dismissMeasureCandidate, getMeasureCandidates } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
@@ -192,7 +191,6 @@ export function MeasureCandidates({ onChanged }: { onChanged?: () => void } = {}
                 {(c.withheld ?? []).length > 0 && (
                   <p className="text-[12px] text-muted">Parts of this statement are withheld for your access.</p>
                 )}
-                {c.sql && <QueryToggle sql={c.sql} testId={`candidate-sql-${c.id}`} />}
                 {c.status === "approved" && (
                   <p className="text-[12px] text-ok">
                     Approved as {c.approved_measure_id}{c.reviewed_by ? ` by ${c.reviewed_by}` : ""}{c.reviewed_at ? ` on ${formatDateTime(c.reviewed_at)}` : ""}.

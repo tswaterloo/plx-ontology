@@ -29,10 +29,12 @@ IMPORT_TO_DIST = {
     "vllm": "vllm",  # the GPU OCR worker, on a GPU host only (requirements-gpu-ocr.txt)
     "docx": "python-docx", "pptx": "python-pptx", "mypy": "mypy",
     "cryptography": "cryptography",  # operating/crypto (data-level protection)
+    "brotli": "brotli",  # operator_api/app.py (HTTP response compression)
     "orjson": "orjson",  # operator_api/app.py (fast JSON response serialization)
     "azure": "azure-eventhub",  # the only azure.* import: integrations/graph_notifications.py
     "weasyprint": "weasyprint",  # operating/report_pdf.py (requirements-optional.txt)
     "pandas": "pandas",  # the Ask workspace's client (operating/ask_shell_client/lib/plx.py)
+    "openpyxl": "openpyxl",  # Excel workbooks: plx.build_file, plx.look (requirements.txt)
 }
 # A submodule import that needs another distribution at import time (the module raises
 # without it), declared beside the import: starlette's TestClient needs httpx2.

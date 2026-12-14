@@ -23,9 +23,9 @@ Sources, each by what the record itself says (never by its name's shape):
   quantity per unit, the price FileMaker carried on the order, and the component's own record
   source (bulk, packaging or raw material, as the record is typed).
 * **What each input cost**: every purchase order line of the item (``purchase_order_lines``
-  with its header's order date), test (pilot) lines excluded because they are test data.
+  with its header's order date), test lines excluded because they are test data.
 * **What it cost the books**: the item's invoice lines with a booked cost (``sales_invoice_lines``),
-  test (pilot) lines excluded as on purchase order lines.
+  test lines excluded as on purchase order lines.
 * **What the customer paid**: the customer's invoice lines for the item.
 * **What another customer pays** (``price_like``: the customer whose prices the quote follows):
   that customer's invoice lines for the item, by the same identity rules as the customer.
@@ -35,7 +35,7 @@ Sources, each by what the record itself says (never by its name's shape):
   and tax lines): the customer's row (its code, salesperson, currency and the address and
   tax group the records state) and every one of its Sage invoices with its lines, whole
   rows as the views hold them (``to_jsonb``: a column the served view does not hold yet is
-  absent, never an error), test (pilot) records left out; ``quote_draft.document_header`` and
+  absent, never an error), test records left out; ``quote_draft.document_header`` and
   ``charge_rule`` read them.
 * **A cost someone adds** (freight, a supplier's quote): the row its handle names in
   ``freight_bills``, ``quotes``, ``purchase_order_lines`` or ``supplier_invoices``, so the amount
@@ -48,7 +48,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from operating.measures import pilot_or_test_sql
+from operating.measures import test_record_sql
+from operating.pg import copies_sql
 
 Q = Callable[[str, Mapping[str, Any]], list]
 
@@ -111,51 +112,100 @@ def units(q: Q, item_code: str) -> list[dict[str, Any]]:
                     "AND fields->>'item_number' = %(i)s ORDER BY 1", {"i": item_code})
 
 
+# The raw relations the quote reads (the catalog's names: ``raw_sources.catalog``); each is read
+# through the reader's raw door (``operator_api.quote_api._quote_read`` sets its settings)
+FM_PRODUCTS_RELATION = "filemaker.finished_products"   # FileMaker's finished_products copy
+BC_RATES_RELATION = "bc.currencyExchangeRates"         # Business Central's rate table
+RAW_RELATIONS = (FM_PRODUCTS_RELATION, BC_RATES_RELATION)
+FM_PRODUCTS = FM_PRODUCTS_RELATION
+BC_RATES = 'bc."currencyExchangeRates"'
+
+
+def _raw_withheld(q: Q, relation: str, row: Mapping[str, Any], columns: Sequence[str]
+                  ) -> list[str]:
+    """The ``columns`` of ``row`` (a row of the raw relation ``relation``) the reader's door
+    withheld: those of ``q.raw_masked[relation]`` (the columns this reader's held markings hide,
+    decided with its raw door: ``SqlTool.raw_door``; none for a reader who holds every marking)
+    whose cell arrived NULL. No ``raw_masked`` on ``q``: none are named."""
+    masked = (getattr(q, "raw_masked", None) or {}).get(relation) or ()
+    return sorted(c for c in columns if c in masked and row.get(c) is None)
+
+
+def _handle(relation: str, row: Mapping[str, Any]) -> Optional[str]:
+    """The record key of a raw row (``raw_sources.source_key``: the citation form, no version)."""
+    from operating.pg import raw_sources
+    return raw_sources.source_key(relation, row.get("_key"))
+
+
 def finished_products(q: Q, item_code: str) -> list[dict[str, Any]]:
     """The FileMaker finished products whose ``erp_code`` is ``item_code`` (or whose own code
-    it is), with their standard cost, units per box and bulk."""
-    return _rows(q, "SELECT fields->>'code' AS fm_code, fields->>'name' AS name, "
-                    "fields->>'erp_code' AS erp_code, fields->>'total_cost' AS standard_cost, "
-                    "fields->>'units_per_box' AS units_per_box, fields->>'bulk_product_id' AS "
-                    "bulk_id, fields->>'status' AS status, fields->>'updated_at' AS updated_at, "
-                    "handle, withheld FROM records WHERE type = 'RelSilverFinishedProducts' AND "
-                    "(fields->>'erp_code' = %(i)s OR fields->>'code' = %(i)s) ORDER BY 1",
-                 {"i": item_code})
+    it is), with their standard cost, units per box and bulk. Read from the raw copy of
+    FileMaker's ``finished_products`` through the reader's raw door (its cost cells are NULL and
+    named in ``withheld`` for a reader without finance)."""
+    rows = _rows(q, "SELECT code AS fm_code, name, erp_code, total_cost AS standard_cost, "
+                    "units_per_box, bulk_product_id AS bulk_id, status, updated_at, "
+                    "_key FROM " + FM_PRODUCTS + " WHERE "
+                    "(erp_code = %(i)s OR code = %(i)s) ORDER BY 1, _key", {"i": item_code})
+    return [_fm_row(q, r, withheld=True) for r in rows]
+
+
+def _fm_row(q: Q, r: dict[str, Any], withheld: bool) -> dict[str, Any]:
+    out = {k: r.get(k) for k in ("fm_code", "name", "erp_code", "standard_cost", "units_per_box",
+                                 "bulk_id", "status")}
+    if withheld:
+        out["updated_at"] = r.get("updated_at")
+    out["handle"] = _handle(FM_PRODUCTS_RELATION, r)
+    if withheld:
+        out["withheld"] = _raw_withheld(q, FM_PRODUCTS_RELATION,
+                                        {"total_cost": r.get("standard_cost")}, ("total_cost",))
+    return out
 
 
 def siblings(q: Q, bulk_id: str) -> list[dict[str, Any]]:
     """Every FileMaker finished product filled from the same bulk: the packaging variants."""
     if not bulk_id:
         return []
-    return _rows(q, "SELECT fields->>'code' AS fm_code, fields->>'name' AS name, "
-                    "fields->>'erp_code' AS erp_code, fields->>'total_cost' AS standard_cost, "
-                    "fields->>'units_per_box' AS units_per_box, fields->>'bulk_product_id' AS "
-                    "bulk_id, fields->>'status' AS status, handle FROM records WHERE type = "
-                    "'RelSilverFinishedProducts' AND fields->>'bulk_product_id' = %(b)s "
-                    "ORDER BY 1", {"b": bulk_id})
+    rows = _rows(q, "SELECT code AS fm_code, name, erp_code, total_cost AS standard_cost, "
+                    "units_per_box, bulk_product_id AS bulk_id, status, _key FROM "
+                    + FM_PRODUCTS + " WHERE bulk_product_id = %(b)s ORDER BY 1, _key",
+                 {"b": bulk_id})
+    return [_fm_row(q, r, withheld=False) for r in rows]
 
 
 def bill_of_materials(q: Q, fm_code: str) -> dict[str, Any]:
     """The newest realized manufacturing order of ``fm_code`` (else the newest of any status)
     and its components. ``{"order": row or None, "lines": [...]}``."""
+    # an order whose copies state two codes or statuses has neither (none chosen): it sorts
+    # after the realized ones, its components are read under every copy's code
     orders = _rows(q, "SELECT order_number, status, scheduled_date, realized_date, "
-                      "ordered_pieces, handle FROM assembly_orders WHERE item_code = %(f)s "
-                      "ORDER BY (status = 'Realized') DESC, coalesce(realized_date, "
-                      "scheduled_date) DESC NULLS LAST, order_number DESC", {"f": fm_code})
+                      "ordered_pieces, handle, "
+                      f"{copies_sql.disagreement('a', 'order_number', 'code')} AS code_disagree, "
+                      f"{copies_sql.disagreement('a', 'status', 'status')} AS status_disagree, "
+                      "(SELECT array_agg(DISTINCT c ->> 'value') FROM jsonb_array_elements("
+                      f"{copies_sql.copies_of('a', 'code')}) c) AS copy_codes "
+                      f"FROM assembly_orders a WHERE {copies_sql.one_of('a.item_code', '%(f)s')} "
+                      "ORDER BY (status = 'Realized') DESC NULLS LAST, coalesce(realized_date, "
+                      "scheduled_date) DESC NULLS LAST, order_number DESC NULLS LAST, handle",
+                   {"f": fm_code})
     for order in orders:
-        lines = order_components(q, str(order["order_number"]))
+        # copies stating two codes: the column joins them ("A / B", no code of its own),
+        # so the components are read under every copy's code
+        codes = ([order["order_number"]] if order.get("order_number")
+                 and not order.get("code_disagree")
+                 else [c for c in order.get("copy_codes") or () if c])
+        lines = order_components(q, codes) if codes else []
         if lines:
             return {"order": order, "lines": lines, "orders_seen": len(orders)}
     return {"order": None, "lines": [], "orders_seen": len(orders)}
 
 
-def order_components(q: Q, order_number: str) -> list[dict[str, Any]]:
+def order_components(q: Q, order_number: str | Sequence[str]) -> list[dict[str, Any]]:
     """The components of one manufacturing order, each with its item: three keyed reads
     (the order's records by code, their component links, the components and their items by
     handle), so each is an index lookup through the reader's door."""
     heads = [r["handle"] for r in _rows(
-        q, "SELECT handle FROM records WHERE type = 'AssemblyOrder' AND label = %(o)s",
-        {"o": order_number})]
+        q, "SELECT handle FROM records WHERE type = 'AssemblyOrder' AND label = ANY(%(o)s)",
+        {"o": [order_number] if isinstance(order_number, str) else list(order_number)})]
     if not heads:
         return []
     comp_handles = [r["from_handle"] for r in _rows(
@@ -252,16 +302,16 @@ def purchase_lines(q: Q, item_codes: Sequence[str]) -> list[dict[str, Any]]:
                     "l.unit_price_currency, l.line_total, l.line_total_currency, l.po_status, "
                     "l.source_systems, l.handle, l.withheld FROM purchase_order_lines l LEFT "
                     "JOIN purchase_orders o ON o.handle = l.po_handle WHERE l.item_code = "
-                    "ANY(%(c)s) AND NOT " + pilot_or_test_sql("l") + " ORDER BY o.order_date DESC NULLS LAST, "
+                    "ANY(%(c)s) AND NOT " + test_record_sql("l") + " ORDER BY o.order_date DESC NULLS LAST, "
                     "l.po_number DESC", {"c": codes})
 
 
 def invoice_lines(q: Q, item_code: str, customer_code: Optional[str] = None
                   ) -> list[dict[str, Any]]:
     """The item's invoice lines with a quantity, newest first; one customer's when named.
-    Test (pilot) lines are left out: they are test data, as on purchase order lines."""
+    Test lines are left out: they are test data, as on purchase order lines."""
     where = ("item_code = %(i)s AND quantity > 0 AND NOT "
-             + pilot_or_test_sql("sales_invoice_lines"))
+             + test_record_sql("sales_invoice_lines"))
     params: dict[str, Any] = {"i": item_code}
     if customer_code:
         where += " AND customer_code = %(c)s"
@@ -298,11 +348,12 @@ def exchange_rates(q: Q, today: str) -> list[dict[str, Any]]:
     table (CAD per USD = relational amount / amount) and Sage's posted rate on its newest USD
     invoice. ``{"basis", "rate", "as_of", "handle", "label"}`` each."""
     out: list[dict[str, Any]] = []
-    bc = _rows(q, "SELECT fields->>'starting_date' AS as_of, fields->>'exchange_rate_amount' "
-                  "AS amount, fields->>'relational_exchange_rate_amount' AS relational, handle "
-                  "FROM records WHERE type = 'RelBcCurrencyExchangeRates' AND "
-                  "fields->>'currency_code' = 'USD' AND fields->>'starting_date' <= %(d)s "
-                  "ORDER BY fields->>'starting_date' DESC LIMIT 1", {"d": today})
+    bc = _rows(q, "SELECT \"startingDate\" AS as_of, \"exchangeRateAmount\" AS amount, "
+                  "\"relationalExchangeRateAmount\" AS relational, _key FROM " + BC_RATES +
+                  " WHERE \"currencyCode\" = 'USD' AND \"startingDate\" <= %(d)s "
+                  "ORDER BY \"startingDate\" DESC, _key LIMIT 1", {"d": today})
+    for r in bc:
+        r["handle"] = _handle(BC_RATES_RELATION, r)
     for r in bc:
         out.append({"basis": "bc_rate_table", "amount": r.get("amount"),
                     "relational": r.get("relational"), "as_of": r.get("as_of"),
@@ -379,12 +430,12 @@ def customer_documents(q: Q, customer: Mapping[str, Any]) -> dict[str, Any]:
                                         "WHERE c.handle = %(h)s", {"h": handle})] if handle else []
     if not code:
         return {"customer": own[0] if own else None, "invoices": [], "lines": []}
-    test = pilot_or_test_sql("i")
+    test = test_record_sql("i")
     invoices = [r.get("r") for r in _rows(
         q, "SELECT to_jsonb(i) AS r FROM sales_invoices i WHERE i.customer_code = %(c)s "
            f"AND i.document_kind = 'invoice' AND NOT {test} "
            "ORDER BY i.invoice_date DESC NULLS LAST, i.invoice_number DESC", {"c": code})]
-    test = pilot_or_test_sql("l")
+    test = test_record_sql("l")
     lines = [r.get("r") for r in _rows(
         q, "SELECT to_jsonb(l) AS r FROM sales_invoice_lines l WHERE l.customer_code = %(c)s "
            f"AND l.document_kind = 'invoice' AND NOT {test} "

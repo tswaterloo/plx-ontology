@@ -10,6 +10,8 @@ class DataClass(str, enum.Enum):
     IDENTITY = "identity"    # the tokenisation vault: names, email addresses, phone numbers
     SEARCH = "search"        # the blind-index root key (HMAC tokens), nothing else
     BACKUP = "backup"        # backup and export archives
+    RESTRICTED = "restricted"  # payroll / HR / legal content: its own KMS key (K2), opened
+                               # only under a time-boxed grant (operating.crypto_service.grants)
 
     @property
     def code(self) -> int:
@@ -23,4 +25,5 @@ class DataClass(str, enum.Enum):
         raise ValueError(f"unknown data class code {code}")
 
 
-CLASS_CODES = {DataClass.COMMS: 1, DataClass.IDENTITY: 2, DataClass.SEARCH: 3, DataClass.BACKUP: 4}
+CLASS_CODES = {DataClass.COMMS: 1, DataClass.IDENTITY: 2, DataClass.SEARCH: 3, DataClass.BACKUP: 4,
+               DataClass.RESTRICTED: 5}

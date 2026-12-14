@@ -541,7 +541,7 @@ class DetectorTest(Case):
         mail("c7", "2026-10-01T10:00:00Z", ours, subject="FW: price",
              preview="Could you please confirm the price?")
         # an excluded person's copy without a sent time still leaves it unjudged
-        undated = po(w, "Pending", "2026-11-30")
+        undated = ids["undated"] = po(w, "Pending", "2026-11-30")
         mail("c8", "2026-09-20T10:00:00Z", vendor, names=[undated])
         mail("c8", "2026-10-01T10:00:00Z", ours, preview="Please confirm the ETA?")
         w.obj("Email", {"conversation_id": "c8", "sender": "boss@synth-tenant.example"},
@@ -555,21 +555,24 @@ class DetectorTest(Case):
         summary = self.run_engine(w)    # no tool caller: a store rule
         self.assertEqual(summary["detectors"]["vendor_no_reply"], "complete")
         found = self.events()["vendor_no_reply"]
-        self.assertEqual([(g["object_id"], g["event"]["days"]) for g in found],
-                         [(ids["waiting"], 14)])
+        # a conversation an excluded person of ours wrote in is judged like any other (who
+        # took part decides nothing): their message is the last word, waiting 18 days
+        self.assertEqual(sorted((g["object_id"], g["event"]["days"]) for g in found),
+                         sorted([(ids["waiting"], 14), (ids["uncleared"], 18),
+                                 (ids["undated"], 18)]))
         self.assertEqual(found[0]["citations"], [handle(int(ids["request"].rsplit(":", 1)[1]))])
         self.assertEqual(summary["coverage"]["vendor_no_reply"], {
-            "unit": "open_purchase_orders", "total": 7, "evaluated": 4,
-            "not_evaluated": {"no_cleared_mail_names_it": 1, "participants_not_cleared": 2},
-            "conversations": {"answered": 1, "waiting": 1}})
+            "unit": "open_purchase_orders", "total": 7, "evaluated": 6,
+            "not_evaluated": {"no_cleared_mail_names_it": 1},
+            "conversations": {"answered": 1, "waiting": 3}})
         self.assertEqual(summary["not_evaluated"]["vendor_no_reply"],
                          {"forward_not_judged": 1, "last_message_asks_nothing": 2})
         # no reply is a verdict on the whole conversation: a reader who may not read every
         # cleared mailbox of it never sees it; the excluded mailbox is never required
-        self.assertNotIn("vendor_no_reply",
-                         self.events(may_read=lambda key: key != BOX_OTHER))
+        self.assertNotIn(ids["waiting"], {g["object_id"] for g in self.events(
+            may_read=lambda key: key != BOX_OTHER).get("vendor_no_reply", [])})
         self.assertEqual(len(self.events(
-            may_read=lambda key: key != f"mail:{EXCLUDED_OID}")["vendor_no_reply"]), 1)
+            may_read=lambda key: key != f"mail:{EXCLUDED_OID}")["vendor_no_reply"]), 3)
         # without a usable people exclusion nothing of the mail is read (fail closed)
         self.inbox.unlink()
         blind = self.run_engine(w, people=people(unavailable=True))
@@ -617,11 +620,13 @@ class DetectorTest(Case):
         summary = self.run_engine(w)
         found = sorted((g["object_id"], g["event"]["days"])
                        for g in self.events()["vendor_no_reply"])
-        self.assertEqual(found, sorted([(orders["fresh"], 14), (orders["fresh_cc"], 14)]))
+        # the one copied to an excluded person is judged like any other
+        self.assertEqual(found, sorted([(orders["fresh"], 14), (orders["fresh_cc"], 14),
+                                        (orders["excluded"], 14)]))
         self.assertEqual(summary["coverage"]["vendor_no_reply"], {
-            "unit": "open_purchase_orders", "total": 6, "evaluated": 4,
-            "not_evaluated": {"participants_not_cleared": 2},
-            "conversations": {"addressed_internally": 1, "answered": 1, "waiting": 2}})
+            "unit": "open_purchase_orders", "total": 6, "evaluated": 5,
+            "not_evaluated": {"participants_not_cleared": 1},
+            "conversations": {"addressed_internally": 1, "answered": 1, "waiting": 3}})
 
     def test_a_mention_of_a_reused_number_ties_no_mail_to_the_order(self):
         """A number-text mention (a lead) of an order whose number another order also

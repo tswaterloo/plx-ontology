@@ -8,7 +8,8 @@ the reader the parent names, exactly as the read worker does (``object_section``
 reader's own workspace). A section kind always goes to the same slot (its kept quick
 read and sections are found again there); a slot serves readers fairly: a reader's k-th
 section queued or running there waits behind every reader's earlier ones. Until a slot is
-up, or once its process is gone, its sections are read on the read worker, as before.
+up, or while its process is gone (until the pool replaces it: ``_keep``), its sections are
+read on the read worker, as before.
 
 Nothing is written; no slot shares a connection; a result is the section model the
 parent labels and journals as before. Evidence: isolated-fixture (the console's fixture
@@ -32,6 +33,14 @@ START_SECONDS = 600     # how long a slot's runtime may take to come up
 # gone (its sections read on the read worker) instead of every later section mapped to
 # it waiting behind a hung read for ever.
 SECTION_SECONDS = 300
+# A slot whose process stopped (a section past SECTION_SECONDS, the process ended) is
+# replaced by a new process after this long, doubled each time a replacement stops before it
+# served a section (a child that cannot start), up to RESTART_MOST_SECONDS; one that served
+# starts the wait again from RESTART_SECONDS. Never given up on: the API serves every section
+# on the read worker meanwhile, and a slot left gone stayed gone until the API restarted
+# (live 12-10: slot 0 stopped at 11:03 UTC, gone for the rest of the process's life).
+RESTART_SECONDS = 5.0
+RESTART_MOST_SECONDS = 300.0
 
 
 class SlotGone(Exception):
@@ -69,10 +78,14 @@ class _Slot:
                 try:
                     self.conn.send(message)
                     if not self.conn.poll(SECTION_SECONDS):
+                        # gone before the caller hears of it: a caller that re-asks at once
+                        # must not be handed this stopped slot again (12-13 suite race)
+                        self.gone.set()
                         future.set_exception(SlotGone("timed_out"))
                         raise SlotGone("timed_out")
                     status, value = self.conn.recv()
                 except (EOFError, OSError) as error:
+                    self.gone.set()
                     future.set_exception(SlotGone(type(error).__name__))
                     raise SlotGone("process_ended") from None
                 finally:
@@ -124,13 +137,34 @@ class SectionPool:
     each fed by its own thread."""
 
     def __init__(self, size: int, start: Callable[[int], Any]) -> None:
+        self._start = start
         self.slots = [_Slot(n, start) for n in range(max(0, size))]
         self._load: dict[tuple[int, str], int] = {}
         self._lock = threading.Lock()
         self._seq = itertools.count(1)
+        self._stopping = threading.Event()
+        self.replaced = 0   # slots replaced since start (each logged)
         for slot in self.slots:
-            threading.Thread(target=slot.run, name=f"app-section-{slot.number}",
+            threading.Thread(target=self._keep, args=(slot,), name=f"app-section-{slot.number}",
                              daemon=True).start()
+
+    def _keep(self, slot: _Slot) -> None:
+        """Run ``slot``; when it stops while the pool serves, replace it with a new process
+        in its place (``RESTART_SECONDS``, backing off while replacements cannot start)."""
+        wait = RESTART_SECONDS
+        while True:
+            slot.run()
+            if self._stopping.wait(wait):
+                return
+            wait = RESTART_SECONDS if slot.served > 0 else min(wait * 2, RESTART_MOST_SECONDS)
+            fresh = _Slot(slot.number, self._start)
+            with self._lock:
+                if self._stopping.is_set():
+                    return
+                self.slots[slot.number] = fresh
+                self.replaced += 1
+            LOG.warning("section slot %s replaced by a new process", slot.number)
+            slot = fresh
 
     def slot_for(self, section: str, sections: Sequence[str]) -> Optional[_Slot]:
         """The slot ``section`` always goes to, when it serves now."""
@@ -181,7 +215,10 @@ class SectionPool:
         return sum(1 for s in self.slots if s.ready.is_set() and not s.gone.is_set())
 
     def stop(self) -> None:
-        for slot in self.slots:
+        self._stopping.set()   # a slot stopping from now on is not replaced
+        with self._lock:
+            slots = list(self.slots)
+        for slot in slots:
             slot.jobs.put((-1, 0, None))
 
 

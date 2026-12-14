@@ -870,6 +870,82 @@ class LinkMarks(unittest.TestCase):
             self.assertIn(why, out["build"]["full_why"] or "", out["build"])
         self.assertEqual(self.slice_of(True), self.slice_of(False))
 
+    def test_a_fold_that_moves_no_end_rewrites_no_kept_row(self):
+        def physical():
+            return self.sql("SELECT link_type, markings, handle, until, xmin::text, "
+                            "ctid::text FROM ontology.link_marks ORDER BY 1, 2, 3")
+
+        self.assertTrue(self.refresh()["readers_use_it"])
+        moved = INSERT.replace("'a', 'b'", "'a2', 'b'")
+        current, added = self.fold([
+            (moved, ("F1", "A.b", '["fin"]', None, 0, [], '["sharepoint://f/1"]', None))])
+        self.assertTrue(current)
+        self.assertGreater(added, 0)
+        before = physical()
+        # the same records folded again: every end is kept already, so nothing is written
+        self.assertEqual(self.fold([]), (True, 0))
+        self.assertEqual(physical(), before)
+        self.assertTrue(self.kept_now())
+
+    def test_logged_replays_do_not_rewrite_marks_and_only_real_differences_are_written(self):
+        def physical_rows():
+            return {row[:3]: row[3:] for row in self.sql(
+                "SELECT link_type, markings, handle, until, xmin::text, ctid::text "
+                "FROM ontology.link_marks")}
+
+        self.assertBuilt(self.refresh(), "full")
+        initial = physical_rows()
+        self.sql("UPDATE ontology.link_rows SET markings = markings WHERE link_type = 'A.b'")
+        self.assertEqual(self.dirty_types(), ["A.b"])
+        self.assertBuilt(self.refresh(), "incremental")
+        self.assertEqual(initial, physical_rows())
+
+        # A finite end replaces an open one, another end reopens. One type
+        # disappears and a new type shares an evidence handle with an old one.
+        self.sql("UPDATE ontology.link_rows SET superseded_at = '2026-05-01' WHERE link_id = 'L1'",
+                 "UPDATE ontology.link_rows SET superseded_at = NULL WHERE link_id = 'L2'",
+                 "DELETE FROM ontology.link_rows WHERE link_type = 'E.f'",
+                 (INSERT, ("N1", "N.new", '["n"]', 9101, 2, [9001, 9004], None, None)))
+        self.assertBuilt(self.refresh(), "incremental")
+        after = physical_rows()
+        self.assertTrue(initial.keys() - after.keys())
+        self.assertTrue(after.keys() - initial.keys())
+        self.assertFalse(any(k[0] == "E.f" for k in after))
+        self.assertTrue(any(k[0] == "N.new" for k in after))
+        shared = initial.keys() & after.keys()
+        same = {k for k in shared if initial[k][0] == after[k][0]}
+        self.assertTrue(any(k[0] == "A.b" for k in same))
+        for k in same:
+            self.assertEqual(initial[k], after[k])
+        self.assertTrue(any(initial[k][0] == "~" for k in shared - same))
+        self.assertTrue(any(after[k][0] == "~" for k in shared - same))
+        exact = self.marks_rows()
+        self.assertBuilt(self.refresh(full=True), "full")
+        self.assertEqual(self.marks_rows(), exact)
+
+    def test_merge_groups_staged_duplicates_and_rollback_keeps_the_previous_snapshot(self):
+        import psycopg
+        from operating.pg import link_marks
+
+        self.assertBuilt(self.refresh(), "full")
+        before = self.marks_rows()
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            with pg.transaction(force_rollback=True), pg.cursor() as cur:
+                cur.execute("CREATE TEMP TABLE staging (LIKE ontology.link_marks INCLUDING DEFAULTS)")
+                cur.execute("INSERT INTO staging VALUES ('A.b', 'new', '', '~'), "
+                            "('A.b', 'new', '', '2026-05-01'), ('C.d', 'unlogged', '', '~')")
+                with mock.patch.object(link_marks, "PARTS", "staging"):
+                    removed, written = link_marks._merge_changed_types(cur, ["A.b"])
+                    self.assertEqual(removed, sum(row[0] == "A.b" for row in before))
+                    self.assertEqual(written, 1)
+                    self.assertEqual(link_marks._merge_changed_types(cur, ["A.b"]), (0, 0))
+                    self.assertEqual(link_marks._merge_changed_types(cur, []), (0, 0))
+                cur.execute("SELECT * FROM ontology.link_marks WHERE link_type = 'A.b' "
+                            "OR markings = 'unlogged'")
+                self.assertEqual(cur.fetchall(), [("A.b", "new", "", "~")])
+                self.assertEqual(before, self.marks_rows(), "another reader sees no partial merge")
+        self.assertEqual(before, self.marks_rows())
+
     def test_an_incremental_build_reads_only_logged_types_and_equals_a_full_one(self):
         self.assertBuilt(self.refresh(), "full")   # never built; the log's start
         self.assertEqual(self.dirty_types(), [], "a kept build takes its rows off")

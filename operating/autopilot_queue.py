@@ -13,6 +13,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from operating import declared_schema as _schemas
 from operating.declared_schema import autopilot_queue as _AUTOPILOT_QUEUE
 
+from .autopilot_propose import DECIDED_PREFIX
 from .autopilot_records import OWN_POSTS_DAYS, _digest, _instant, _iso
 
 
@@ -39,18 +40,10 @@ def pool_role(owner: str) -> str | None:
     """The role a pooled item's owner names, or None for a person's own item."""
     owner = str(owner or "")
     return owner[len(POOL_PREFIX):] if owner.startswith(POOL_PREFIX) else None
-CONDITIONS = ("intents_any", "intents_none", "side_in", "status_in", "assigned", "open", "asks",
-              "quality_in", "tested", "ended", "organizer_copy", "external_or_linked",
-              "mailbox_role", "mailbox_role_none", "engaged", "correspondent", "engaged_or_asks",
-              "answers_sender", "closing", "addressed_other", "quiet_sender", "object_type_in",
-              "triage_none", "triage_work_in", "triage_work_none",
-              "to_me", "after_own_post", "cc_min", "usual_answerer", "known_party", "any_of")
-# conditions a triage reading of "reply" answers (``matches``): whether the text asks, is a
-# closer, and the history guesses standing in for that reading (an asking sender the reader
-# wrote to, a colleague they seldom answer by mail). Measured on fresh days 11-06..21: of the
-# uncovered mail replies answering an incoming message, ``quiet_sender`` alone dropped 501
-# and ``engaged_or_asks`` 274 (with both: 208)
-READ_BY_TRIAGE = frozenset(("asks", "closing", "quiet_sender", "engaged_or_asks"))
+# an autopilot's ``when``: plumbing only, which events its handler can work on (the record
+# types it reads; a due source's tag or a record's state). Which events deserve work is the
+# model's, per person (``autopilot_propose``); the meaning conditions were removed 12-09.
+CONDITIONS = ("object_type_in", "status_in")
 DONE_RULES = ("owner_replied", "approval_decided", "task_closed", "batch_released",
               "owner_mailed_attendees", "question_answered", "person_decided")
 MAX_RECORDS = 12          # business records one handler reads around its event
@@ -128,126 +121,6 @@ class RegistryInvalid(ValueError):
 
 class HandlerTimeout(Exception):
     pass
-
-
-def matches(when: Mapping[str, Any], event: Mapping[str, Any]) -> bool:
-    """Whether an event meets an autopilot's conditions (each a general field test)."""
-    intents = set(event.get("intents") or ())
-    # the triage model read the message as owed a reply by a real person: its reading
-    # stands for the cheap phrase and history guesses (``READ_BY_TRIAGE``): it asks, is no
-    # closer, and the guesses standing in for that reading pass
-    owed = event.get("triage") == "reply"
-    if owed:
-        event = {**event, "asks": True, "closing": False}
-    for key, want in when.items():
-        if owed and key in ("quiet_sender", "engaged_or_asks"):
-            # a reply reading still needs a sender who is no stranger (the desk rule's
-            # screen): a known customer, supplier or colleague, a known party, a thread the
-            # person is in or a correspondent; a model misread never makes an item for a
-            # cold sender
-            if key == "engaged_or_asks" and not want or key == "engaged_or_asks" and \
-                    not known_sender(event):
-                return False
-            continue
-        if key == "any_of":
-            # a list of condition sets, one of which must hold (each tested as a whole
-            # ``when``); an empty or unreadable list: no
-            if not isinstance(want, list) or not any(
-                    isinstance(sub, Mapping) and sub and matches(sub, event) for sub in want):
-                return False
-            continue
-        if key == "intents_any" and not intents & set(want):
-            return False
-        if key == "intents_none" and intents & set(want):
-            return False
-        if key == "side_in" and event.get("side") not in want:
-            return False
-        if key == "status_in" and str(event.get("status") or "").lower() not in \
-                {str(w).lower() for w in want}:
-            return False
-        if key == "quality_in" and event.get("quality") not in want:
-            return False
-        if key == "object_type_in" and event.get("object_type") not in want:
-            return False
-        if key in ("assigned", "open", "tested", "ended", "organizer_copy",
-                   "external_or_linked", "asks", "engaged", "correspondent", "closing",
-                   "addressed_other", "to_me", "known_party") and \
-                bool(event.get(key)) != bool(want):
-            return False
-        if key == "answers_sender":
-            # [n, share]: the owner answered at least ``share`` of the sender's last
-            # messages, ``n`` or more of them known, each within the answer window the
-            # replay judges in (``sender_answered``: working hours, ``answer_window_hours``);
-            # an event read without it: no
-            n, answered = (list(event.get("sender_answered") or ()) + [0, 0])[:2]
-            if not (isinstance(want, list) and len(want) == 2) or n < int(want[0]) or \
-                    answered < float(want[1]) * n:
-                return False
-            continue
-        if key == "quiet_sender":
-            # [n, share, sides]: not a sender on one of ``sides`` whose last ``n`` or more
-            # known messages the owner answered under ``share`` of (measured 2026-10-06..25:
-            # a colleague's mail the owner answers elsewhere, in chat or in person, was
-            # answered by mail about one time in four; an unknown sender passes)
-            n, answered = (list(event.get("sender_history") or ()) + [0, 0])[:2]
-            if event.get("side") in want[2] and n >= int(want[0]) and \
-                    answered < float(want[1]) * n:
-                return False
-            continue
-        if key == "after_own_post":
-            # [minutes, posts]: the owner wrote in this conversation at most ``minutes``
-            # before it, and ``posts`` or more times in the last ``OWN_POSTS_DAYS`` (an
-            # event read without them, or unreadable: no)
-            last, posts = (list(event.get("own_posts") or ()) + [None, 0])[:2]
-            if not isinstance(last, (int, float)) or isinstance(last, bool) or \
-                    last > want[0] or not isinstance(posts, int) or posts < want[1]:
-                return False
-            continue
-        if key == "usual_answerer":
-            # [n, share]: in this conversation, the owner was the first member to write
-            # after at least ``share`` of the sender's messages of the last
-            # ``OWN_POSTS_DAYS`` (``n`` or more of them known) before this one (an event
-            # read without it: no). Measured on group chats 10-12..11-10, a question no one
-            # @mentioned: the usual first answerer wrote within 24 h after 26 of 31, any
-            # other member after 52 of 125
-            n, mine = (list(event.get("answerer") or ()) + [0, 0])[:2]
-            if not (isinstance(want, list) and len(want) == 2) or n < int(want[0]) or \
-                    mine < float(want[1]) * n:
-                return False
-            continue
-        if key == "cc_min":
-            # at least ``want`` addresses copied on the message (an unreadable list: no)
-            cc = event.get("cc")
-            if not isinstance(cc, list) or len(cc) < want:
-                return False
-            continue
-        if key == "triage_none":
-            # the model's triage of the message (``chat_ask_model.KINDS``) is none of
-            # ``want``; a message it did not read (no model, a failed call) passes
-            if event.get("triage") in want:
-                return False
-            continue
-        if key in ("triage_work_in", "triage_work_none"):
-            # the model read the message as one of ``want`` and named work it leaves the
-            # reader (``triage_work``): ``_in`` needs that reading (a message it did not
-            # read never passes), ``_none`` passes every other message, unread ones too
-            worked = event.get("triage") in want and bool(
-                str(event.get("triage_work") or "").strip())
-            if worked != (key == "triage_work_in"):
-                return False
-            continue
-        if key == "engaged_or_asks" and bool(event.get("engaged") or (
-                event.get("asks") and event.get("correspondent"))) != bool(want):
-            return False
-    return True
-
-
-def known_sender(event: Mapping[str, Any]) -> bool:
-    """Whether a message's sender is no stranger to its reader: a colleague, a known
-    customer or supplier, a known party, or someone they wrote to or in whose thread they
-    wrote (``engagement``)."""
-    return event.get("side") in ("internal", "customer", "supplier") or bool(
-        event.get("known_party") or event.get("engaged") or event.get("correspondent"))
 
 
 def names_reader(text: Any, names: Iterable[str]) -> bool:
@@ -355,7 +228,10 @@ class Queue:
         self.conn.execute("UPDATE events SET state = ?, reason = ?, processed_at = ? "
                           "WHERE event_id = ?", (state, reason, now, event_id))
         if state != "deferred":
-            self.conn.execute("DELETE FROM meta WHERE key = ?", ("tries:" + event_id,))
+            # its tries and the model's decisions (``autopilot_propose``; an item made keeps
+            # its own decision in its body)
+            self.conn.execute("DELETE FROM meta WHERE key IN (?, ?)",
+                              ("tries:" + event_id, DECIDED_PREFIX + event_id))
 
     def tries(self, event_id: str) -> int:
         """How many failed handler tries an event has had so far (counts nothing)."""

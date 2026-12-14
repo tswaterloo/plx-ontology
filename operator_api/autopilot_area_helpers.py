@@ -421,6 +421,11 @@ class _Cleared:
         except Exception:  # noqa: BLE001 - undecidable: not clear
             return False
 
+    def participant_clear(self, oid: str) -> bool:
+        """Someone who only took part in an item: not withheld when serving (business rule
+        2026-11-21); the owner of the data is ``identity_clear``'s."""
+        return True
+
 
 def _identities(reader: Reader) -> set[str]:
     """The signed-in session's own identities (addresses and ids), lower case."""

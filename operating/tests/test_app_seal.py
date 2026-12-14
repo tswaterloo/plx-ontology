@@ -308,6 +308,7 @@ class Census(unittest.TestCase):
         "operator_api.assist_routes": "matter ids, existence and times only",
         "operator_api.ask_answer_cache": "max(read_at) and counts only",
         "operator_api.team_view": "counts only",
+        "operating.people_evidence": "counts of readings per person (asked_of, asking) only (8c831c5846)",
         "operator_api.open_work_tool": "reads matters through assist_matters.as_items (opens)",
         "operating.page_reads": "closed handles arrive as a parameter (po_closing reads them)",
         "operating.purchasing_events": "reads readings' message keys, record numbers and times only",
@@ -665,7 +666,9 @@ def _readings_db(pg, emails):
                  "DROP SCHEMA IF EXISTS biz_sql CASCADE", "CREATE SCHEMA biz", "CREATE SCHEMA biz_sql",
                  "CREATE TABLE biz.emails (handle text PRIMARY KEY, audience_keys text[], sender text, "
                  "subject text, thread text, customers text[], suppliers text[])",
-                 "CREATE VIEW biz_sql.emails AS SELECT * FROM biz.emails"):
+                 "CREATE VIEW biz_sql.emails AS SELECT * FROM biz.emails",
+                 # the Ask's per-copy view the findings read (comms_identity.door_rel)
+                 "CREATE VIEW biz_sql.email_copies AS SELECT * FROM biz.emails"):
         pg.execute(stmt)
     for stmt in [*ar.ddl(), *ar.deltas(), *ar.several(), *cf.feed_ddl(), *cf.feed_key_ddl()]:
         pg.execute(stmt)

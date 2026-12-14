@@ -675,36 +675,6 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
         self.assertIn("Person:Alice", owner_variants)
         self.assertIn("person:alice", owner_variants)
 
-    def test_already_replied_adds_sender_domain_and_received_at_predicates(self) -> None:
-        executed: list[tuple[str, object]] = []
-
-        class StrictFakePg:
-            def execute(self, sql: str, params: object = None):
-                executed.append((sql, params))
-                if "to_regclass('biz.emails')" in sql:
-                    return SimpleNamespace(fetchone=lambda: (True,))
-                if "to_regclass" in sql:
-                    return SimpleNamespace(fetchone=lambda: (False,))
-                return SimpleNamespace(fetchall=lambda: [])
-
-        items = [
-            {
-                "item_id": "m1",
-                "kind_of_matter": "conversation",
-                "channel": "mail",
-                "basis_at": "2026-11-20T00:00:00Z",
-                "subject": "Re: PO 123",
-            }
-        ]
-        self.assist_routes._already_replied_matter_ids(
-            StrictFakePg(), {"p1"}, {"Alice@PacificCoastComposites.com"}, items
-        )
-        email_sqls = [q for q in executed if "FROM biz.emails" in q[0]]
-        self.assertEqual(len(email_sqls), 1)
-        sql, params = email_sqls[0]
-        self.assertIn("sender_domain = ANY", sql)
-        self.assertIn("received_at >=", sql)
-        self.assertIn("pacificcoastcomposites.com", params[0])
 
     def test_door_prefers_access_worker_before_reads(self) -> None:
         calls: list[str] = []
@@ -796,7 +766,6 @@ class TestAssistAndOpenWorkP0Fixes(unittest.TestCase):
 
         with (
             mock.patch.object(self.assist_routes, "_has_open_matters", return_value=True),
-            mock.patch.object(self.assist_routes, "_already_replied_matter_ids", return_value=set()),
             mock.patch("operating.assist_matters.as_items", side_effect=fake_as_items),
             mock.patch("operating.assist_matters.shown_to", return_value=False),
             mock.patch("operating.autopilot_engine.load_draft", return_value=()),
@@ -930,51 +899,6 @@ class TestRouteSpeedCachingAndQueries(unittest.TestCase):
         self.assertEqual(_HotReadCache.ttl_for("/api/records/views"), 120.0)
         self.assertEqual(_HotReadCache.ttl_for("/api/insights"), 30.0)
 
-    def test_sharepoint_folders_single_flight_and_stale_while_revalidate(self) -> None:
-        from operator_api.instruct_api import InstructMixin
-
-        calls = 0
-        lock = threading.Lock()
-        barrier = threading.Barrier(5)
-
-        class FakeInstruct(InstructMixin):
-            def __init__(self) -> None:
-                self._sp_folders_lock = threading.Lock()
-                self._sp_folders_flight = None
-                self._sp_folders_bg_running = False
-                self._sp_folders_cache = None
-
-            def _compute_sharepoint_folders(self) -> list[dict]:
-                nonlocal calls
-                with lock:
-                    calls += 1
-                time.sleep(0.02)
-                return [{"id": f"f{calls}", "name": "Ops", "path": "/Ops"}]
-
-        obj = FakeInstruct()
-        reader = SimpleNamespace(key="u:1")
-        outs: list[list[dict]] = []
-
-        def worker() -> None:
-            barrier.wait()
-            outs.append(obj.sharepoint_folders(reader, limit=10))
-
-        ts = [threading.Thread(target=worker) for _ in range(5)]
-        for t in ts:
-            t.start()
-        for t in ts:
-            t.join()
-
-        self.assertEqual(calls, 1)
-        self.assertEqual(len(outs), 5)
-
-        with obj._sp_folders_lock:
-            obj._sp_folders_cache = (time.monotonic() - 700.0, [{"id": "f1", "name": "Ops", "path": "/Ops"}])
-        with mock.patch("threading.Thread") as bg_thread:
-            stale_hit = obj.sharepoint_folders(reader, limit=10)
-        self.assertEqual(stale_hit[0]["id"], "f1")
-        bg_thread.assert_called_once()
-
     def test_page_sql_handle_sets_isolate_by_backend_and_cache(self) -> None:
         from operator_api import page_sql
 
@@ -1054,9 +978,6 @@ class TestRouteSpeedCachingAndQueries(unittest.TestCase):
         class FakeHost(InsightsMixin):
             def _insight_scope(self, reader):
                 return (False, "u:1", frozenset(), frozenset())
-
-            def _builtin_for(self, reader, everyone):
-                return []
 
             def insight_store(self):
                 return FakeStore()

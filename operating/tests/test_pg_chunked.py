@@ -5,9 +5,11 @@ floor, a window lock and the run budget stop it cleanly before a slice starts; a
 keeps nothing and projects the full run; one run of a job at a time."""
 from __future__ import annotations
 
+import shutil
 import sys
 import types
 import unittest
+from unittest.mock import Mock, patch
 
 from operating.pg import chunked, maintenance
 from operating.tests import pg_testdb
@@ -28,10 +30,63 @@ def slow(conn, n):
     conn.execute("INSERT INTO t (n) VALUES (%s)", (n,))
 
 
+def held_unless_free(conn, n):
+    """Slice 1 is held (a reader on its table, as on the box) until ``free`` has a row."""
+    if n == 1 and not conn.execute("SELECT count(*) FROM free").fetchone()[0]:
+        raise chunked.SliceBlocked("pg_repack_not_rewritten: public.t1: held by views-stream "
+                                   "(pid 42, transaction 900 s)")
+    conn.execute("INSERT INTO t (n) VALUES (%s) ON CONFLICT DO NOTHING", (n,))
+    return {"n": n}
+
+
 def make_job(n=10, parts=2, fn=insert, name="j"):
     return chunked.Job(name=name, slices=[
         chunked.Slice(key=f"{i:03d}", part=f"p{i % parts}", fn=fn, args=(i,), weight=1 + i)
         for i in range(n)])
+
+
+class ReindexAdmissionTests(unittest.TestCase):
+    def test_busy_stale_copy_cleanup_does_not_submit_ddl(self):
+        for load, old, error in ((25, None, chunked.DeferResumable),
+                                 (1, ("stream", 123, 75), chunked.SliceBlocked)):
+            conn = Mock()
+            conn.execute.return_value.fetchone.return_value = (False,)
+            with self.subTest(load=load), patch.object(
+                    maintenance, "_leftovers", return_value=["public.ks_pkey_ccnew"]), patch.object(
+                    maintenance, "_old_snapshot", return_value=old), self.assertRaises(error):
+                maintenance._reindex_one(conn, "public.ks_pkey", 62, 120, 24, 120, load=lambda: load)
+            self.assertFalse(any(call.args[0].startswith(("DROP ", "REINDEX "))
+                                 for call in conn.execute.call_args_list))
+
+    def test_load_jump_during_wal_wait_defers_before_ddl(self):
+        conn = Mock()
+        conn.execute.return_value.fetchone.side_effect = [(False,), (100,)]
+        with patch.object(maintenance, "_leftovers", return_value=[]), patch.object(
+                maintenance, "_density", return_value=20), patch.object(
+                maintenance, "_old_snapshot", return_value=None), patch.object(
+                maintenance.wal_budget.Budget, "for_conn") as budget:
+            with self.assertRaisesRegex(chunked.DeferResumable, "reindex_load_high"):
+                maintenance._reindex_one(conn, "public.ks_pkey", 62, 120, 24, 60,
+                                         load=Mock(side_effect=[1, 25]))
+            budget.return_value.wait.assert_called_once()
+        self.assertFalse(any(call.args[0].startswith(("DROP ", "REINDEX "))
+                             for call in conn.execute.call_args_list))
+
+    def test_snapshot_opened_during_wal_wait_must_clear_before_reindex(self):
+        conn = Mock()
+        conn.execute.return_value.fetchone.side_effect = [(False,), (100,), (75,)]
+        events = []
+        with patch.object(maintenance, "_leftovers", return_value=[]), patch.object(
+                maintenance, "_density", return_value=50), patch.object(
+                maintenance, "_old_snapshot", side_effect=[None, ("stream", 123, 75), None, None]), \
+                patch.object(maintenance.wal_budget.Budget, "for_conn") as budget:
+            budget.return_value.wait.side_effect = lambda **kw: events.append("wal")
+            result = maintenance._reindex_one(conn, "public.ks_pkey", 62, 120, 24, 60,
+                                               load=lambda: 1, sleep=events.append)
+        self.assertEqual(events, ["wal", 60, "wal"])
+        self.assertEqual(result["bytes_after"], 75)
+        self.assertEqual(sum(call.args[0].startswith("REINDEX ")
+                             for call in conn.execute.call_args_list), 1)
 
 
 class _Quiet:
@@ -43,6 +98,39 @@ class _Quiet:
 
 
 QUIET = _Quiet()
+
+
+class DiskUnitTests(unittest.TestCase):
+    def test_free_bytes_and_running_slices_use_the_same_gib_floor(self):
+        hook = chunked.disk_floor("/scratch", 60)
+        pending = chunked.Slice(key="pending", disk_gb=1.5)
+        running = [chunked.Slice(key="running", disk_gb=0.5)]
+        with patch.object(shutil, "disk_usage") as usage:
+            usage.return_value.free = 62 * 1024 ** 3 - 1
+            self.assertIsNotNone(hook(pending, running))
+            usage.assert_called_once_with("/scratch")
+            usage.return_value.free += 1
+            self.assertIsNone(hook(pending, running))
+
+    def test_plain_and_bloat_repack_declare_the_same_full_copy(self):
+        size = 3 * 1024 ** 3 + 8192
+        with patch.object(maintenance, "_sizes", return_value={"public.t": size}):
+            plain, = maintenance.repack(None, tables="public.t").slices
+        candidate = {"table": "public.t", "total_bytes": size}
+        with patch.object(maintenance, "find_bloated_tables", return_value=[candidate]):
+            bloated, = maintenance.bloat_repack(None).slices
+        self.assertEqual(plain.disk_gb, size / 1024 ** 3)
+        self.assertEqual(bloated.disk_gb, plain.disk_gb)
+
+    def test_reindex_declares_padded_gib_and_falls_back_to_full_size(self):
+        conn = Mock()
+        gib = 1024 ** 3
+        for estimate, expected in ((5 * gib, 6), (9 * gib, 10), (None, 10), (0, 10)):
+            with self.subTest(estimate=estimate):
+                conn.execute.return_value.fetchall.return_value = [
+                    ("public.idx", "public.t", 10 * gib, estimate)]
+                sl, = maintenance.reindex(conn, indexes="public.idx").slices
+                self.assertEqual(sl.disk_gb, expected)
 
 
 class ChunkedTests(unittest.TestCase):
@@ -58,6 +146,35 @@ class ChunkedTests(unittest.TestCase):
 
     def marks(self, job="j"):
         return chunked.status(self.dsn, job)["checkpoints"]
+
+    def test_a_held_slice_is_skipped_the_rest_done_and_two_runs_alarm(self):
+        from operating import ops_alarms
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE free (x int)")
+        probes = ops_alarms.Probes()
+        for night in ("n1", "n2"):
+            out = chunked.run(self.dsn, make_job(n=3, fn=held_unless_free, name=f"up-{night}"),
+                              workers=1, log=QUIET)
+            # the slices behind the held one ran; the run says what it skipped, exit 3
+            self.assertEqual((out["state"], out["exit"], out["done"]), ("stopped", 3, 2))
+            self.assertEqual([b["key"] for b in out["blocked"]], ["001"])
+            checks = ops_alarms.upkeep_blocked_checks(self.dsn, probes)
+            if night == "n1":
+                self.assertEqual(checks, [])                  # once is not an alarm
+        self.assertEqual([c["name"] for c in checks], ["pg_upkeep_blocked:001"])
+        self.assertEqual((checks[0]["state"], checks[0]["level"]), ("breach", "high"))
+        self.assertIn("up-n1, up-n2", checks[0]["detail"])
+        self.assertIn("views-stream (pid 42", checks[0]["detail"])   # the holder named
+        said = ops_alarms.line(checks[0])                       # the mailed line
+        self.assertIn("Postgres upkeep blocked on a table", said)
+        self.assertIn("001", said)
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            conn.execute("INSERT INTO free VALUES (1)")
+        out = chunked.run(self.dsn, make_job(n=3, fn=held_unless_free, name="up-n3"),
+                          workers=1, log=QUIET)
+        self.assertEqual((out["state"], out["done"], out["blocked"]), ("done", 3, []))
+        self.assertEqual(ops_alarms.upkeep_blocked_checks(self.dsn, probes), [])  # cleared
+        self.assertEqual(self.rows(), [0, 1, 2])
 
     def test_stopped_run_resumes_to_full_run(self):
         started = []
@@ -263,6 +380,53 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM src").fetchone()[0], copied)
 
 
+@unittest.skipUnless(shutil.which("pg_repack"), "pg_repack client not installed")
+class RepackOutcomeTests(unittest.TestCase):
+    """``maintenance.repack``: pg_repack --no-kill-backend exits 0 when a reader holds the
+    table past --wait-timeout ("Skipping repack ... due to timeout", 12-11 on the box): the
+    slice must stay uncheckpointed (the run stops resumable) and the same run rewrites the
+    table once the reader is gone."""
+
+    def setUp(self):
+        self.name, self.dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, self.name)
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            if conn.execute("SELECT count(*) FROM pg_available_extensions "
+                            "WHERE name = 'pg_repack'").fetchone()[0] == 0:
+                self.skipTest("pg_repack extension not available on this cluster")
+            if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+                                ).fetchone()[0]:
+                self.skipTest("pg_repack runs only as a superuser; this test role is not one")
+            conn.execute("CREATE EXTENSION pg_repack")
+            conn.execute("CREATE TABLE t (id int PRIMARY KEY, v text)")
+            conn.execute("INSERT INTO t SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g")
+            conn.execute("DELETE FROM t WHERE id % 2 = 0")
+
+    def filenode(self, conn):
+        return conn.execute("SELECT pg_relation_filenode('public.t')").fetchone()[0]
+
+    def test_a_skipped_repack_is_not_done_and_the_same_run_rewrites_it(self):
+        with chunked._connect(self.dsn, autocommit=True) as conn, \
+                chunked._connect(self.dsn) as reader:
+            before = self.filenode(conn)
+            reader.execute("SELECT count(*) FROM t").fetchone()   # holds its lock open
+            job = maintenance.repack(conn, tables="public.t", run="r", jobs="1",
+                                     wait_timeout="1")
+            out = chunked.run(self.dsn, job, workers=1, log=QUIET)
+            self.assertEqual((out["state"], out["done"]), ("stopped", 0))
+            self.assertEqual(self.filenode(conn), before)
+            (held,) = out["blocked"]                            # the holder is named
+            self.assertEqual(held["key"], "public.t")
+            self.assertIn(f"pid {reader.info.backend_pid}", held["why"])
+            reader.rollback()
+            again = chunked.run(self.dsn, maintenance.repack(
+                conn, tables="public.t", run="r", jobs="1", wait_timeout="1"),
+                workers=1, log=QUIET)
+            self.assertEqual((again["state"], again["done"]), ("done", 1))
+            self.assertNotEqual(self.filenode(conn), before)
+            self.assertEqual(conn.execute("SELECT count(*) FROM t").fetchone()[0], 10000)
+
+
 class ReindexTests(unittest.TestCase):
     """``maintenance.reindex``: a churned btree index (deletes and inserts, as
     ontology.reader_key_sets' 297M of each left its key 2.9 GB for 148k rows) is found by
@@ -292,7 +456,7 @@ class ReindexTests(unittest.TestCase):
             before = self.size(conn, "public.ks_pkey")
             job = maintenance.reindex(conn, run="t", min_mb="0", max_load="1000")
             self.assertEqual([s.key for s in job.slices], ["public.ks_pkey"])  # calm is not
-            self.assertLess(job.slices[0].disk_gb * 1e9, before)
+            self.assertLess(job.slices[0].disk_gb * 1024 ** 3, before)
             self.assertEqual(job.order, "lightest")
         out = chunked.run(self.dsn, job, workers=1, log=QUIET)
         self.assertEqual((out["state"], out["done"]), ("done", 1))
@@ -304,6 +468,34 @@ class ReindexTests(unittest.TestCase):
                                          "'public.ks_pkey'::regclass").fetchone()[0])
             again = maintenance.reindex(conn, run="t2", min_mb="0", max_load="1000")
             self.assertEqual(again.slices, [])          # nothing bloated is left
+
+    def test_a_half_empty_index_is_rebuilt_and_a_fresh_one_is_not(self):
+        # a quarter of the keys deleted and vacuumed: ~1.9x its estimate at ~52% leaf
+        # density, the band the 12-11 measurement found ~19 GB in (the old 2.0x / 50% lines
+        # left it); the fresh calm key is not touched
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            if not conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user"
+                                ).fetchone()[0]:
+                self.skipTest("pgstattuple needs a superuser to install; this role is not one")
+            conn.execute("CREATE EXTENSION IF NOT EXISTS pgstattuple")   # as on the box
+            conn.execute("CREATE TABLE mid (g int NOT NULL, k text PRIMARY KEY)")
+            conn.execute("INSERT INTO mid SELECT g, md5(g::text) FROM generate_series(1, 40000) g")
+            conn.execute("DELETE FROM mid WHERE g % 4 = 0")
+            conn.execute("VACUUM ANALYZE mid")
+            before = self.size(conn, "public.mid_pkey")
+            density = maintenance._density(conn, "public.mid_pkey")
+            self.assertGreater(density, 50.0)
+            self.assertLess(density, maintenance.REINDEX_MAX_DENSITY)
+            job = maintenance.reindex(conn, run="t", min_mb="0", max_load="1000",
+                                      skip="public.ks")
+            self.assertEqual([s.key for s in job.slices], ["public.mid_pkey"])
+        out = chunked.run(self.dsn, job, workers=1, log=QUIET)
+        self.assertEqual((out["state"], out["done"]), ("done", 1))
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            self.assertLess(self.size(conn, "public.mid_pkey") * 10, before * 7)
+            self.assertEqual(conn.execute("SELECT count(*) FROM mid").fetchone()[0], 30000)
+            self.assertEqual(maintenance.reindex(conn, run="t2", min_mb="0", max_load="1000",
+                                                 skip="public.ks").slices, [])
 
     def test_the_trains_tables_are_never_rebuilt(self):
         # a churned key on search.chunks (a table the data-protection trains swap): left
@@ -357,7 +549,7 @@ class ReindexTests(unittest.TestCase):
     def test_high_load_waits_then_fails_closed(self):
         slept = []
         with chunked._connect(self.dsn, autocommit=True) as conn:
-            loads = iter([15.0, 14.0, 9.0])
+            loads = iter([15.0, 14.0, 9.0, 9.0])
             got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 30, 12.0, 600,
                                            load=lambda: next(loads), sleep=slept.append)
             self.assertIn("bytes_after", got)
@@ -367,6 +559,33 @@ class ReindexTests(unittest.TestCase):
                                          load=lambda: 20.0, sleep=slept.append)
             self.assertIn("reindex_load_high", str(err.exception))
 
+    def test_an_older_snapshot_is_waited_for_then_named_when_it_stays(self):
+        # 12-06/09/10: a pg_dump's or the views refresh's snapshot (20-25 min) made REINDEX
+        # CONCURRENTLY time out and fail the whole upkeep; it now starts once none is older
+        # than half its lock wait, or stops resumable naming the session
+        slept = []
+        with chunked._connect(self.dsn, autocommit=True) as conn, \
+                chunked._connect(self.dsn, autocommit=False) as other:
+            other.execute("SET application_name = 'views-stream'")
+            # an open cursor holds its snapshot, as the views refresh's stream does
+            other.execute("DECLARE stream NO SCROLL CURSOR FOR SELECT n FROM calm")
+            other.execute("FETCH FORWARD 10 FROM stream").fetchall()
+            conn.execute("SELECT pg_sleep(1.2)")
+            with self.assertRaises(chunked.DeferResumable) as err:
+                maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 2, 1000.0, 120,
+                                         sleep=slept.append)
+            self.assertIn("reindex_old_snapshot: views-stream", str(err.exception))
+            self.assertEqual(len(slept), 2)                         # waited, then stopped
+
+            def end_it(_s):
+                slept.append(_s)
+                other.rollback()                                    # the stream ends
+            got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 2, 1000.0, 120,
+                                           sleep=end_it)
+            self.assertIn("bytes_after", got)
+            self.assertFalse(conn.execute(
+                "SELECT count(*) FROM pg_index WHERE NOT indisvalid").fetchone()[0])
+
     def test_a_stopped_rebuild_leaves_no_invalid_copy(self):
         import psycopg
         # an open writer of the table: CONCURRENTLY makes its copy's catalog entry, then
@@ -375,15 +594,38 @@ class ReindexTests(unittest.TestCase):
         self.addCleanup(held.close)
         held.execute("LOCK TABLE ks IN ROW EXCLUSIVE MODE")
         with chunked._connect(self.dsn, autocommit=True) as conn:
-            with self.assertRaises(RuntimeError) as err:   # the writer blocks the drop too
+            # the writer blocks the drop too: no wait left, the slice stops resumable (exit
+            # 3, not a real success for the timer alarm) naming the copy it leaves
+            with self.assertRaises(chunked.DeferResumable) as err:
                 maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 1, 1000.0, 0)
-            self.assertIn("reindex_stopped: public.ks_pkey: LockNotAvailable", str(err.exception))
+            self.assertIn("reindex_lock_busy: public.ks_pkey", str(err.exception))
             self.assertIn("public.ks_pkey_ccnew", str(err.exception))
             self.assertEqual(maintenance._leftovers(conn, "public.ks_pkey"),
                              ["public.ks_pkey_ccnew"])
             held.rollback()                               # the old transaction ends
             got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 30, 1000.0, 0)
             self.assertIn("bytes_after", got)             # the next run drops it first
+            self.assertEqual(conn.execute("SELECT count(*) FROM pg_index WHERE NOT "
+                                          "indisvalid").fetchone()[0], 0)
+
+    def test_a_lock_wait_that_runs_out_waits_again_and_completes(self):
+        import psycopg
+        # a writer opened after the snapshot check: the rebuild's lock wait runs out, its
+        # invalid copy is dropped once the writer ends, and the same slice completes
+        held = psycopg.connect(self.dsn)
+        self.addCleanup(held.close)
+        held.execute("LOCK TABLE ks IN ROW EXCLUSIVE MODE")
+        slept = []
+
+        def writer_ends(_s):
+            slept.append(_s)
+            held.rollback()
+        with chunked._connect(self.dsn, autocommit=True) as conn:
+            got = maintenance._reindex_one(conn, "public.ks_pkey", 101.0, 1, 1000.0, 600,
+                                           sleep=writer_ends)
+            self.assertIn("bytes_after", got)
+            self.assertGreaterEqual(len(slept), 1)
+            self.assertEqual(maintenance._leftovers(conn, "public.ks_pkey"), [])
             self.assertEqual(conn.execute("SELECT count(*) FROM pg_index WHERE NOT "
                                           "indisvalid").fetchone()[0], 0)
 

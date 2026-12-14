@@ -64,6 +64,33 @@ class MigrationTest(unittest.TestCase):
         params = self.conn.execute("SELECT DISTINCT params FROM plx_meta.migrations").fetchall()
         self.assertEqual(params, [(values,)])
 
+    def test_narrow_status_counts_current_chunks_without_inline_vectors(self) -> None:
+        model = "BAAI/bge-m3"
+        migrate.migrate(self.conn, values={"embed_model": model, "embed_dim": 1024})
+        self.conn.execute("CREATE TABLE search.chunk_vectors_k_mail PARTITION OF "
+                          "search.chunk_vectors FOR VALUES IN ('mail')")
+        for key in ("a", "b"):
+            insert_chunk(self.conn, key, content_sha=sha("shared"))
+        insert_chunk(self.conn, "other-kind", content_sha=sha("shared"), kind="file")
+        insert_chunk(self.conn, "old-model")
+        for key, name in (("shared", model), ("old-model", "legacy"), ("stale", model)):
+            self.conn.execute(
+                "INSERT INTO search.chunk_vectors VALUES "
+                "('mail', %s, %s, array_fill(1::real, ARRAY[1024])::halfvec)",
+                (sha(key), name))
+        self.assertEqual(schema_check.summary(self.conn)["chunks_embedded"], 0)
+        self.conn.execute("UPDATE search.vector_mode SET mode = 'narrow'")
+        self.assertEqual(schema_check.summary(self.conn)["chunks_embedded"], 2)
+        self.conn.execute("DROP TRIGGER reader_bits_sync ON search.chunks")
+        self.conn.execute("ALTER TABLE search.chunks DROP COLUMN embedding, DROP COLUMN embed_model")
+        self.assertEqual(schema_check.summary(self.conn)["chunks_embedded"], 2)
+        self.assertEqual(schema_check.check(self.conn, model=model), [])
+        self.assertIn("column_type:search.chunk_vectors.embedding:halfvec(1024)!=halfvec(3072)",
+                      schema_check.check(self.conn, model="openai:text-embedding-3-large"))
+        self.conn.execute("UPDATE search.vector_mode SET mode = 'chunks'")
+        self.assertIn("column_missing:search.chunks.embedding",
+                      schema_check.check(self.conn, model=model))
+
     def test_the_marked_documents_read_is_served_by_its_partial_index(self) -> None:
         """The marked documents read (every serving process, every two minutes) reads the
         marked chunks from ``chunks_marked``, never every chunk."""
@@ -203,6 +230,68 @@ class MigrationTest(unittest.TestCase):
             "AND tsv @@ to_tsquery('simple', '4411') AND tsv @@ to_tsquery('purchasing')"
         ).fetchall()
         self.assertEqual(found, [("ok",)])
+
+    def test_set_embedding_refuses_narrow_changes_even_with_a_cached_inline_mode(self) -> None:
+        from operating.pg import chunk_vectors as cv
+
+        migrate.migrate(self.conn, values={"embed_model": "m", "embed_dim": 3})
+        self.addCleanup(cv.clear_cache)
+        insert_chunk(self.conn, "a", embedding="[1,2,3]", embed_model="m")
+        self.conn.execute("INSERT INTO search.chunk_vectors (kind, content_sha, embed_model, "
+                          "embedding) VALUES ('mail', %s, 'm', '[3,2,1]')", (sha("a"),))
+        self.assertEqual(cv.mode(self.conn), "chunks")
+        self.conn.commit()
+        with psycopg.connect(self.dsn) as other:
+            other.execute("UPDATE search.vector_mode SET mode = 'narrow'")
+        self.assertEqual(cv.mode(self.conn), "chunks")
+        self.assertFalse(migrate.set_embedding(self.conn, "m", 3)["changed"])
+        for model, dim in (("other", 3), ("m", 4), ("other", 4)):
+            with self.subTest(model=model, dim=dim), self.assertRaisesRegex(
+                    migrate.MigrationError, "unsupported_in_narrow_mode"):
+                migrate.set_embedding(self.conn, model, dim)
+        self.assertEqual(self.conn.execute(
+            "SELECT model, dim FROM search.embedding_config").fetchone(), ("m", 3))
+        self.assertEqual(self.conn.execute(
+            "SELECT embedding::text, embed_model FROM search.chunks").fetchall(), [("[1,2,3]", "m")])
+        self.assertEqual(self.conn.execute(
+            "SELECT embedding::text, embed_model FROM search.chunk_vectors").fetchall(),
+            [("[3,2,1]", "m")])
+        self.conn.commit()
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = cli.main(["--dsn", self.dsn, "set-embedding", "--model", "other", "--dim", "4"])
+        self.assertEqual((code, json.loads(output.getvalue())["detail"]),
+                         (1, "embedding_reset_unsupported_in_narrow_mode"))
+
+    def test_set_embedding_requires_a_mode_after_vector_storage_is_installed(self) -> None:
+        migrate.migrate(self.conn, values={"embed_model": "m", "embed_dim": 3})
+        self.conn.execute("DELETE FROM search.vector_mode")
+        with self.assertRaisesRegex(migrate.MigrationError, "invalid_vector_mode"):
+            migrate.set_embedding(self.conn, "other", 4)
+        self.conn.execute("ALTER TABLE search.vector_mode RENAME TO hidden_mode")
+        with self.assertRaisesRegex(migrate.MigrationError, "missing_vector_mode"):
+            migrate.set_embedding(self.conn, "other", 4)
+
+    def test_set_embedding_before_vector_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for version, _, path in migrate.migration_files():
+                if version < 52:
+                    shutil.copy(path, tmp)
+            migrate.migrate(self.conn, directory=Path(tmp), values={"embed_model": "m", "embed_dim": 3})
+        self.assertTrue(migrate.set_embedding(self.conn, "other", 4)["changed"])
+
+    def test_set_embedding_prevents_switch_until_commit(self) -> None:
+        from operating.pg import chunk_vectors as cv
+
+        migrate.migrate(self.conn, values={"embed_model": "m", "embed_dim": 3})
+        with self.conn.transaction():
+            self.assertTrue(migrate.set_embedding(self.conn, "other", 3)["changed"])
+            # Check the lock without blocking before asking a real switch to run.
+            with psycopg.connect(self.dsn) as other:
+                self.assertFalse(other.execute("SELECT pg_try_advisory_xact_lock(%s)",
+                                               (migrate.LOCK_KEY,)).fetchone()[0])
+            self.assertEqual(cv.switch(self.dsn, "narrow"), {"refused": "vector_maintenance_running"})
+        self.assertEqual(cv.switch(self.dsn, "narrow"), {"mode": "narrow"})
 
     def test_set_embedding_retypes_vectors_and_clears_the_old_model(self) -> None:
         migrate.migrate(self.conn, values={"embed_model": "BAAI/bge-m3", "embed_dim": 1024})

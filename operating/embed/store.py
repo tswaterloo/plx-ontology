@@ -15,7 +15,6 @@ compares like with like), a wider one is refused.
 
 from __future__ import annotations
 
-import re
 from typing import Any, Iterable, Iterator, Sequence
 
 import numpy as np
@@ -61,16 +60,9 @@ def connect(dsn: str) -> Any:
     return psycopg.connect(dsn, autocommit=False)
 
 
-def column_dim(conn: Any, table: str = "chunks", column: str = "embedding") -> int | None:
-    row = conn.execute(
-        "SELECT format_type(a.atttypid, a.atttypmod) FROM pg_attribute a "
-        "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
-        "WHERE n.nspname = 'search' AND c.relname = %s AND a.attname = %s AND NOT a.attisdropped",
-        (table, column)).fetchone()
-    if row is None:
-        return None
-    found = re.search(r"\((\d+)\)", row[0] or "")
-    return int(found.group(1)) if found else None
+def column_dim(conn: Any, table: str | None = None, column: str = "embedding") -> int | None:
+    from operating.pg import chunk_vectors
+    return chunk_vectors.column_dim(conn, table, column)
 
 
 def require_schema(conn: Any) -> None:
@@ -156,17 +148,23 @@ class ChunkWriter:
         new["markings"] = _STICKY_MARKINGS
         changed = " OR ".join(f"t.{col} IS DISTINCT FROM {new[col]}"
                               for col in _CHUNK_COLUMNS if col != "chunk_id")
+        # Narrow vector storage can coexist with legacy columns. Inspect the target
+        # each batch: a reused writer or its temp table may predate a schema change.
+        legacy = {name for (name,) in cur.execute(
+            "SELECT attname FROM pg_attribute WHERE attrelid = 'search.chunks'::regclass "
+            "AND NOT attisdropped AND attname IN ('embedding', 'embed_model')").fetchall()}
+        # A rewritten text always leaves its old cluster, and loses any inline vector.
+        resets = "".join(
+            f", {col} = CASE WHEN t.content_sha = EXCLUDED.content_sha THEN t.{col} END"
+            for col in ("embedding", "dup_group", "embed_model")
+            if col == "dup_group" or col in legacy)
         rows = cur.execute(
             f"INSERT INTO search.chunks AS t ({cols}, updated_at) "
             f"SELECT DISTINCT ON (chunk_id) {cols}, now() FROM stage_chunks "
             f"ORDER BY chunk_id "
             f"ON CONFLICT (chunk_id) DO UPDATE SET "
             + ", ".join(f"{col} = {new[col]}" for col in _CHUNK_COLUMNS if col != "chunk_id")
-            + ", embedding = CASE WHEN t.content_sha = EXCLUDED.content_sha THEN t.embedding END"
-            # a rewritten text leaves its old cluster (the next full dedup places it again)
-            ", dup_group = CASE WHEN t.content_sha = EXCLUDED.content_sha THEN t.dup_group END"
-            ", embed_model = CASE WHEN t.content_sha = EXCLUDED.content_sha THEN t.embed_model "
-            "END, updated_at = now() WHERE " + changed + " RETURNING (xmax = 0)").fetchall()
+            + resets + ", updated_at = now() WHERE " + changed + " RETURNING (xmax = 0)").fetchall()
         inserted = sum(1 for r in rows if r[0])
         self.inserted += inserted
         self.updated += len(rows) - inserted
@@ -351,7 +349,7 @@ def purge_excluded(conn: Any, exclusion: Any) -> dict[str, int]:
     bad = {k for k in keys if not exclusion.unit_clear(k)}
     if conn.execute("SELECT to_regclass('search.audience_units')").fetchone()[0] is not None:
         for key, people in conn.execute("SELECT audience_key, people FROM search.audience_units"):
-            if any(not exclusion.identity_clear(p) for p in people or ()):
+            if any(not exclusion.participant_clear(p) for p in people or ()):
                 bad.add(key)
     if not bad:
         return {"units": 0, "rows": 0}
@@ -386,7 +384,7 @@ def reuse_embeddings(conn: Any, model: str) -> int:
     """Rows whose content another row already embedded with ``model`` take that vector
     (in 'narrow' mode a vector is per kind and hash already: nothing to copy)."""
     from operating.pg import chunk_vectors
-    if chunk_vectors.narrow(conn):
+    if chunk_vectors.writing_narrow(conn):
         conn.commit()
         return 0
     n = conn.execute(
@@ -507,7 +505,7 @@ def store_embeddings(conn: Any, model: str, dim: int, shas: Sequence[str],
     hash left partly unwritten stays pending and continues on the next pass)."""
     from operating.pg import chunk_vectors
     texts = [vector_text(v, dim) for v in vectors]
-    if chunk_vectors.narrow(conn):
+    if chunk_vectors.writing_narrow(conn):
         return chunk_vectors.store(conn, model, dim, shas, texts)
     params = {"model": model, "shas": list(shas), "texts": texts, "cap": row_cap}
     if row_cap is None:

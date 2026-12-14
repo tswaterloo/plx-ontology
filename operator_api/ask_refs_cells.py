@@ -28,6 +28,9 @@ class UnitsMixed(RefError):
 
 
 _ISO_CURRENCY_CODES = frozenset({"CAD", "USD", "EUR", "GBP", "AUD", "CHF"})
+# the decimals of every currency the host knows (ISO 4217 minor units): an amount printed
+# as money (``| money``) is printed to its cent
+CURRENCY_PLACES = 2
 _COL_CCY_RX = re.compile(r"(?:^|[^A-Za-z])(CAD|USD|EUR|GBP|AUD|CHF)(?:$|[^A-Za-z])", re.I)
 _COL_PCT_RX = re.compile(r"(?:%|(?:^|[^A-Za-z])(?:pct|percent|percentage)(?:$|[^A-Za-z]))", re.I)
 _NON_MONEY_COL_NAMES = frozenset({
@@ -200,7 +203,8 @@ class Value:
     date: Optional[dt.date] = None
     text: Optional[str] = None
     exact: bool = True    # read as stored (a cell, a count, a sum): printed at its own scale
-    money: bool = False   # a column the views type money (profile ``kind``): 2 decimals
+    money: bool = False   # a column the views type money (profile ``kind``), or said money
+    said: bool = False    # the writer said its format is money (``| money``): to the cent
     currency: Optional[str] = None  # ISO currency code when known (prevents CAD + USD mixing)
     unit: Optional[str] = None      # unit tag when known (e.g. "pct")
     literal: bool = False           # plain numeric literal in expression (e.g. 100)
@@ -223,8 +227,8 @@ MAYBE_WITHHELD = "not recorded, or withheld at your access level"
 _SMALL_MEANS = {"days_late": "not late"}
 # the start of a clause of a column's definition saying what its empty value is: at the
 # start of the definition or of one of its clauses ("; empty when", ", empty when",
-# "(empty: ...", ": NULL when"), never "why required_date is empty: ..." (another column's)
-_VIEW_EMPTY = re.compile(r"(?:^|[;,(:]\s*)(?:empty|null)\b\s*(?P<lead>:\s*|(?=(?:when|for|if)\s))",
+# "(empty: ...", ": NULL when", a new sentence ". Empty when"), never "why required_date is empty: ..." (another column's)
+_VIEW_EMPTY = re.compile(r"(?:^|[;,(:]\s*|\.\s+)(?:empty|null)\b\s*(?P<lead>:\s*|(?=(?:when|for|if)\s))",
                          re.I)
 # A quantity's unit: its own ``<col>_unit``/``<col>_uom`` column, else the row's one unit column.
 _QTY_COL = re.compile(r"(?:^|_)(?:qty|quantity)(?:_|$)", re.I)
@@ -282,6 +286,8 @@ def _clause(doc: str, at: int) -> str:
             break
         out.append(ch)
     said = " ".join("".join(out).split())
+    # one sentence may state several cases ("Empty when A, and when B: why"): the cell says the first
+    said = re.split(r",\s+and\s+(?:when|for|if)\b", said, maxsplit=1)[0]
     return said + ")" * depth   # a parenthesis the definition never closed
 
 

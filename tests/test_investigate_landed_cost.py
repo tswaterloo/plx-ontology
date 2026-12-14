@@ -58,12 +58,12 @@ NOTES = {"lead_tier_links_followed"}
 
 
 def _routed(test: unittest.TestCase, who: list) -> None:
-    """Every answerer is a Portal Department code (seed-rules.ts@48d76e835:19-38
-    ROUTING_DEPARTMENTS, read here through employee_permissions' own copy of it) or a typed
-    ``undeclared:<owner>`` label, never free text."""
-    from operating.employee_permissions import PORTAL_DEPARTMENT_CODES
+    """Every answerer is a Portal Department code (the process format's owner_role, the codes
+    ``operating.answerers`` routes to) or a typed ``undeclared:<owner>`` label, never free
+    text."""
+    from operating import answerers
     for label in who:
-        test.assertTrue(label in set(PORTAL_DEPARTMENT_CODES.values())
+        test.assertTrue(label in answerers.departments()
                         or (label.startswith("undeclared:") and len(label) > 11), label)
 
 

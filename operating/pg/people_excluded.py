@@ -9,19 +9,24 @@ here once per delta, never per row: the object versions that are an excluded per
 data (migration 0040, ``ontology.people_excluded_objects``):
 
 * ``own_unit``: every version of an object in an excluded person's own unit (their mailbox
-  ``mail:<oid>``, calendar ``meetings:calendar:<oid>`` or organizer unit
-  ``meetings:organizer:<oid>``), and of one whose owner is no object id (nothing can clear
-  it; the full reader's policy denied those units before, ``ontology_host.
-  _full_reader_policy``);
-* ``participant``: every version of a message, chat message or event whose sender,
-  To/Cc/Bcc recipient, organizer or participant the participant rule withholds
-  (``operating.excluded_people.participants_withheld``: an excluded person, or a tenant
-  identity nothing can decide).
+  ``mail:<oid>`` or calendar ``meetings:calendar:<oid>``), and of a mailbox, calendar or
+  organizer unit whose owner is no object id (nothing can clear it; the full reader's
+  policy denied those units before, ``ontology_host._full_reader_policy``). The transcripts
+  of a meeting they organised (``meetings:organizer:<oid>``) are not theirs alone: its
+  attendees and the full readers read them like any meeting's (owner 2026-12-13; until
+  2026-12-14 that unit was owner-only too);
+* ``uncaptured``: a served mail, Teams or meetings version whose captured row the capture
+  no longer holds (nothing can decide it).
 
-Not covered ("excluded people aren't that deep"): an
-email of someone else that merely quotes their address in its body, and business records
-(contacts, supplier rows, MC tasks, list items, GL lines) naming them as a contact or
-creator. Those stay visible.
+Not covered: a message, chat message, meeting
+or attachment an excluded person sent, received, was copied on or took part in, in anyone
+else's unit; an email that quotes their address; business records (contacts, supplier rows,
+MC tasks, list items, GL lines) naming them. Those are read like any other: the partners'
+own mail is kept out of tuning, evaluation and learning only (``excluded_people.
+tuning_barred``), and every agent serving a person reads as that person does. The set held
+1,285,636 such ``participant`` objects until 2026-12-08; a set still holding rows of a reason
+this code no longer decides is reported by :func:`update` (``rule_stale``) and cleared by the
+next :func:`build`.
 
 The rows never leave Postgres: a process reads only the
 state row (:func:`excluded`, re-read every ``REFRESH_S``), a full reader's object filter is a
@@ -74,7 +79,7 @@ REFRESH_S = 30.0   # the state row only: one short statement
 RETRY_S = 30.0
 # ``uncaptured``: a served mail, Teams or meetings version whose captured row the capture no
 # longer holds (purged, another store generation): its item gate admits it for nobody.
-REASONS = ("own_unit", "participant", "uncaptured")
+REASONS = ("own_unit", "uncaptured")
 # The handle schemes the set decides whole (their item gate is the people exclusion over the
 # capture's rows); every other scheme (SharePoint files, list items, originals) keeps its gate.
 COVERED_SCHEMES = ("graph-mail", "teams-chat", "teams-channel", "calendar-event",
@@ -82,8 +87,10 @@ COVERED_SCHEMES = ("graph-mail", "teams-chat", "teams-channel", "calendar-event"
 _TEAMS = ("teams-chat", "teams-channel")
 _MEETINGS = ("calendar-event", "planner-task", "meeting-transcript")
 _MEETING_PARTS = ("calendar", "plan", "organizer")
-# A person's own units: their mailbox, calendar and organizer (transcripts) unit.
-OWN_PREFIXES = ("mail:", "meetings:calendar:", "meetings:organizer:")
+# A person's own units: their mailbox and calendar (owner-only when theirs). An organizer
+# (transcripts) unit is in the set only when its owner is no object id (fail closed).
+OWN_PREFIXES = ("mail:", "meetings:calendar:")
+ORGANIZER_PREFIX = "meetings:organizer:"
 
 
 @dataclass(frozen=True)
@@ -504,9 +511,9 @@ def forget() -> None:
 
 def own_unit_keys(store_keys: Iterable[str], guard: Any) -> list[str]:
     """The audience keys of ``store_keys`` the full reader's policy denies
-    (``ontology_host._full_reader_policy``): an excluded person's own unit (the guard
-    decides the owner, as there), a person's unit whose owner is no object id, and a
-    ``meetings:`` key of no unit kind it grants (fail closed)."""
+    (``ontology_host._full_reader_policy``): an excluded person's own mailbox or calendar
+    (the guard decides the owner, as there), a person's unit whose owner is no object id,
+    and a ``meetings:`` key of no unit kind it grants (fail closed)."""
     from integrations.people_exclusion import is_object_id
     from operating.excluded_people import people_excluded
     out = []
@@ -517,6 +524,10 @@ def own_unit_keys(store_keys: Iterable[str], guard: Any) -> list[str]:
             if part not in _MEETING_PARTS or not owner.strip():
                 out.append(key)   # no meetings unit the full reader's policy grants
                 continue
+        if key.startswith(ORGANIZER_PREFIX):
+            if not is_object_id(key[len(ORGANIZER_PREFIX):].strip().lower()):
+                out.append(key)
+            continue
         prefix = next((p for p in OWN_PREFIXES if key.startswith(p)), None)
         if prefix is None:
             continue
@@ -524,22 +535,6 @@ def own_unit_keys(store_keys: Iterable[str], guard: Any) -> list[str]:
         if not is_object_id(owner) or people_excluded(guard, [owner]):
             out.append(key)
     return sorted(set(out))
-
-
-def participant_rows(records: Iterable[tuple[str, str, Sequence[Any], Sequence[Any]]],
-                     withheld: Callable[[Sequence[Any], Sequence[Any]], bool]
-                     ) -> Iterable[tuple[str, str, str]]:
-    """(handle, object id, ``participant``) for each record version ((object id, handle,
-    senders, recipients)) the participant rule ``withheld(senders, recipients)`` withholds
-    (``excluded_people.participants_withheld`` over the people directory). A rule that
-    raises withholds (fail closed)."""
-    for object_id, handle, senders, recipients in records:
-        try:
-            out = withheld(senders, recipients) is not False
-        except Exception:  # noqa: BLE001 - undecidable: withheld
-            out = True
-        if out:
-            yield handle, object_id, "participant"
 
 
 def _checked(rows: Iterable[tuple[str, str, str]]) -> dict[tuple[str, str], str]:
@@ -655,22 +650,14 @@ def verify(conn: Any) -> dict[str, Any]:
 
 
 
-# The participant half reads the capture stores the item gates read (mail, Teams, meetings),
+# The capture half reads the capture stores the item gates read (mail, Teams, meetings),
 # read-only, and decides each served version as its gate does for a full reader:
-# * mail (``CaptureCaseHostTools._mail_search_gate`` + ``RuntimeCitations``): the latest
-#   captured row of the message; withheld when its mailbox is not captured or the exclusion
-#   names it (``own_unit``), when it names an address the last purge left undecided, or the
-#   participant rule withholds its From/Sender (required) or any To/Cc/Bcc (``participant``);
-#   an attachment, page or member with its message, and an attachment for the mail its bytes
-#   carry (``MailCaptureStore.carried_withholds``);
-# * Teams (``CaseRuntime._capture_resolve``): ``people_excluded`` or the participant rule
-#   (object ids only) over the row's ``from``, ``participants`` and the chat's ACL identities;
-# * meetings: the same over organizer, attendees, assignees, created_by, completed_by and the
-#   ACL identities (every address too);
-# * a served version the capture holds no row of: ``uncaptured``.
-# Offline: the guard decides addresses with what the mail capture recorded
-# (``people_exclusion.with_directory``: its mailboxes, its last tenant listing), never a live
-# listing; an address only a live listing could decide stays withheld (fail closed).
+# * mail: the latest captured row of the message; ``own_unit`` when its mailbox is not
+#   captured or the exclusion names the mailbox's owner; an attachment, page or member with
+#   its message;
+# * Teams and meetings: ``uncaptured`` when the capture holds no row of the served version.
+# Who sent, received or took part in a message, chat or meeting decides nothing (owner
+# decisions 2026-11-21 and 2026-11-23).
 
 _WORK: dict[str, Any] = {}
 
@@ -695,108 +682,56 @@ def _ro(path: Any) -> Any:
         return db
 
 
-_MAIL_SQL = ("SELECT m.l1_handle, m.mailbox_id, json_extract(m.record, '$.from', "
-             "'$.sender', '$.to', '$.cc', '$.bcc'), {free} FROM messages m WHERE {where} "
+_MAIL_SQL = ("SELECT m.l1_handle, m.mailbox_id FROM messages m WHERE {where} "
              "AND m.version_id = (SELECT MAX(x.version_id) FROM messages x "
              "WHERE x.l1_handle = m.l1_handle)")
 
 
-def _mail_reason(mailbox: Any, named: Any, readable: Any, boxes: frozenset,
-                 directory: Any, memo: dict) -> str:
+def _mail_reason(mailbox: Any, boxes: frozenset) -> str:
     """One message's latest captured row decided as its gate decides it for a full
-    reader: ``own_unit``, ``participant`` or ``-`` (served)."""
-    from operating.excluded_people import participants_withheld
-    if mailbox not in boxes:
-        return "own_unit"
-    if not readable:
-        return "participant"
-    values = json.loads(named) if named is not None else [None] * 5
-    sent, to = (values[0], values[1]), tuple(values[2:5])
-    key = (json.dumps(sent, sort_keys=True), json.dumps(to, sort_keys=True), mailbox)
-    if key not in memo:
-        try:
-            memo[key] = participants_withheld(directory, [list(to)], sender=list(sent),
-                                              sender_required=True,
-                                              mailbox=mailbox) is not False
-        except Exception:  # noqa: BLE001 - undecidable: withheld
-            memo[key] = True
-    return "participant" if memo[key] else "-"
+    reader: ``own_unit`` (a mailbox not captured, or an excluded person's) or ``-``
+    (served)."""
+    return "-" if mailbox in boxes else "own_unit"
 
 
 def _mail_chunk(bounds: tuple[int, int]) -> tuple[str, int]:
     """One worker's slice of the mail capture (version ids ``bounds``): every message's
     latest row decided, written as ``handle<TAB>reason`` (``-``: served) to a file of its
     own (the parent COPYs them; nothing large crosses the process boundary)."""
-    import sqlite3
-    from integrations.capture_mail import undecided_free_sql
     work = _WORK
-    directory, boxes = work["directory"], work["boxes"]
+    boxes = work["boxes"]
     db = _ro(work["mail_db"])
-    db.row_factory = sqlite3.Row
-    free = undecided_free_sql(db, "m")
-    memo: dict[Any, bool] = {}
     out = os.path.join(work["tmp"], f"mail-{bounds[0]}.tsv")
     count = 0
     with open(out, "w", encoding="utf-8") as fh:
-        for handle, mailbox, named, readable in db.execute(_MAIL_SQL.format(
-                free=free, where="m.version_id >= ? AND m.version_id < ?"), bounds):
+        for handle, mailbox in db.execute(_MAIL_SQL.format(
+                where="m.version_id >= ? AND m.version_id < ?"), bounds):
             count += 1
             if "\t" in handle or "\n" in handle:
                 raise ValueError("handle_invalid")
-            reason = _mail_reason(mailbox, named, readable, boxes, directory, memo)
+            reason = _mail_reason(mailbox, boxes)
             fh.write(f"{handle}\t{reason}\n")
     db.close()
     return out, count
 
 
-def _mail_messages(mail_db: str, messages: Sequence[str], boxes: frozenset, directory: Any
+def _mail_messages(mail_db: str, messages: Sequence[str], boxes: frozenset
                    ) -> dict[str, str]:
     """The given messages' latest captured rows decided (``_mail_reason``), in this
     process (:func:`update`'s few new messages); a message the capture holds no row of is
     absent."""
-    import sqlite3
-    from integrations.capture_mail import undecided_free_sql
     db = _ro(mail_db)
     try:
-        db.row_factory = sqlite3.Row
-        free = undecided_free_sql(db, "m")
-        memo: dict[Any, bool] = {}
         out: dict[str, str] = {}
         for lo in range(0, len(messages), CARRIED_BATCH):
             batch = list(messages[lo:lo + CARRIED_BATCH])
             marks = ",".join("?" * len(batch))
-            for handle, mailbox, named, readable in db.execute(_MAIL_SQL.format(
-                    free=free, where=f"m.l1_handle IN ({marks})"), batch):
-                out[handle] = _mail_reason(mailbox, named, readable, boxes, directory, memo)
+            for handle, mailbox in db.execute(_MAIL_SQL.format(
+                    where=f"m.l1_handle IN ({marks})"), batch):
+                out[handle] = _mail_reason(mailbox, boxes)
         return out
     finally:
         db.close()
-
-
-def _capture_named(scheme: str, row: Mapping[str, Any], meta: Mapping[str, Any]) -> list:
-    """What a Teams or meetings item gate names of a captured row (``CaseRuntime.
-    _capture_resolve``)."""
-    acl = ((meta or {}).get("source_acl") or {}).get("identities")
-    if scheme in _TEAMS:
-        named = [row.get("from"), row.get("participants")]
-        if scheme == "teams-chat":
-            named.append(acl)
-        return named
-    return [*(row.get(k) for k in ("organizer", "attendees", "assignees", "created_by",
-                                   "completed_by")), acl]
-
-
-def capture_withheld(scheme: str, row: Mapping[str, Any], meta: Mapping[str, Any],
-                     guard: Any, directory: Any) -> bool:
-    """Whether a captured Teams or meetings row is withheld from every reader now (its
-    item gate's people checks); any failure withholds."""
-    from operating.excluded_people import participants_withheld, people_excluded
-    try:
-        named = _capture_named(scheme, row, meta)
-        return bool(people_excluded(guard, named)) or participants_withheld(
-            directory, [named], object_ids_only=scheme in _TEAMS) is not False
-    except Exception:  # noqa: BLE001 - undecidable: withheld
-        return True
 
 
 def _store_generation(db: Any) -> str | None:
@@ -807,14 +742,14 @@ def _store_generation(db: Any) -> str | None:
     return found[0] if found else None
 
 
-def capture_rows(conn: Any, stores: Mapping[str, Any], guard: Any, directory: Any,
+def capture_rows(conn: Any, stores: Mapping[str, Any],
                  pairs: Sequence[tuple[str, str]] | None = None
                  ) -> list[tuple[str, str, str]]:
-    """The Teams and meetings rows: every served version of those schemes decided on the
-    captured row its handle names (``stores``: scheme family -> open read-only capture
-    connection, ``teams`` / ``meetings``; a family with no store: every version
-    ``uncaptured``); with ``pairs`` ((handle, object id), :func:`update`), only those of
-    these schemes."""
+    """The Teams and meetings rows: every served version of those schemes the capture
+    holds no row of (``stores``: scheme family -> open read-only capture connection,
+    ``teams`` / ``meetings``; a family with no store: every version ``uncaptured``); with
+    ``pairs`` ((handle, object id), :func:`update`), only those of these schemes. Who took
+    part in a chat or meeting decides nothing."""
     from integrations.capture_store import parse_handle
     out: list[tuple[str, str, str]] = []
     generations = {name: _store_generation(db) for name, db in stores.items()}
@@ -828,7 +763,7 @@ def capture_rows(conn: Any, stores: Mapping[str, Any], guard: Any, directory: An
                 kind, path, generation, capture_id = parse_handle(handle)
                 if db is None or generation != generations.get(family):
                     raise LookupError
-                found = db.execute("SELECT payload FROM versions WHERE capture_id = ? AND "
+                found = db.execute("SELECT 1 FROM versions WHERE capture_id = ? AND "
                                    "kind = ? AND path = ?",
                                    (capture_id, kind.name, handle.partition("://")[2]
                                     .rpartition("@")[0])).fetchone()
@@ -836,11 +771,6 @@ def capture_rows(conn: Any, stores: Mapping[str, Any], guard: Any, directory: An
                     raise LookupError
             except (ValueError, LookupError):
                 out.append((handle, object_id, "uncaptured"))
-                continue
-            payload = json.loads(found[0])
-            if capture_withheld(scheme, payload.get("row") or {}, payload.get("meta") or {},
-                                guard, directory):
-                out.append((handle, object_id, "participant"))
 
     if pairs is not None:
         decide([(h, o) for h, o in pairs if h.partition("://")[0] in _TEAMS + _MEETINGS])
@@ -859,16 +789,6 @@ CARRIED_BATCH = 500
 # Handle order is byte order only under these collations: the handle ranges below are
 # exact under them alone (any other: the build refuses, readers keep every gate).
 _BYTE_ORDER = ("C", "POSIX", "C.UTF-8", "C.utf8", "ucs_basic")
-# The served versions of a carried attachment: the attachment itself, and its members and
-# pages (``<attachment>&member=...``, ``<attachment>&page=<n>``: the attachment handle then
-# ``&``). Two index lookups per handle (an equality, and the range from ``h&`` up to
-# ``h'``, chr(39) the byte after ``&``), never a scan.
-_CARRIED_SQL = (
-    "SELECT v.l1_handle, v.object_id FROM unnest(%s::text[]) a(h) "
-    "JOIN ontology.object_versions v ON v.l1_handle = a.h "
-    "UNION ALL SELECT x.l1_handle, x.object_id FROM unnest(%s::text[]) a(h) "
-    "CROSS JOIN LATERAL (SELECT v.l1_handle, v.object_id FROM ontology.object_versions v "
-    "WHERE v.l1_handle >= a.h || '&' AND v.l1_handle < a.h || chr(39)) x")
 
 
 def byte_ordered(conn: Any) -> bool:
@@ -889,36 +809,14 @@ def _schemes_sql(schemes: Sequence[str]) -> tuple[str, list[str]]:
             params)
 
 
-def carried_versions(cur: Any, carried: Sequence[str]) -> list[tuple[str, str]]:
-    """Every served version of the ``carried`` attachments (``_CARRIED_SQL``), in batches
-    of ``CARRIED_BATCH``."""
-    out: list[tuple[str, str]] = []
-    for lo in range(0, len(carried), CARRIED_BATCH):
-        batch = list(carried[lo:lo + CARRIED_BATCH])
-        out += cur.execute(_CARRIED_SQL, (batch, batch)).fetchall()
-    return out
-
-
-def _is_carried(handle: str, carried: frozenset) -> bool:
-    """Whether ``handle`` is a carried attachment, or a member or page of one (the
-    attachment handle then ``&``; ``_CARRIED_SQL``)."""
-    if handle in carried:
-        return True
-    at = handle.find("&")
-    while at >= 0:
-        if handle[:at] in carried:
-            return True
-        at = handle.find("&", at + 1)
-    return False
-
-
-def mail_rows(conn: Any, state_dir: Any, guard: Any, directory: Any, *,
+def mail_rows(conn: Any, state_dir: Any, guard: Any, *,
               workers: int | None = None, pairs: Sequence[tuple[str, str]] | None = None
               ) -> list[tuple[str, str, str]]:
     """The mail rows: every served graph-mail version whose message (its handle before
-    ``#``) is withheld or not captured, and attachments withheld for the mail they carry;
-    with ``pairs`` ((handle, object id), :func:`update`), only those graph-mail versions,
-    decided in this process."""
+    ``#``) is in an excluded person's own mailbox (or one not captured) or not captured at
+    all; with ``pairs`` ((handle, object id), :func:`update`), only those graph-mail
+    versions, decided in this process. An attachment carrying someone's mail is decided
+    with the message it is attached to, never by the mail it carries."""
     import multiprocessing
     import shutil
     from pathlib import Path
@@ -937,10 +835,6 @@ def mail_rows(conn: Any, state_dir: Any, guard: Any, directory: Any, *,
                 boxes.add(box)
         top = store.db.execute("SELECT coalesce(MAX(version_id), 0) FROM messages"
                                ).fetchone()[0]
-        carried = [r[0] for r in store.db.execute(
-            "SELECT a.l1_handle FROM attachments a JOIN carried_people c "
-            "ON c.content_sha256 = a.content_sha256")] if store.db.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='carried_people'").fetchone() else []
         mail_db = str(store.path)
     finally:
         store.db.close()
@@ -948,26 +842,17 @@ def mail_rows(conn: Any, state_dir: Any, guard: Any, directory: Any, *,
         mine = [(h, o) for h, o in pairs if h.startswith("graph-mail://")
                 and _PERSON.match(h) is None]
         decided = _mail_messages(mail_db, sorted({h.partition("#")[0] for h, _o in mine}),
-                                 frozenset(boxes), directory)
+                                 frozenset(boxes))
         out = []
         for h, o in mine:
             reason = decided.get(h.partition("#")[0], "uncaptured")
             if reason != "-":
                 out.append((h, o, reason))
-        carried_set = frozenset(carried)
-        held = [(h, o) for h, o in mine if _is_carried(h, carried_set)]
-        if held:
-            store = MailCaptureStore(state_dir, people=guard)
-            try:
-                out += [(h, o, "participant") for h, o in held
-                        if store.carried_withholds(h, guard)]
-            finally:
-                store.db.close()
         return out
     from ontology import parent_watch, tmp_root
     tmp = tmp_root.mkdtemp(prefix="people-excluded-")
     try:
-        _WORK.update(directory=directory, boxes=frozenset(boxes), mail_db=mail_db, tmp=tmp)
+        _WORK.update(boxes=frozenset(boxes), mail_db=mail_db, tmp=tmp)
         step = max(1, top // 256 + 1)
         slices = [(lo, lo + step) for lo in range(0, top + 1, step)]
         workers = workers or BUILD_WORKERS
@@ -992,20 +877,11 @@ def mail_rows(conn: Any, state_dir: Any, guard: Any, directory: Any, *,
                 "WHERE v.l1_handle >= 'graph-mail://' AND v.l1_handle < 'graph-mail:/0' "
                 "AND v.l1_handle !~ %s AND (t.h IS NULL OR t.reason <> '-')",
                 (PERSON_FORM,)).fetchall()
-            held = carried_versions(cur, carried)
             cur.execute("DROP TABLE people_excluded_mail")
     finally:
         _WORK.clear()
         shutil.rmtree(tmp, ignore_errors=True)
-    out = [(h, o, r) for h, o, r in rows]
-    if held:
-        store = MailCaptureStore(state_dir, people=guard)
-        try:
-            out += [(h, o, "participant") for h, o in held
-                    if store.carried_withholds(h, guard)]
-        finally:
-            store.db.close()
-    return out
+    return [(h, o, r) for h, o, r in rows]
 
 
 def internal_domains() -> tuple[str, ...]:
@@ -1037,33 +913,18 @@ def open_stores(state_dir: Any) -> tuple[dict[str, Any], list[str]]:
 
 
 class _Inputs:
-    """What every decision reads: the list's tag, the guard and people directory over what
-    the mail capture recorded, and the Teams and meetings capture stores (read-only)."""
+    """What every decision reads: the list's tag, the guard over what the mail capture
+    recorded, and the Teams and meetings capture stores (read-only)."""
 
     def __init__(self, conn: Any, state_dir: Any, environ: Mapping[str, str]) -> None:
-        from pathlib import Path
-        from integrations.capture_mail import MailCaptureStore, store_exists
+        from integrations.capture_mail import store_exists
         from integrations.people_exclusion import PeopleExclusion, with_directory
-        from operating.people_graph import PeopleDirectory
         self.tag = current_exclusion(environ)
         if not self.tag:
             raise RuntimeError("exclusion_undecided")
         self.guard = with_directory(PeopleExclusion.from_env(environ), state_dir)
         if not store_exists(state_dir):
             raise RuntimeError("mail_capture_absent")
-        store = MailCaptureStore(state_dir, people=self.guard)
-        try:
-            withheld = store.withheld_mailboxes(self.guard)
-            boxes = [dict(r) for r in store.db.execute(
-                "SELECT mailbox_id, upn, identities FROM mailboxes ORDER BY mailbox_id")]
-        finally:
-            store.db.close()
-        from integrations.people_exclusion import mail_capture_tenant_withheld
-        self.directory = PeopleDirectory(self.guard, boxes, withheld=withheld,
-                                         internal_domains=internal_domains(),
-                                         tenant_withheld=mail_capture_tenant_withheld(state_dir))
-        if self.directory.unavailable:
-            raise RuntimeError("exclusion_undecided")
         if not byte_ordered(conn):
             raise RuntimeError("collation_not_byte_ordered")
         self.stores, self.not_covered = open_stores(state_dir)
@@ -1075,9 +936,8 @@ class _Inputs:
     def rows(self, conn: Any, state_dir: Any, *, workers: int | None = None,
              pairs: Sequence[tuple[str, str]] | None = None) -> list[tuple[str, str, str]]:
         rows = own_unit_rows(conn, self.guard, pairs)
-        rows += mail_rows(conn, state_dir, self.guard, self.directory, workers=workers,
-                          pairs=pairs)
-        rows += capture_rows(conn, self.stores, self.guard, self.directory, pairs)
+        rows += mail_rows(conn, state_dir, self.guard, workers=workers, pairs=pairs)
+        rows += capture_rows(conn, self.stores, pairs)
         return rows
 
 
@@ -1227,6 +1087,8 @@ def update(conn: Any, state_dir: Any, *, environ: Mapping[str, str] | None = Non
         inputs.close()
     seen = _checked(rows)
     handles = sorted({h for h, _o in ordered})
+    stale = conn.execute(f"SELECT count(*) FROM {TABLE} WHERE NOT (reason = ANY(%s))",
+                         (list(REASONS),)).fetchone()[0]
     conn.commit()   # the reads end; the write below is one transaction of its own
     from operating.pg import door
     with conn.transaction(), conn.cursor() as cur:
@@ -1265,136 +1127,20 @@ def update(conn: Any, state_dir: Any, *, environ: Mapping[str, str] | None = Non
     conn.commit()
     followed = {**followed, "comms_flagged": sum(flag_comms(conn, grown).values())}
     conn.commit()
-    return {"covered_ver": top, "versions": len(ordered), "handles": len(handles),
-            "objects_added": len(grown), "by_reason": _by_reason(rows), "door": followed}
-
-
-# ``split``: why each message of the set is in it, decided again with the directory every
-# build reads now (counts only, names nobody). Per identity of the message's From/Sender
-# and To/Cc/Bcc: ``partner`` (one the exclusion names), ``undecided`` (a tenant address
-# nothing recorded decides, a malformed one, an id two mailboxes share), ``withheld`` (any
-# other withheld identity: a mailbox the capture withholds); per message ``no_sender``
-# (no identity in From/Sender and no mailbox owner to stand for it) and ``unreadable`` (the
-# capture holds it undecided). A message none of these names leaves the set at the next
-# build (``now_clear``).
-SPLIT_CAUSES = ("partner", "undecided", "withheld", "no_sender", "unreadable")
-
-
-def _split_identity(directory: Any, value: str) -> str | None:
-    from operating.excluded_people import _GUID, EXTERNAL, PERSON
-    from operating.people_graph import UNDECIDED
-    found = directory.object_id(value) if _GUID.match(value) else directory.address(value)
-    state = getattr(found, "state", None)
-    if state in (PERSON, EXTERNAL):
-        return None
-    try:
-        named = directory.guard.decides(value) and directory.guard.is_excluded(value)
-    except Exception:  # noqa: BLE001 - undecidable: not named
-        named = False
-    recorded = getattr(directory, "_tenant_withheld", None) or {}
-    if not named and "@" in value:
-        from integrations.people_exclusion import address_digest
-        named = recorded.get(address_digest(value)) == "excluded"
-    if named:
-        return "partner"
-    return "undecided" if state == UNDECIDED else "withheld"
-
-
-def _split_message(directory: Any, mailbox: Any, named: Any, readable: Any) -> str:
-    from operating.excluded_people import _GUID, strings
-    if not readable:
-        return "unreadable"
-    values = json.loads(named) if named is not None else [None] * 5
-    senders = [v.strip().lower() for v in strings(values[:2]) if v.strip()]
-    ids = [v.strip().lower() for v in strings(values) if v.strip()]
-    ids = [v for v in dict.fromkeys(ids) if _GUID.match(v) or "@" in v]
-    causes: set[str] = set()
-    if not any("@" in v or _GUID.match(v) for v in senders):
-        owner = mailbox.strip().lower() if isinstance(mailbox, str) else ""
-        if _GUID.match(owner) and not senders:   # a sender that is there stays undecided
-            ids.insert(0, owner)
-        else:
-            causes.add("no_sender")
-    for value in ids:
-        cause = _split_identity(directory, value)
-        if cause:
-            causes.add(cause)
-    for cause in SPLIT_CAUSES:   # the first (most decisive) cause names the message
-        if cause in causes:
-            return cause
-    return "now_clear"
-
-
-def _split_chunk(handles: Sequence[str]) -> dict[str, int]:
-    import sqlite3
-    from integrations.capture_mail import undecided_free_sql
-    work = _WORK
-    db = _ro(work["mail_db"])
-    db.row_factory = sqlite3.Row
-    out: dict[str, int] = {}
-    try:
-        free = undecided_free_sql(db, "m")
-        seen = 0
-        for lo in range(0, len(handles), CARRIED_BATCH):
-            batch = list(handles[lo:lo + CARRIED_BATCH])
-            marks = ",".join("?" * len(batch))
-            for _h, mailbox, named, readable in db.execute(_MAIL_SQL.format(
-                    free=free, where=f"m.l1_handle IN ({marks})"), batch):
-                seen += 1
-                cause = _split_message(work["directory"], mailbox, named, readable)
-                out[cause] = out.get(cause, 0) + 1
-        out["not_captured"] = len(handles) - seen
-    finally:
-        db.close()
+    out = {"covered_ver": top, "versions": len(ordered), "handles": len(handles),
+           "objects_added": len(grown), "by_reason": _by_reason(rows), "door": followed}
+    if stale:
+        # rows of a reason this code no longer decides (the participant rule, cleared
+        # 2026-12-08): they withhold until the next build, said every update, never silent
+        print(f"people_excluded: {stale} rows of a retired reason stay until the next "
+              "build", file=sys.stderr)
+        out["rule_stale"] = stale
     return out
-
-
-def split(conn: Any, state_dir: Any, *, environ: Mapping[str, str] | None = None,
-          workers: int | None = None) -> dict[str, Any]:
-    """Counts only: the set's rows by scheme and reason, and its mail messages by why they
-    are in it now (``SPLIT_CAUSES``, ``now_clear``: in it no longer once rebuilt). Reads
-    the set and the capture stores; writes nothing."""
-    import multiprocessing
-    from integrations.capture_mail import MailCaptureStore
-    from ontology import parent_watch
-    from integrations.people_exclusion import environ_with_exclusion
-    environ = environ_with_exclusion(os.environ if environ is None else environ)
-    inputs = _Inputs(conn, state_dir, environ)
-    inputs.close()
-    by_scheme = [list(r) for r in conn.execute(
-        f"SELECT split_part(l1_handle, '://', 1), reason, count(*) FROM {TABLE} "
-        "GROUP BY 1, 2 ORDER BY 1, 2").fetchall()]
-    messages = [r[0] for r in conn.execute(
-        f"SELECT DISTINCT split_part(l1_handle, '#', 1) FROM {TABLE} "
-        "WHERE l1_handle >= 'graph-mail://' AND l1_handle < 'graph-mail:/0' "
-        "AND l1_handle !~ %s", (PERSON_FORM,)).fetchall()]
-    conn.rollback()
-    store = MailCaptureStore(state_dir, people=inputs.guard)
-    mail_db = str(store.path)
-    store.db.close()
-    workers = max(1, workers or BUILD_WORKERS)
-    step = max(1, len(messages) // (workers * 8) + 1)
-    chunks = [messages[i:i + step] for i in range(0, len(messages), step)]
-    totals: dict[str, int] = {}
-    try:
-        _WORK.update(directory=inputs.directory, mail_db=mail_db)
-        ctx = multiprocessing.get_context("fork")
-        with ctx.Pool(workers, **parent_watch.pool_init()) as pool:
-            for part in pool.imap_unordered(_split_chunk, chunks):
-                for cause, n in part.items():
-                    totals[cause] = totals.get(cause, 0) + n
-    finally:
-        _WORK.clear()
-    return {"rows_by_scheme_reason": by_scheme, "mail_messages": len(messages),
-            "mail_by_cause": dict(sorted(totals.items())),
-            "stores_not_covered": inputs.not_covered,
-            "tenant_withheld_recorded": getattr(inputs.directory, "_tenant_withheld",
-                                                None) is not None}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m operating.pg.people_excluded")
-    parser.add_argument("command", choices=("build", "update", "verify", "split"))
+    parser.add_argument("command", choices=("build", "update", "verify"))
     parser.add_argument("--state-dir", default="/data/plx-state")
     parser.add_argument("--workers", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true",
@@ -1405,14 +1151,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     with psycopg.connect(config.dsn(), connect_timeout=10) as conn:
         if args.command == "verify":
             print(json.dumps(verify(conn), sort_keys=True))
-            return 0
-        if args.command == "split":
-            try:
-                print(json.dumps(split(conn, args.state_dir, workers=args.workers),
-                                 sort_keys=True))
-            except RuntimeError as exc:
-                print(json.dumps({"refused": str(exc)}))
-                return 1
             return 0
         if not conn.execute(BUILD_LOCK_SQL).fetchone()[0]:
             print(json.dumps({"skipped": "busy"}))

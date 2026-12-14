@@ -287,8 +287,9 @@ class TransportOutTest(unittest.TestCase):
 
 
 class CallGraph:
-    def __init__(self, sources: dict[str, bytes]):
+    def __init__(self, sources: dict[str, bytes], targets: frozenset[str] = IMAGE_OCR_READERS):
         self.sources = sources
+        self.targets = targets   # the functions :meth:`reach` looks for
         self.packages = {m.rpartition(".")[0] for m in sources}
         self.roots = {m.split(".")[0] for m in sources}
         self.bodies: dict[str, list] = {}
@@ -389,7 +390,7 @@ class CallGraph:
             for node in nodes:
                 if isinstance(node, ast.Constant) and isinstance(node.value, str) and \
                         node.value.replace(".", "").isidentifier():   # getattr, importlib
-                    out |= {r for r in IMAGE_OCR_READERS
+                    out |= {r for r in self.targets
                             if node.value.rpartition(".")[2] == r.rpartition(".")[2]}
                 elif isinstance(node, (ast.Name, ast.Attribute)) and \
                         isinstance(getattr(node, "ctx", None), ast.Load):
@@ -400,17 +401,17 @@ class CallGraph:
         return out - {name, GUARDED_OCR.get(name)}
 
     def reach(self, modules: set[str]) -> dict[str, list[str]]:
-        """OCR reader -> one path to it from an entry point of ``modules`` (every node of
-        theirs but the readers and capture_text themselves)."""
+        """Target (an OCR reader by default) -> one path to it from an entry point of
+        ``modules`` (every node of theirs but the targets and capture_text themselves)."""
         for module in modules:
             self._load(module)
         entries = [n for n, (m, _) in self.owner.items() if m in modules
-                   and n not in IMAGE_OCR_READERS and n not in GUARDED_OCR]
+                   and n not in self.targets and n not in GUARDED_OCR]
         parent: dict[str, str | None] = dict.fromkeys(entries)
         queue, found = deque(entries), {}
         while queue:
             node = queue.popleft()
-            if node in IMAGE_OCR_READERS:
+            if node in self.targets:
                 path = [node]
                 while parent[path[-1]] is not None:
                     path.append(parent[path[-1]])
@@ -517,6 +518,88 @@ class ImageOcrPinTest(unittest.TestCase):
         self.assertEqual(dict(ce.earlier_files("derivation", files))[path], then)
         module = "integrations.document_understanding"
         self.assertEqual(dict(ce.earlier_files("readings_code", [(module, now)]))[module], then)
+
+
+class PdfOperandPinTest(unittest.TestCase):
+    """The PDF operand visitor group (``code_equivalence._PDF_OPERANDS``): document_understanding moved only in
+    ``pdf_page_text``, and nothing that derives or reads a kept record calls it."""
+
+    PATH = "integrations/document_understanding.py"
+    MAIN = "0b006ab428"   # main's last change to the file, the version the keys were made with
+    TARGET = frozenset({"integrations.document_understanding.pdf_page_text"})
+
+    def _pinned(self) -> tuple[bytes, bytes]:
+        import hashlib
+        (then, now), = ce._PDF_OPERANDS.values()
+        try:
+            base = subprocess.run(["git", "-C", str(ROOT), "show", f"{self.MAIN}:{self.PATH}"],
+                                  check=True, capture_output=True, timeout=60).stdout
+        except (OSError, subprocess.SubprocessError) as why:
+            self.skipTest(f"main's version not readable: {why}")
+        self.assertEqual(hashlib.sha256(base).hexdigest(), then)
+        current = (ROOT / self.PATH).read_bytes()
+        if hashlib.sha256(current).hexdigest() != now:
+            self.skipTest("document_understanding moved past the pin: the plain digest holds")
+        return base, current
+
+    def test_document_understanding_moved_only_in_pdf_page_text(self):
+        base, current = self._pinned()
+
+        def top(source: bytes) -> dict[str, str]:
+            out = {}
+            for node in ast.parse(source).body:
+                names = ([node.name] if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                         else [t.id for t in getattr(node, "targets", [getattr(node, "target",
+                                                                                None)])
+                               if isinstance(t, ast.Name)])
+                for name in names or [ast.dump(node)]:
+                    out[name] = ast.dump(node)
+            return out
+        before, after = top(base), top(current)
+        moved = {n for n in before.keys() | after.keys() if before.get(n) != after.get(n)}
+        self.assertEqual(moved, {"pdf_page_text"})
+        # the old keywords' branches are the old function's, the new one taken only when passed
+        old_fn = next(n for n in ast.parse(base).body if getattr(n, "name", "") == "pdf_page_text")
+        new_fn = next(n for n in ast.parse(current).body
+                      if getattr(n, "name", "") == "pdf_page_text")
+        self.assertEqual([a.arg for a in new_fn.args.kwonlyargs],
+                         [a.arg for a in old_fn.args.kwonlyargs] + ["operand_visitor"])
+        self.assertIsInstance(new_fn.args.kw_defaults[-1], ast.Constant)
+        self.assertIsNone(new_fn.args.kw_defaults[-1].value)
+        (old_with,), (new_with,) = old_fn.body[1:], new_fn.body[1:]   # after the docstring
+        guard, *rest = new_with.body
+        self.assertEqual(ast.unparse(guard.test), "operand_visitor is not None")
+        self.assertEqual([ast.dump(n) for n in rest], [ast.dump(n) for n in old_with.body])
+        self.assertEqual(ast.dump(new_with.items[0]), ast.dump(old_with.items[0]))
+
+    def test_nothing_that_derives_reads_or_projects_calls_pdf_page_text(self):
+        graph = CallGraph(repository_sources(ROOT), self.TARGET)
+        self.assertEqual(graph.reach(entry_modules()), {})
+
+    def test_the_reach_guard_finds_an_injected_call(self):
+        sources = repository_sources(ROOT)
+        injected = {
+            # the delta -> a new helper module -> the walk by a module alias
+            "ontology.delta": "\ndef _injected(p):\n    from integrations import zz_pdf\n"
+                              "    return zz_pdf.walk(p)\n",
+            "integrations.zz_pdf": "import integrations.document_understanding as d\n"
+                                   "def walk(p):\n    return d.pdf_page_text(p)\n"}
+        changed = dict(sources)
+        for module, tail in injected.items():
+            changed[module] = changed.get(module, b"") + tail.encode()
+        self.assertTrue(CallGraph(changed, self.TARGET).reach(entry_modules()))
+
+    def test_this_trees_keys_are_mains(self):
+        self._pinned()
+        (then, now), = ce._PDF_OPERANDS.values()
+        files = project.derivation_files(ROOT)
+        self.assertEqual(dict(files)[self.PATH], now)
+        self.assertEqual(dict(ce.earlier_files("derivation", files))[self.PATH], then)
+        module = "integrations.document_understanding"
+        self.assertEqual(dict(ce.earlier_files("readings_code", [(module, now)]))[module], then)
+        # one byte more anywhere in the file: nothing undone, the plain digest
+        moved = [(n, "0" * 64 if n == self.PATH else s) for n, s in files]
+        self.assertEqual(dict(ce.earlier_files("derivation", moved))[self.PATH], "0" * 64)
 
 
 if __name__ == "__main__":

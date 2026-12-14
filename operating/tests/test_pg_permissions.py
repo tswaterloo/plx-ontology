@@ -143,12 +143,13 @@ class PermissionScopeTest(unittest.TestCase):
         self.assertEqual(self.visible(scope, text="glycerin"), [])
         self.assertEqual(self.visible(scope, table="entities"), [])
         hidden = self.hidden(scope, text="glycerin")
-        # Excluded person's mailbox (3) and the chat with them (1) are not counted.
-        self.assertEqual(hidden, {"count": 33, "by_owner": [
+        # The excluded person's own mailbox (3) is not counted; the chat they take part in (1)
+        # is an ordinary hidden item now (participation withholds nothing), unnamed.
+        self.assertEqual(hidden, {"count": 34, "by_owner": [
             {"owner_or_team": "Portal", "count": 10, "named": True},
             {"owner_or_team": "Finance team", "count": 8, "named": True},
             {"owner_or_team": "Quality site", "count": 2, "named": True},
-            {"owner_or_team": perm.PRIVATE_BUCKET, "count": 13, "named": False}]})
+            {"owner_or_team": perm.PRIVATE_BUCKET, "count": 14, "named": False}]})
         for secret in (OID_BUYER, OID_CEO, OID_GONE, "mail:", "19:", "drive", "original://"):
             self.assertNotIn(secret, repr(hidden))
 
@@ -156,15 +157,19 @@ class PermissionScopeTest(unittest.TestCase):
         for actor in (BUYER, NOBODY, FINANCE):
             with self.subTest(actor=sorted(actor.principals)):
                 scope = self.scope(actor)
-                # Only the CEO's message counts; nobody's name, mailbox or id is given.
-                self.assertEqual(self.hidden(scope, text="resignation"), {"count": 1, "by_owner": [
-                    {"owner_or_team": perm.PRIVATE_BUCKET, "count": 1, "named": False}]})
-                self.assertEqual(self.visible(scope, text="resignation"), [])
-        # Finance is granted mail:* and teams:chat:*, yet the excluded person's mailbox
-        # and the chat they are in never reach its results.
+                # The CEO's message counts (and the shared chat where the reader has no chat
+                # grant); the excluded person's own mailbox never; no name, mailbox or id is given.
+                n = 1 if actor is FINANCE else 2
+                self.assertEqual(self.hidden(scope, text="resignation"), {"count": n, "by_owner": [
+                    {"owner_or_team": perm.PRIVATE_BUCKET, "count": n, "named": False}]})
+                # Finance's chat grant reaches the chat the excluded person takes part in.
+                self.assertEqual(self.visible(scope, text="resignation"),
+                                 [CHAT_B] if actor is FINANCE else [])
+        # Finance is granted mail:* and teams:chat:*: the excluded person's own mailbox never
+        # reaches its results; the chat they merely take part in does (participation withholds nothing).
         seen = set(self.visible(self.scope(FINANCE)))
         self.assertNotIn(f"mail:{OID_GONE}", seen)
-        self.assertNotIn(CHAT_B, seen)
+        self.assertIn(CHAT_B, seen)
         self.assertIn(f"mail:{OID_BUYER}", seen)
         self.assertIn(CHAT_A, seen)
 
@@ -211,7 +216,7 @@ class PermissionScopeTest(unittest.TestCase):
         # finance implies purchasing_prices (store_ddl.MARKING_HELD_WITH).
         self.assertEqual(finance.held_markings, ("finance", "purchasing_prices"))
         self.assertEqual(sorted(set(self.visible(finance))), sorted([
-            f"mail:{OID_BUYER}", CHAT_A, "sharepoint:b!drive-quality",
+            f"mail:{OID_BUYER}", CHAT_A, CHAT_B, "sharepoint:b!drive-quality",
             "sharepoint:b!drive-unknown", "teams:channel:T1/C1", "teams:channel:T1/C2"]))
         # Trigram entity lookup through the same filter.
         rows = self.conn.execute(

@@ -47,7 +47,8 @@ def served_backend(be, m):
     backend._attached = lambda *a, **k: None
     backend.journal_full_read = lambda *a, **k: None
 
-    def box(backend_, reader, request, conversation, ms, files=None):
+    def box(backend_, reader, request, conversation, ms, files=None, **_run):
+        # ``_run``: the run's own settings (cache, run_settings, tile) the Ask path passes
         return m.AnswerPayload(
             answer_id="a" * 24, question=request.question, outcome="answered",
             direct_answer="TASK-1 is open.", hidden=m.Hidden(count=0),

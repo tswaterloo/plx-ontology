@@ -25,12 +25,11 @@ for one build: the person is a keyed digest (a random key per build, never store
 latest message's sheet wins for one person and week (a revised sheet replaces the first).
 ``LabourStore`` refuses any row that is not an aggregate.
 
-**People exclusion, fail closed** (``ExclusionCheck``): the guard must be available and
-every excluded person must be resolvable to their directory addresses, else nothing is
-built. A message whose mailbox, sender or recipients include an excluded person, or an
-internal address the guard cannot decide, is skipped; a sheet with a row whose name matches
-an excluded person's name forms (from their addresses) is dropped whole, so their hours
-never enter even an aggregate.
+**People exclusion, fail closed** (``ExclusionCheck``): the guard must be available, else
+nothing is built. A sheet read from an excluded person's own mailbox is skipped (their own
+data); who sent or received a sheet, and whose name is on it, decide nothing (owner
+decisions 2026-11-21 and 2026-11-23: the partners are kept out of tuning, evaluation and
+learning only).
 
 **Small groups suppressed**: a department-week with fewer than ``MIN_GROUP`` people is not
 stored (only counted); per-run rows are stored only when every run of that department-week
@@ -503,78 +502,20 @@ def _name_tokens(text: str) -> list[str]:
 
 class ExclusionCheck:
     """The people exclusion for the build, fail closed (module doc). ``guard``: an
-    ``integrations.people_exclusion.PeopleExclusion`` with the capture directory;
-    ``directory``: its users ``(object id, upn, identities)``."""
+    ``integrations.people_exclusion.PeopleExclusion``."""
 
-    def __init__(self, guard: Any, directory: Optional[Sequence[tuple[Any, Any, Any]]]
-                 ) -> None:
-        if guard is None or getattr(guard, "unavailable", "missing") is not None \
-                or not directory:
+    def __init__(self, guard: Any) -> None:
+        if guard is None or getattr(guard, "unavailable", "missing") is not None:
             raise LabourRefused("exclusion_unavailable")
         self.guard = guard
-        forms: list[tuple[str, ...]] = []
-        resolved: set[str] = set()
-        for oid, upn, identities in directory:
-            try:
-                excluded = guard.is_excluded(str(oid))
-            except Exception:  # noqa: BLE001 - undecidable: refuse everything
-                raise LabourRefused("exclusion_unavailable")
-            if not excluded:
-                continue
-            for address in {str(a).lower() for a in (upn, *(identities or ())) if a}:
-                local = address.split("@", 1)[0]
-                tokens = tuple(t for t in re.split(r"[._\-+]+", local) if t.isalpha())
-                if any(len(t) >= 2 for t in tokens):
-                    forms.append(tokens)
-                    resolved.add(str(oid).strip().lower())
-        # every excluded id must yield a name form (distinct ids, not directory entries)
-        if len(resolved) < guard.count or not forms:
-            raise LabourRefused("exclusion_unresolved")   # an excluded id with no address
-        self.forms = forms
 
-    def message_cleared(self, mailbox: Any, addresses: Iterable[Any]) -> bool:
-        """Whether a message's mailbox and participants are all decided and not excluded
-        (an outside address is no employee's)."""
-        domains = self.guard.known_domains()
+    def own_mailbox(self, mailbox: Any) -> bool:
+        """Whether a message was read from an excluded person's own mailbox (or one the
+        guard cannot decide: fail closed)."""
         try:
-            if mailbox and self.guard.is_excluded(str(mailbox)):
-                return False
-            for value in addresses:
-                v = str(value or "").strip().lower()
-                if not v:
-                    continue
-                if not self.guard.decides(v):
-                    if "@" in v and v.rsplit("@", 1)[1] not in domains:
-                        continue
-                    return False
-                if self.guard.is_excluded(v):
-                    return False
+            return bool(mailbox) and bool(self.guard.is_excluded(str(mailbox)))
         except Exception:  # noqa: BLE001 - undecidable: withheld
-            return False
-        return True
-
-    def names_excluded(self, name: str) -> bool:
-        """Whether a row's name could be an excluded person's, over-inclusive (fail
-        closed): any word of the row (two letters or more) equal to any word of an excluded
-        person's address form or contained in a one-word form (``jsmith`` holds
-        ``smith``), or the row's joined / initial forms (``johnsmith``, ``jsmith``,
-        ``johns``) equal to a one-word form. A first name alone matches, so an address that
-        is only a first name still drops every sheet naming anyone of that first name."""
-        tokens = [t for t in _name_tokens(name) if t]
-        words = {t for t in tokens if len(t) >= 2}
-        if not words:
-            return False
-        joined = {a + b for a in tokens for b in tokens if a != b}
-        initials = {a[0] + b for a in tokens for b in tokens if a != b} | \
-                   {a + b[0] for a in tokens for b in tokens if a != b}
-        for form in self.forms:
-            parts = {t for t in form if len(t) >= 2}
-            if words & parts:
-                return True
-            if len(form) == 1 and (form[0] in joined or form[0] in initials or
-                                   any(len(w) >= 3 and w in form[0] for w in words)):
-                return True
-        return False
+            return True
 
 
 # ----------------------------------------------------------------------- aggregation
@@ -620,7 +561,7 @@ def aggregate(sheets: Iterable[Sheet], exclusion: ExclusionCheck) -> dict[str, A
     """The department-week aggregates of ``sheets`` (module doc) and the build's coverage
     counts. Per-person rows exist only inside this call."""
     key = secrets.token_bytes(32)
-    counts = {"found": 0, "parsed": 0, "withheld_participants": 0, "withheld_excluded": 0,
+    counts = {"found": 0, "parsed": 0, "withheld_own_mailbox": 0,
               "no_text": 0, "no_table": 0, "no_week": 0, "implausible": 0, "empty": 0,
               "duplicate_text": 0}
     seen: set[str] = set()
@@ -634,8 +575,8 @@ def aggregate(sheets: Iterable[Sheet], exclusion: ExclusionCheck) -> dict[str, A
             continue
         seen.add(digest)
         counts["found"] += 1
-        if not exclusion.message_cleared(sheet.mailbox, sheet.participants):
-            # another copy of it whose participants all clear may still be read
+        if exclusion.own_mailbox(sheet.mailbox):
+            # another copy of it, in another mailbox, may still be read
             withheld.add(digest)
             seen.discard(digest)
             counts["found"] -= 1
@@ -651,9 +592,6 @@ def aggregate(sheets: Iterable[Sheet], exclusion: ExclusionCheck) -> dict[str, A
                                subject=sheet.subject, sent=sent)
                     for name, grid in read_grid(sheet.text)]
         rows = [p for r in readings for p in r.rows]
-        if any(exclusion.names_excluded(p.name) for p in rows):
-            counts["withheld_excluded"] += 1
-            continue
         if not rows:
             status = next((r.status for r in readings if r.status == "implausible"),
                           readings[0].status if readings else "no_table")
@@ -674,7 +612,7 @@ def aggregate(sheets: Iterable[Sheet], exclusion: ExclusionCheck) -> dict[str, A
         for k, p in mine.items():
             if k not in latest or latest[k][0] <= stamp:
                 latest[k] = (stamp, p, source)
-    counts["withheld_participants"] = len(withheld)
+    counts["withheld_own_mailbox"] = len(withheld)
     counts["found"] += len(withheld)
     # A person's week with no overtime column: the hours over OVERTIME_AFTER that week
     # (basis over_44_hours), on the department's whole week only, never on a run.
@@ -1061,34 +999,6 @@ def _sheet(handle: str, rec: Mapping[str, Any], mailbox: Any, text: Optional[str
                  people)
 
 
-ADDRESSES_ENV = "PLX_EXCLUDED_PEOPLE_ADDRESSES_FILE"
-
-
-def excluded_addresses(environ: Mapping[str, str]) -> list[tuple[str, None, list[str]]]:
-    """The excluded people's addresses the owner gives (``$PLX_EXCLUDED_PEOPLE_ADDRESSES_
-    FILE``: ``{"<object id>": ["first.last@domain", ...]}``), for an excluded person whose
-    mailbox the capture does not hold (so their name forms can be checked on time-sheet
-    rows). Only a regular file of this user that nobody else can read; anything else:
-    none (the build then refuses when an excluded person stays unresolved)."""
-    import stat
-    named = environ.get(ADDRESSES_ENV)
-    if not named:
-        return []
-    try:
-        path = Path(named).expanduser()
-        info = os.lstat(path)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or \
-                info.st_mode & 0o077:
-            return []
-        raw = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError):
-        return []
-    if not isinstance(raw, dict):
-        return []
-    return [(str(oid), None, [a for a in addresses if isinstance(a, str) and "@" in a])
-            for oid, addresses in raw.items() if isinstance(addresses, list)]
-
-
 def build(state_dir: str | Path, out: str | Path,
           environ: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     """Read every time sheet of the capture under ``state_dir`` (read-only) and write the
@@ -1096,11 +1006,7 @@ def build(state_dir: str | Path, out: str | Path,
     from integrations import people_exclusion as pe
     from integrations.capture_mail import MailCaptureStore
     environ = pe.environ_with_exclusion(environ)
-    guard = pe.PeopleExclusion.from_env(environ)
-    directory = pe.mail_capture_directory(state_dir)
-    if directory is not None and guard.unavailable is None:
-        guard = pe.with_directory(guard, state_dir)
-    check = ExclusionCheck(guard, (directory or []) + excluded_addresses(environ))
+    check = ExclusionCheck(pe.PeopleExclusion.from_env(environ))
     capture = MailCaptureStore.open_read_only(state_dir)
     built = aggregate(capture_sheets(capture), check)
     LabourStore(out).replace(built)

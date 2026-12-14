@@ -512,7 +512,7 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(ao.search_sources_for(["teams", "mission_control"]), ["teams", "records"])
         self.assertEqual(ao.search_sources_for(["teams", "meetings"]), ["teams"])
         self.assertEqual(ao.scope_gaps(["erp", "portal", "mail"])[0].split(" could")[0],
-                         "Mission Control, Meetings & Notes, Databricks Genie MCP")
+                         "Mission Control, Meetings & Notes, Genie MCP")   # label 85c1fcccc5
         self.assertEqual(ao.scope_gaps(["mail", "teams"]), [])       # all left out: enforced, no gap
         meetings = {x["id"]: x for x in ao.list_mcp_sources(0)}["meetings"]["description"]
         self.assertNotIn("transcripts,", meetings.lower())
@@ -565,6 +565,72 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual([d["citation"] for d in got["documents"]], ["email:v1"])
         self.assertEqual(got["searched"]["sources"], ["graph_mail", "records"])
         self.assertNotIn("gaps", {k: v for k, v in got.items() if v})
+
+    def test_ask_documents_nested_phases_are_metadata_only(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace as NS
+        from unittest.mock import Mock, patch
+        from operating import call_phases, mcp_server_calls
+        from operating.ontology_tools_evidence import EvidenceTools
+
+        actor = NS(tenant="fixture", principals={"private-principal"})
+        info = dict(at=None, explicit_at=False, bare=None, scan_cut=False, scopes=[],
+                    withheld=False, meta={}, root_keys=[], query_keys=[])
+        reader = Mock()
+        reader.batch.side_effect = nullcontext
+        reader.originals.return_value = []
+        reader.captured_originals.return_value = {"found": []}
+        tools = EvidenceTools(NS(store=None, contracts={"limits": {}}), traverse=Mock(),
+                              reader=reader)
+        tools._with_gate = Mock(side_effect=lambda who, run: run("gate"))
+        tools._documents_in = Mock(return_value=([], [], info))
+        tools._fit = lambda result, *args: result
+        wanted = {"query": "private-query", "sources": ["original"]}
+
+        def generic(name, args):
+            self.assertEqual(name, s.DOCUMENTS)
+            self.assertIs(args, wanted)
+            with patch("operating.ontology_tools_evidence._prioritize", return_value=None):
+                return tools._documents_paged(args, actor, {"mode": "index"})
+
+        def run(agent):
+            host = NS(agent_run=NS(definition=NS(id=agent)), _generic_call=generic)
+            leg = s._timed("documents", lambda w: mcp_server_calls._search_documents(host, w))
+            with call_phases.record() as phases:
+                result = s._Leg(lambda: leg(wanted)).result()
+            return result, phases
+
+        got, took = run(catalog.ASK_AGENT)
+        other, legacy = run("other")
+        self.assertEqual(got, other)
+        self.assertNotIn("phases", json.dumps(got))
+        self.assertEqual(set(legacy), {"documents"})
+        self.assertEqual(set(took), {"documents", "documents.store", "documents.markings",
+                                     "documents.originals", "documents.original_list",
+                                     "documents.captured_list"})
+        for count, ms in took.values():
+            self.assertEqual(count, 1)
+            self.assertIs(type(ms), int)
+            self.assertGreaterEqual(ms, 0)
+        self.assertEqual(reader.originals.call_count, 2)
+        self.assertEqual(reader.captured_originals.call_count, 2)
+
+    def test_ask_documents_raises_unchanged_and_restores_context(self):
+        from types import SimpleNamespace as NS
+        from operating import call_phases, mcp_server_calls
+
+        def fail(name, args):
+            with call_phases.document_phase("store"):
+                raise ValueError("private-error")
+
+        host = NS(agent_run=NS(definition=NS(id=catalog.ASK_AGENT)), _generic_call=fail)
+        with call_phases.record() as took:
+            with self.assertRaisesRegex(ValueError, "private-error"):
+                mcp_server_calls._search_documents(host, {})
+            with call_phases.document_phase("store"):
+                pass
+        self.assertEqual(set(took), {"documents.store"})
+        self.assertEqual(took["documents.store"][0], 1)
 
     def test_each_legs_time_is_on_the_calls_record_and_never_in_its_result(self):
         from operating import call_phases

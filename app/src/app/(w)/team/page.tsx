@@ -13,25 +13,30 @@ import { SafeBoundary } from "@/components/ui/safe-boundary";
 import { Pending } from "@/components/ui/skeleton";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
-import { readPlannerAhead, TeamDashboard } from "@/components/team/dashboard";
+import { TeamDashboard } from "@/components/team/dashboard";
+import { fastLazy } from "@/lib/fast-lazy";
 import { getLabour, getTeam } from "@/lib/api";
 import { useRead } from "@/lib/use-read";
 import { StoredAge } from "@/components/ui/stored-age";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
 import type { LabourPage, TeamView } from "@/lib/types";
 
-const LabourView = dynamic(() => import("@/components/labour-view").then((m) => m.LabourView), {
-  loading: () => <Pending label="Loading labour hours" />,
-});
-const TeamApprovals = dynamic(() => import("@/components/team/approvals").then((m) => m.TeamApprovals), {
-  loading: () => <Pending label="Loading approvals" />,
-});
-const WorkloadSection = dynamic(() => import("@/components/team/workload").then((m) => m.WorkloadSection), {
-  loading: () => <Pending label="Loading workload" />,
-});
-const TimeSavedPanel = dynamic(() => import("@/components/time-saved").then((m) => m.TimeSavedPanel), {
-  loading: () => <Pending label="Loading time saved" />,
-});
+const LabourView = fastLazy(
+  () => import("@/components/labour-view").then((m) => m.LabourView),
+  () => <Pending label="Loading labour hours" />,
+);
+const TeamApprovals = fastLazy(
+  () => import("@/components/team/approvals").then((m) => m.TeamApprovals),
+  () => <Pending label="Loading approvals" />,
+);
+const WorkloadSection = fastLazy(
+  () => import("@/components/team/workload").then((m) => m.WorkloadSection),
+  () => <Pending label="Loading workload" />,
+);
+const TimeSavedPanel = fastLazy(
+  () => import("@/components/time-saved").then((m) => m.TimeSavedPanel),
+  () => <Pending label="Loading time saved" />,
+);
 
 /** A read of `key` (its API path) drawn from the kept reads, read again behind it. */
 function useLoad<T>(key: string, load: (s: AbortSignal) => Promise<T>, on: boolean) {
@@ -47,10 +52,6 @@ function TeamContent() {
   const { state } = useAuth();
   const me = state.status === "signed-in" ? state.me : null;
   const team = hasTeamGrant(me);
-  // the dashboard's planner counts, asked for beside the people (not once they answered)
-  useEffect(() => {
-    if (me) readPlannerAhead();
-  }, [!!me]); // eslint-disable-line react-hooks/exhaustive-deps
   // leadership only (owner 12-02): the server refuses every Team read to anyone else
   const leader = !!me?.team_leader;
   const people = useLoad<TeamView>("/api/team", (s) => getTeam(s), leader);
@@ -216,7 +217,7 @@ function TeamContent() {
             ) : people.error ? (
               <LoadProblem message={plainError(people.error)} busy={noticeKind(people.error) === "busy"} onRetry={people.retry} />
             ) : people.data ? (
-              <TeamDashboard data={people.data} person={person} />
+              <TeamDashboard data={people.data} person={person} onAsked={people.retry} />
             ) : (
               <Pending label="Counting activity" />
             )}

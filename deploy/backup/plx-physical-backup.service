@@ -16,7 +16,7 @@ Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=-@PLX_HOME@/.config/plx/backup.env
+EnvironmentFile=-@PLX_SETTINGS@/backup.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PLX_SSH_CONFIG=/data/plx-state/ts-petra/ssh_config
 Environment=PLX_PHYS_BACKUP_HOST=sb4ec

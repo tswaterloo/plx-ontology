@@ -596,11 +596,11 @@ def claude_call(model: str, *, seconds: float = SECONDS,
         argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
                 "--max-turns", "1", "--output-format", "json", "--system-prompt", SYSTEM,
                 "--exclude-dynamic-system-prompt-sections", "--model", model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
             done = run(argv, input=masked, capture_output=True, text=True, timeout=seconds,
                        env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")

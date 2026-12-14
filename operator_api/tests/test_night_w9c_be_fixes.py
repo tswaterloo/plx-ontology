@@ -5,7 +5,7 @@
    legacy prepared_documents containing [TBD or regex-garbage facts.
 3. P1-4 + P2-7: Stacked Re:/FW: subject collapse, empty-body draft hygiene, and
    self-recipient / wrong-owner attribution guards across assist.matters and autopilot.sqlite.
-4. P2-6: meeting_brief_door missing-concerns-column crash fix, GIN-indexed findings join,
+4. P2-6: (removed 12-09 with the template meeting brief),
    and _partial_meeting_brief_from_pg party title/note fix.
 
 Evidence label: ``isolated-fixture``."""
@@ -26,12 +26,10 @@ from operating import assist_plan_hygiene as aph
 from operating import autopilot_engine as ae
 from operating import autopilot_handlers as ah
 from operating import autopilot_work as aw
-from operating import meeting_brief_door as mbd
 from operating import page_reads as pr
 from operating import record_evidence as rev
 from operator_api import assist_routes as ar
 from operator_api import autopilot_area as aa
-from operator_api import briefs as api_briefs
 from operator_api import file_finder as ff
 
 
@@ -428,98 +426,6 @@ class DraftSubjectEmptyBodyAndSelfRecipientTests(unittest.TestCase):
         self.assertIn("ap_your_call_ok", by_id)
         self.assertEqual(by_id["ap_your_call_ok"].kind, "your_call")
         self.assertEqual(by_id["ap_your_call_ok"].subject, "Re: Ship now?")
-
-
-class MeetingBriefDoorAndFallbackTests(unittest.TestCase):
-    def test_read_business_phase_handles_alerts_view_without_concerns_column(self) -> None:
-        executed: list[str] = []
-
-        class _FakeCursor:
-            def __init__(self, rows):
-                self._rows = rows
-
-            def fetchall(self):
-                return list(self._rows)
-
-            def fetchone(self):
-                return self._rows[0] if self._rows else None
-
-        class _FakePg:
-            def execute(self, sql, params=None):
-                executed.append(sql)
-                if "FROM pg_class c JOIN pg_namespace" in sql:
-                    return _FakeCursor([("customers",), ("alerts",)])
-                if "FROM pg_attribute a" in sql:
-                    # Simulate real biz_page.alerts lacking the 'concerns' column
-                    return _FakeCursor([])
-                if "FROM customers WHERE" in sql:
-                    return _FakeCursor([("bc://cust/1", "Northstar Soaps", None)])
-                if "FROM alerts" in sql:
-                    if "lower(concerns)" in sql or "since, concerns," in sql:
-                        raise RuntimeError('column "concerns" does not exist')
-                    return _FakeCursor([
-                        ("so_late", "late_order", "sales_orders", "bc://cust/1", "t", "Order late", "2026-12-01", None, 1),
-                    ])
-                return _FakeCursor([])
-
-        comms_data = {
-            "customers": ["bc://cust/1"],
-            "suppliers": [],
-            "records": [],
-            "all_addrs": [],
-            "counterparty_addrs": [],
-        }
-        biz_data = mbd._read_business_phase(
-            _FakePg(), "biz_page", "Customer", "bc://cust/1", comms_data, has_finance=False,
-        )
-        self.assertEqual(biz_data["customers"][0]["name"], "Northstar Soaps")
-        self.assertEqual(len(biz_data["alerts"]), 1)
-        self.assertIsNone(biz_data["alerts"][0]["concerns"])
-        self.assertFalse(any("lower(concerns)" in q for q in executed))
-
-    def test_findings_query_uses_gin_contains_operator(self) -> None:
-        src = Path(mbd.__file__).read_text(encoding="utf-8")
-        self.assertIn("f.handles @> ARRAY[e.handle]", src)
-        self.assertIn("f.handles @> ARRAY[t.handle]", src)
-        self.assertNotIn("e.handle = ANY(f.handles)", src)
-
-    def test_partial_brief_from_pg_resolves_customer_name_instead_of_generic_type(self) -> None:
-        class _FakeConn:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-            def execute(self, sql, params=None):
-                return SimpleNamespace(fetchone=lambda: ("Northstar Soaps",))
-
-        class _FakePool:
-            def connection(self):
-                return _FakeConn()
-
-        class _FakeBackend(api_briefs.BriefsMixin):
-            doors = SimpleNamespace(
-                get=lambda _r: (SimpleNamespace(grant="fake-grant"), "postgresql:///fake", {"plx.reader_audience": "[]"}),
-            )
-
-        with (
-            mock.patch("operating.page_reads.pool_for", return_value=_FakePool()),
-            mock.patch.object(mbd, "_resolve_subject_handle", return_value="bc://cust/1"),
-            mock.patch("operating.ontology_tools_sql.Door", lambda g: g),
-            mock.patch(
-                "operating.ontology_tools_sql.scoped_read",
-                side_effect=lambda pg, door, fn, *a, **kw: fn(pg),
-            ),
-        ):
-            raw = _FakeBackend()._partial_meeting_brief_from_pg(
-                SimpleNamespace(key="r1"), "Customer", 'Customer:bc.customers:{"id":"1"}',
-            )
-        self.assertIsNotNone(raw)
-        self.assertEqual(raw["title"], "Northstar Soaps")
-        self.assertEqual(raw["subject"]["label"], "Northstar Soaps")
-        self.assertEqual(raw["sections"][0]["title"], "Account context")
-        self.assertNotIn("calendar event details", raw["sections"][0]["note"])
 
 
 if __name__ == "__main__":

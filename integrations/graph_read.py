@@ -103,8 +103,12 @@ _MAIL_SELECT = ("id,changeKey,lastModifiedDateTime,receivedDateTime,sentDateTime
                 "from,sender,toRecipients,ccRecipients,bccRecipients,conversationId,"
                 "internetMessageId,hasAttachments,webLink,bodyPreview,parentFolderId,"
                 "internetMessageHeaders")
-# What the people exclusion reads of a message (``GraphMailReader.refused_messages``).
-EXCLUSION_SELECT = "id,parentFolderId,from,sender,toRecipients,ccRecipients,bccRecipients"
+# A message's own read (``get_message``) also asks for what a person set or Exchange said of
+# it (follow-up flag, categories, importance, read state, draft, focused/other, reply-to):
+# never the listings, whose delta tokens keep the $select they were made with (a changed
+# listing select would end every folder's round). A message is read in full when it is
+# new or its changeKey moved, which a flag, category or read-state change does.
+_MESSAGE_EXTRA_SELECT = "replyTo,flag,categories,importance,isRead,isDraft,inferenceClassification"
 _DRIVE_SELECT = ("id,name,eTag,cTag,size,webUrl,createdDateTime,lastModifiedDateTime,"
                  "file,folder,parentReference,lastModifiedBy")
 _DELTA_SELECT = "id,name,eTag,parentReference,file,folder,root,deleted"
@@ -130,6 +134,50 @@ def _addresses(values: Any) -> list[str]:
         if isinstance(address, str) and address:
             found.append(address.lower())
     return found
+
+
+def _parties(values: Any) -> list[dict[str, Any]]:
+    """Recipients as Graph names them: each address with its display name as given (the
+    name is the only place a person writing from a shared box is named; never guessed)."""
+    if not isinstance(values, list):
+        return []
+    found = []
+    for entry in values:
+        email = entry.get("emailAddress") if isinstance(entry, Mapping) else None
+        if not isinstance(email, Mapping):
+            continue
+        address, name = email.get("address"), email.get("name")
+        if not (isinstance(address, str) and address) and not (isinstance(name, str) and name):
+            continue
+        found.append({"address": address.lower() if isinstance(address, str) and address
+                      else None, "name": name if isinstance(name, str) and name else None})
+    return found
+
+
+def _message_state(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """What a person set or Exchange said of a message, as given (``_MESSAGE_EXTRA_SELECT``):
+    only the fields the read returned, so a listing's record (which asks for none) is
+    unchanged."""
+    state: dict[str, Any] = {}
+    flag = raw.get("flag")
+    if isinstance(flag, Mapping):
+        state["flag"] = {"status": flag.get("flagStatus"),
+                         "start": (flag.get("startDateTime") or {}).get("dateTime")
+                         if isinstance(flag.get("startDateTime"), Mapping) else None,
+                         "due": (flag.get("dueDateTime") or {}).get("dateTime")
+                         if isinstance(flag.get("dueDateTime"), Mapping) else None,
+                         "completed": (flag.get("completedDateTime") or {}).get("dateTime")
+                         if isinstance(flag.get("completedDateTime"), Mapping) else None}
+    if isinstance(raw.get("categories"), list):
+        state["categories"] = [c for c in raw["categories"] if isinstance(c, str)]
+    for key, name in (("importance", "importance"), ("isRead", "is_read"),
+                      ("isDraft", "is_draft"),
+                      ("inferenceClassification", "inference_classification")):
+        if key in raw and raw[key] is not None:
+            state[name] = raw[key]
+    if "replyTo" in raw:
+        state["reply_to"] = _parties(raw.get("replyTo"))
+    return state
 
 
 def _authentication_results(headers: Any) -> list[str] | None:
@@ -289,24 +337,14 @@ def _smtp_addresses(raw: Mapping[str, Any]) -> set[str]:
     return found
 
 
-# The mark of a listed message whose Bcc was not read (``GraphMailReader._record``).
-BCC_UNREAD = "_bcc_unread"
-
-
 def withheld_message_key(value: Any) -> str | None:
-    """The key a message an excluded person sent or received is remembered by (every
-    mailbox's copy shares its ``internetMessageId``): the SHA-256 of that id, never the id,
-    so nothing of the message is kept; None without one."""
+    """The key a message is remembered by across mailboxes (every mailbox's copy shares its
+    ``internetMessageId``): the SHA-256 of that id, never the id; None without one. Until
+    2026-12-14 the capture remembered by it the messages an excluded person sent or
+    received (``people_withheld``, now a record only: owner 2026-12-13)."""
     text = value.strip() if isinstance(value, str) else ""
     return sha256(text.encode("utf-8")).hexdigest() if text else None
 
-
-def _undecided_id(raw: Mapping[str, Any]) -> str:
-    """The id of a message the people guard could not decide, kept (nothing else of it) so
-    the capture re-reads it once the guard can decide it."""
-    if not grammar.TYPES["mail_id"].valid(raw.get("id")):
-        raise SourceUnavailable("Graph message lacks a valid id or changeKey")
-    return raw["id"]
 
 
 class GraphMailReader:
@@ -329,10 +367,10 @@ class GraphMailReader:
                  people: "people_exclusion.PeopleExclusion | None" = None) -> None:
         self._api = api
         self._audience = audience
-        # The people-exclusion guard (``build_graph`` attaches it to the api): an
-        # excluded person's mailbox is refused before its lookup, mail they sent or
-        # receive (To/Cc/Bcc) dropped before it is returned; without a usable guard
-        # every read refuses.
+        # The people-exclusion guard (``build_graph`` attaches it to the api): it decides
+        # only whose mailbox may be opened (a mail capture's guard refuses none,
+        # ``people_capture.capture_guard``); without a usable guard every read refuses. Who
+        # sent or received a message never drops it (owner 2026-12-13).
         self.people = people if people is not None else people_exclusion.from_api(api)
         # Directory lookups shared inside a ``directory_cache()`` block only.
         self._directory: dict[str, Any] | None = None
@@ -368,25 +406,6 @@ class GraphMailReader:
         # is decided by its members (a list with an excluded or unread member records none).
         # Read once per run (``forget_groups``), not on every mailbox open.
         self.people.list_groups(self._api)
-
-    def _excluded_party(self, raw: Mapping[str, Any]) -> str | None:
-        """``sender`` when an excluded person sent the message, ``recipient`` when one is
-        a To/Cc/Bcc recipient (the message is kept out of every mailbox's capture, not
-        only theirs), ``withheld`` when the ready guard cannot decide an address on it (a
-        list whose members cannot be read, or any possible list while the groups listing
-        failed): that one message is withheld and the folder goes on. Else None. A guard
-        that is not ready at all still raises ``ExclusionUnavailable``."""
-        senders = [raw.get(key) for key in ("from", "sender") if isinstance(raw.get(key), Mapping)]
-        recipients = [entry for key in ("toRecipients", "ccRecipients", "bccRecipients")
-                      if isinstance(raw.get(key), list) for entry in raw[key]]
-        try:
-            if self.people.excluded(_addresses(senders)):
-                return "sender"
-            return "recipient" if self.people.excluded(_addresses(recipients)) else None
-        except people_exclusion.ExclusionUnavailable:
-            if self.people.unavailable or not self.people.bound:
-                raise
-            return "withheld"
 
     def _open(self, actor: Actor, mailbox: Any) -> Mailbox:
         if not self._audience.may_read_any(actor, "mail:"):
@@ -553,8 +572,7 @@ class GraphMailReader:
             following = self._api.continuation_url(first, page[links[0]])
             if following is None:
                 raise nextlink_refused("graph nextLink escaped the collection")
-            items, removed, dropped, people_dropped, undecided = [], [], 0, 0, []
-            withheld_keys: list[str | None] = []
+            items, removed, dropped = [], [], 0
             for raw in page["value"]:
                 if not isinstance(raw, Mapping):
                     raise SourceUnavailable("graph listing item invalid")
@@ -570,20 +588,12 @@ class GraphMailReader:
                 if not self._belongs(box, raw, {}, folder_id):
                     dropped += 1
                     continue
-                party = self._excluded_party(raw)
-                if party == "withheld":
-                    undecided.append(_undecided_id(raw))   # re-read once decidable
-                    continue
-                if party:
-                    people_dropped += 1   # never recorded, stored or indexed
-                    withheld_keys.append(withheld_message_key(raw.get("internetMessageId")))
-                    continue
+                # who sent, received or was copied on a message never drops it (owner
+                # 2026-12-13: no mail is kept out of the capture)
                 items.append(self._record(box, raw))
             last = links[0] == "@odata.deltaLink"
             yield {"source": "graph-mail", "mailbox": box.object_id, "folder_id": folder_id,
                    "items": items, "removed": removed, "provenance_dropped": dropped,
-                   "people_dropped": people_dropped, "people_undecided": undecided,
-                   "people_withheld_keys": [k for k in withheld_keys if k],
                    "next_url": None if last else following,
                    "delta_url": following if last else None}
             if last:
@@ -641,8 +651,7 @@ class GraphMailReader:
         desc`` with ``receivedDateTime lt <before>``. ``cursor`` resumes from a stored
         ``next_url``, which must name this folder's message collection with the same
         query (``SourceApi.continuation_url``). Each page: ``items`` (records as
-        ``message_delta``), ``provenance_dropped``, ``people_dropped`` (an excluded
-        sender or recipient: never recorded) and ``next_url`` (None at the end). The
+        ``message_delta``), ``provenance_dropped`` and ``next_url`` (None at the end). The
         same gate as every message read before the first page."""
         if (isinstance(page_size, bool) or not isinstance(page_size, int)
                 or not 1 <= page_size <= MAX_DELTA_PAGE_SIZE):
@@ -683,27 +692,18 @@ class GraphMailReader:
                 following = self._api.continuation_url(first, page["@odata.nextLink"])
                 if following is None:
                     raise nextlink_refused("graph nextLink escaped the collection")
-            items, dropped, people_dropped, undecided = [], 0, 0, []
-            withheld_keys: list[str | None] = []
+            items, dropped = [], 0
             for raw in page["value"]:
                 if not isinstance(raw, Mapping):
                     raise SourceUnavailable("graph listing item invalid")
                 if not self._belongs(box, raw, {}, folder_id):
                     dropped += 1
                     continue
-                party = self._excluded_party(raw)
-                if party == "withheld":
-                    undecided.append(_undecided_id(raw))   # re-read once decidable
-                    continue
-                if party:
-                    people_dropped += 1   # never recorded, stored or indexed
-                    withheld_keys.append(withheld_message_key(raw.get("internetMessageId")))
-                    continue
+                # who sent, received or was copied on a message never drops it (owner
+                # 2026-12-13: no mail is kept out of the capture)
                 items.append(self._record(box, raw))
             yield {"source": "graph-mail", "mailbox": box.object_id, "folder_id": folder_id,
                    "items": items, "removed": [], "provenance_dropped": dropped,
-                   "people_dropped": people_dropped, "people_undecided": undecided,
-                   "people_withheld_keys": [k for k in withheld_keys if k],
                    "next_url": following}
             if following is None:
                 return
@@ -760,6 +760,20 @@ class GraphMailReader:
             "body_preview": raw.get("bodyPreview"), "source_acl": self._owner_acl(box),
             "authentication_results": _authentication_results(raw.get("internetMessageHeaders")),
         }
+        # Who wrote it and for whom, with the names as given: ``from`` is whom it is from,
+        # ``sender`` who sent it (a delegate or assistant sending on the owner's behalf
+        # differs), each recipient with its display name.
+        sent_by = _addresses([raw.get("sender")]) if isinstance(raw.get("sender"), Mapping) \
+            else []
+        if sent_by:
+            record["sender"] = sent_by[0]
+        record["parties"] = {name: _parties(raw.get(key) if isinstance(raw.get(key), list)
+                                            else [raw.get(key)])
+                             for name, key in (("from", "from"), ("sender", "sender"),
+                                               ("to", "toRecipients"), ("cc", "ccRecipients"),
+                                               ("bcc", "bccRecipients"))
+                             if raw.get(key)}
+        record.update(_message_state(raw))
         # Bcc is on the sender's own copy only; recorded when it names anyone, so the
         # stored copy's exclusion check (``MailCaptureStore.purge_withheld``) sees it and
         # every message without one keeps its content hash.
@@ -778,11 +792,6 @@ class GraphMailReader:
             record["body_text"] = body
             record["body_truncated"] = body_truncated
         record["content_sha256"] = canonical_sha256(record)
-        if "bccRecipients" not in raw:
-            # a listing whose cursor predates the Bcc select (Graph keeps a delta round's
-            # $select in its token): its Bcc was never checked. Marked after the hash, never
-            # stored: the capture stores such an item only from a full read that checked it
-            record[BCC_UNREAD] = True
         record["citation"] = mail_citation(box.object_id, message_id, change_key)
         return jsonable(record)
 
@@ -832,23 +841,14 @@ class GraphMailReader:
             first = grammar.url("graph.messages", query, user=box.object_id)
         raws, completeness = self._api.get_pages(first, max_pages=max_pages,
                                                  max_items=max_items, headers=_IMMUTABLE)
-        records, dropped, people_dropped, undecided = [], 0, 0, 0
+        records, dropped = [], 0
         for raw in raws:
             if not self._belongs(box, raw, cache, expected):
                 dropped += 1
                 continue
-            party = self._excluded_party(raw)
-            if party == "withheld":
-                undecided += 1
-                continue
-            if party:
-                people_dropped += 1
-                continue
             records.append(self._record(box, raw))
         result = completeness_with_withheld(completeness, dropped)
         result["provenance_dropped"] = dropped
-        result["people_dropped"] = people_dropped
-        result["people_undecided"] = undecided
         return {"source": "graph-mail", "mailbox": box.object_id, "mailbox_upn": box.upn,
                 "items": records, "completeness": result}
 
@@ -871,7 +871,7 @@ class GraphMailReader:
             raise NotVisible()
         # The owner ACL is known before any message read; check it first.
         box = self._gate(actor, mailbox)
-        select = _MAIL_SELECT + (",body" if include_body else "")
+        select = _MAIL_SELECT + "," + _MESSAGE_EXTRA_SELECT + (",body" if include_body else "")
         headers = dict(_IMMUTABLE)
         if include_body:
             headers["Prefer"] = 'IdType="ImmutableId", outlook.body-content-type="text"'
@@ -885,14 +885,6 @@ class GraphMailReader:
             raise SourceUnavailable("Graph message read returned another identity")
         if not self._belongs(box, raw, {}, expected_folder_id):
             raise NotVisible()
-        party = self._excluded_party(raw)
-        if party == "withheld":
-            raise people_exclusion.ExclusionUnavailable("excluded_people_unresolved")
-        if party:
-            refused = people_exclusion.PeopleExcluded(party)
-            # every mailbox's copy of it is kept out too (the capture's tombstone)
-            refused.message_key = withheld_message_key(raw.get("internetMessageId"))
-            raise refused
         body, truncated = None, False
         if include_body:
             content = (raw.get("body") or {}).get("content") if isinstance(raw.get("body"), Mapping) else ""
@@ -900,85 +892,6 @@ class GraphMailReader:
             truncated = len(content) > max_body_chars
             body = content[:max_body_chars]
         return self._record(box, raw, body=body, body_truncated=truncated)
-
-    def refused_messages(self, actor: Actor, mailbox: str, *, folder_id: str | None = None,
-                         message_ids: Sequence[str] = (), page_size: int = 1000
-                         ) -> dict[str, Any]:
-        """Which messages of one mailbox the people exclusion refuses now: ids only, never
-        an address or any other field (``operating.mail_exclusion_purge`` re-checks
-        stored copies captured before Bcc was read). ``folder_id``: every message of that
-        folder, its pages followed to the end (``$top`` ``page_size``, at most 1000);
-        else each of ``message_ids`` by one GET. Each read selects only the fields the
-        check needs (:data:`EXCLUSION_SELECT`). Returns ``refused`` (sender or a To/Cc/Bcc
-        recipient is excluded), ``undecided`` (the ready guard cannot decide it),
-        ``absent`` (a listed id Graph no longer holds here) and ``read`` (messages read).
-        Same mailbox gate as every read; a guard that is not ready raises
-        ``ExclusionUnavailable``."""
-        if isinstance(page_size, bool) or not isinstance(page_size, int) \
-                or not 1 <= page_size <= 1000:
-            raise ValueError("page_size must be 1..1000")
-        if isinstance(message_ids, (str, bytes)) or (folder_id is not None) == bool(message_ids):
-            raise ValueError("one folder_id or a list of message_ids")
-        if folder_id is not None and not grammar.TYPES["mail_id"].valid(folder_id):
-            raise NotVisible()
-        box = self._gate(actor, mailbox)
-        found: dict[str, Any] = {"refused": [], "undecided": [], "absent": [], "read": 0}
-
-        def decide(raw: Mapping[str, Any]) -> None:
-            party = self._excluded_party(raw)
-            found["read"] += 1
-            if party == "withheld":
-                found["undecided"].append(raw["id"])
-            elif party:
-                found["refused"].append(raw["id"])
-
-        cache: dict[str, str | None] = {}
-        if folder_id is not None:
-            first = grammar.url("graph.folder_messages",
-                                {"$select": EXCLUSION_SELECT, "$top": str(page_size)},
-                                user=box.object_id, folder=folder_id)
-            url: str | None = first
-            seen: set[str] = set()
-            while url is not None:
-                if url in seen:
-                    raise SourceUnavailable("graph pagination loop")
-                seen.add(url)
-                page = self._api.get_json(url, headers=_IMMUTABLE)
-                if not isinstance(page, Mapping) or not isinstance(page.get("value"), list):
-                    raise SourceUnavailable("graph listing lacks value list")
-                for raw in page["value"]:
-                    if not isinstance(raw, Mapping) or not grammar.TYPES["mail_id"].valid(
-                            raw.get("id")):
-                        raise SourceUnavailable("graph listing item invalid")
-                    if self._belongs(box, raw, cache, folder_id):
-                        decide(raw)
-                following = page.get("@odata.nextLink")
-                url = None
-                if following is not None:
-                    url = self._api.continuation_url(first, following)
-                    if url is None:
-                        raise nextlink_refused("graph nextLink escaped the collection")
-            return found
-        for message_id in message_ids:
-            if not grammar.TYPES["mail_id"].valid(message_id):
-                raise NotVisible()
-            try:
-                raw = self._api.get_json(grammar.url("graph.message",
-                                                     {"$select": EXCLUSION_SELECT},
-                                                     user=box.object_id, message=message_id),
-                                         headers=_IMMUTABLE)
-            except SourceNotFound as exc:
-                if isinstance(hidden(exc), MailboxAbsent):
-                    raise hidden(exc) from None
-                found["absent"].append(message_id)
-                continue
-            if not isinstance(raw, Mapping) or raw.get("id") != message_id:
-                raise SourceUnavailable("Graph message read returned another identity")
-            if self._belongs(box, raw, cache):
-                decide(raw)
-            else:
-                found["absent"].append(message_id)
-        return found
 
     def list_attachments(self, actor: Actor, mailbox: str, message_id: str, *,
                          max_items: int = 50) -> dict[str, Any]:
@@ -2396,7 +2309,7 @@ class SharePointSites:
 
 def build_graph(environ: Mapping[str, str] | None = None, *, sender=None,
                 clock=None, retry: BoundedBackoff | None = None,
-                credentials: ClientCredentials | None = None, capture: bool = False
+                credentials: ClientCredentials | None = None, capture: bool | str = False
                 ) -> tuple[SourceApi, GuardedTransport]:
     """The Graph ``SourceApi`` over one ``GuardedTransport``. ``retry`` opts
     into the bounded GET retry (429/502/503/504 and transport failures,
@@ -2417,8 +2330,9 @@ def build_graph(environ: Mapping[str, str] | None = None, *, sender=None,
     api = SourceApi("graph", tokens, transport, retry=retry)
     # The people-exclusion guard every Graph capture shares (mail, chats, OneDrive):
     # from PLX_EXCLUDED_PEOPLE_OIDS / PLX_EXCLUDED_PEOPLE_FILE; absent, it fails closed.
-    # ``capture``: a mail, Teams or meetings capture, which includes the excluded people
-    # once ``people_capture.ENV`` says so.
+    # ``capture``: a mail, Teams or meetings capture (any true value; mail callers pass
+    # ``"mail"``), which keeps every mailbox, chat, meeting and message whoever it names
+    # (``people_capture.capture_guard``, owner 2026-12-13).
     if capture:
         from . import people_capture
         api.people = people_capture.capture_guard(env)

@@ -9,7 +9,9 @@ method, rule or threshold). What the host offers is a capability and a contract:
   checked against ``against`` (the stream's ``checking``). The session goes on in the same
   turn; its reads are progress steps, never shown as the answer.
 * ``plx.checking {against, holds, why}``: the check's result. ``holds`` true: the answer
-  stands and whatever the model writes next is added under it. ``holds`` false: what the
+  stands; the session's last message is the answer as the person keeps it (the words shown
+  while checking were written before the evidence was in, and may be progress: never
+  joined to it; they stand only when nothing is written after). ``holds`` false: what the
   model writes next is the corrected answer and replaces it, with ``why``.
 
 The answer then carries ``checked`` (``settle``): ``checked`` (held), ``corrected`` (replaced,
@@ -29,15 +31,14 @@ from typing import Any, Mapping, Optional, Sequence
 from operating.agent_session import LocalTool
 
 NAME = "plx.checking"
-MAX_AGAINST = 300
-MAX_WHY = 2000
+MAX_AGAINST = MAX_WHY = 20000  # abuse guard: over it the call is refused with this reason, never cut
 
 # The capability, said once in the Ask's prompt (a format the host prints, not a method)
 PROMPT_LINE = (
     "- Quick, then checked: once you have an answer you can let the person read it while you "
     "check it: plx.checking {against: what you check it against} shows your answer so far, "
     "marked as being checked. Then plx.checking {against, holds, why}: holds true, and what "
-    "you write after is added under the answer; holds false, and what you write after is the "
+    "you write after is your final answer; holds false, and what you write after is the "
     "corrected answer, which replaces it.")
 
 SPEC = {
@@ -45,14 +46,18 @@ SPEC = {
     "description": (
         "Show the answer you have written so far to the person now, marked as being checked "
         "against `against`, and go on checking it in this session ({against}). When the check "
-        "is done: {against, holds, why}. holds true: the answer stands; anything you write "
-        "next is added under it. holds false: what you write next is the corrected answer "
+        "is done: {against, holds, why}. holds true: the answer stands; what you write "
+        "next is your final answer. holds false: what you write next is the corrected answer "
         "and replaces it; why says what the check found."),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["against"],
         "properties": {
             "against": {"type": "string", "maxLength": MAX_AGAINST,
-                        "description": "the source or figure you check the answer against"},
+                        "description": "the source or figure you check the answer against, "
+                                       "in the person's words: it is printed under the "
+                                       "answer as 'Checked against ...' (the system, report "
+                                       "or figure as they know it, no table or column "
+                                       "names)"},
             "holds": {"type": "boolean"},
             "why": {"type": "string", "maxLength": MAX_WHY}}},
     "annotations": {"readOnlyHint": True, "destructiveHint": False},
@@ -94,8 +99,8 @@ def call(args: Mapping[str, Any]) -> dict[str, Any]:
                                        f"{args['against'].strip()}. Call plx.checking again "
                                        "with holds when the check is done."}
     if args["holds"]:
-        return {"ok": True, "message": "Recorded: the answer stands. Anything you write next "
-                                       "is added under it."}
+        return {"ok": True, "message": "Recorded: the answer stands. Write your final answer "
+                                       "now; your last message is the answer."}
     return {"ok": True, "message": "Recorded: the answer does not hold. Write the corrected "
                                    "answer now; it replaces the one shown."}
 
@@ -145,7 +150,9 @@ def settle(calls: Sequence[tuple[Mapping[str, Any], str]], final_text: str
     out: dict[str, Any] = {"against": current["against"], "why": current["why"]}
     if current["holds"] is True:
         out["state"] = "checked"
-        return _joined(earlier, final_text), out
+        # the last message is the answer; the words held when the check started may be
+        # the model's progress line, so they are never joined in front of it (12-09)
+        return (final_text if (final_text or "").strip() else earlier), out
     if current["holds"] is False:
         if (final_text or "").strip() and final_text.strip() != earlier.strip():
             out.update(state="corrected", before=earlier)

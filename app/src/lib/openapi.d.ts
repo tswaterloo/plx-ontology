@@ -605,9 +605,11 @@ export type paths = {
         put?: never;
         /**
          * Assist Item Refine
-         * @description Refine an Assist draft, reply, or Quote/PO payload in-place inside the card.
-         *     Returns a preview with structured change notes for Before/After comparison; never
-         *     sends emails or writes to external systems.
+         * @description Refine an Assist draft, reply, or Quote/PO payload in-place inside the card: the
+         *     drafting model rewrites it from the instruction, every figure and recipient bound to
+         *     the draft, the instruction and the card's facts (``operating.draft_refine``). Returns
+         *     a preview with the change notes for Before/After comparison; never sends emails or
+         *     writes to external systems.
          */
         post: operations["assist_item_refine_api_assist_items__item_id__refine_post"];
         delete?: never;
@@ -2229,6 +2231,49 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/files/grid": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Grid
+         * @description A workbook your access opens now laid out as Excel shows it (every sheet, cell,
+         *     format, fill, border, merged cell, frozen pane and chart; ``operating.xlsx_grid``).
+         *     Not one you may open reads as not found.
+         */
+        get: operations["file_grid_api_files_grid_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/grid/rows": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Grid Rows
+         * @description Rows ``start`` to ``end`` (exclusive) of a sheet of that workbook: every row of
+         *     a sheet is reachable this way, window by window.
+         */
+        get: operations["file_grid_rows_api_files_grid_rows_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/files/original": {
         parameters: {
             query?: never;
@@ -2244,6 +2289,50 @@ export type paths = {
          *     shown inline unless ``download``; anything else is only ever a download.
          */
         get: operations["file_original_api_files_original_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/pages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Pages Count
+         * @description A file your access opens now (one the Ask made for you, ``file:<id>``; a mail
+         *     attachment or SharePoint file) as its pages, as Word, PowerPoint, Excel or a PDF
+         *     reader prints it (``file_pages``): how many and the page size. Not one you may
+         *     open reads as not found.
+         */
+        get: operations["file_pages_count_api_files_pages_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/files/pages/{page}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * File Pages Image
+         * @description Page ``page`` of that file drawn as an image at ``dpi`` (the viewer's zoom).
+         *     Not one you may open, or no such page, reads as not found.
+         */
+        get: operations["file_pages_image_api_files_pages__page__get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2430,8 +2519,9 @@ export type paths = {
         };
         /**
          * Insights List
-         * @description Your dashboard: the built-in team, org and customer insights you may see, then
-         *     the ones you pinned or saved.
+         * @description Your dashboard: the tiles you asked (your own, then those shared with you) and
+         *     the charts you pinned from Ask; ``home`` names Home's cards (your own tiles whose
+         *     answer is a headline figure). No catalogue is listed.
          */
         get: operations["insights_list_api_insights_get"];
         put?: never;
@@ -2645,29 +2735,6 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/insights/{insight_id}/why": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        /**
-         * Insight Why
-         * @description Why did this figure change: step by step (one JSON object per line), each step read
-         *     as you and sent as it is read with the best answer so far; stop reading at any step.
-         *     ``period`` (and ``against``) names the change, ``filter`` (JSON, a dimension to its
-         *     values) narrows the rows explained, ``drill`` reads one ranked dimension's parts.
-         */
-        get: operations["insight_why_api_insights__insight_id__why_get"];
-        put?: never;
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/instruct/files/{file_id}": {
         parameters: {
             query?: never;
@@ -2688,7 +2755,7 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
-    "/api/instruct/files/{file_id}/preview": {
+    "/api/instruct/files/{file_id}/artifact.html": {
         parameters: {
             query?: never;
             header?: never;
@@ -2696,10 +2763,12 @@ export type paths = {
             cookie?: never;
         };
         /**
-         * Instruct File Preview
-         * @description Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you.
+         * Instruct File Artifact
+         * @description An interactive page the Ask built for you (``plx.build_file``), read through the
+         *     file's own door, under its own policy (``file_build.ARTIFACT_CSP``: its own scripts
+         *     run, nothing is fetched, no parent, its own origin).
          */
-        get: operations["instruct_file_preview_api_instruct_files__file_id__preview_get"];
+        get: operations["instruct_file_artifact_api_instruct_files__file_id__artifact_html_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2938,10 +3007,11 @@ export type paths = {
         };
         /**
          * Late List
-         * @description Every late purchase order you may see that is neither closed nor probably closed, a
-         *     page at a time, longest late first (Home shows the first ones: "show all").
-         *     ``stale=true``: the very late ones that show no sign of life instead (probably closed
-         *     or missed in the data).
+         * @description Home's late purchase orders: the orders the model judged really late and worth
+         *     chasing when you asked (``answer``: the panel, ``POST /api/panels/late_purchase_orders/ask``),
+         *     in its order, each with its reason, a page at a time. Nothing is listed or asked
+         *     until you ask it. Each order your records name carries its own facts (dates, value,
+         *     lines). ``stale``: the model's list has no quiet group (none listed).
          */
         get: operations["late_list_api_late_get"];
         put?: never;
@@ -3388,6 +3458,27 @@ export type paths = {
         get: operations["page_api_page__kind___key__get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/panels/{panel}/ask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Panel Ask
+         * @description Ask a panel now, as you (you added it, or pressed Ask or Ask again): the model
+         *     works it out from the data in the background and its answer is pinned for you.
+         */
+        post: operations["panel_ask_api_panels__panel__ask_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4163,6 +4254,30 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/source/conversation": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Source Conversation
+         * @description The conversation a cited email or Teams message sits in, as this reader may read
+         *     it (``source_viewer.conversation``): the email's every message in order, or the Teams
+         *     chat around the message (``cursor`` pages earlier or later). A source the reader
+         *     cannot open is not found, as on ``/api/source``; a message they may not read is
+         *     never listed.
+         */
+        get: operations["source_conversation_api_source_conversation_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/source/records": {
         parameters: {
             query?: never;
@@ -4262,7 +4377,8 @@ export type paths = {
          * @description Per person: activity in every captured system over 7 and 28 days, open work,
          *     median reply time, a daily trend and busiest hours. The owner and the named Team
          *     readers see everyone; every other reader only their own row. Each row carries a
-         *     weekly tracker (done, received, closed, reply time, time saved). Leadership only
+         *     weekly tracker (done, received, closed, reply time, time saved) and their standing in
+         *     their role as the model judged it when you asked (``panels``). Leadership only
          *     (``team_access``): 403 for anyone else.
          */
         get: operations["team_view_api_team_get"];
@@ -4562,6 +4678,27 @@ export type paths = {
         patch?: never;
         trace?: never;
     };
+    "/api/tiles/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Tiles Freshness
+         * @description How fresh your tiles are kept: ``live`` (each time you look and the data moved),
+         *     ``hourly`` or ``morning`` (once a day, your first look). Asked once, remembered.
+         */
+        put: operations["tiles_freshness_api_tiles_freshness_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/tiles/seen": {
         parameters: {
             query?: never;
@@ -4605,7 +4742,13 @@ export type paths = {
         delete: operations["tile_remove_api_tiles__tile_id__delete"];
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Tile Edit
+         * @description Change a tile's question. Your own is changed in place, and every answer to its
+         *     old words goes (asked afresh as each reader); a suggested or shared one becomes your
+         *     own question with the new words, on the same board, and the original is taken off.
+         */
+        patch: operations["tile_edit_api_tiles__tile_id__patch"];
         trace?: never;
     };
     "/api/tiles/{tile_id}/again": {
@@ -5998,8 +6141,18 @@ export type components = {
              * @default false
              */
             can_check: boolean;
+            /**
+             * Check State
+             * @description A fact with a stored check: holds, contradicted, unrunnable or not re-run yet (operator_api.notebook_recheck).
+             */
+            check_state?: string | null;
             /** Id */
             id: string;
+            /**
+             * Retired
+             * @description The fact is retired: kept as history, no longer current.
+             */
+            retired?: boolean;
             /**
              * Status
              * @enum {string}
@@ -6011,7 +6164,7 @@ export type components = {
              * Used
              * @enum {string}
              */
-            used: "read" | "added" | "checked";
+            used: "read" | "added" | "checked" | "revised" | "retired";
         };
         /**
          * AnswerOption
@@ -6147,6 +6300,11 @@ export type components = {
              */
             drafts?: components["schemas"]["AskDraft"][];
             /**
+             * Email Drafts
+             * @description Each email the answer drafted, as the session wrote it (its ```email block): what the answer's Draft email opens for review.
+             */
+            email_drafts?: components["schemas"]["AskEmailDraft"][];
+            /**
              * Evidence
              * @description Exact original items (emails, Teams messages, SharePoint files, calendar events, ERP records, web pages) read during this Ask turn, with direct links to open each original in its source system.
              */
@@ -6185,6 +6343,8 @@ export type components = {
              * @description Changes the answer prepared (plx.prepare_write, plx.edit_document), by id: each is done only after the person confirms it (GET /api/prepared/{id}, then its confirm).
              */
             prepared?: string[];
+            /** @description A tile's answer only: how its card shows it, the model's choice bound to its own results (``operator_api.tile_presentation``). */
+            presentation?: components["schemas"]["TilePresentation"] | null;
             /** @description A customer's profitability and why an order lost money, when the question asks it (optional: older clients ignore it). */
             profitability?: components["schemas"]["Profitability"] | null;
             /**
@@ -6663,6 +6823,11 @@ export type components = {
              * @default false
              */
             pinned: boolean;
+            /**
+             * Question
+             * @description Its latest question, whole, as you asked it.
+             */
+            question?: string | null;
             /** Questions */
             questions: number;
             /**
@@ -6738,6 +6903,11 @@ export type components = {
          */
         AskDocument: {
             /**
+             * Artifact Url
+             * @description An interactive page (HTML the Ask built): shown in a frame that runs its own scripts with no network, no parent and no cookies.
+             */
+            artifact_url?: string | null;
+            /**
              * Changes
              * @description An edited copy's or a redline's changes, in order (empty for a new file).
              */
@@ -6746,9 +6916,9 @@ export type components = {
             download_url: string;
             /**
              * Kind
-             * @enum {string}
+             * @description The file's own kind (its extension): any file a program can make (``plx.build_file``).
              */
-            kind: "docx" | "xlsx" | "pdf" | "pptx" | "csv" | "txt" | "md";
+            kind: string;
             /** Name */
             name: string;
             /** Size */
@@ -6844,6 +7014,24 @@ export type components = {
              * @description The address a reply is drafted to.
              */
             to?: string | null;
+        };
+        /**
+         * AskEmailDraft
+         * @description An email an Ask answer drafted (``ask_blocks.take_emails``): the addresses as the
+         *     session wrote them, its subject and body; nothing is sent from it.
+         */
+        AskEmailDraft: {
+            /** Body */
+            body: string;
+            /** Cc */
+            cc?: string[];
+            /** Subject */
+            subject: string;
+            /**
+             * To
+             * @description Recipients' addresses; empty when none is on record.
+             */
+            to?: string[];
         };
         /** AskFailure */
         AskFailure: {
@@ -7732,7 +7920,7 @@ export type components = {
             changes?: components["schemas"]["AssistRefineChange"][];
             /**
              * Engine
-             * @default structured
+             * @default model
              */
             engine: string;
             /**
@@ -8322,6 +8510,38 @@ export type components = {
             mode: "off" | "confirm" | "auto";
         };
         /**
+         * AutopilotClosed
+         * @description A matter Assist closed for you because a later message settled it, with why: the
+         *     reading model's reason and the words of the message that show it (audit 12-08).
+         */
+        AutopilotClosed: {
+            /** Channel */
+            channel?: string | null;
+            /** Closed At */
+            closed_at?: string | null;
+            /** Item Id */
+            item_id: string;
+            /**
+             * Reason
+             * @description answered, kept, owner_acted, answered_in_thread or answered_later: who wrote the message that settled it.
+             * @default
+             */
+            reason: string;
+            /** Sender */
+            sender?: string | null;
+            /**
+             * Summary
+             * @default
+             */
+            summary: string;
+            /**
+             * Why
+             * @description The model's reason and the quoted words.
+             * @default
+             */
+            why: string;
+        };
+        /**
          * AutopilotColleagues
          * @description Whom an alert can be passed to: an opaque key and a name each, never an id.
          */
@@ -8575,6 +8795,11 @@ export type components = {
          * @description Your open work, newest first: each item kept true against its source.
          */
         AutopilotDrafts: {
+            /**
+             * Closed
+             * @description What Assist closed for you in the list's window (all with ``all_ages``), newest first, each with why.
+             */
+            closed?: components["schemas"]["AutopilotClosed"][];
             /** Items */
             items?: components["schemas"]["AutopilotPrepared"][];
             /**
@@ -9808,10 +10033,20 @@ export type components = {
             /** Question */
             question: string;
         };
+        /** Body_tile_edit_api_tiles__tile_id__patch */
+        Body_tile_edit_api_tiles__tile_id__patch: {
+            /** Question */
+            question: string;
+        };
         /** Body_tile_share_api_tiles__tile_id__share_post */
         Body_tile_share_api_tiles__tile_id__share_post: {
             /** To */
             to: string;
+        };
+        /** Body_tiles_freshness_api_tiles_freshness_put */
+        Body_tiles_freshness_api_tiles_freshness_put: {
+            /** Freshness */
+            freshness: string;
         };
         /** Body_tiles_seen_api_tiles_seen_post */
         Body_tiles_seen_api_tiles_seen_post: {
@@ -10277,7 +10512,7 @@ export type components = {
              * Event Type
              * @enum {string}
              */
-            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference";
+            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert";
             /** First Found */
             first_found?: string | null;
             /**
@@ -10324,7 +10559,7 @@ export type components = {
              * Event Type
              * @enum {string}
              */
-            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference";
+            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert";
             /** In Top */
             in_top: number;
             /** Label */
@@ -10405,7 +10640,7 @@ export type components = {
              * Event Type
              * @enum {string}
              */
-            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference";
+            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert";
             /**
              * Evidence
              * @description 'live': a recorded run of this event's check over this data has found one; else 'fixture-only'.
@@ -10492,7 +10727,7 @@ export type components = {
              * Event Type
              * @enum {string}
              */
-            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference";
+            event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert";
             /** Items */
             items?: components["schemas"]["BriefingItem"][];
             /**
@@ -10844,6 +11079,11 @@ export type components = {
             as_of: string | null;
             /** Columns */
             columns: string[];
+            /**
+             * Described
+             * @description How these rows get their figures, in the session's own plain words (``plx.sql``'s ``about``): what people read in place of the statement.
+             */
+            described?: string | null;
             /** @description The named measure the rows answer, when they come from one. */
             measure?: components["schemas"]["MeasureCited"] | null;
             /** @description Structured result profile and coverage metadata for the Sources panel. */
@@ -10954,6 +11194,57 @@ export type components = {
             value: string;
             /** Why */
             why: string;
+        };
+        /**
+         * ConversationMessage
+         * @description One message of a conversation as the reader may read it (``/api/source/conversation``):
+         *     its header and the text the records hold of it (``preview``: an email's opening lines; a
+         *     Teams message's text); an email's full body opens from ``/api/source`` by its handle.
+         */
+        ConversationMessage: {
+            /**
+             * At
+             * @default
+             */
+            at: string;
+            /**
+             * Attachments
+             * @default 0
+             */
+            attachments: number;
+            /** Cc */
+            cc?: string[];
+            /**
+             * Cited
+             * @default false
+             */
+            cited: boolean;
+            /** Handle */
+            handle: string;
+            /** Kind */
+            kind?: string | null;
+            /**
+             * Mailbox
+             * @default
+             */
+            mailbox: string;
+            /**
+             * Preview
+             * @default
+             */
+            preview: string;
+            /**
+             * Sender
+             * @default
+             */
+            sender: string;
+            /**
+             * Subject
+             * @default
+             */
+            subject: string;
+            /** To */
+            to?: string[];
         };
         /**
          * CopyCheck
@@ -11624,7 +11915,7 @@ export type components = {
         DueDate: {
             /**
              * Basis
-             * @description requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time; supplier_lead_time: expected from the supplier's lead time (the order date plus the lead time the supplier's item record states), the lowest trust. A default date is never a due date.
+             * @description requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one). lead_time and supplier_lead_time appear only on trails stored before 12-08, a date worked out from a lead time (the old method, no longer made; ``note`` says so). A default date is never a due date.
              * @enum {string}
              */
             basis: "requested" | "vendor_eta" | "lead_time" | "supplier_lead_time";
@@ -11633,6 +11924,11 @@ export type components = {
              * @description The due date (ISO).
              */
             date: string;
+            /**
+             * Note
+             * @description Set when the date was not stated by any system: "worked out from lead time (old method)".
+             */
+            note?: string | null;
             /** @description The cited value it rests on, opened for this reader. */
             source: components["schemas"]["Source"];
         };
@@ -11641,12 +11937,16 @@ export type components = {
          * @description A prepared brief/answer email card ready for /api/actions/preview and confirm.
          */
         EmailDraftPrepared: {
+            /** Also To */
+            also_to?: string[];
             /** Attachment Name */
             attachment_name?: string | null;
             /** Body */
             body: string;
             /** Card Id */
             card_id: string;
+            /** Cc */
+            cc?: string[];
             /**
              * Kind
              * @default send_email
@@ -11666,10 +11966,22 @@ export type components = {
          */
         EmailDraftRequest: {
             /**
+             * Also To
+             * @description Further recipients after ``to`` (an answer's drafted email).
+             */
+            also_to?: string[];
+            /**
              * Attach File
              * @default false
              */
             attach_file: boolean;
+            /**
+             * Body
+             * @description The email's own body as drafted (an answer's ```email block): sent as written in place of the summary; with no ``to`` the card proposes no recipient.
+             */
+            body?: string | null;
+            /** Cc */
+            cc?: string[];
             /** Charts */
             charts?: {
                 [key: string]: unknown;
@@ -11918,6 +12230,11 @@ export type components = {
              * @description The answer's sentences this source backs, each with the figures and record numbers in it the source holds (``ask_backs``); empty when the answer takes nothing from it.
              */
             backs?: components["schemas"]["EvidenceBack"][];
+            /**
+             * Can Open
+             * @description False when this reader can see the evidence but cannot open it separately.
+             */
+            can_open?: boolean | null;
             /**
              * Copy Label
              * @description Plain label shown when opens_copy is True (e.g. 'Opens copy').
@@ -12304,12 +12621,19 @@ export type components = {
         FeedbackEntry: {
             /** Answer */
             answer?: string | null;
+            /** Answer Id */
+            answer_id?: string | null;
             /** App Version */
             app_version?: string | null;
             /** At */
             at: string;
             /** Claims */
             claims?: components["schemas"]["FeedbackClaim"][];
+            /**
+             * Conversation Id
+             * @description The Ask conversation the entry is about: open it at ``/ask?c=<id>``, read with the viewer's own access.
+             */
+            conversation_id?: string | null;
             /** Expected */
             expected?: string | null;
             /** Flagged */
@@ -12552,6 +12876,25 @@ export type components = {
             total?: number | null;
             /** Why */
             why?: string | null;
+        };
+        /**
+         * FilePages
+         * @description A file as its pages (``/api/files/pages``): how many, the first page's size in
+         *     points; each page is drawn by ``/api/files/pages/{page}`` at the zoom asked.
+         */
+        FilePages: {
+            /** Handle */
+            handle: string;
+            /** Height Pt */
+            height_pt?: number | null;
+            /** Kind */
+            kind: string;
+            /** Name */
+            name: string;
+            /** Pages */
+            pages: number;
+            /** Width Pt */
+            width_pt?: number | null;
         };
         /**
          * FillCitation
@@ -12847,6 +13190,92 @@ export type components = {
             /** Url */
             url: string;
         };
+        /**
+         * GridRows
+         * @description More rows of one sheet (``/api/files/grid/rows``): their cells as in ``GridSheet``
+         *     and the first row after them holding cells (None: none).
+         */
+        GridRows: {
+            /** Cells */
+            cells: unknown[][];
+            /** More From */
+            more_from?: number | null;
+        };
+        /**
+         * GridSheet
+         * @description One sheet laid out as on screen (``operating.xlsx_grid``): ``cells`` as ``[row, col,
+         *     text, style, kind]`` (0-based; ``style`` an index into the workbook's ``styles``; kind
+         *     ``n`` number, ``s`` text, ``b`` boolean, ``e`` error, ``d`` date), every cell of it;
+         *     ``cols``/``rows`` the widths and heights the sheet sets (px), ``merges`` as ``[r1, c1, r2,
+         *     c2]``, ``freeze`` the frozen rows and columns, its charts and pictures where anchored,
+         *     and ``notes``: what this view does not draw.
+         */
+        GridSheet: {
+            /** Cells */
+            cells: unknown[][];
+            /** Charts */
+            charts: {
+                [key: string]: unknown;
+            }[];
+            /** Cols */
+            cols: {
+                [key: string]: unknown;
+            }[];
+            /** Default Col Px */
+            default_col_px: number;
+            /** Default Row Px */
+            default_row_px: number;
+            /**
+             * Filled Rows
+             * @description Rows of the sheet that hold cells.
+             * @default 0
+             */
+            filled_rows: number;
+            /** Freeze */
+            freeze: {
+                [key: string]: number;
+            };
+            /**
+             * Gridlines
+             * @default true
+             */
+            gridlines: boolean;
+            /**
+             * Hidden
+             * @default false
+             */
+            hidden: boolean;
+            /** Max Col */
+            max_col: number;
+            /** Max Row */
+            max_row: number;
+            /** Merges */
+            merges: number[][];
+            /**
+             * More From
+             * @description The first row whose cells are not in ``cells`` (``/api/files/grid/rows`` gives them); None: every row is here.
+             */
+            more_from?: number | null;
+            /** Name */
+            name: string;
+            /** Notes */
+            notes: string[];
+            /** Pictures */
+            pictures: {
+                [key: string]: unknown;
+            }[];
+            /** Rows */
+            rows: {
+                [key: string]: unknown;
+            }[];
+            /**
+             * Rtl
+             * @default false
+             */
+            rtl: boolean;
+            /** Tab Color */
+            tab_color?: string | null;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -12984,34 +13413,35 @@ export type components = {
         };
         /**
          * HomeFit
-         * @description How Home starts for you, learned from what you work on (``operator_api.home_fit``):
-         *     your own Customize choices always win over it.
+         * @description Home's metric cards: your own tiles whose answer the model gave as one headline figure
+         *     (``operator_api.tile_insights``), nothing preloaded; your own Customize choices always win
+         *     over it.
          */
         HomeFit: {
             /**
              * Basis
-             * @description company: the company view (owner, full reader, company-wide leader); work: cards picked from the records you acted on; none: no measured work, the standard start; unread: your work could not be read now, the standard start.
+             * @description company: the company desk (the owner and full readers): its metric cards are your own tiles (``measures``) and its panels the model's answers; work: your own desk, its cards your own tiles (none when you have none). none and unread are no longer served (kept for older pages).
              * @enum {string}
              */
             basis: "company" | "work" | "none" | "unread";
             /**
              * Counted At
-             * @description When that work was last counted (ISO).
+             * @description Not served.
              */
             counted_at?: string | null;
             /**
              * Measures
-             * @description Measure tile ids for the cards, in card order (basis work).
+             * @description Your own tiles' ids for the cards, in the order you added them.
              */
             measures?: string[];
             /**
              * Window Days
-             * @description The window the work is read over, in days.
+             * @description Not served (always 0): kept for older pages.
              */
             window_days: number;
             /**
              * Work
-             * @description The kinds of record you acted on that a measure is over, weightiest first.
+             * @description Not served (always empty): the cards are your own tiles.
              */
             work?: components["schemas"]["HomeWork"][];
         };
@@ -13231,6 +13661,16 @@ export type components = {
             to?: string[];
             /** Verified At */
             verified_at?: string | null;
+            /**
+             * When
+             * @description How soon it needs the person, in the model's word (operating.needs_judgement.WHEN); Home groups by it.
+             */
+            when?: ("now" | "today" | "soon" | "later" | "unstated") | null;
+            /**
+             * When Label
+             * @description The when, as Home's group heading.
+             */
+            when_label?: string | null;
         };
         /**
          * HomeNeedLink
@@ -13730,7 +14170,7 @@ export type components = {
              * @description Charts you may be shown that you took off your dashboard (add one back from here).
              */
             hidden?: components["schemas"]["InsightInfo"][];
-            /** @description How your Home starts, from what you work on. */
+            /** @description Home's metric cards: your own tiles. */
             home?: components["schemas"]["HomeFit"] | null;
             /** Items */
             items: components["schemas"]["InsightInfo"][];
@@ -13741,9 +14181,14 @@ export type components = {
             layout_problem?: string | null;
             /**
              * Measures
-             * @description The agreed measures Ask and the charts use, with their definitions.
+             * @description Not served (always empty): no catalogue of measures is listed (owner 12-09).
              */
             measures?: components["schemas"]["MeasureInfo"][];
+            /**
+             * Panels
+             * @description Every panel the 12-08 screens show, each with whether you asked it: a Home module naming an id that is neither here nor in ``items`` is no longer served (it is left off, never read).
+             */
+            panels?: components["schemas"]["PanelAnswer"][];
             /**
              * Saving
              * @description Whether you can pin and save insights here.
@@ -13901,9 +14346,20 @@ export type components = {
             /** @description The views its statement reads and the filters it applies. */
             work?: components["schemas"]["QueryWork"] | null;
         };
-        /** InsightSave */
+        /**
+         * InsightSave
+         * @description Pin a statement, or a query result an answer cited. ``result`` (``sql://<id>``) pins
+         *     by the stored result handle: the statement stays on the server (people never see one),
+         *     the tile reads it again as whoever opens it, and ``described`` is the plain description
+         *     the answer gave it. Exactly one of ``sql`` and ``result``.
+         */
         InsightSave: {
             chart?: components["schemas"]["ChartSpec"] | null;
+            /**
+             * Described
+             * @description The model's plain description of what the result is (``CitedTable.described``).
+             */
+            described?: string | null;
             /**
              * Notify
              * @default never
@@ -13916,13 +14372,18 @@ export type components = {
              */
             question: string;
             /**
+             * Result
+             * @description A result your answer cited (``CitedTable.result``).
+             */
+            result?: string | null;
+            /**
              * Schedule
              * @default
              * @enum {string}
              */
             schedule: "" | "hourly" | "daily" | "weekly";
             /** Sql */
-            sql: string;
+            sql?: string | null;
             /** Title */
             title: string;
             /** Watch */
@@ -14671,12 +15132,12 @@ export type components = {
             count: number;
             /**
              * Id
-             * @description The date basis the orders are late against (date_basis), 'stale' for the no-sign-of-life group, or the id of a stated exclusion.
+             * @description The date basis the orders are past (date_basis), 'stale' for the quiet sub-count, or the id of a stated exclusion.
              */
             id: string;
             /**
              * Kind
-             * @description listed: in the list's total and paged by it; no_sign_of_life: the stale=true list; left_out: counted and said, not listed by default.
+             * @description listed: in the list's total and paged by it; no_sign_of_life: the quiet ones (nothing recorded since the date), a sub-count of the listed and the stale=true filter; left_out: counted and said, not listed by default.
              * @enum {string}
              */
             kind: "listed" | "no_sign_of_life" | "left_out";
@@ -14709,11 +15170,13 @@ export type components = {
          *     (Home and the late-list answer show the first ones; "show all" pages the rest).
          */
         LateList: {
+            /** @description The model's answer this list is (the late purchase orders panel): its rows are the orders the model judged really late and worth chasing, each with its reason; nothing is listed until you ask it. */
+            answer?: components["schemas"]["PanelAnswer"] | null;
             /** As Of */
             as_of?: string | null;
             /**
              * Buckets
-             * @description Every group the late orders fall into, read with the total in one transaction: the listed groups add up to total, the no-sign-of-life group is stale_total, and what the measure leaves out by default is counted.
+             * @description Every group the orders past their date fall into, read with the total in one transaction: the listed groups add up to total, the quiet sub-count is stale_total (inside total), and what the measure leaves out by default is counted.
              */
             buckets?: components["schemas"]["LateBucket"][];
             /** @description The first page's coverage: how many open orders the late count can judge at all (null on later pages and the stale group). */
@@ -14745,7 +15208,7 @@ export type components = {
             stale_since?: string | null;
             /**
              * Stale Total
-             * @description How many more late orders are in the 'probably closed or missed in the data' group (asked with stale=true); never hidden.
+             * @description Of total, how many have nothing recorded since their date (no receipt, record change or message; listed alone with stale=true): a fact, never a verdict and never taken out of total.
              */
             stale_total?: number | null;
             /** Total */
@@ -14767,7 +15230,7 @@ export type components = {
             confirmation?: ("none_found" | "found_unverified" | "needs_check" | "confirmed") | null;
             /**
              * Date Basis
-             * @description What due_date is: a stated date (requested, line expected, supplier promised) or an estimate (lead_time, supplier_lead_time: order date plus a lead time). An estimate is lower trust and is said so.
+             * @description Where due_date comes from: a date a system stated (requested, line expected, supplier promised); never one worked out from a lead time.
              */
             date_basis?: string | null;
             /** Days Late */
@@ -14788,7 +15251,7 @@ export type components = {
             sources?: components["schemas"]["Source"][];
             /**
              * Stale
-             * @description True for an order in the 'probably closed or missed in the data' group: very late and nothing shows it alive since its needed-by date.
+             * @description True for an order read through the quiet filter: nothing recorded since its date (no receipt, record change or message). A fact, never a verdict.
              */
             stale?: boolean;
             /** Supplier */
@@ -16025,7 +16488,7 @@ export type components = {
             refreshing: boolean;
             /**
              * Stale Total
-             * @description Late orders in the 'probably closed or missed in the data' group; not in late_total or late_pos (the late list shows them).
+             * @description Of late_total, the orders with nothing recorded since their date (no receipt, record change or message): a fact, inside late_total.
              */
             stale_total?: number | null;
             /**
@@ -16115,6 +16578,11 @@ export type components = {
          */
         NoteFeedbackRequest: {
             /**
+             * Answer Id
+             * @description The Ask answer on screen when the note was written. Kept only when it is the writer's own answer; its question and conversation are read from what the server kept of it, never from the request.
+             */
+            answer_id?: string | null;
+            /**
              * App Version
              * @description The app's version, as the browser reports it.
              */
@@ -16168,6 +16636,10 @@ export type components = {
             about_name?: string | null;
             /** At */
             at: string;
+            /** Audit */
+            audit?: {
+                [key: string]: unknown;
+            } | null;
             /** By */
             by: string;
             /**
@@ -16185,6 +16657,10 @@ export type components = {
             evidence?: {
                 [key: string]: unknown;
             }[];
+            /** Evidence Check */
+            evidence_check?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Faded
              * @default false
@@ -16197,6 +16673,10 @@ export type components = {
              * @default false
              */
             outranked: boolean;
+            /** Retired */
+            retired?: {
+                [key: string]: unknown;
+            } | null;
             /**
              * Source
              * @enum {string}
@@ -16477,6 +16957,58 @@ export type components = {
             sources?: components["schemas"]["Source"][];
             /** Status */
             status?: string | null;
+        };
+        /**
+         * PanelAnswer
+         * @description A panel of a 12-08 screen answered by the Ask model as you (``operator_api.panel_answers``):
+         *     what it asks, whether it was asked, and when. It is asked only when you ask
+         *     (``POST /api/panels/{panel}/ask``: adding the panel, Ask, Ask again); otherwise the
+         *     answer pinned for you is shown with its time.
+         */
+        PanelAnswer: {
+            /**
+             * As Of
+             * @description The data the pinned answer read was as of (ISO).
+             */
+            as_of?: string | null;
+            /**
+             * Asked At
+             * @description When the pinned answer was worked out (ISO).
+             */
+            asked_at?: string | null;
+            /**
+             * Left Out
+             * @description Rows of the answer this screen could not match to a record, in the answer's own words (Team: a name no person on the page carries, or more than one does; late purchase orders: a number no order you may open matches).
+             */
+            left_out?: string[];
+            /**
+             * Matched Many
+             * @description Late purchase orders whose number matched more than one order: not linked to any of them.
+             */
+            matched_many?: string[];
+            /**
+             * Note
+             * @description What to say on the panel, in plain words.
+             */
+            note?: string | null;
+            /**
+             * Panel
+             * @description The panel's id (the path of its Ask).
+             */
+            panel: string;
+            /**
+             * Question
+             * @description What the model is asked, in plain words.
+             */
+            question: string;
+            /**
+             * Status
+             * @description not_asked: you have not asked it; asking: being worked out; ready: the pinned answer is shown; failed: the run gave none (note says why); unlisted: answered, but not as a list this panel can show (note says so; the whole answer opens on Insights).
+             * @enum {string}
+             */
+            status: "not_asked" | "asking" | "ready" | "failed" | "unlisted";
+            /** Title */
+            title: string;
         };
         /** Person */
         Person: {
@@ -19940,6 +20472,39 @@ export type components = {
             system: "BC" | "Portal" | "Sage" | "FileMaker" | "Email" | "Teams" | "File" | "MC" | "Calendar" | "Planner" | "Query";
         };
         /**
+         * SourceConversation
+         * @description The conversation a cited email or Teams message sits in (``source_viewer``): an
+         *     email's every message in order, one per message; a Teams chat around the message,
+         *     ``earlier``/``later`` the cursors of the next pages (None: none left that side).
+         *     ``complete`` False with ``note``: the rest could not be listed (said, never empty).
+         */
+        SourceConversation: {
+            /** Chat Type */
+            chat_type?: string | null;
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /** Earlier */
+            earlier?: string | null;
+            /** Handle */
+            handle: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "email" | "teams";
+            /** Later */
+            later?: string | null;
+            /** Messages */
+            messages?: components["schemas"]["ConversationMessage"][];
+            /** Note */
+            note?: string | null;
+            /** Title */
+            title?: string | null;
+        };
+        /**
          * SourceQuery
          * @description How a figure an answer cites (a ``sql://`` result) was worked out, for a business
          *     reader: what was read and kept, in words; the result; and the records behind it, each
@@ -20255,67 +20820,6 @@ export type components = {
              * @description What they were, each once.
              */
             kinds: ("cache" | "hidden" | "database" | "log" | "temp")[];
-        };
-        /**
-         * SpreadsheetDocumentBlock
-         * @description One block of a document sheet: a title, heading or text line, or a row of fields.
-         */
-        SpreadsheetDocumentBlock: {
-            /** Cells */
-            cells?: string[] | null;
-            /** Text */
-            text?: string | null;
-            /**
-             * Type
-             * @enum {string}
-             */
-            type: "title" | "heading" | "text" | "fields";
-        };
-        /**
-         * SpreadsheetPreview
-         * @description Parsed multi-tab preview of an Excel or CSV file made for you.
-         */
-        SpreadsheetPreview: {
-            /** Name */
-            name: string;
-            /** Sheets */
-            sheets?: components["schemas"]["SpreadsheetPreviewSheet"][];
-        };
-        /**
-         * SpreadsheetPreviewSheet
-         * @description One parsed worksheet of a spreadsheet made for you.
-         */
-        SpreadsheetPreviewSheet: {
-            /** Blocks */
-            blocks?: components["schemas"]["SpreadsheetDocumentBlock"][] | null;
-            /** Headers */
-            headers?: string[];
-            /** Kind */
-            kind?: "document" | null;
-            /** Name */
-            name: string;
-            /** Rows */
-            rows?: string[][];
-            /**
-             * Subtitle
-             * @default
-             */
-            subtitle: string;
-            /**
-             * Title
-             * @default
-             */
-            title: string;
-            /**
-             * Total Rows
-             * @default 0
-             */
-            total_rows: number;
-            /**
-             * Truncated
-             * @default false
-             */
-            truncated: boolean;
         };
         /** StatementEdit */
         StatementEdit: {
@@ -20764,9 +21268,9 @@ export type components = {
              * @description A shared mailbox or an account with no one on record behind it (``team_accounts``): listed apart from the people, out of their count and rankings.
              */
             shared?: boolean;
-            /** @description Their standing in their role by contribution and need (leadership's Team page, 28 days). */
+            /** @description Their standing in their role as the model judged it when the Team reader asked (``TeamView.panels``); null until it was asked or when the model did not place them. */
             standing?: components["schemas"]["TeamStanding"] | null;
-            /** @description Their standing in their role by contribution and need over the last 7 days. */
+            /** @description Not served (always null): the model's standing is one answer, over the window it states (``standing``). */
             standing_7?: components["schemas"]["TeamStanding"] | null;
             /**
              * Tasks
@@ -20818,24 +21322,56 @@ export type components = {
         };
         /**
          * TeamStanding
-         * @description A person's own figures (``operator_api.team_rank``) over the window, never a score, a
-         *     rank or a role group; ``why`` says them in words.
+         * @description Where a person stands among the people of their role, as the Ask model judged it when
+         *     the Team reader asked (``operator_api.panel_answers``: the Most output and Needs support
+         *     panels): the model's place for them within the role it named, and why, in its words.
+         *     Null fields: the model did not place them in that list.
          */
         TeamStanding: {
             /** Closed */
-            closed: number;
+            closed?: number | null;
+            /** Compared With */
+            compared_with: string;
+            /** Handled */
+            handled?: number | null;
             /**
-             * Handled
-             * @description Records created or changed in BC, Portal, Sage, FileMaker, SharePoint, Planner and Mission Control.
+             * Need Of
+             * @description How many the model placed in this role, Needs support.
              */
-            handled: number;
+            need_of?: number | null;
+            /**
+             * Need Rank
+             * @description 1 = most in need of support in the role, the model's order.
+             */
+            need_rank?: number | null;
+            /**
+             * Need Why
+             * @description The model's words for the Needs support place.
+             */
+            need_why?: string | null;
+            /**
+             * Of
+             * @description How many the model placed in this role, Most output.
+             */
+            of?: number | null;
+            /**
+             * Output Rank
+             * @description 1 = most output in the role, the model's order.
+             */
+            output_rank?: number | null;
             /** Replies */
-            replies: number;
+            replies?: number | null;
             /** Reply Minutes */
             reply_minutes?: number | null;
+            /** Role */
+            role: string;
             /** Waiting */
-            waiting: number;
-            /** Why */
+            waiting?: number | null;
+            /**
+             * Why
+             * @description The model's words for the Most output place.
+             * @default
+             */
             why: string;
         };
         /**
@@ -20910,6 +21446,11 @@ export type components = {
             coverage?: components["schemas"]["SystemCoverage"][];
             /** Note */
             note: string;
+            /**
+             * Panels
+             * @description The Most output and Needs support panels: the model's standings when you asked them (each person's ``standing``), with their state.
+             */
+            panels?: components["schemas"]["PanelAnswer"][];
             /** People */
             people?: components["schemas"]["TeamPerson"][];
             /**
@@ -21241,6 +21782,142 @@ export type components = {
             suggestions?: components["schemas"]["TemplateSuggestion"][];
         };
         /**
+         * TileFigureValue
+         * @description A tile's figure as the host computed it from one result cell: the number (exact, as
+         *     text), its currency when the result says, whether it is money, its unit (``pct``).
+         */
+        TileFigureValue: {
+            /**
+             * Currency
+             * @default null
+             */
+            currency: string | null;
+            /**
+             * Money
+             * @default false
+             */
+            money: boolean;
+            /** Number */
+            number: string;
+            /**
+             * Unit
+             * @default null
+             */
+            unit: string | null;
+        };
+        /**
+         * TilePresentation
+         * @description How a tile's card shows its answer (``operator_api.tile_presentation``): the model
+         *     chose ``show``; every figure and row is printed from the results the answer read. A
+         *     choice that could not be bound is ``refused`` (why, in words): the card shows the
+         *     answer's words.
+         */
+        TilePresentation: {
+            /**
+             * Area
+             * @default null
+             */
+            area: ("finance" | "sales" | "purchasing" | "quality" | "production" | "team" | "insights") | null;
+            /** @default null */
+            chart: components["schemas"]["AskChart"] | null;
+            /**
+             * Compare
+             * @default null
+             */
+            compare: string | null;
+            /**
+             * Detail
+             * @default null
+             */
+            detail: string | null;
+            /**
+             * Direction
+             * @default null
+             */
+            direction: ("up" | "down" | "flat") | null;
+            /**
+             * Figure
+             * @default null
+             */
+            figure: string | null;
+            /** @default null */
+            figure_value: components["schemas"]["TileFigureValue"] | null;
+            /**
+             * Left Off
+             * @description Optional parts left off: a figure in them no result it read holds.
+             */
+            left_off?: string[];
+            /**
+             * Note
+             * @default null
+             */
+            note: string | null;
+            /**
+             * Period
+             * @default null
+             */
+            period: string | null;
+            /**
+             * Refused
+             * @default null
+             */
+            refused: string | null;
+            /**
+             * Show
+             * @default null
+             */
+            show: ("figure" | "series" | "list" | "table" | "status") | null;
+            /**
+             * Status
+             * @default null
+             */
+            status: string | null;
+            /** @default null */
+            table: components["schemas"]["TileTable"] | null;
+            /**
+             * Title
+             * @default null
+             */
+            title: string | null;
+            /**
+             * Tone
+             * @default null
+             */
+            tone: ("good" | "warn" | "bad" | "neutral") | null;
+        };
+        /**
+         * TileTable
+         * @description Rows a tile's card shows: a table the host printed from one result (``ask_show``).
+         */
+        TileTable: {
+            /**
+             * Caption
+             * @default null
+             */
+            caption: string | null;
+            /** Columns */
+            columns?: string[];
+            /**
+             * Complete
+             * @default true
+             */
+            complete: boolean;
+            /** Notes */
+            notes?: string[];
+            /**
+             * Result
+             * @default null
+             */
+            result: string | null;
+            /** Rows */
+            rows?: string[][];
+            /**
+             * Total
+             * @default null
+             */
+            total: number | null;
+        };
+        /**
          * TimeSaved
          * @description Per person and week, the minutes the Workbench saved them, from their work log: an
          *     estimate whose ``method`` says how it is counted. A reader sees their own; the owner
@@ -21549,8 +22226,59 @@ export type components = {
             freshness?: components["schemas"]["TrustFreshness"][];
             /** Lines */
             lines?: components["schemas"]["TrustLine"][];
+            /** @description The plaintext meter; absent on servers without it. */
+            plaintext?: components["schemas"]["TrustPlaintext"] | null;
             /** Switches */
             switches?: components["schemas"]["TrustSwitch"][];
+        };
+        /**
+         * TrustPlaintext
+         * @description The plaintext meter (operating/crypto/plaintext_meter.py): sensitive values stored in
+         *     plaintext and plaintext copies on the box and the Sparks. Progress toward 0, not an alarm,
+         *     until encryption is switched on. Counts only.
+         */
+        TrustPlaintext: {
+            /** As Of */
+            as_of?: string | null;
+            /** By Class */
+            by_class?: components["schemas"]["TrustPlaintextClass"][];
+            /**
+             * Copies
+             * @description Plaintext stores and copies found on disk (box and Sparks).
+             */
+            copies?: number | null;
+            /** Copies By Host */
+            copies_by_host?: {
+                [key: string]: number;
+            };
+            /**
+             * Status
+             * @description ok: every classified place counted; partial: some not (why says which); not_run: the meter has not run; failed: its last run failed (why).
+             * @enum {string}
+             */
+            status: "ok" | "partial" | "unknown" | "not_run" | "failed";
+            /**
+             * Target
+             * @default 0
+             */
+            target: number;
+            /**
+             * Values
+             * @description Plaintext sensitive values in Postgres (large tables estimated from samples); null when not measured.
+             */
+            values?: number | null;
+            /** Why */
+            why?: string | null;
+        };
+        /** TrustPlaintextClass */
+        TrustPlaintextClass: {
+            /**
+             * Data Class
+             * @description The key class (operating/crypto/classes.py): comms, identity or search.
+             */
+            data_class: string;
+            /** Values */
+            values: number;
         };
         /** TrustSwitch */
         TrustSwitch: {
@@ -22419,6 +23147,32 @@ export type components = {
              * @description Why the answer is not shown, one line (null when it is); asking the question again reads it with your access now.
              */
             withheld?: string | null;
+        };
+        /**
+         * WorkbookGrid
+         * @description A workbook laid out as Excel shows it (``/api/files/grid``): every sheet, the sheet
+         *     it opens on (``active``), its default font and the cell styles (``b``, ``i``, ``u``,
+         *     ``s`` strike, ``sz`` points, ``c`` colour, ``f`` font, ``bg`` fill, ``ha``/``va``
+         *     alignment, ``wrap``, ``ind`` indent, ``rot`` rotation, ``bt``/``bb``/``bl``/``br``
+         *     borders as CSS).
+         */
+        WorkbookGrid: {
+            /** Active */
+            active: number;
+            /** Font */
+            font: {
+                [key: string]: unknown;
+            };
+            /** Handle */
+            handle: string;
+            /** Name */
+            name: string;
+            /** Sheets */
+            sheets: components["schemas"]["GridSheet"][];
+            /** Styles */
+            styles: {
+                [key: string]: unknown;
+            }[];
         };
         /**
          * Workload
@@ -27144,7 +27898,7 @@ export interface operations {
     briefing_items_api_briefing_items_get: {
         parameters: {
             query: {
-                event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference";
+                event_type: "po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert";
                 offset?: number;
                 limit?: number;
                 view?: "all" | "since_visit";
@@ -27187,7 +27941,7 @@ export interface operations {
     briefing_pages_api_briefing_pages_get: {
         parameters: {
             query: {
-                event_type: ("po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference")[];
+                event_type: ("po_late" | "po_due" | "eta_slipped" | "vendor_no_reply" | "vendor_terms_unapplied" | "negative_margin" | "lot_near_expiry" | "lot_on_hold" | "quote_accepted_no_order" | "quantity_mismatch" | "customer_order_at_risk" | "po_undated" | "customer_order_late" | "customer_order_slower_than_usual" | "watcher_attention" | "stock_out_risk" | "overdue_receivable" | "unit_cost_jump" | "customer_demand_drop" | "promise_date_slip" | "margin_erosion" | "supplier_reliability" | "shipped_not_invoiced" | "duplicate_customer_order" | "recurring_component_damage" | "customer_chasing_order" | "tell_before_they_ask" | "quality_hold_aging" | "reject_trend" | "expedite_unanswered" | "supplier_shortage_open_orders" | "return_unanswered" | "supplier_chasing_payment" | "customer_paying_slower" | "early_pay_discount_missed" | "duplicate_supplier_invoice" | "duplicate_supplier_payment" | "customer_credits_rising" | "price_below_typical" | "price_below_cost" | "customer_price_drop" | "mc_task_stuck" | "mc_approval_pending" | "portal_approval_pending" | "planner_task_overdue" | "aged_receivable_worsening" | "aged_payable_worsening" | "production_late" | "assembly_damage_spike" | "teams_unanswered_ask" | "commitment_due" | "commitment_missed" | "needs_my_reply" | "approval_waiting" | "chase_escalating" | "party_chase_unanswered" | "internal_order_chase" | "slow_moving_stock" | "expiring_lot_stock" | "assembly_blocked_by_component" | "certificate_expiring" | "freight_cost_anomaly" | "stale_quote" | "priority_order_unfilled" | "duplicate_party_candidate" | "key_field_missing" | "twins_disagree" | "source_stale" | "sync_missing" | "sync_mismatch" | "reorder_soon" | "inventory_adjustment" | "blocked_account_activity" | "gl_posting_errors" | "recurring_task_missed" | "label_change" | "label_revision_superseded" | "rd_project" | "unapplied_remittance" | "short_payment" | "statement_difference" | "model_alert")[];
                 limit?: number;
                 view?: "all" | "since_visit";
             };
@@ -28393,6 +29147,107 @@ export interface operations {
             };
         };
     };
+    file_grid_api_files_grid_get: {
+        parameters: {
+            query: {
+                handle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkbookGrid"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    file_grid_rows_api_files_grid_rows_get: {
+        parameters: {
+            query: {
+                handle: string;
+                sheet: number;
+                start: number;
+                end: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["GridRows"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     file_original_api_files_original_get: {
         parameters: {
             query: {
@@ -28446,6 +29301,123 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    file_pages_count_api_files_pages_get: {
+        parameters: {
+            query: {
+                handle: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FilePages"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    file_pages_image_api_files_pages__page__get: {
+        parameters: {
+            query: {
+                handle: string;
+                dpi?: number;
+            };
+            header?: never;
+            path: {
+                page: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };
@@ -29674,85 +30646,6 @@ export interface operations {
             };
         };
     };
-    insight_why_api_insights__insight_id__why_get: {
-        parameters: {
-            query?: {
-                drill?: string | null;
-                period?: string | null;
-                against?: string | null;
-                filter?: string | null;
-            };
-            header?: never;
-            path: {
-                insight_id: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Forbidden */
-            403: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Not Found */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Conflict */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Unprocessable Entity */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-            /** @description Service Unavailable */
-            503: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
-                };
-            };
-        };
-    };
     instruct_file_api_instruct_files__file_id__get: {
         parameters: {
             query?: never;
@@ -29802,7 +30695,7 @@ export interface operations {
             };
         };
     };
-    instruct_file_preview_api_instruct_files__file_id__preview_get: {
+    instruct_file_artifact_api_instruct_files__file_id__artifact_html_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -29819,7 +30712,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["SpreadsheetPreview"];
+                    "text/html": string;
                 };
             };
             /** @description Unauthorized */
@@ -29828,7 +30721,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "text/html": components["schemas"]["ErrorResponse"];
                 };
             };
             /** @description Not Found */
@@ -29837,16 +30730,16 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "text/html": components["schemas"]["ErrorResponse"];
                 };
             };
-            /** @description Unprocessable Entity */
+            /** @description Validation Error */
             422: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ErrorResponse"];
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -31618,6 +32511,55 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    panel_ask_api_panels__panel__ask_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                panel: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PanelAnswer"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
             };
         };
     };
@@ -33497,6 +34439,65 @@ export interface operations {
             };
         };
     };
+    source_conversation_api_source_conversation_get: {
+        parameters: {
+            query: {
+                handle: string;
+                cursor?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SourceConversation"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     source_records_api_source_records_get: {
         parameters: {
             query: {
@@ -34686,6 +35687,57 @@ export interface operations {
             };
         };
     };
+    tiles_freshness_api_tiles_freshness_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_tiles_freshness_api_tiles_freshness_put"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     tiles_seen_api_tiles_seen_post: {
         parameters: {
             query?: never;
@@ -34796,6 +35848,59 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Not Found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    tile_edit_api_tiles__tile_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tile_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Body_tile_edit_api_tiles__tile_id__patch"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {

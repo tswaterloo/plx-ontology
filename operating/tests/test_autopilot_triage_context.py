@@ -8,8 +8,6 @@ from unittest import mock
 
 from operating import autopilot_triage as at
 from operating.tests import test_autopilot_chat as tc
-from operating.tests import test_autopilot_replay as trp
-from operating.tests.test_autopilot_triage import StubTriage as _Stub
 
 READER = "maria@synth-tenant.example"
 QUOTE = ("99 gallons, in WH 11.\nThanks,\n\nFrom: Maria Hooper <maria@synth-tenant.example>\n"
@@ -22,6 +20,11 @@ class People:
 
     def identity_clear(self, who):
         return who.lower() not in self.barred
+
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
 
 
 def mail_earlier(body, people=People(), reader=READER):
@@ -82,60 +85,6 @@ class Habit(unittest.TestCase):
         self.assertIn('"answers_sender": "17 of 18"', line)
         self.assertNotIn('"answers_sender"', cam.prompt_of([{"text": "lol nice"}]).split(
             "Answer with only")[1])
-
-
-class KeepsUp(unittest.TestCase):
-    def test_only_a_one_to_one_chat_with_a_reader_who_answers_nearly_all(self):
-        for event, want in (({"channel": "teams", "sender_history": [10, 9]}, True),
-                            ({"channel": "teams", "sender_history": [10, 8]}, False),
-                            ({"channel": "teams", "sender_history": [9, 9]}, False),
-                            ({"channel": "teams", "group": True, "sender_history": [20, 20]},
-                             False),
-                            ({"channel": "mail", "sender_history": [20, 20]}, False),
-                            ({"channel": "teams", "sender_history": [10, 11]}, False),
-                            ({"channel": "teams", "sender_history": ["10", "10"]}, False),
-                            ({"channel": "teams"}, False)):
-            with self.subTest(event=event):
-                self.assertEqual(at.keeps_up(event), want)
-        # such a message is never sent to the model: the rules' reading stands
-        ev = {"ask_check": "model", "cleared": True, "to_me": True, "channel": "teams",
-              "sender_history": [12, 12], "mailbox": "m", "message_id": "x",
-              "event_type": "message.received"}
-        self.assertIsNone(at._ask_wanted(None, ev, [], now=None, live=False, addresses_of={}))
-
-
-class Shown(trp.WaitingOnYou):
-    def test_cardinality_the_model_reads_it_and_the_event_never_keeps_it(self):
-        """Each mail read once with its earlier part; the queue's event bodies never hold
-        it (it is read for the triage only). N=1/10/60."""
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                self.correspondent()
-                for i in range(n):
-                    self.thread(i, ask=self.FYI, earlier=False)
-                self.store()
-                model = _Stub({})
-                with mock.patch.object(at, "earlier_of",
-                                       lambda *a, **k: ["the reader (their own): did they ship?"]):
-                    self.mail_run(model)
-                sent = [m for b in model.sent for m in b]
-                self.assertEqual(len(sent), n)
-                self.assertTrue(all(m["earlier"] == ["the reader (their own): did they ship?"]
-                                    for m in sent))
-                q = self.queue_file()
-                self.assertFalse(any("did they ship" in b for (b,) in
-                                     q.conn.execute("SELECT body FROM events")))
-
-
-for _name in dir(trp.WaitingOnYou):
-    if _name.startswith("test") and _name not in Shown.__dict__:
-        setattr(Shown, _name, None)
-del _name
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class _Ctx:

@@ -322,5 +322,11 @@ class AutopilotThroughTheEventQueue(Fixture):
         self.assertEqual(later["prepared"], {"customer_request": 1})
 
 
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
+
+
 if __name__ == "__main__":
     unittest.main()

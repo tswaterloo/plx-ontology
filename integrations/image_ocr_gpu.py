@@ -12,12 +12,10 @@ those readings; it never changes the capture:
 * ``read``: each planned image not yet read by the configured engine is checked again,
   just before its bytes leave the box (``Gate``), and only then shipped over an ``ssh``
   pipe to ``integrations/image_ocr_gpu_worker.py`` on each host (the embed pass's pattern,
-  ``operating.embed.remote``). An image is sent only when every attachment row carrying
-  it passes: a mailbox the people exclusion does not withhold, every sender and
-  recipient on the tenant's mail domains decided and not excluded (the capture's recorded
-  directory and tenant listing attached; the list re-read during the run), no address
-  the capture's purge left undecided, (Freightcom data is read like any other: the owner dropped
-  that rule 11-23). Any doubt refuses (fail closed; counted, never sent). The
+  ``operating.embed.remote``). An image is sent only when every message carrying it is
+  still stored and readable; who sent, received or owns the mail decides nothing (owner
+  2026-12-13), and Freightcom data is read like any other (owner 11-23). Anything
+  unreadable refuses (counted, never sent). The
   answers are stored by content hash under the engine's key (model, revision, prompt,
   bounds): resumable, an image read twice is stored once.
 
@@ -48,13 +46,9 @@ from operating import declared_schema as _schemas
 from operating.declared_schema import image_ocr_gpu as _IMAGE_OCR_GPU
 
 from . import image_ocr_gpu_worker as worker
-from .address_forms import normalize_address, split_addresses
 
 DB_NAME = "image-ocr-gpu.sqlite"
 OCR_READ = ("extracted_ocr", "ocr_no_text")
-# the message fields whose addresses the exclusion decides
-_ADDRESSED = ("from", "sender", "toRecipients", "ccRecipients", "bccRecipients", "to", "cc",
-              "bcc", "replyTo")
 
 
 def engine_key(hello: Mapping[str, Any]) -> str:
@@ -154,25 +148,7 @@ class Store:
         return out
 
 
-# --- who may see an image -----------------------------------------------------------
-
-def _addresses(value: Any, *, name: bool = False) -> Iterable[tuple[str, bool]]:
-    """Every string in a recipient field (the stored record's bare strings, a Graph
-    ``emailAddress`` mapping, or a list of them), each with whether it is a display name
-    (a Graph ``name`` key) rather than an address value. A value of another type is
-    yielded as it is (``Gate`` refuses it: nothing can decide it)."""
-    if isinstance(value, str):
-        yield value, name
-    elif isinstance(value, Mapping):
-        for k, v in value.items():
-            if k in ("address", "emailAddress", "email", "name") or isinstance(v, (Mapping, list)):
-                yield from _addresses(v, name=k == "name")
-    elif isinstance(value, list):
-        for v in value:
-            yield from _addresses(v, name=name)
-    elif value is not None:
-        yield value, name
-
+# --- which image may go -------------------------------------------------------------
 
 class Refused(Exception):
     """An image may not leave the box; ``code`` says why (no name, no address)."""
@@ -182,126 +158,22 @@ class Refused(Exception):
         self.code = code
 
 
-class EnvFileExclusion:
-    """The pass's people exclusion: a ``ReloadingExclusion`` (re-read when the list file
-    changes or ``ttl`` passes, the mail capture's directory and listing attached) built from
-    ``environ`` merged with the passes' env file (``environ_with_exclusion``), built again
-    whenever that env file changes (inode, size, mtime; checked on every ``current()``), so
-    a person added to its inline ``PLX_EXCLUDED_PEOPLE_OIDS`` applies within the run. Only
-    when ``environ`` names neither the list nor its file itself (as the merge). A failed
-    build is the unavailable guard (fail closed). Only the exclusion's own variables are
-    kept from ``environ``."""
-
-    def __init__(self, environ: Mapping[str, str], *, state_dir: Any = None,
-                 **options: Any) -> None:
-        from .people_exclusion import (DEFAULT_ENV_FILE, ENV_FILE, ENV_FILE_SETTING,
-                                       ENV_IDS)
-        self._source = {n: environ[n] for n in (ENV_IDS, ENV_FILE, ENV_FILE_SETTING)
-                        if n in environ}
-        self._path: str | None = None
-        if environ.get(ENV_IDS) is None and not environ.get(ENV_FILE):
-            self._path = self._source.get(ENV_FILE_SETTING, DEFAULT_ENV_FILE) or None
-        self._state_dir, self._options = state_dir, options
-        self._stamp: Any = ()
-        self._inner: Any = None
-        self.current()
-
-    def _file_stamp(self) -> Any:
-        if self._path is None:
-            return None
-        try:
-            info = Path(self._path).expanduser().stat()
-        except OSError:
-            return None
-        return info.st_ino, info.st_size, info.st_mtime_ns
-
-    def current(self) -> Any:
-        from .people_exclusion import (PeopleExclusion, ReloadingExclusion,
-                                       environ_with_exclusion)
-        stamp = self._file_stamp()
-        if self._inner is None or stamp != self._stamp:
-            try:
-                merged = environ_with_exclusion(self._source)
-                self._inner = ReloadingExclusion.from_env(merged, state_dir=self._state_dir,
-                                                          **self._options)
-            except Exception:  # noqa: BLE001 - an unreadable env file refuses everything
-                self._inner = PeopleExclusion(unavailable="excluded_people_file_unreadable")
-            self._stamp = stamp
-        current = getattr(self._inner, "current", None)
-        return current() if callable(current) else self._inner
-
-
 class Gate:
-    """Whether an image may go to a GPU host, decided just before its bytes would leave.
+    """Whether an image may go to a GPU host, decided just before its bytes would leave:
+    some attachment row carries it and every message carrying it is still stored and
+    readable. Who sent, received or owns a message decides nothing (owner 2026-12-13,
+    "don't keep any mail out"; every agent and tool reads everything, 2026-11-23): until
+    2026-12-14 an image in an excluded person's mailbox, in mail naming one, or naming an
+    address the capture could not decide was refused here."""
 
-    The people exclusion is the capture's own offline guard: the list (re-read when its
-    file changes or every ``ttl`` seconds, ``ReloadingExclusion``) with the directory and
-    tenant listing the mail capture recorded attached (``with_directory``). Every
-    sender/recipient on the tenant's mail domains is decided; one it cannot decide refuses
-    (as ``ontology.project._UndecidedWithheld``), and so does any address the capture's
-    last purge left undecided (``undecided_addresses``) and every carrier in a mailbox the
-    exclusion withholds. No usable guard or no known tenant domain refuses every image.
-"""
-
-    def __init__(self, exclusion: Any, mail: Any, *, ttl: float = 300.0,
-                 clock: Callable[[], float] = time.monotonic) -> None:
-        self._exclusion = exclusion   # a ReloadingExclusion (or a guard: never re-read)
+    def __init__(self, mail: Any) -> None:
         self._mail = mail
-        self._ttl, self._clock = ttl, clock
-        self._seen: Any = None
-        self._at = -1e18
-        self.guard: Any = None
-        self.domains: frozenset[str] = frozenset()
-        self.withheld: set[str] | None = None
-        self.undecided: set[str] = set()
-        self.refresh()
-
-    @classmethod
-    def from_env(cls, env: Mapping[str, str], mail: Any, state_dir: str | Path, **options: Any
-                 ) -> "Gate":
-        # the passes' env file is read again whenever it changes: a person added to its
-        # inline list during the run applies within the run (``EnvFileExclusion``)
-        return cls(EnvFileExclusion(env, state_dir=state_dir), mail, **options)
-
-    def refresh(self) -> None:
-        """Re-read the guard (a changed list applies within the run) and, when it changed
-        or ``ttl`` passed, the withheld mailboxes, tenant domains and undecided addresses."""
-        current = getattr(self._exclusion, "current", None)
-        guard = current() if callable(current) else self._exclusion
-        now = self._clock()
-        if guard is self._seen and now - self._at < self._ttl:
-            return
-        self._seen, self._at, self.guard = guard, now, guard
-        self.withheld, self.domains, self.undecided = None, frozenset(), set()
-        try:
-            if guard is None or getattr(guard, "unavailable", None):
-                return
-            withheld = self._mail.withheld_mailboxes(guard)
-            domains = {str(d).lower() for d in guard.known_domains()}
-            for (identities,) in self._mail.db.execute("SELECT identities FROM mailboxes"):
-                for a in json.loads(identities or "[]"):
-                    a = normalize_address(a)
-                    if "@" in a:
-                        domains.add(a.rsplit("@", 1)[1])
-            try:
-                undecided = {normalize_address(a) for (a,) in self._mail.db.execute(
-                    "SELECT address FROM undecided_addresses")} - {""}
-            except sqlite3.OperationalError as error:
-                if "no such table" not in str(error):
-                    raise
-                undecided = set()
-        except Exception:  # noqa: BLE001 - nothing readable: refuse everything
-            return
-        if withheld is not None:
-            self.withheld = {str(m).lower() for m in withheld}
-        self.domains, self.undecided = frozenset(domains), undecided
 
     def why_not(self, mail_db: sqlite3.Connection, sha: str) -> str | None:
         """None when the image may go to a GPU host, else the refusal's code. Every
         attachment row carrying these bytes (any status, any version) must pass; none is a
         refusal; anything unreadable refuses."""
         try:
-            self.refresh()
             self._check(mail_db, sha)
         except Refused as refused:
             return refused.code
@@ -309,131 +181,34 @@ class Gate:
             return "check_failed"
         return None
 
-    def _require(self) -> Any:
-        if self.guard is None or getattr(self.guard, "unavailable", None) \
-                or self.withheld is None:
-            raise Refused("exclusion_unavailable")
-        if not self.domains:
-            raise Refused("tenant_domains_unknown")
-        return self.guard
-
     def _check(self, mail_db: sqlite3.Connection, sha: str) -> None:
-        guard = self._require()
         rows = mail_db.execute(
             "SELECT a.mailbox_id, a.metadata, a.message_handle "
             "FROM attachments a WHERE a.content_sha256 = ?", (sha,)).fetchall()
         if not rows:
             raise Refused("no_carrier")
-        for mailbox, meta, message in rows:
+        for _mailbox, meta, message in rows:
             try:
                 (json.loads(meta) or {}).get("name")
             except (ValueError, TypeError, AttributeError):
                 raise Refused("record_unreadable") from None
-            self.check_message(mail_db, mailbox, message, guard)
+            self.check_message(mail_db, message)
 
-    def check_message(self, mail_db: sqlite3.Connection, mailbox: Any, message: Any,
-                      guard: Any = None) -> None:
+    @staticmethod
+    def check_message(mail_db: sqlite3.Connection, message: Any) -> None:
         """Raise ``Refused`` unless the captured message ``message`` (every stored version
-        under that handle) in ``mailbox`` may be read by the model."""
-        guard = guard or self._require()
-        if mailbox is None or str(mailbox).lower() in (self.withheld or ()):
-            raise Refused("withheld_mailbox")
-        try:
-            if guard.is_excluded(str(mailbox)):
-                raise Refused("withheld_mailbox")
-        except Refused:
-            raise
-        except Exception:  # noqa: BLE001 - a mailbox it cannot decide is withheld
-            raise Refused("exclusion_undecided") from None
-        versions = mail_db.execute("SELECT record, body_sha256 FROM messages WHERE "
-                                   "l1_handle = ?", (message,)).fetchall()
+        under that handle) is still stored and readable."""
+        versions = mail_db.execute("SELECT record FROM messages WHERE l1_handle = ?",
+                                   (message,)).fetchall()
         if not versions:
             raise Refused("message_missing")
-        for record, body in versions:
+        for (record,) in versions:
             try:
                 rec = json.loads(record)
             except (ValueError, TypeError):
                 raise Refused("record_unreadable") from None
             if not isinstance(rec, Mapping):
                 raise Refused("record_unreadable")
-            # a copy withheld in another mailbox (an excluded person sent or got it, e.g.
-            # as Bcc): this copy waits for the capture's purge and is never sent meanwhile
-            if self._mail.is_withheld(rec.get("internet_message_id")
-                                      or rec.get("internetMessageId")):
-                raise Refused("people_withheld")
-            self._people(rec, guard)
-
-    def _tenant_domain(self, domain: str) -> bool:
-        return domain in self.domains or any(domain.endswith("." + d) for d in self.domains)
-
-    def _people(self, rec: Mapping[str, Any], guard: Any) -> None:
-        """Every sender/recipient value, normalized (``normalize_address``). An Exchange
-        X.500 identity (``/o=...``, even one holding an ``@``, or Exchange's encoded
-        ``IMCEAEX-...@host`` form of one, decoded; one that does not decode, or any other
-        ``IMCEA`` value, refuses) and an address on a tenant
-        mail domain (or a subdomain of one) are decided by the guard (directory, listing;
-        an X.500 one only through an object id the directory maps it to, ``_x500``); one it
-        cannot decide refuses. Any other value without ``@`` (an identity no directory can map) refuses.
-        A value holding several addresses (``;`` or ``,`` between them) is judged address
-        by address; one still holding two refuses. A display name is only checked when it
-        holds an address or an X.500 identity."""
-        for field in _ADDRESSED:
-            for value, is_name in _addresses(rec.get(field)):
-                if not isinstance(value, str):
-                    raise Refused("exclusion_undecided")
-                if is_name and "@" not in value and "/o=" not in value.lower():
-                    continue   # a display name, not an identity
-                for part in split_addresses(value):
-                    self._one(part, is_name, guard)
-
-    def _one(self, value: str, is_name: bool, guard: Any) -> None:
-        address = normalize_address(value)
-        if not address:
-            if is_name or not value.strip():
-                return   # an empty value names nobody
-            raise Refused("exclusion_undecided")
-        if address in self.undecided:
-            raise Refused("exclusion_undecided")
-        if address.startswith("imcea"):
-            # an Exchange-encapsulated identity normalize_address could not decode to one
-            # X.500 identity (IMCEAEX), or another IMCEA type: nothing maps it
-            raise Refused("exclusion_undecided")
-        if "/o=" in address:
-            if not address.startswith("/o="):
-                raise Refused("exclusion_undecided")   # text around an X.500 identity
-            self._x500(address, guard)
-            return
-        if "@" not in address or address.count("@") > 1:
-            raise Refused("exclusion_undecided")   # nothing maps it: undecidable
-        elif not self._tenant_domain(address.rsplit("@", 1)[1]):
-            return   # outside the tenant's mail domains: no tenant person's
-        try:
-            if guard.is_excluded(address):
-                raise Refused("excluded_person")
-        except Refused:
-            raise
-        except Exception:  # noqa: BLE001 - a tenant address it cannot decide
-            raise Refused("exclusion_undecided") from None
-
-    @staticmethod
-    def _x500(identity: str, guard: Any) -> None:
-        """An Exchange X.500 identity is decided only by the object id the guard's attached
-        directory maps it to (``object_id_of``), then by that id; one nothing maps refuses.
-        Never ``is_excluded`` on the identity itself: a bound guard answers "no excluded
-        person's" for a value its listing does not hold, which here would let it out.
-        (The exclusion keys SMTP addresses only today, so every X.500 identity refuses.)"""
-        try:
-            oid = guard.object_id_of(identity)
-        except Exception:  # noqa: BLE001 - a directory it cannot read maps nothing
-            oid = None
-        if not isinstance(oid, str) or not oid:
-            raise Refused("exclusion_undecided")
-        try:
-            excluded = guard.is_excluded(oid)
-        except Exception:  # noqa: BLE001 - an id it cannot decide
-            raise Refused("exclusion_undecided") from None
-        if excluded:
-            raise Refused("excluded_person")
 
 
 # --- the hosts ------------------------------------------------------------------------
@@ -796,7 +571,7 @@ def parser() -> argparse.ArgumentParser:
                    help="a host silent this long on one batch is dropped (hung)")
     r.add_argument("--logs", help="directory of the hosts' stderr logs")
     r.add_argument("--dry-run", action="store_true",
-                   help="check the exclusion and the hosts' hello; send no image")
+                   help="check the hosts' hello; send no image")
     r.add_argument("--local-cmd", action="append", help=argparse.SUPPRESS)  # tests
     return p
 
@@ -804,7 +579,7 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None = None
          ) -> int:
     args = parser().parse_args(argv)
-    env = os.environ if environ is None else environ
+    del environ   # nothing of the environment decides which image goes (``Gate``)
     from .capture_mail import MailCaptureStore
     from .captured_text import _ocr_image
     store = Store(args.out_dir)
@@ -816,12 +591,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     if args.command == "counts":
         _print({"ok": True, "engine_key": key, **store.counts(key)})
         return 0
-    gate = Gate.from_env(env, mail, args.state_dir)
-    try:
-        gate._require()
-    except Refused as refused:
-        _print({"ok": False, "error": "people_exclusion_unavailable", "why": refused.code})
-        return 2
+    gate = Gate(mail)
     hosts: list[Host] = []
     try:
         for i, name in enumerate(args.host):

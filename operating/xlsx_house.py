@@ -618,7 +618,7 @@ def _drawing(anchors: Sequence[tuple[int, int, int]]) -> str:
 
 
 def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int]]],
-            empty: Sequence[str], st: Styles, has_sources: bool) -> Sheet:
+            empty: Sequence[str], st: Styles) -> Sheet:
     sh = Sheet("Read Me", st, grid=False)
     sh.document = True
     sh.widths = {0: 30.0, 1: 22.0, 2: 62.0}
@@ -690,8 +690,6 @@ def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int
     for name in empty:
         sh.text(r, 0, name, st.get("label", border="row"))
         sh.text(r, 1, "no rows", st.get("label", border="row", h="right", indent=1))
-        sh.text(r, 2, "Nothing on record for this table, so it has no tab.",
-                st.get("label", border="row", wrap=True))
         r += 1
     steps = list(book.get("next_steps") or ())
     if steps:
@@ -718,13 +716,6 @@ def _readme(book: Mapping[str, Any], tabs: Sequence[tuple[str, str, Optional[int
             sh.merges.append(f"A{r}:C{r}")
             sh.heights[r] = 15.0 * _lines(text, 112) + 4
             r += 1
-    if has_sources:
-        r += 1
-        sh.text(r, 0, "Every figure and table here was read for you when this workbook was "
-                "made. The Sources tab says which records each one comes from and when.",
-                st.get("note", wrap=True))
-        sh.merges.append(f"A{r}:C{r}")
-        sh.heights[r] = 30.0
     sh.fit_width = True
     return sh
 
@@ -742,8 +733,7 @@ def _sources_tab(sources: Sequence[Mapping[str, Any]], st: Styles) -> Sheet:
     _write_table(probe, 1, sec)
     sh.widths = dict(probe.widths)
     sh.widths[4] = 100.0
-    top = _title_rows(sh, "Sources", "Each table and chart in this workbook, read again as you "
-                      "when it was made, and the statement it was read with.", 5)
+    top = _title_rows(sh, "Sources", "", 5)
     _write_table(sh, top, sec, zebra=False)
     sh.freeze = (top, 0)
     sh.fit_width = True
@@ -789,7 +779,7 @@ def workbook(book: Mapping[str, Any], placed: Any = None) -> bytes:
         tabs.append(sh)
         listing.append((name, title, None))
     sources = list(book.get("sources") or ())
-    readme = _readme(book, listing, empty, st, bool(sources))
+    readme = _readme(book, listing, empty, st)
     sheets = [readme, *tabs]
     if sources:
         sheets.append(_sources_tab(sources, st))

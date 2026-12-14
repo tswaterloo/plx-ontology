@@ -294,13 +294,37 @@ def catalog_rows(schema: Any, counts: Mapping[str, tuple[int, str | None, Sequen
 
 
 def counts_sql(ont: str = ONTOLOGY) -> str:
-    """Per type: records their source still holds, the newest first-seen time, bindings
-    (one pass over the records, bounded memory in Postgres)."""
-    return (f"SELECT o.object_type, count(*) FILTER (WHERE o.missing_from_source_since IS NULL "
-            f"AND NOT EXISTS (SELECT 1 FROM {ont}.object_removals rm WHERE rm.object_id = "
-            f"o.object_id) AND NOT EXISTS (SELECT 1 FROM {ont}.people_excluded_objects p "
-            "WHERE p.object_id = o.object_id)), max(o.first_recorded_at), array_agg(DISTINCT o.binding_id) "
-            f"FROM {ont}.objects o GROUP BY 1")
+    """Per type: how many records are still held, plus newest and bindings over all rows."""
+    from ontology.store import LATEST_SQL
+
+    # As in generic_records.removed_sql, a missing mark applies only without
+    # interval history. Migration 0006 requires rm.since, so intervals can be
+    # reduced before joining objects. Closed stretches must not multiply rows
+    # or conceal a subsequent open removal. Keep the exclusion independent.
+    # Group before collecting bindings so the ordered aggregate sorts only distinct
+    # type/binding pairs. Zero-held groups still contribute to newest and bindings.
+    return f"""
+        WITH instant AS MATERIALIZED (SELECT ontology.sq_julianday({LATEST_SQL}) AS jd),
+        history AS (
+            SELECT rm.object_id, bool_or(
+                COALESCE(ontology.sq_julianday(rm.since) <= (SELECT jd FROM instant), true)
+                AND (rm.until IS NULL OR
+                     COALESCE(ontology.sq_julianday(rm.until) > (SELECT jd FROM instant), true))
+            ) AS removed
+            FROM {ont}.object_removals rm GROUP BY rm.object_id
+        ), per_binding AS (
+            SELECT o.object_type, o.binding_id, count(*) FILTER (
+                WHERE NOT COALESCE(h.removed, o.missing_from_source_since IS NOT NULL AND
+                    COALESCE(ontology.sq_julianday(o.missing_from_source_since)
+                             <= (SELECT jd FROM instant), true))
+                AND NOT EXISTS (SELECT 1 FROM {ont}.people_excluded_objects p
+                                WHERE p.object_id = o.object_id)
+            ) AS held, max(o.first_recorded_at) AS newest
+            FROM {ont}.objects o LEFT JOIN history h ON h.object_id = o.object_id
+            GROUP BY o.object_type, o.binding_id
+        )
+        SELECT object_type, sum(held)::bigint, max(newest), array_agg(binding_id ORDER BY binding_id)
+        FROM per_binding GROUP BY object_type"""
 
 
 def served_tables(pg: Any, biz: str | None = None) -> dict[str, list[str]]:

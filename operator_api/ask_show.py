@@ -305,7 +305,7 @@ class Blocks:
             notes.append(f"the rows not shown to the answer were not printed: {why}")
         if source == "read again" and total is not None and whole != total:
             notes.append(f"read again just now: {whole} rows (the answer's read found {total})")
-        header, printed = self._cells(res, cols, rows)
+        header, printed = self._cells(res, cols, rows, dict(blk.formats))
         if cut:
             notes.append(f"the read cut {cut} long text cell{'' if cut == 1 else 's'} short")
         if res.partial:
@@ -338,10 +338,13 @@ class Blocks:
         return said
 
     @staticmethod
-    def _cells(res: Result, cols: list[str], rows: Sequence[Sequence[Any]]
-               ) -> tuple[list[str], list[list[str]]]:
+    def _cells(res: Result, cols: list[str], rows: Sequence[Sequence[Any]],
+               formats: Optional[dict[str, Any]] = None) -> tuple[list[str], list[list[str]]]:
         """(the header: each column's name as words, ``label``; every row's cells as
-        printed, whole)."""
+        printed, whole). ``formats``: a column's format the writer said in the table's
+        reference (``| money``: each amount to its currency's cent; ``| N``: N decimals);
+        any other column's cells as stored."""
+        formats = formats or {}
         names = {c.casefold() for c in cols}
         currency_shown = any(n in ("currency", "ccy") or n.endswith("_currency") for n in names)
         header, unit_shown = [], {}
@@ -359,7 +362,10 @@ class Blocks:
                     v = replace(v, qty_unit=None if unit_shown[c] else v.qty_unit,
                                 unit_note=None if v.unit_note == ask_refs.NO_UNIT_COLUMN
                                 else v.unit_note)
-                text = ask_refs.show(v, None)
+                fmt = formats.get(c) if v.number is not None else None
+                if fmt == "money":
+                    v = replace(v, money=True, said=True)
+                text = ask_refs.show(v, fmt if isinstance(fmt, int) else None)
                 if v.number is not None and v.currency and not currency_shown:
                     text += f" {v.currency}"
                 line.append(text)

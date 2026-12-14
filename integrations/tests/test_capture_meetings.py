@@ -1,14 +1,16 @@
 """Meetings capture over an injected Graph transport (evidence: injected-transport).
 
-No network and no credentials: an in-process fake Graph holds a small tenant (two cleared
-users, one excluded person, an external organizer), their calendars, online meetings with
-transcripts and Planner plans. Covers the boundary the capture must hold: GET only through
-the closed grammar; the people guard fails closed before any request and refuses an
-excluded person's mailbox, events, tasks and meetings before their content is requested
-(only a count is kept); incremental reads by change key and etag; a refused online-meeting
-read is a blocked part naming its permission; a transcript naming an unlisted speaker is
-withheld whole; every event survives paging at N=1/10/60; and a reader the audience does
-not grant sees nothing.
+No network and no credentials: an in-process fake Graph holds a small tenant (two staff,
+one person on the exclusion list, an external organizer), their calendars, online meetings
+with transcripts and Planner plans. Covers the boundary the capture must hold: GET only
+through the closed grammar; the people guard fails closed before any request when the
+exclusion list does not load; the excluded person's calendar, tasks, meetings and
+transcripts are read and kept like anyone's (owner 2026-12-13: nothing kept out for the
+exclusion or an undecided participant), their own calendar in their own unit (the unit the
+people set keeps the owner's); an HR / payroll organizer of the deny list is still
+withheld; incremental reads by change key and etag; a refused online-meeting read is a
+blocked part naming its permission; a transcript naming an unlisted speaker is kept; every
+event survives paging at N=1/10/60; and a reader the audience does not grant sees nothing.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import json
+from unittest import mock
 from pathlib import Path
 import re
 import tempfile
@@ -117,6 +120,7 @@ class FakeGraph:
         self.events[box][eid] = {
             "id": eid, "iCalUId": f"ical-{eid if not online else online}", "changeKey": change,
             "subject": subject, "bodyPreview": f"body of {subject}",
+            "body": {"contentType": "text", "content": f"body of {subject}"},
             "location": {"displayName": "Room 1"}, "webLink": "https://outlook.example/x",
             "organizer": who(*organizer),
             "attendees": [{**who(*a), "type": "required",
@@ -254,6 +258,11 @@ class FakeGraph:
         return j(404, {"error": {"code": "itemNotFound"}})
 
 
+def transcript_ids(case) -> set[str]:
+    """The ids of the transcripts a test case's store holds."""
+    return {v["row"]["id"] for v in case.rows(cm.TRANSCRIPT_KIND).values()}
+
+
 def scope(**overrides) -> cm.MeetingsScope:
     return cm.MeetingsScope({"schema": cm.SCOPE_SCHEMA, "mailboxes": [A, B, X],
                              "page_size": 2, **overrides})
@@ -296,62 +305,120 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(report["transcripts"]["status"], "complete",
                          report["transcripts"]["reasons"])
         self.assertTrue(self.graph.gets(r"onlineMeetings"))
-        self.assertEqual(len(self.rows(cm.TRANSCRIPT_KIND)), 1)
-        # never the excluded person's meetings, nor a private event's
-        self.assertEqual(self.graph.gets(r"meeting_M[234]"), [])
+        self.assertEqual(transcript_ids(self), {"TranscriptOne", "TranscriptThree"})
+        # the excluded person's meetings are looked up like anyone's; a private event's never
+        self.assertTrue(self.graph.gets(r"meeting_M2") and self.graph.gets(r"meeting_M3"))
+        self.assertEqual(self.graph.gets(r"meeting_M4"), [])
         # without the grant the held meetings are not looked up either
         self.graph.calls.clear()
         report, _ = self.capture(granted=False, parts=["transcripts"])
         self.assertEqual(report["transcripts"]["status"], "dormant")
         self.assertEqual(self.graph.gets(r"onlineMeetings"), [])
 
-    def test_held_meetings_are_cleared_again_under_the_current_exclusion(self) -> None:
+    def test_held_meetings_stay_due_whoever_is_excluded_since(self) -> None:
         # The calendar read under a narrower exclusion, the transcripts under the current
-        # one: a meeting an attendee excluded since then is never requested or stored, and
-        # a mailbox whose owner is excluded now gives no candidate.
+        # one (owner 2026-12-13): a meeting an attendee was excluded from since is still
+        # looked up and its transcript kept, the excluded person speaking in it included;
+        # every mailbox owner on the list still gives its candidates (until 2026-12-14 the
+        # first was never requested and the second gave none).
         narrower = {**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": "0e0e0e0e-0000-4000-8000-00000000ffff"}
         self.capture(env=narrower, parts=["calendar"])
         self.graph.vtt["TranscriptThree"] = VTT.replace("Bob Test", "Xena Test")
         self.graph.calls.clear()
         report, _ = self.capture(parts=["transcripts"])   # X excluded now
-        self.assertEqual(self.graph.gets(r"meeting_M3") + self.graph.gets(r"MeetingThree"), [])
-        self.assertNotIn("TranscriptThree", {p[2] for p in self.rows(cm.TRANSCRIPT_KIND)})
-        self.assertGreaterEqual(report["counts"]["transcripts_withheld_excluded"], 1)
-        # every mailbox owner excluded now: no candidate at all, no online-meeting request
+        self.assertTrue(self.graph.gets(r"meeting_M3") and self.graph.gets(r"MeetingThree"))
+        three = [v["row"] for p, v in self.rows(cm.TRANSCRIPT_KIND).items()
+                 if p[2] == "TranscriptThree"]
+        self.assertEqual([r["speakers"] for r in three], [["Ann Test", "Xena Test"]])
+        self.assertEqual((report["counts"]["transcripts_withheld_excluded"],
+                          report["counts"]["transcripts_recheck_withheld"]), (0, 0))
+        # every mailbox owner on the list since the calendar read (a fresh store): their
+        # meetings are still looked up and their transcripts kept
+        self.setUp()
+        self.capture(env=narrower, parts=["calendar"])
         self.graph.calls.clear()
         report, _ = self.capture(env={**ENV, "PLX_EXCLUDED_PEOPLE_OIDS":
                                       f"{X_ID},{A_ID},{B_ID}"}, parts=["transcripts"])
-        self.assertEqual(self.graph.gets(r"onlineMeetings"), [])
+        self.assertTrue(self.graph.gets(r"onlineMeetings"))
+        self.assertEqual(transcript_ids(self), {"TranscriptOne", "TranscriptThree"})
+        self.assertEqual(report["counts"]["transcripts_withheld_excluded"], 0)
 
     def rows(self, kind):
         return {r.path: r.payload for unit in self.store.units(kind.name)
                 for r in self.store.current_records(kind.name, unit)}
 
-    def test_excluded_people_never_requested_and_withheld_whole(self) -> None:
+    def test_the_whole_body_is_kept_and_events_held_without_it_are_read_once_more(self):
+        # Queue 1209 #4: bodyPreview stops at 255 characters (2,766 of 36,932 live events cut
+        # there); the agenda past it is the body's. Events captured before bodies were
+        # (no body_text) are read once more within the run's cap, then never again unchanged.
+        agenda = "Agenda: " + " ".join(f"item {n} PO 45000{n:05d}" for n in range(60))
+        self.graph.events[A_ID]["EvA1"]["body"] = {"contentType": "text", "content": agenda}
+        self.graph.events[A_ID]["EvA1"]["bodyPreview"] = agenda[:255]
+        real = cm.event_row
+
+        def before_bodies(*args, **kwargs):   # a row as captured before bodies were
+            row = real(*args, **kwargs)
+            row.pop(cm.BODY_FIELD, None)
+            return row
+        with mock.patch.object(cm, "event_row", before_bodies):
+            self.capture(parts=["calendar"])
+        rows = {p[1]: v["row"] for p, v in self.rows(cm.EVENT_KIND).items()}
+        self.assertNotIn(cm.BODY_FIELD, rows["EvA1"])
+        self.graph.calls.clear()
+        self.capture(parts=["calendar"])
+        self.assertEqual(len(self.graph.gets(r"/events/EvA1")), 1)   # read once more
+        rows = {p[1]: v["row"] for p, v in self.rows(cm.EVENT_KIND).items()}
+        self.assertEqual(rows["EvA1"][cm.BODY_FIELD], agenda)   # whole, never cut
+        self.assertGreater(len(agenda), 255)
+        # private: never read for content, so no body either way
+        self.assertIsNone(rows["EvA4"].get(cm.BODY_FIELD))
+        self.assertEqual(self.graph.gets(r"/events/EvA4"), [])
+        self.assertEqual(rows["EvA1"]["locations"], [])
+        self.graph.calls.clear()
+        self.capture(parts=["calendar"])
+        self.assertEqual(self.graph.gets(r"/events/"), [])   # unchanged: not read again
+        # the body is text the index reads (``project_meetings`` documents)
+        from ontology import project_meetings
+        self.assertIn(cm.BODY_FIELD, project_meetings._DOCUMENT_FIELDS[
+            project_meetings.CALENDAR_EVENTS][1])
+
+    def test_excluded_people_are_read_and_kept_like_anyone(self) -> None:
+        # Owner 2026-12-13 (until 2026-12-14 all of this was refused before its request):
+        # the excluded person's own calendar and task list are opened, events and tasks
+        # naming them are read and kept, and their meetings looked up.
+        self.graph.events[X_ID] = {}
+        self.graph.event(X_ID, "EvX1", organizer=(X, "Xena Test"), attendees=[(B, "Bob Test")],
+                         start=NOW - timedelta(days=1), subject="Xena's own meeting")
         report, _ = self.capture()
         self.assertEqual(report["status"], "complete", report["reasons"])
         counts = report["counts"]
-        # The excluded mailbox is refused before its lookup; nothing names it but the
-        # directory listing, which names nobody.
-        named = [u for m, u in self.graph.calls if m == "GET" and unquote(u).split("?")[0]
-                 != "https://graph.microsoft.com/v1.0/users"
-                 and (X_ID in unquote(u).lower() or X in unquote(u).lower())]
-        self.assertEqual(named, [])
-        self.assertEqual(counts["mailboxes_excluded"], 1)
-        # Events naming the excluded person: no content read, no meeting lookup, no record.
-        self.assertEqual(self.graph.gets(r"/events/EvA[23]"), [])
-        self.assertEqual(self.graph.gets(r"meeting_M[23]"), [])
-        self.assertEqual(counts["events_withheld"], 2)
+        self.assertTrue(self.graph.gets(rf"/users/({X_ID}|{re.escape(X)})/calendarView"))
+        self.assertTrue(self.graph.gets(rf"/users/({X_ID}|{re.escape(X)})/planner/tasks"))
+        self.assertEqual((counts["mailboxes_excluded"], counts["mailboxes_open"]), (0, 3))
+        self.assertEqual(len(self.graph.gets(r"/events/EvA[23]")), 2)
+        self.assertTrue(self.graph.gets(r"meeting_M2") and self.graph.gets(r"meeting_M3"))
+        self.assertEqual((counts["events_withheld"], counts["events_undecided"],
+                          counts["tasks_withheld"]), (0, 0, 0))
         events = self.rows(cm.EVENT_KIND)
-        self.assertEqual({p[1] for p in events}, {"EvA1", "EvA4", "EvB1"})
-        held = json.dumps(list(events.values()))
-        self.assertNotIn("excluded", held)
-        self.assertNotIn(X, held)
-        # Planner: a task assigned to or created by the excluded person is withheld and its
-        # details are never requested.
-        self.assertEqual(self.graph.gets(r"/planner/tasks/Task(Xena|Made)"), [])
-        self.assertEqual(counts["tasks_withheld"], 2)
-        self.assertEqual({p[1] for p in self.rows(cm.TASK_KIND)}, {"TaskAnn_00000000000000001"})
+        self.assertEqual({p[1] for p in events}, {"EvA1", "EvA2", "EvA3", "EvA4", "EvB1", "EvX1"})
+        rows = {p[1]: v["row"] for p, v in events.items()}
+        self.assertEqual(rows["EvA2"]["organizer"]["address"], X)
+        self.assertEqual([a["address"] for a in rows["EvA3"]["attendees"]], [X])
+        # Their own calendar sits in their own unit: the unit the people set keeps the
+        # owner's (``own_unit``), so it is not every full reader's.
+        from integrations.people_exclusion import PeopleExclusion
+        from operating.pg import people_excluded
+        guard = PeopleExclusion.from_env(ENV)   # the people set's guard (not the capture's)
+        own = [u for u in self.store.units(cm.EVENT_KIND.name) if X_ID in u]
+        self.assertEqual(len(own), 1)
+        self.assertEqual(people_excluded.own_unit_keys(own, guard), own)
+        self.assertEqual(people_excluded.own_unit_keys(
+            [u for u in self.store.units(cm.EVENT_KIND.name) if X_ID not in u], guard), [])
+        # Planner: tasks assigned to or created by them are read for details and kept.
+        self.assertEqual(len(self.graph.gets(r"/planner/tasks/Task(Xena|Made)[^/]*/details")), 2)
+        self.assertEqual({p[1] for p in self.rows(cm.TASK_KIND)},
+                         {"TaskAnn_00000000000000001", "TaskXena_0000000000000001",
+                          "TaskMade_0000000000000001"})
 
     def test_task_without_details_is_not_read_for_them(self) -> None:
         self.graph.task("TaskBare_0000000000000001", assignees=[A_ID], title="no details")
@@ -363,12 +430,12 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(rows["TaskBare_0000000000000001"]["title"], "no details")
         self.assertEqual(rows["TaskBare_0000000000000001"]["checklist"], [])
 
-    def test_directory_mailboxes_less_the_excluded(self) -> None:
+    def test_directory_mailboxes_include_the_excluded(self) -> None:
         report, _ = self.capture(mailboxes=[], all_mailboxes=True, parts=["calendar"])
         self.assertEqual(report["status"], "complete", report["reasons"])
         self.assertEqual((report["counts"]["mailboxes_open"],
-                          report["counts"]["mailboxes_excluded"]), (2, 1))
-        self.assertEqual(self.graph.gets(X_ID), [])
+                          report["counts"]["mailboxes_excluded"]), (3, 0))
+        self.assertTrue(self.graph.gets(rf"/users/{X_ID}/calendarView"))
 
     def group_plans(self, *, directory_env=None, retry=None, out_of_time=lambda: False,
                     **scope_overrides):
@@ -382,7 +449,7 @@ class MeetingsCaptureTest(unittest.TestCase):
                                     "parts": ["planner"], "plan_groups": True,
                                     **scope_overrides}), out_of_time=out_of_time), transport
 
-    def test_group_plans_found_and_excluded_only_groups_never_read(self) -> None:
+    def test_group_plans_found_whoever_their_members_and_unread_groups_skipped(self) -> None:
         self.graph.tasks.clear()          # no mailbox task names a plan: groups must
         two, three, four = ("PlanTwo_000000000000000001", "PlanThree_0000000000000001",
                             "PlanFour_00000000000000001")
@@ -398,15 +465,17 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.graph.forbidden = [rf"/groups/{refused}/members"]
         report, transport = self.group_plans()
         counts = report["counts"]
+        # A group of only the excluded person, and one they share, are read like any
+        # (until 2026-12-14 the first was skipped); one whose members cannot be read is not.
         self.assertEqual((counts["groups_listed"], counts["groups_excluded"],
-                          counts["groups_unread"], counts["plans_from_groups"]), (5, 1, 1, 2))
-        self.assertEqual(len(report["plans"]), 2)
-        self.assertEqual(self.graph.gets(rf"/groups/{only_x}/planner"), [])
+                          counts["groups_unread"], counts["plans_from_groups"]), (5, 0, 1, 3))
+        self.assertEqual(len(report["plans"]), 3)
+        self.assertTrue(self.graph.gets(rf"/groups/{only_x}/planner"))
+        self.assertTrue(self.graph.gets(r"/planner/plans/PlanTwo"))
         self.assertEqual(self.graph.gets(rf"/groups/{refused}/planner"), [])
-        self.assertEqual(self.graph.gets(r"/planner/plans/PlanTwo"), [])
+        self.assertEqual(self.graph.gets(r"/planner/plans/PlanFour"), [])
         self.assertIn("blocked:missing_permission:GroupMember.Read.All", report["reasons"])
-        # nobody's request names an excluded person; GET only (the token POST aside)
-        self.assertEqual([u for m, u in self.graph.calls if X_ID in unquote(u)], [])
+        # GET only (the token POST aside)
         self.assertEqual(transport.requests_sent - transport.gets_sent, 1)
 
     def test_group_listing_with_its_own_credentials_and_paging(self) -> None:
@@ -421,7 +490,7 @@ class MeetingsCaptureTest(unittest.TestCase):
                 self.graph.page_cap = 7
                 self.graph.groups = {f"0000eeee-0000-4000-8000-{i:012d}":
                                      ([A_ID, X_ID] if i % 2 else [X_ID], []) for i in range(n)}
-                # one plan per mixed group; every excluded-only group's plans stay unread
+                # one plan per mixed group; an excluded-only group has none (each is read)
                 for i, g in enumerate(sorted(self.graph.groups)):
                     if i % 2:
                         plan = f"PlanG{i:03d}_" + "0" * 17
@@ -431,7 +500,7 @@ class MeetingsCaptureTest(unittest.TestCase):
                                              parts=["planner"], max_plans_per_run=500)
                 c = report["counts"]
                 self.assertEqual((c["groups_listed"], c["groups_excluded"],
-                                  c["plans_from_groups"]), (n, (n + 1) // 2, n // 2))
+                                  c["plans_from_groups"]), (n, 0, n // 2))
                 self.assertEqual(len(self.graph.group_pass_gets(r"/v1\.0/groups\?")),
                                  -(-n // 7))
                 self.assertNotIn("cap:group_listing", report["reasons"])
@@ -511,11 +580,12 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertNotIn("https", json.dumps(task["row"]["references"]))
         self.assertIn(f"group:{GROUP}", task["meta"]["source_acl"]["identities"])
 
-    def test_transcript_with_speakers_and_unknown_speaker_withheld(self) -> None:
+    def test_transcript_with_speakers_and_unknown_speaker_kept(self) -> None:
         report, _ = self.capture()
-        transcripts = list(self.rows(cm.TRANSCRIPT_KIND).values())
-        self.assertEqual(len(transcripts), 1)   # one meeting, though on two calendars
-        row = transcripts[0]["row"]
+        transcripts = {v["row"]["id"]: v for v in self.rows(cm.TRANSCRIPT_KIND).values()}
+        # MeetingOne once, though on two calendars; MeetingThree (the excluded attendee's)
+        self.assertEqual(set(transcripts), {"TranscriptOne", "TranscriptThree"})
+        row = transcripts["TranscriptOne"]["row"]
         self.assertEqual(row["speakers"], ["Ann Test", "Bob Test"])
         self.assertEqual(row["cues"][0], {"start": "00:00:01.000", "end": "00:00:04.000",
                                           "speaker": "Ann Test",
@@ -525,15 +595,18 @@ class MeetingsCaptureTest(unittest.TestCase):
         before = len(self.graph.gets(r"/onlineMeetings$|/onlineMeetings\?"))
         self.capture()
         self.assertEqual(len(self.graph.gets(r"/onlineMeetings$|/onlineMeetings\?")), before)
-        # A speaker the invitation did not list withholds the transcript whole.
+        # A speaker the invitation did not list is kept with the rest (owner 2026-12-13;
+        # until 2026-12-14 it withheld the transcript whole).
         fresh = FakeGraph()
         fresh.vtt["TranscriptOne"] = VTT + "\n00:00:09.000 --> 00:00:10.000\n<v Stranger>hi</v>\n"
         self.graph = fresh
         self.store.close()
         self.store = cm.open_store(Path(self.tmp.name) / "other", audience())
         report, _ = self.capture()
-        self.assertEqual(report["counts"]["transcripts_withheld_unknown_speaker"], 1)
-        self.assertEqual(self.rows(cm.TRANSCRIPT_KIND), {})
+        self.assertNotIn("transcripts_withheld_unknown_speaker", report["counts"])
+        rows = {v["row"]["id"]: v["row"] for v in self.rows(cm.TRANSCRIPT_KIND).values()}
+        self.assertEqual(rows["TranscriptOne"]["speakers"], ["Ann Test", "Bob Test", "Stranger"])
+        self.assertIn("Stranger: hi", rows["TranscriptOne"]["content_text"])
 
     def test_an_event_unread_before_a_pause_is_never_marked_missing_by_the_resume(
             self) -> None:
@@ -590,7 +663,7 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(report["transcripts"]["status"], "complete",
                          report["transcripts"]["reasons"])
         self.assertGreater(len(self.graph.gets(r"/onlineMeetings$|/onlineMeetings\?")), looked)
-        self.assertEqual(len(self.rows(cm.TRANSCRIPT_KIND)), 1)
+        self.assertEqual(transcript_ids(self), {"TranscriptOne", "TranscriptThree"})
         # now checked: the third run asks nothing again
         looked = len(self.graph.gets(r"/onlineMeetings$|/onlineMeetings\?"))
         self.capture()
@@ -648,7 +721,7 @@ class MeetingsCaptureTest(unittest.TestCase):
         # 11-21: a rolling 365-day window marked every event that aged out of it missing,
         # so served meeting history lost a day per day. An event held wholly outside the
         # window stays current as held; one the source dropped inside the window still goes
-        # missing; one naming a person excluded since then is not kept; a window widened
+        # missing; one naming a person excluded since then is kept (owner 2026-12-13); a window widened
         # again lists the source's own events back (their missing mark cleared).
         old = NOW - timedelta(days=400)
         self.graph.event(A_ID, "EvOld", organizer=(A, "Ann Test"), attendees=[(B, "Bob Test")],
@@ -688,16 +761,15 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(now["EvAhead"], first["EvAhead"])
         self.assertEqual(now["EvMoved"]["change_key"], "ck2")
         self.assertNotIn("EvA1", now)                               # deleted in the window
-        self.assertNotIn("EvOldX", now)               # names a person excluded now: not kept
+        self.assertEqual(now["EvOldX"], first["EvOldX"])   # names a person excluded now: kept
         self.assertIn("EvOldGone", now)    # outside the window nothing tells it is gone
-        self.assertEqual(report["counts"]["events_kept_outside_window"], 3)
+        self.assertEqual(report["counts"]["events_kept_outside_window"], 4)
         self.assertEqual(len(self.graph.gets(r"/events/")), reads)   # no content re-read
         # a kept event carries its mailbox's current ACL (as one the window lists does)
         metas = {p[1]: v["meta"] for p, v in self.rows(cm.EVENT_KIND).items()}
         self.assertEqual(metas["EvOld"]["source_acl"], metas["EvA4"]["source_acl"])
         # the window widened again lists the source's own old events: EvOldGone is gone
-        # there, so it goes missing now; EvOldX (listed again while Xena is not excluded)
-        # comes back from missing as the source holds it
+        # there, so it goes missing now; EvOldX stays as the source holds it
         report, _ = self.capture(env=narrower, parts=["calendar"], window_days_back=500)
         self.assertEqual({m["status"] for m in report["mailboxes"]}, {"complete"}, report)
         self.assertNotIn("EvOldGone", held())
@@ -710,10 +782,11 @@ class MeetingsCaptureTest(unittest.TestCase):
                          subject="pay review")
         report, _ = self.capture(parts=["calendar"])
         # This fake answers no people-guard groups listing, so payroll@ (an address no
-        # listed user holds, in a tenant domain) may be a distribution list: the event is
-        # withheld as undecided before the HR deny list is consulted. Withheld either way.
+        # listed user holds, in a tenant domain) may be a distribution list: undecided by
+        # the people guard, which since 2026-12-14 withholds nothing for that; the HR deny
+        # list still withholds it.
         self.assertEqual((report["counts"]["events_undecided"],
-                          report["counts"]["events_denied"]), (1, 0))
+                          report["counts"]["events_denied"]), (0, 1))
         self.assertEqual(self.graph.gets(r"/events/EvHr"), [])
         self.assertNotIn("EvHr", {p[1] for p in self.rows(cm.EVENT_KIND)})
         # With a complete groups listing (payroll@ is no list) the HR deny list decides it.
@@ -741,7 +814,7 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertIn("blocked:missing_permission:OnlineMeetings.Read.All:"
                       "application_access_policy", report["transcripts"]["reasons"])
         self.assertEqual(len(self.graph.gets(r"/onlineMeetings")), 1)   # stops at the first
-        self.assertEqual(len(self.rows(cm.EVENT_KIND)), 3)              # calendars still held
+        self.assertEqual(len(self.rows(cm.EVENT_KIND)), 5)              # calendars still held
         self.assertEqual(self.rows(cm.TRANSCRIPT_KIND), {})
 
     def test_scope_records_the_transcript_grant(self) -> None:
@@ -751,8 +824,8 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(report["transcripts"]["status"], "complete",
                          report["transcripts"]["reasons"])
         self.assertTrue(self.graph.gets(r"onlineMeetings"))
-        self.assertEqual(len(self.rows(cm.TRANSCRIPT_KIND)), 1)
-        self.assertEqual(self.graph.gets(r"meeting_M[234]"), [])   # excluded/private: never
+        self.assertEqual(transcript_ids(self), {"TranscriptOne", "TranscriptThree"})
+        self.assertEqual(self.graph.gets(r"meeting_M4"), [])   # private: never
         for bad in ("yes", 1, None, [True]):
             with self.assertRaises(cm.MeetingsCaptureError):
                 scope(transcripts_granted=bad)
@@ -814,7 +887,8 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertIn("cap:event_reads", report["reasons"])
         report, _ = self.capture(parts=["calendar"])
         self.assertEqual(report["status"], "complete")
-        self.assertEqual({p[1] for p in self.rows(cm.EVENT_KIND)}, {"EvA1", "EvA4", "EvB1"})
+        self.assertEqual({p[1] for p in self.rows(cm.EVENT_KIND)},
+                         {"EvA1", "EvA2", "EvA3", "EvA4", "EvB1"})
 
     def test_readers_are_trimmed(self) -> None:
         self.capture()
@@ -823,8 +897,10 @@ class MeetingsCaptureTest(unittest.TestCase):
                 with self.assertRaises(Exception):
                     self.store.records(WITHHELD, kind.name, unit, limit=10)
         unit = self.store.units(cm.TASK_KIND.name)[0]
+        # the plan's group member sees every task of the plan, those naming the excluded
+        # person included (a plan's group decides, not who is on the exclusion list)
         self.assertEqual(len(self.store.records(MEMBER, cm.TASK_KIND.name, unit,
-                                                limit=10)["items"]), 1)
+                                                limit=10)["items"]), 3)
         # The capture actor holds the plan's audience but not its group: a teams: resource
         # needs the task's own people or group.
         self.assertEqual(self.store.records(CAPTURE, cm.TASK_KIND.name, unit,
@@ -850,16 +926,18 @@ class MeetingsCaptureTest(unittest.TestCase):
         unit = self.store.units(cm.TASK_KIND.name)[0]
 
         def shown(actor=MEMBER):
-            return [r["row"]["id"] for r in self.store.records(
-                actor, cm.TASK_KIND.name, unit, limit=10)["items"]]
-        self.assertEqual(shown(), ["TaskAnn_00000000000000001"])
+            return sorted(r["row"]["id"] for r in self.store.records(
+                actor, cm.TASK_KIND.name, unit, limit=10)["items"])
+        every = sorted(self.graph.tasks)
+        self.assertEqual(len(every), 3)
+        self.assertEqual(shown(), every)
         for hours, visible in ((47, True), (49, False), (24 * 30, False)):
             with self.subTest(hours=hours):
                 self.at(hours)
                 self.assertEqual(bool(shown()), visible)
         self.at(49)
         self.capture(parts=["planner"])          # read again: decides again
-        self.assertEqual(shown(), ["TaskAnn_00000000000000001"])
+        self.assertEqual(shown(), every)
         # its details fail to read after a change that moved it to another group's plan
         # member: the held row stays, under the people this listing names
         self.graph.plans["PlanOne_000000000000000001"]["group"] = \
@@ -874,10 +952,10 @@ class MeetingsCaptureTest(unittest.TestCase):
 
     def test_held_transcripts_lapse_unless_their_meeting_still_lists_them(self) -> None:
         """INT-008: a held transcript decides only while a run confirmed it within the
-        bound: its meeting's transcript list still names it and every participant is
-        cleared now. Runs look up held ones twice per bound; one the meeting no longer
-        lists, or whose participant is excluded since, is not confirmed (no request names
-        a meeting with an excluded participant) and lapses."""
+        bound: its meeting's transcript list still names it. Runs look up held ones twice
+        per bound; one the meeting no longer lists is not confirmed and lapses. Who is on
+        the exclusion list since decides nothing (owner 2026-12-13; until 2026-12-14 a
+        participant excluded since stopped the look-up and the transcript lapsed)."""
         from integrations import capture_store as cstore
         self.assertEqual(cm.TRANSCRIPT_KIND.acl_max_age, cstore.ITEM_ACL_MAX_AGE)
         ann = Actor("plx", frozenset({"staff:ann"}), "restricted")
@@ -887,41 +965,43 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.at(0)
         self.capture()
         unit = self.store.units(cm.TRANSCRIPT_KIND.name)[0]
+        both = ["TranscriptOne", "TranscriptThree"]   # Ann took part in both meetings
 
         def shown():
-            return [r["row"]["id"] for r in self.store.records(
-                ann, cm.TRANSCRIPT_KIND.name, unit, limit=10)["items"]]
-        self.assertEqual(shown(), ["TranscriptOne"])
+            return sorted(r["row"]["id"] for r in self.store.records(
+                ann, cm.TRANSCRIPT_KIND.name, unit, limit=10)["items"])
+        self.assertEqual(shown(), both)
         self.at(47)
-        self.assertEqual(shown(), ["TranscriptOne"])
+        self.assertEqual(shown(), both)
         self.at(49)
         self.assertEqual(shown(), [])
-        # a run (after the meeting's due day: no due lookup) confirms it from its list
+        # a run (after the meeting's due day: no due lookup) confirms them from their lists
         self.graph.calls.clear()
         report, _ = self.capture(parts=["transcripts"])
-        self.assertEqual(report["counts"]["transcripts_confirmed"], 1, report["counts"])
+        self.assertEqual(report["counts"]["transcripts_confirmed"], 2, report["counts"])
         self.assertEqual(self.graph.gets(r"/content$"), [])        # never read again
-        self.assertEqual(shown(), ["TranscriptOne"])
+        self.assertEqual(shown(), both)
         # within the half bound: not looked up again
         self.graph.calls.clear()
         self.at(60)
         self.capture(parts=["transcripts"])
         self.assertEqual(self.graph.gets(r"transcripts"), [])
-        # the meeting no longer lists it: not confirmed, it lapses
+        # MeetingOne no longer lists its transcript: not confirmed, it lapses
         self.graph.transcripts["MeetingOne"] = []
         self.at(80)
         report, _ = self.capture(parts=["transcripts"])
         self.assertEqual(report["counts"]["transcripts_gone"], 1, report["counts"])
         self.at(98)
-        self.assertEqual(shown(), [])
-        # listed again, but a participant (Bob) is excluded now: no request names it
+        self.assertEqual(shown(), ["TranscriptThree"])
+        # listed again while a participant (Bob) and the attendee of MeetingThree (Xena)
+        # are on the list: both are looked up and confirmed, nothing withheld
         self.graph.transcripts["MeetingOne"] = [{"id": "TranscriptOne"}]
         self.graph.calls.clear()
         report, _ = self.capture(env={**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": f"{X_ID},{B_ID}"},
                                  parts=["transcripts"])
-        self.assertEqual(report["counts"]["transcripts_recheck_withheld"], 1)
-        self.assertEqual(self.graph.gets(r"MeetingOne"), [])
-        self.assertEqual(shown(), [])
+        self.assertEqual(report["counts"]["transcripts_recheck_withheld"], 0)
+        self.assertTrue(self.graph.gets(r"MeetingOne"))
+        self.assertEqual(shown(), both)
 
     def test_scope_and_credentials_fail_closed(self) -> None:
         for bad in ({"schema": cm.SCOPE_SCHEMA}, {"schema": cm.SCOPE_SCHEMA, "mailboxes": [A],
@@ -955,12 +1035,25 @@ class MeetingsCaptureTest(unittest.TestCase):
         report = cm.run_cli(args, environ=ENV, sender=self.graph)
         self.assertTrue(report["ok"], report)
         self.assertEqual(report["evidence_label"], "injected-transport")
-        self.assertEqual(report["relations"]["calendarEvents"], 3)
+        # every calendar and task list of the scope, the excluded person's included
+        self.assertEqual(report["relations"]["calendarEvents"], 5)
+        self.assertEqual(report["calendars_complete"], 3)
+        self.assertEqual(report["planner_mailboxes_complete"], 3)
+        self.assertEqual(report["user_planner_tasks_sent"],
+                         len(self.graph.gets(r"/users/[^/]+/planner/tasks")))
+        self.assertEqual(report["user_planner_tasks_throttled"], 0)
         self.assertEqual(report["leak_check"], {"withheld_actor_rows": 0,
                                                 "withheld_actor_resolved": 0})
         text = json.dumps(report)
         for secret in (ENV["AZURE_CLIENT_SECRET"], "TOKEN-do-not-leak", A, X_ID, "PO100235"):
             self.assertNotIn(secret, text)
+
+    def test_planner_failure_keeps_calendar_counts_and_combined_status(self) -> None:
+        self.graph.forbidden = [r"/planner/tasks$"]
+        report, _ = self.capture(parts=["calendar", "planner"])
+        self.assertEqual(report["counts"]["calendars_complete"], 3)
+        self.assertEqual(report["counts"]["planner_mailboxes_complete"], 0)
+        self.assertEqual([row["status"] for row in report["mailboxes"]], ["blocked"] * 3)
 
     def test_wide_calendar_window_chunks_under_graph_limit_and_resumes(self) -> None:
         # Graph rejects oversized /calendarView spans with HTTP 400 (live regression on

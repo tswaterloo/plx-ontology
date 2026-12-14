@@ -125,7 +125,7 @@ def _of_binding(column: str, blank: contract.Blank) -> str:
 
 def blank_sql(pg: Any, s: str, held: frozenset[str]) -> str:
     """The expression over ``t."fields"`` that leaves out each declared blank
-    (``contract.BLANKS``) of the types served, for the rules whose binding one of those types'
+    (``contract.BLANKS``, the date 0 only) of the types served, for the rules whose binding one of those types'
     sources falls in; ``t."fields"`` itself when none does. The rule's keys: the properties
     whose source path is the rule's (``value_fields``), or every date field of the type; a
     removed key takes its ``_currency`` and ``_unit`` with it."""
@@ -256,7 +256,7 @@ def _twins(write: Any, s: str, held: frozenset[str], seeds: dict[str, list[int]]
     """The twin clusters touched by the records decided in this window (``seeds``, by type),
     for the types served that have identity links (``record_types.identity_links``; verified/
     reviewed links): from each seed the identity links are followed ``HOPS`` hops; per cluster
-    the representative copy (the business views' rule: ``binding_rank``, then the lowest id)
+    the representative copy (the business views' listing: by source binding, then the lowest id)
     shows, every other copy is ``dup_of`` it and the representative's ``systems`` lists every
     copy's. A cluster over ``CAP`` members, or not closed within ``HOPS``, is left undecided
     (every copy shows) and logged. One transaction with its own time limit."""
@@ -315,7 +315,7 @@ def _twins(write: Any, s: str, held: frozenset[str], seeds: dict[str, list[int]]
                     for r in members_of:
                         want[r] = (None, None)
                     continue
-                rep = min(members_of, key=lambda r: (bv.binding_rank(recs[r][0] or ""), r))
+                rep = min(members_of, key=lambda r: (recs[r][0] or "", r))
                 systems = ",".join(sorted({recs[r][1] for r in members_of if recs[r][1]}))
                 for r in members_of:
                     want[r] = (None if r == rep else rep, systems if r == rep else None)

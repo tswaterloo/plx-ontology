@@ -164,6 +164,7 @@ export function AskBox({
   onStop,
   initial = "",
   prefill = null,
+  recall: lastAsked,
   dropUp = false,
   draftKey,
   inputId,
@@ -173,6 +174,7 @@ export function AskBox({
   optionality,
   onOptionalityChange,
   optionalitySkills,
+  inlineComposer = false,
   scopes,
   scopeId,
   onScopeChange,
@@ -192,6 +194,8 @@ export function AskBox({
   optionality?: AskOptionalityState;
   onOptionalityChange?: (next: AskOptionalityState) => void;
   optionalitySkills?: readonly AskSkillSpec[];
+  /** Keep the desktop Ask controls on the input line. */
+  inlineComposer?: boolean;
   /** Optional department scopes rendered as a single compact `Scope ▾` dropdown inside the composer footer. */
   scopes?: readonly AskScopeOption[];
   scopeId?: string;
@@ -211,6 +215,8 @@ export function AskBox({
   initial?: string;
   /** Ported or external prompt prefill; updated whenever `key` changes without colliding with draft recall. */
   prefill?: { key: string; text: string } | null;
+  /** The last question asked in this chat: Up in the empty box puts it back to change and send again. */
+  recall?: string;
   /** Open the suggestions above the box (a box at the bottom of the screen). */
   dropUp?: boolean;
   /** Keeps the unsent text in this tab (sessionStorage) under this key, so it is there when the person comes back. */
@@ -284,6 +290,8 @@ export function AskBox({
     onDraftChange?.(value);
   }, [draftKey, value, onDraftChange]);
 
+  const inline = inlineComposer && size !== "sm" && Boolean(optionality && onOptionalityChange);
+
   // Auto-grow the textarea up to a cap.
   useLayoutEffect(() => {
     const fit = () => {
@@ -301,8 +309,20 @@ export function AskBox({
     };
     fit();
     window.addEventListener("resize", fit); // a rotated phone wraps the text anew
-    return () => window.removeEventListener("resize", fit);
-  }, [value]);
+    // Scope, mode and panel changes also change the available line width.
+    const el = ref.current;
+    let width = el?.clientWidth;
+    const observer = inline && el && typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => {
+      if (el.clientWidth === width) return;
+      width = el.clientWidth;
+      fit();
+    }) : null;
+    if (el) observer?.observe(el);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", fit);
+    };
+  }, [value, inline, placeholder]);
 
   useEffect(
     () => () => {
@@ -577,6 +597,19 @@ export function AskBox({
         return;
       }
     }
+    if (e.key === "ArrowUp" && !value && lastAsked && !e.shiftKey && !e.altKey && !e.metaKey && !e.ctrlKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      setValue(lastAsked);
+      const el = e.currentTarget;
+      requestAnimationFrame(() => {
+        try {
+          el.setSelectionRange(lastAsked.length, lastAsked.length);
+        } catch {
+          // a box that cannot place the caret keeps the text as put back
+        }
+      });
+      return;
+    }
     if (e.key === "Escape" && busy && onStop) {
       e.preventDefault();
       onStop();
@@ -699,15 +732,60 @@ export function AskBox({
         className={cn(
           "inline-flex shrink-0 items-center justify-center rounded-xl bg-fg text-bg shadow-sm transition-all duration-150 hover:opacity-90 active:scale-[0.97] disabled:bg-surface-2 disabled:text-faint disabled:shadow-none cursor-pointer disabled:cursor-default",
           sm ? "m-0.5 size-[30px]" : "size-8",
+          inline && "size-9 rounded-full bg-[var(--t-ask)] text-white disabled:bg-[color-mix(in_srgb,var(--t-ask)_12%,var(--w-canvas))] disabled:text-[var(--t-ask)]",
         )}
       >
-        <ArrowUp className="size-4" strokeWidth={2.4} aria-hidden />
+        <ArrowUp className={inline ? "size-[18px]" : "size-4"} strokeWidth={2.4} aria-hidden />
       </button>
     );
   })();
 
+  const field = (
+    <textarea
+      ref={ref}
+      id={inputId}
+      value={value}
+      rows={big && !inline ? 2 : 1}
+      autoFocus={autoFocus}
+      disabled={disabled}
+      placeholder={placeholder}
+      aria-label={label}
+      role="combobox"
+      aria-autocomplete="list"
+      aria-expanded={open || slashOpen}
+      aria-controls={slashOpen ? slashListId : listId}
+      aria-activedescendant={
+        slashOpen && slashActive >= 0
+          ? `${slashListId}-${slashActive}`
+          : open && active >= 0
+            ? `${listId}-${active}`
+            : undefined
+      }
+      onChange={(e) => {
+        setValue(e.target.value);
+        if (draftKey && !e.target.value) forget(draftKey);
+        lookup(e.target.value, e.target.selectionStart ?? e.target.value.length);
+      }}
+      onKeyDown={onKeyDown}
+      onPaste={(e) => {
+        if (!attachable) return;
+        const pasted = Array.from(e.clipboardData?.files ?? []);
+        if (pasted.length === 0) return;
+        e.preventDefault();
+        void attach(pasted);
+      }}
+      onFocus={() => warmAsk()}
+      onBlur={() => setTimeout(close, 120)}
+      className={cn(
+        "max-h-[220px] flex-1 resize-none bg-transparent px-1 text-fg placeholder:text-faint outline-none focus:outline-none focus-visible:outline-none",
+        inline ? "min-h-9 min-w-0 py-1.5 text-[15px] leading-6 text-[var(--w-ink)] placeholder:text-[var(--w-ink-3)]" :
+        sm ? "min-h-[34px] py-1.5 text-[14px] leading-5" : big ? "min-h-[68px] py-1.5 text-[15px] leading-6" : "min-h-[34px] py-1 text-[14px] leading-5",
+      )}
+    />
+  );
+
   return (
-    <div className="relative z-30 w-full" ref={boxRef}>
+    <div className={cn("relative z-30 w-full", inline && "ask-composer-row")} ref={boxRef}>
       <form
         ref={!sm ? composerGlass : undefined}
         onSubmit={(e) => {
@@ -715,12 +793,13 @@ export function AskBox({
           submit(busy ? "queue" : "auto");
         }}
         data-testid="ask-composer-form"
+        data-inline-composer={inline || undefined}
         className={cn(
           "group relative z-20 flex flex-col border border-border-strong transition-all duration-150 focus-within:border-fg/30 focus-within:ring-2 focus-within:ring-fg/10",
           sm
             ? "rounded-xl bg-surface px-2 py-1"
             : "liquid-glass-surface rounded-2xl",
-          big ? "px-4 pt-3 pb-2.5" : !sm && "px-3.5 pt-2 pb-2",
+          inline ? "p-2" : big ? "px-4 pt-3 pb-2.5" : !sm && "px-3.5 pt-2 pb-2",
         )}
       >
         {attachable && files.length > 0 && (
@@ -757,46 +836,7 @@ export function AskBox({
           </div>
         )}
         <div className={cn("flex gap-2", sm ? "items-end" : "flex-col")}>
-          <textarea
-            ref={ref}
-            id={inputId}
-            value={value}
-            rows={big ? 2 : 1}
-            autoFocus={autoFocus}
-            disabled={disabled}
-            placeholder={placeholder}
-            aria-label={label}
-            role="combobox"
-            aria-autocomplete="list"
-            aria-expanded={open || slashOpen}
-            aria-controls={slashOpen ? slashListId : listId}
-            aria-activedescendant={
-              slashOpen && slashActive >= 0
-                ? `${slashListId}-${slashActive}`
-                : open && active >= 0
-                  ? `${listId}-${active}`
-                  : undefined
-            }
-            onChange={(e) => {
-              setValue(e.target.value);
-              if (draftKey && !e.target.value) forget(draftKey);
-              lookup(e.target.value, e.target.selectionStart ?? e.target.value.length);
-            }}
-            onKeyDown={onKeyDown}
-            onPaste={(e) => {
-              if (!attachable) return;
-              const pasted = Array.from(e.clipboardData?.files ?? []);
-              if (pasted.length === 0) return;
-              e.preventDefault();
-              void attach(pasted);
-            }}
-            onFocus={() => warmAsk()}
-            onBlur={() => setTimeout(close, 120)}
-            className={cn(
-              "max-h-[220px] flex-1 resize-none bg-transparent px-1 text-fg placeholder:text-faint outline-none focus:outline-none focus-visible:outline-none",
-              sm ? "min-h-[34px] py-1.5 text-[14px] leading-5" : big ? "min-h-[68px] py-1.5 text-[15px] leading-6" : "min-h-[34px] py-1 text-[14px] leading-5",
-            )}
-          />
+          {!inline && field}
           {sm ? (
             <>
               {attachable && (
@@ -836,7 +876,7 @@ export function AskBox({
               {actionControls}
             </>
           ) : (
-            <div className={cn("flex flex-nowrap items-center gap-1.5 border-t border-border/40", big ? "pt-2" : "pt-1.5")}>
+            <div className={inline ? "flex flex-wrap items-center gap-1" : cn("flex flex-nowrap items-center gap-1.5 border-t border-border/40", big ? "pt-2" : "pt-1.5")}>
               {attachable && (
                 <input
                   ref={picker}
@@ -898,9 +938,10 @@ export function AskBox({
                 </label>
               )}
               {hasCommandBar && (
-                <div className="min-w-0 flex-1" data-testid="ask-command-bar-slot">
+                <div className={inline ? "min-w-0 flex-[1_1_18rem]" : "min-w-0 flex-1"} data-testid="ask-command-bar-slot">
                   <AskCommandBar
                     value={optionality}
+                    composerInput={inline ? field : undefined}
                     onChange={onOptionalityChange}
                     inputText={value}
                     skills={optionalitySkills}
@@ -930,7 +971,7 @@ export function AskBox({
                 </div>
               )}
               {!hasCommandBar && <span className="flex-1" />}
-              <span className="hidden select-none whitespace-nowrap text-[11px] text-faint sm:inline" data-testid="composer-shortcut-hint">
+              <span className={inline ? "sr-only" : "hidden select-none whitespace-nowrap text-[11px] text-faint sm:inline"} data-testid="composer-shortcut-hint">
                 {busy ? `Enter to queue · ${shortcut("↵")} to steer` : "Enter to send"}
               </span>
               <VoiceMicButton

@@ -927,53 +927,48 @@ class SageAdapter(Adapter):
 
 # ------------------------------------------------------------------ Portal
 
-# The Portal's own write routes a ``workbench_write`` key may call (TASK-5101,
-# ``portal/src/lib/auth/workbench-write-routes.ts``), pinned at this commit of
-# petralabx/plx-customer-portal staging; each body is the route handler's own (read there).
-PORTAL_PIN = "plx-customer-portal staging a8b4b92 (2026-11-18)"
-# routes asked of the Portal team (not yet on the key's list): written only once the owner
-# names them here after the Portal exposed them (comma separated route ids)
+# Reviewed subset of Portal TASK-5405: auth/workbench-write-{routes,fields}.ts,
+# api-schemas/ship-release.ts and utils/master-data.ts on staging.
+PORTAL_PIN = "plx-customer-portal staging 238e7962c3056f54def449be98dff3f3a75299fd (2026-12-12)"
+# Customer routes still require individual owner opt-in by route id.
 PORTAL_ROUTES_ENV = "PLX_PORTAL_WRITE_ROUTES"
-_PORTAL_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+# The key cannot address a FileMaker mirror, including nested product / line references.
+_PORTAL_ID = re.compile(r"(?![fF][mM]-)[A-Za-z0-9_-]{1,64}")
+# customerContactSchema uses Zod's email validation (in addition to local bounds).
+_PORTAL_EMAIL = re.compile(r"(?![.])(?!.*[.][.])[A-Za-z0-9_'+.\-]*[A-Za-z0-9_+\-]@"
+                           r"(?:[A-Za-z0-9][A-Za-z0-9-]*[.])+[A-Za-z]{2,}")
 _PORTAL_DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CONTACT = {"name": ("string", 200), "email": ("email",), "phone": ("string", 50),
-            "phone2": ("string", 50), "position": ("string", 120), "isPrimary": ("boolean",),
-            "isActive": ("boolean",)}
+            "phone2": ("string", 50), "position": ("string", 120), "isPrimary": ("boolean",)}
 _LOCATION = {"locationType": ("enum", ("SHIPPING", "BILLING", "BOTH")),
              "label": ("string", 120), "addressLine1": ("string", 200),
              "addressLine2": ("string", 200), "city": ("string", 100),
              "stateProvince": ("string", 100), "postalCode": ("string", 20),
-             "country": ("string", 60), "phone": ("string", 50), "isDefault": ("boolean",)}
+             "country": ("string", 60, 2), "phone": ("string", 50), "isDefault": ("boolean",)}
 PORTAL_ROUTES: Mapping[str, Mapping[str, Any]] = {
     # header fields of a sales order (never lines, prices, terms or the commercial block);
     # a status move is CONFIRMED or CANCELLED only (the route's ALLOWED_STATUS), no undo
     "sales-order.update": {
         "method": "PATCH", "path": "/api/mrp/sales-orders/{id}", "target": ("id",),
         "fields": {"poReference": ("string", 100), "notes": ("text", 4000),
-                   "requiredDate": ("date_or_null",), "warehouseId": ("id_or_null",),
-                   "releaseRequired": ("boolean",),
+                   "requiredDate": ("date_or_null",),
                    "status": ("enum", ("CONFIRMED", "CANCELLED"))},
-        "one_way": ("status",),
         "record": ("app_sales_order", "order_number", "Sales order",
                    {"poReference": "po_reference", "notes": "notes",
-                    "requiredDate": "required_date", "warehouseId": "warehouse_id",
-                    "releaseRequired": "release_required", "status": "status"})},
-    # a PO's dates, shipping and notes (never its costs, terms or an approval: the route
-    # records the approver as the key's user)
+                    "requiredDate": "required_date", "status": "status"})},
+    # The purchase order key route only admits the expected date and notes.
     "purchase-order.update": {
         "method": "PATCH", "path": "/api/mrp/purchase-orders/{id}", "target": ("id",),
-        "fields": {"expectedDate": ("date",), "shippingMethod": ("string", 100),
-                   "trackingNumber": ("string", 100), "notes": ("text", 4000),
-                   "warehouseId": ("id_or_null",), "shippedAt": ("instant_or_null",)},
+        "fields": {"expectedDate": ("date",), "notes": ("text", 4000)},
         "record": ("app_purchase_order", "po_number", "Purchase order",
-                   {"expectedDate": "expected_date", "shippingMethod": "shipping_method",
-                    "trackingNumber": "tracking_number", "notes": "notes",
-                    "warehouseId": "warehouse_id", "shippedAt": "shipped_at"})},
+                   {"expectedDate": "expected_date", "notes": "notes"})},
     # a ship release of an order's lines to a saved ship-to (an address typed by the model
     # is never sent); cancelled only in the Portal (DELETE stays session-only)
     "ship-release.create": {
         "method": "POST", "path": "/api/mrp/orders/{order_id}/ship-releases",
-        "target": ("order_id",), "required": ("customerLocationId", "lines"),
+        "target": ("order_id",),
+        # Portal defaults to immediate release. Never infer this choice.
+        "required": ("customerLocationId", "lines", "releaseImmediately"),
         "fields": {"customerLocationId": ("id",), "requestedShipDate": ("date",),
                    "notes": ("text", 2000), "releaseImmediately": ("boolean",),
                    "lines": ("lines", {"orderLineRef": ("id",), "productId": ("id",),
@@ -988,23 +983,23 @@ PORTAL_ROUTES: Mapping[str, Mapping[str, Any]] = {
         "method": "POST", "path": "/api/activity/{record_type}/{record_id}/note",
         "target": ("record_type", "record_id"), "required": ("content",),
         "fields": {"content": ("text", 4000)}},
-    # asked of the Portal team 11-18 (MASTER "PORTAL ENDPOINT LIST"): the session routes'
-    # own bodies (customerContactSchema, customerLocationSchema)
+    # Customer routes stay off by default even where the server supports them.
     "customer-contact.create": {
         "asked": True, "method": "POST", "path": "/api/operations/customers/{customer_id}/contacts",
-        "target": ("customer_id",), "required": ("name",), "fields": _CONTACT},
+        "target": ("customer_id",), "required": ("name", "email", "isPrimary"), "fields": _CONTACT},
     "customer-contact.update": {
         "asked": True, "method": "PUT",
         "path": "/api/operations/customers/{customer_id}/contacts/{contact_id}",
         "target": ("customer_id", "contact_id"), "fields": _CONTACT,
         "record": ("app_customer_contact", "name", "Contact",
                    {"name": "name", "email": "email", "phone": "phone", "phone2": "phone2",
-                    "position": "position", "isPrimary": "is_primary",
-                    "isActive": "is_active"})},
+                    "position": "position", "isPrimary": "is_primary"})},
     "customer-location.create": {
         "asked": True, "method": "POST",
         "path": "/api/operations/customers/{customer_id}/locations",
-        "target": ("customer_id",), "required": ("addressLine1", "city"), "fields": _LOCATION},
+        "target": ("customer_id",), "fields": _LOCATION,
+        "required": ("locationType", "addressLine1", "city", "stateProvince", "postalCode",
+                     "country")},
     "customer-location.update": {
         "asked": True, "method": "PUT",
         "path": "/api/operations/customers/{customer_id}/locations/{location_id}",
@@ -1019,39 +1014,29 @@ PORTAL_ROUTES: Mapping[str, Mapping[str, Any]] = {
 
 
 def portal_routes(environ: Mapping[str, str]) -> dict[str, Mapping[str, Any]]:
-    """The Portal routes a write may use now: the key's list as pinned (``PORTAL_PIN``),
-    plus each asked route in scope in ``PORTAL_ROUTES_ENV`` once the Portal
-    exposed it."""
+    """Default reviewed routes plus individual owner opt-ins from the same closed list."""
     named = {n.strip() for n in str(environ.get(PORTAL_ROUTES_ENV) or "").split(",")}
     return {k: v for k, v in PORTAL_ROUTES.items() if not v.get("asked") or k in named}
 
 
 class PortalAdapter(Adapter):
-    """A Customer Portal record written through the Portal's own staff routes that take a
-    ``workbench_write`` key (TASK-5101; ``PORTAL_ROUTES``, pinned ``PORTAL_PIN``): the
-    same handler, guards and audit a person's session gets, run as the key's bound user,
-    each write logged by the Portal as an ``API_KEY_WRITE`` naming the key. Each operation
-    is one route id; its body holds only the fields the handler reads, checked here (type,
-    length, enum) before anything is shown. An update's values as read come from the
-    Portal's read replica (``operating.prepared_read``) with the row's ``updated_at``,
-    sent as ``expectedUpdatedAt`` (asked of the Portal: today its routes do not check a
-    version, so a record changed between the read and the confirm is overwritten). Undo:
-    an update's fields are patched back to the values as read (not a status move); a
-    create, a release or a note has no undo through the key (DELETE stays the session's).
-    Sign-offs (approve, sign, release with a password) are never written: the Portal would
-    record the key's user, not the person who confirmed."""
+    """The Portal runs a workbench_write_as request as the staff member who confirmed
+    it. The replica version and before values stay on the prepared action. The Portal
+    key routes reject extra fields and provide no atomic version check. Reversing an
+    edit requires a fresh read and confirmation.
+    """
 
     system, kind = "portal", "portal_write"
-    documented = (f"Portal staff routes with a workbench_write key ({PORTAL_PIN}): "
+    documented = (f"Portal staff routes with a workbench_write_as key ({PORTAL_PIN}): "
                   "PATCH /api/mrp/sales-orders/{id} | PATCH /api/mrp/purchase-orders/{id} | "
                   "POST /api/mrp/orders/{id}/ship-releases | PATCH .../ship-releases/{rid} "
                   "| POST /api/activity/{type}/{id}/note")
     operations = {k: v["method"] + " " + v["path"] for k, v in PORTAL_ROUTES.items()}
     TARGET_KEYS = frozenset(k for v in PORTAL_ROUTES.values() for k in v["target"])
     structural = ("Portal writes are not opened (PLX_WRITES_LIVE_SYSTEMS=portal), or the "
-                  "Portal's address and workbench_write key are not configured")
+                  "Portal's address and workbench_write_as key are not configured")
     needs = ("the Portal's base URL (PORTAL_WRITE_URL, https; staging first) and a "
-             "workbench_write key bound to a Portal staff user (PORTAL_WRITE_KEY), outside git",
+             "workbench_write_as key (PORTAL_WRITE_KEY) and the actual staff confirmation",
              "Portal opened to approved writes (PLX_WRITES_LIVE_SYSTEMS=portal) and "
              "PLX_APPROVED_WRITES=portal_write",
              "the Portal read replica for an update's values as read "
@@ -1061,8 +1046,8 @@ class PortalAdapter(Adapter):
         operation = self._operation(action)
         route = portal_routes(self.environ).get(operation)
         if route is None:
-            raise AdapterRefused([f"portal: {operation} is not open on the Portal yet (asked "
-                                  f"of the Portal team; {PORTAL_ROUTES_ENV})"])
+            raise AdapterRefused([f"portal: {operation} is not enabled by the owner "
+                                  f"({PORTAL_ROUTES_ENV})"])
         target = action.get("target") or {}
         if set(target) != set(route["target"]):
             raise AdapterRefused([f"portal: {operation} names {', '.join(route['target'])} "
@@ -1074,23 +1059,26 @@ class PortalAdapter(Adapter):
         kind = spec[0]
         bad = AdapterRefused([f"portal: {field} is not a valid {kind.replace('_', ' ')}"])
         if value is None:
-            if kind.endswith("_or_null"):
+            if kind == "date_or_null":
                 return None
             raise bad
         if kind in ("string", "text"):
             text = _text(value, spec[1])
             if text is None or kind == "string" and ("\n" in text or "\r" in text):
                 raise bad
+            if len(spec) > 2 and len(text) < spec[2]:
+                raise bad
             return text
         if kind == "email":
-            if not isinstance(value, str) or not _EMAILISH.fullmatch(value.strip()):
+            if (not isinstance(value, str) or not _EMAILISH.fullmatch(value.strip())
+                    or not _PORTAL_EMAIL.fullmatch(value.strip())):
                 raise bad
             return value.strip().lower()
         if kind == "boolean":
             if not isinstance(value, bool):
                 raise bad
             return value
-        if kind in ("id", "id_or_null"):
+        if kind == "id":
             if not isinstance(value, str) or not _PORTAL_ID.fullmatch(value):
                 raise bad
             return value
@@ -1101,10 +1089,6 @@ class PortalAdapter(Adapter):
                 datetime.strptime(value, "%Y-%m-%d")
             except ValueError:
                 raise bad from None
-            return value
-        if kind == "instant_or_null":
-            if not _instant_text(value) or "T" not in value:
-                raise bad
             return value
         if kind == "enum":
             if value not in spec[1]:
@@ -1161,17 +1145,25 @@ class PortalAdapter(Adapter):
             if not isinstance(value, str) or not _PORTAL_ID.fullmatch(value):
                 raise AdapterRefused([f"portal: target.{key} missing or malformed"])
             ids[key] = value
-        body = self._body(operation, route, action.get("payload") or {})
+        if operation == "purchase-order.update" and ids["id"] == "line-items":
+            raise AdapterRefused(["portal: line-items is a separate session-only route"])
+        body = self._body(operation, route, action.get("payload", {}))
+        # These promotions also change other rows outside this record's preview.
+        if body.get("isPrimary") is True or body.get("isDefault") is True:
+            raise AdapterRefused(["portal: set a primary contact or default location in the Portal"])
+        if operation == "customer-location.update" and {"locationType", "label"} & body.keys():
+            raise AdapterRefused(["portal: edit the linked location type and label in the Portal"])
+        if operation == "customer-location.create" and "label" in body:
+            raise AdapterRefused(["portal: the Portal generates the location label from its type"])
         if route.get("record") is not None:
-            # an update is shown and undone against the record as read (the replica)
-            pre = action.get("precondition") or {}
-            seen = pre.get("updated_at")
-            if not isinstance(seen, str) or not _instant_text(seen):
+            pre = action.get("precondition")
+            seen = pre.get("updated_at") if isinstance(pre, Mapping) else None
+            if not isinstance(seen, str) or "T" not in seen or not _instant_text(seen):
                 raise AdapterRefused(["portal: precondition.updated_at (the record as read) "
                                       "is required"])
-            if not set(body) & set(route.get("one_way", ())):
-                _prior(action, list(body), "portal")
-            body["expectedUpdatedAt"] = seen
+            prior = pre.get("prior")
+            if not isinstance(prior, Mapping) or not all(field in prior for field in body):
+                raise AdapterRefused(["portal: precondition.prior is required for each edited field"])
         from operating import write_intents as wi
         # ``body_json`` is the wire text: a quantity as an exact JSON number, never a float
         return {"method": route["method"], "url": route["path"].format(**ids),
@@ -1185,20 +1177,12 @@ class PortalAdapter(Adapter):
             if isinstance(payload, Mapping) else ["(malformed)"]
 
     def undo_request(self, action: Mapping[str, Any], request: Mapping[str, Any]
-                     ) -> dict[str, Any] | None:
-        route = PORTAL_ROUTES.get(str(action.get("operation") or "")) or {}
-        sent = {k for k in request.get("body") or {} if k != "expectedUpdatedAt"}
-        if route.get("record") is None or not sent or sent & set(route.get("one_way", ())):
-            return None
-        from operating import write_intents as wi
-        prior = _prior(action, sorted(sent), "portal")
-        return {"method": request["method"], "url": request["url"],
-                "headers": {"Content-Type": "application/json"},
-                "body": _plain_json(prior), "body_json": wi._json(prior)}
+                     ) -> None:
+        return None
 
     def undo_note(self) -> str:
-        return ("A created record, a released ship release, a note or a status move is undone "
-                "in the Portal by a person (the key cannot delete).")
+        return ("Portal writes have no automatic undo. Read the current record and confirm "
+                "a fresh edit, or correct it in the Portal.")
 
 
 def _plain_json(value: Any) -> Any:

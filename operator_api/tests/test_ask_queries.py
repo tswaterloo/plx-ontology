@@ -148,6 +148,31 @@ class QuerySourceOpens(Fixture):
         self.assertIsNone(q.records_next)
         self.assertIn("sales invoices", got.text)
 
+    def test_a_statement_over_an_earlier_result_is_kept_whole_and_reads_again(self) -> None:
+        """12-09 walk: a follow-up "... FROM result" (plx.sql ``over``) was kept as the
+        model's outer statement alone; no reader can read it again, so every such turn was
+        withheld when its chat was reopened. The cited table keeps the whole statement
+        plx.sql read (the earlier statement as the CTE ``result``)."""
+        outer = "SELECT currency, subtotal FROM result WHERE currency = 'CAD'"
+        whole = f"WITH result AS (\n{STATEMENT}\n)\n{outer}"
+        rid2 = "sql://" + "2c" * 10
+        over = {**_event(rid2, outer, ROWS[:1])}
+        body = json.loads(over["result"])
+        over["arguments"] = {"sql": outer, "over": RID}
+        over["result"] = json.dumps({**body, "over": {"result": RID, "read_again": True,
+                                                      "statement": whole}})
+        table = next(t for t in sa._cited([_event(), over])[0] if t.get("result") == rid2)
+        self.assertEqual(table["query"], whole)
+        kept = aq.keep(self.backend, self.vince, self._answer([_event(), over]), "door-1")
+        self.assertIn(rid2, kept)
+        self.assertEqual(aq.store_for(self.backend).get(aq.rid_of(rid2))["statement"], whole)
+        # a host that did not say the whole statement: nothing unreadable is kept as its
+        # statement; the table has no result to open (``finish`` says it was not kept)
+        over["result"] = json.dumps({**body, "over": {"result": RID, "read_again": True}})
+        bare = next(t for t in sa._cited([_event(), over])[0] if t.get("result") != RID)
+        self.assertIsNone(bare["query"])
+        self.assertNotIn("result", bare)
+
     def test_only_its_reader_opens_it_and_an_unknown_one_is_not_found(self) -> None:
         self._keep()
         self.view.asked.clear()
@@ -189,6 +214,35 @@ class QuerySourceOpens(Fixture):
         self.assertIn("lower(CAST(\"total_currency\" AS text)) = 'usd'", page)
         # a blank or junk key last, never first
         self.assertIn("!~ '[[:alnum:]]{2}'", page)
+
+    def test_later_record_pages_reread_on_changed_or_unknown_access(self):
+        self._keep()
+        fresh = {**_reads(STATEMENT), "rows": [{"cells": ["CAD", "303", None]}]}
+        self.view.answer = lambda sql: fresh if sql == STATEMENT else _reads(sql)
+        for mark in ("door-2", None):
+            self.door[0] = mark
+            for offset in (0, 3):
+                q = aq.open_source(self.backend, self.vince, RID, offset).query
+                self.assertEqual(q.rows_from, "now")
+                self.assertEqual(q.rows, [["CAD", "303", None]])
+                with self.assertRaises(RecordNotFound):
+                    aq.open_source(self.backend, self.vince, RID + "#rows=1", offset)
+        self.view.answer = lambda sql: {"error": {"code": "not_permitted", "message": "no"}}
+        with self.assertRaises(RecordNotFound):
+            aq.open_source(self.backend, self.vince, RID, 3)
+
+    def test_raw_grants_are_rechecked_on_every_page_even_with_the_same_mark(self):
+        statement = "SELECT currency, invoices, subtotal FROM portal.summary"
+        self._keep([_event(statement=statement)])
+        for offset in (0, 3):
+            self.view.answer = lambda sql: {**_reads(STATEMENT),
+                                            "rows": [{"cells": ["CAD", "303", None]}]}
+            q = aq.open_source(self.backend, self.vince, RID, offset).query
+            self.assertEqual(q.rows_from, "now")
+            self.assertEqual(q.rows, [["CAD", "303", None]])
+            self.view.answer = lambda sql: {"error": {"code": "not_permitted", "message": "no"}}
+            with self.assertRaises(RecordNotFound):
+                aq.open_source(self.backend, self.vince, RID, offset)
 
     def test_a_result_kept_in_part_is_read_whole_again(self) -> None:
         many = [_event(rows=ROWS)]
@@ -328,10 +382,12 @@ class CalculationReason(unittest.TestCase):
 
 
 class MeasureResults(Fixture):
-    def test_a_measure_result_keeps_the_statement_the_tool_made_and_lists_its_lines(self):
-        """A revenue figure read with {"measure": "revenue"} whose result came back without
-        its entry (12-02 watch: every revenue answer) keeps the catalogue's statement; its
-        records are the invoice lines summed, each opening as its invoice."""
+    def test_a_kept_measure_result_keeps_the_statement_it_carries_and_lists_its_lines(self):
+        """A turn kept before 12-09 read revenue with {"measure": "revenue"}: its result
+        carries the catalogue entry and statement it was made with, and opens as it was;
+        its records are the invoice lines summed, each opening as its invoice. One kept
+        without its entry is never given a statement made again from the catalogue (the
+        catalogue left the Ask): it has none, and says nothing it did not read."""
         from operating import measures
         args = {"measure": "revenue", "period": "2026-09"}
         made, entry = measures.statement("revenue", None, None, False, "2026-09", None, None,
@@ -340,9 +396,9 @@ class MeasureResults(Fixture):
                  "result": json.dumps({"result": RID, "views": ["sales_invoice_lines"],
                                        "columns": ["revenue_currency", "value"],
                                        "rows": [{"cells": ["CAD", "472011.04"], "cite": RID + "#row=0"}]})}
-        table = sa._cited([event])[0][0]
-        self.assertEqual((table["result"], table["query"]), (RID, made))
-        self.assertEqual(table["measure"]["id"], "revenue")
+        bare = sa._cited([event])[0][0]
+        self.assertEqual((bare["query"], bare["measure"]), (None, None))
+        self.assertNotIn("result", bare)
         # as the session really gets it: the entry through the host's output boundary,
         # its text in untrusted_text envelopes (12-02 live: the statement was lost here)
         from operating.mcp_server_results import _firewall
@@ -351,9 +407,10 @@ class MeasureResults(Fixture):
                             "rows": [{"cells": ["CAD", "1.00"], "cite": RID + "#row=0"}],
                             "measure": entry}, "plx.sql")
         self.assertIn("untrusted_text", json.dumps(walled["measure"]))
-        got = sa._cited([{**event, "result": json.dumps(walled)}])[0][0]
+        table = got = sa._cited([{**event, "result": json.dumps(walled)}])[0][0]
         self.assertEqual((got["result"], got["query"], got["measure"]["name"]),
                          (RID, made, "Revenue invoiced"))
+        self.assertEqual(table["measure"]["id"], "revenue")
         self.assertEqual(set(aq.keep(self.backend, self.vince, {"cited": [table]}, "door-1")),
                          {RID})
         invoice = "api://sage.oe_invoice_header/7@v1"
@@ -369,7 +426,10 @@ class MeasureResults(Fixture):
         self.view.answer = reads
         q = aq.open_source(self.backend, self.vince, RID, 0).query
         self.assertTrue(q.measure.startswith("Revenue invoiced: "))
-        self.assertIn("Business Central records left out", q.conditions)
+        # no default pilot exclusion (owner 12-09, a1867b7c62): BC pilot records are counted,
+        # so no condition says they are left out; the statement's own conditions are said
+        self.assertNotIn("Business Central records left out", q.conditions)
+        self.assertIn("invoice date from 1 Sep 2026 to 30 Sep 2026", q.conditions)
         self.assertEqual([(r.handle, r.label) for r in q.records], [(invoice, "IN7")])
         # a document, not a line: its header columns the lines agree on, its sum, its line count
         # (the view's lines lead with document_kind: its header leads with it too)
@@ -482,6 +542,269 @@ class RecordsByDocument(Fixture):
                                               if k in m.EvidenceItem.model_fields})
         answer = m.AnswerPayload.model_construct(evidence=[item])
         self.assertEqual(aq.finish(answer, kept, advanced=False).evidence[0].system, "Sage")
+
+
+class SavedQueryRows(Fixture):
+    """A row with a number, but no unique original record. Use the real answer path."""
+
+    @staticmethod
+    def events():
+        event = _event(statement="SELECT order_number, customer, quantity FROM orders")
+        raw = {"result": RID, "views": [], "row_count": 80,
+               "columns": ["order_number", "customer", "quantity"],
+               "rows": [{"cells": ["OR9800", "Other", "109"], "cite": f"{RID}#row=0"}]}
+        page = {**raw, "rows": [{"cells": ["OR9842", "Party", "284"], "cite": f"{RID}#row=50"}]}
+        return [{**event, "result": raw},
+                {**event, "arguments": {"page": RID, "offset": 50}, "result": page}]
+
+    def payload(self, events=None, find=None):
+        text = "OR9842 has 284 units."
+        ran = sa.SimpleRun(text=text, agent_text=text, unverified=[], events=events or self.events(),
+                           seconds=1.0, stopped=False, failure=None)
+        return sa.answer_payload(ran, "q", "c", 1, "k" * 24, state_dir=self.backend.state_dir,
+                                 find_rows=find or (lambda *args, **kwargs: []))
+
+    def finish(self, payload, mark="door-1"):
+        kept = aq.keep(self.backend, self.vince, payload, mark)
+        return aq.present(aq.finish(payload, kept, advanced=False)).evidence[0]
+
+    def test_search_only_reopen_keeps_explicit_empty_private_slots(self):
+        from operator_api import ask_plain, work_log
+        payload = self.payload([{"type": "tool_call", "name": "plx.search", "arguments": {},
+                                 "result": {"documents": [{"title": "Example"}]}}])
+        self.assertEqual(payload._sql_tables, ())
+        self.assertNotIn("_sql_tables", payload.model_dump())
+        store = mock.Mock()
+        store.record.return_value = None
+        notes = work_log.Notes(store, lambda _: None)
+        notes.memory = mock.Mock()
+        notes.ask(self.vince, payload.model_copy(), door_mark="door-1")
+        self.assertNotIn("_sql_tables", notes.memory.observe.call_args.args[-1])
+        detail = store.record.call_args.kwargs["detail"]
+        kept = json.loads(work_log._kept_detail(detail))
+        self.assertEqual(kept["_sql_tables"], [])
+        self.assertNotIn("_sql_tables", ask_plain.for_person(kept))
+
+    def test_statementless_sql_keeps_private_provenance_beside_a_search(self):
+        from operator_api import ask_plain, ask_reopen as ar, work_log
+        search = {"type": "tool_call", "name": "plx.search", "arguments": {},
+                  "result": {"documents": [{"title": "Example"}]}}
+        page = self.events()[1]
+        over = {**page, "arguments": {"sql": "SELECT * FROM result", "over": RID}}
+        for event in (page, over):
+            with self.subTest(arguments=event["arguments"]):
+                payload = self.payload([search, event])
+                self.assertEqual(payload._sql_tables, (1,))
+                self.assertIsNone(payload.cited[1].query)
+                self.assertNotIn("_sql_tables", payload.model_dump())
+                store = mock.Mock()
+                store.record.return_value = None
+                notes = work_log.Notes(store, lambda _: None)
+                notes.memory = mock.Mock()
+                notes.ask(self.vince, payload.model_copy(), door_mark="door-1")
+                self.assertNotIn("_sql_tables", notes.memory.observe.call_args.args[-1])
+                detail = store.record.call_args.kwargs["detail"]
+                kept = json.loads(work_log._kept_detail(detail))
+                self.assertEqual(kept["_sql_tables"], [1])
+                with mock.patch.object(ar, "full_reader", return_value=frozenset()):
+                    self.assertEqual(ar.check(self.backend, self.other, kept, [], "door-1",
+                                              shared_owner_key=self.vince.key)[0], ar.NOT_KEPT)
+                    self.assertIsNone(ar.check(self.backend, self.vince, kept, [], "door-1")[0])
+                self.assertNotIn("_sql_tables", ask_plain.for_person(kept))
+
+    def test_attachment_ownership_survives_work_log_and_reopen(self):
+        from operator_api import ask_plain, work_log
+        from operator_api.models import EvidenceItem
+
+        a, b, c = (f"graph-mail://box/m@tag#attachment={n}" for n in "abc")
+        search = {"type": "tool_call", "name": "plx.search", "arguments": {},
+                  "result": {"documents": [
+                      {"citation": a, "handle": b, "quantity": "284.004"},
+                      {"citation": b, "handle": a, "quantity": "284"},
+                      {"citation": b, "handle": c, "quantity": "11"},
+                  ]}}
+        page = self.events()[1]
+        page["result"].update(columns=["handle", "citation", "order_number", "quantity"],
+                              rows=[{"cells": [a, c, "OR9842", "284"]}])
+        payload = self.payload([search, page])
+        payload.evidence = [EvidenceItem(handle=h, system="Email", kind="File", title="Original")
+                            for h in (a, b, c)]
+        self.assertEqual(payload._sql_tables, (1,))
+        expected = {a: [0, 1], b: [0], c: []}
+        fresh = ask_plain.for_person(aq.present(payload))
+        self.assertEqual({e.handle: e.read_in for e in fresh.evidence}, expected)
+        store = mock.Mock()
+        store.record.return_value = None
+        notes = work_log.Notes(store, lambda _: None)
+        notes.memory = mock.Mock()
+        notes.ask(self.vince, payload.model_copy(), door_mark="door-1")
+        self.assertNotIn("_sql_tables", notes.memory.observe.call_args.args[-1])
+        detail = store.record.call_args.kwargs["detail"]
+        kept = json.loads(work_log._kept_detail(detail))
+        self.assertEqual(kept["_sql_tables"], [1])
+        # A reopen must recompute ownership even for an earlier, incorrect attribution.
+        for item in kept["evidence"]:
+            item["read_in"] = [1]
+        reopened = ask_plain.for_person(aq.present(kept))
+        self.assertNotIn("_sql_tables", reopened)
+        self.assertEqual({e["handle"]: e["read_in"] for e in reopened["evidence"]}, expected)
+        self.assertEqual(reopened["direct_answer"], fresh.direct_answer)
+
+    def test_sparse_saved_page_verifies_only_its_original_absolute_row(self):
+        from operator_api.serving import open_url
+        payload = self.payload()
+        original = payload.evidence[0]
+        self.assertTrue(original.handle.startswith("record://"))
+        self.assertIsNone(original.open_url)
+        self.assertNotIn("_query_row", original.model_dump())
+        card = self.finish(payload)
+        self.assertEqual(aq.saved_row(card.handle), (RID, 1, 50))
+        self.assertEqual(card.open_url, open_url(card.handle))
+        self.assertEqual((card.system, card.kind), ("Query", "Saved query row"))
+        self.assertIn(original.title, card.title)
+        self.assertEqual(card.excerpt, original.excerpt)
+        self.assertEqual(card.read_in, [0])
+        self.assertFalse(card.external_url)
+        self.view.asked.clear()
+        self.view.answer = lambda sql: {**self.events()[1]["result"], "row_count": 1}
+        view = aq.open_source(self.backend, self.vince, card.handle, 0, advanced=True)
+        self.assertEqual(view.label, card.kind)
+        self.assertEqual(view.handle, card.handle)
+        self.assertEqual(view.query.rows_from, "answer")
+        self.assertEqual(view.query.row_count, 1)
+        self.assertEqual(view.query.rows, [["OR9842", "Party", "284"]])
+        self.assertEqual(view.query.columns, ["order_number", "customer", "quantity"])
+        self.assertIsNone(view.query.statement)
+        self.assertEqual(view.query.records, [])
+        self.assertNotIn("OR9800", view.model_dump_json())
+        self.assertEqual(len(self.view.asked), 1)
+        self.assertTrue(self.view.asked[0].endswith("OFFSET 50 LIMIT 1"))
+        self.assertIn(self.events()[0]["arguments"]["sql"], self.view.asked[0])
+
+    def test_even_an_unchanged_door_cannot_open_a_redacted_missing_or_changed_row(self):
+        h = self.finish(self.payload()).handle
+        current = {**self.events()[1]["result"], "row_count": 1}
+        for result in ({"error": {"code": "not_permitted", "message": "no"}},
+                       {**current, "rows": []},
+                       {**current, "rows": [{"cells": ["OR9842", None, "284"]}]},
+                       {**current, "rows": [{"cells": ["OR9842", "Party", "816"]}]},
+                       {**current, "columns": ["code", "who", "quantity"]}):
+            self.view.answer = lambda sql: result
+            for offset in (0, 2):
+                with self.assertRaises(RecordNotFound):
+                    aq.open_source(self.backend, self.vince, h, offset)
+            with self.assertRaises(RecordNotFound):
+                aq.kept_for(self.backend, self.vince, h)
+
+    def test_malformed_or_truncated_live_result_never_validates_a_saved_row(self):
+        h = self.finish(self.payload()).handle
+        valid = {**self.events()[1]["result"], "row_count": 1}
+        row = valid["rows"][0]
+        cases = [{"row_count": n} for n in (True, 0, 2, 80, 1.0, "1", None)]
+        cases.extend({"rows": value} for value in (
+            [row, row], [row, None], [None], row, ["bad"], None,
+            [{"cells": row["cells"] + ["extra"]}], [{"cells": row["cells"][:-1]}],
+            [{"cells": tuple(row["cells"])}], [{"cells": None}], [{**row, "truncated": True}],
+            [{"cells": ["OR9842", {"untrusted_text": "Party", "truncated": True}, "284"]}]))
+        cases.append({"truncated": True})
+        for changes in cases:
+            self.view.answer = lambda sql: {**valid, **changes}
+            with self.assertRaises(RecordNotFound):
+                aq.open_source(self.backend, self.vince, h, 0)
+
+    def test_permitted_null_with_masked_columns_is_still_the_same_saved_row(self):
+        events = self.events()
+        events[1]["result"]["rows"][0]["cells"][1] = None
+        h = self.finish(self.payload(events)).handle
+        self.view.answer = lambda sql: {**events[1]["result"], "row_count": 1, "partial": True}
+        got = aq.open_source(self.backend, self.vince, h, 0)
+        self.assertEqual(got.query.rows, [["OR9842", None, "284"]])
+
+    def test_other_readers_changed_or_unknown_door_and_tampered_row_fail_closed(self):
+        h = self.finish(self.payload()).handle
+        self.view.asked.clear()
+        for reader, door, handle in (
+                (self.other, "door-1", h), (self.vince, "door-2", h), (self.vince, None, h),
+                (self.vince, "door-1", h.replace("#saved=1.", "#saved=0.")),
+                (self.vince, "door-1", h.replace("#saved=1.", "#saved=2.")),
+                (self.vince, "door-1", h.replace(".50.", ".11.")),
+                (self.vince, "door-1", h + "#rows=0")):
+            self.door[0] = door
+            with self.assertRaises(RecordNotFound):
+                aq.open_source(self.backend, reader, handle, 1)
+            with self.assertRaises(RecordNotFound):
+                aq.kept_for(self.backend, reader, handle)
+        self.assertEqual(self.view.asked, [])
+
+    def test_missing_or_changed_saved_row_never_opens_or_links(self):
+        payload = self.payload()
+        card = self.finish(payload)
+        store = aq.store_for(self.backend)
+        saved = store.get(aq.rid_of(RID))
+        for value in (None, {**saved, "rows": saved["rows"][:1]},
+                      {**saved, "rows": list(reversed(saved["rows"]))},
+                      {**saved, "columns": list(reversed(saved["columns"]))},
+                      {**saved, "reader": self.other.key}, {**saved, "door_mark": None}):
+            with mock.patch.object(store, "get", return_value=value):
+                with self.assertRaises(RecordNotFound):
+                    aq.open_source(self.backend, self.vince, card.handle, 0)
+                self.assertIsNone(self.finish(payload).open_url)
+
+    def test_no_invented_link_without_a_kept_result_unambiguous_cite_and_known_door(self):
+        payload = self.payload()
+        self.assertIsNone(aq.finish(payload, {}, advanced=True).evidence[0].open_url)
+        for cite in (None, "sql://" + "c" * 20 + "#row=50"):
+            events = self.events()
+            events[1]["result"]["rows"][0]["cite"] = cite
+            self.assertIsNone(self.finish(self.payload(events)).open_url)
+        events = self.events()
+        events[0]["result"]["rows"][0]["cells"][0:2] = ["OR9842", "Party"]
+        self.assertIsNone(self.finish(self.payload(events)).open_url)
+        self.assertIsNone(self.finish(payload, mark=None).open_url)
+
+    def test_conflicting_page_identity_offset_or_snapshot_invalidates_links(self):
+        for args, extra in (
+                ({"page": RID, "offset": True}, {}),
+                ({"page": RID, "offset": -1}, {}),
+                ({"page": RID, "offset": 51}, {}),
+                ({"page": RID, "offset": 50}, {"continue": {"from": 51}}),
+                ({"page": "sql://" + "2c" * 10, "offset": 50}, {}),
+                ({"page": RID, "offset": 50}, {"as_of": "2026-01-01T00:00:00Z"})):
+            events = self.events()
+            events[1]["arguments"] = args
+            events[1]["result"].update(extra)
+            self.assertIsNone(self.finish(self.payload(events)).open_url)
+
+    def test_second_statement_invalidates_even_a_prior_page_and_an_over_query(self):
+        for args, extra in (
+                ({"sql": "SELECT * FROM another"}, {}),
+                ({"sql": "SELECT * FROM result", "over": "sql://" + "2c" * 10},
+                 {"over": {"statement": "WITH result AS (SELECT 1) SELECT * FROM result"}})):
+            events = self.events()
+            repeat = {**events[0], "arguments": args, "result": {**events[0]["result"], **extra}}
+            self.assertIsNone(self.finish(self.payload([*events, repeat])).open_url)
+
+    def test_an_unreadable_citation_number_is_not_a_row(self):
+        self.assertEqual(ae._row_ref({"result": RID}, {"cite": RID + "#row=bad"}), (RID, None))
+        with mock.patch("operator_api.ask_evidence.int", side_effect=ValueError, create=True):
+            self.assertEqual(ae._row_ref({"result": RID}, {"cite": RID + "#row=50"}), (RID, None))
+
+    def test_conflicting_readings_of_one_cite_are_not_linked(self):
+        for change in ("cells", "columns"):
+            events = self.events()
+            duplicate = json.loads(json.dumps(events[-1]))
+            if change == "cells":
+                duplicate["result"]["rows"][0]["cells"][2] = "844"
+            else:
+                duplicate["result"]["columns"][-1] = "price"
+            self.assertIsNone(self.finish(self.payload([*events, duplicate])).open_url)
+
+    def test_resolved_record_keeps_its_own_handle(self):
+        payload = self.payload(find=lambda *args, **kwargs: ["api://order/9842@v1"]
+                               if args[2] == "OR9842" else [])
+        card = self.finish(payload)
+        self.assertEqual(card.handle, "api://order/9842@v1")
+        self.assertNotEqual(card.kind, "Saved query row")
 
 
 class LineRowsOpenTheirRecord(unittest.TestCase):

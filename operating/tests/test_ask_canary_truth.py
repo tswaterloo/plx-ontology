@@ -57,3 +57,30 @@ class TruthFromTheRecord(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WaitsLessThanTheUnit(unittest.TestCase):
+    """12-09: max_seconds 240 made the canary wait 480 s but the unit is killed at 300 s, so
+    a stalled Ask left no verdict and the status file kept the run before it."""
+
+    def test_the_wait_never_passes_the_deadline_the_units_timeout_leaves(self):
+        self.assertEqual(ask_canary.wait_limit(60), 120.0)
+        self.assertEqual(ask_canary.wait_limit(240), ask_canary.HARD_DEADLINE_SECONDS)
+        self.assertLess(ask_canary.HARD_DEADLINE_SECONDS, 300)   # TimeoutStartSec=5min
+
+    def test_the_ask_request_is_made_with_the_capped_wait(self):
+        seen = []
+
+        class Spy(Transport):
+            def __call__(self, method, url, headers, body, timeout):
+                if url.endswith("/ask"):
+                    seen.append(timeout)
+                return super().__call__(method, url, headers, body, timeout)
+
+        with tempfile.TemporaryDirectory() as d:
+            cfg = _cfg(d, max_seconds=240, expect=["x"])
+            can = ask_canary.Canary(Path(d), transport=Spy(
+                {"direct_answer": "x", "outcome": "answered", "facts": []}),
+                mint=lambda: "t", clock=Clock(1.0))
+            ask_canary.run(Path(d), cfg, canary=can)
+        self.assertEqual(seen, [ask_canary.HARD_DEADLINE_SECONDS])

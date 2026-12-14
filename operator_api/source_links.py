@@ -19,22 +19,48 @@ import sqlite3
 from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import quote, unquote, urlsplit
 
+# SharePoint's claims for every member of the organisation (one definition)
+from operating.instruct_files import SP_EVERYONE as _SP_EVERYONE
+
 
 @dataclass(frozen=True)
 class LinkReader:
-    """Who a link is for. Outlook web opens a message only in the mailbox that holds that copy
-    (``ItemID`` links are per mailbox), so a link to another person's copy is dead for this
-    reader: ``mailboxes`` are the reader's own mailbox ids (Entra object ids, lower case);
-    ``find_copies(handles, mailboxes)`` maps a message handle to the handle of the same
-    message (its internet message id) in one of those mailboxes, where the reader has one.
+    """Who a link is for. A link is given only where its system will open it for this reader;
+    anywhere else the item opens in the app's own viewer and ``unlinked`` says why.
 
-    Teams opens a chat or channel message only for the conversation's members, so with a reader
-    a Teams message is linked only when one of ``mailboxes`` is among the members the capture
-    read for its conversation; ``teams_unlinked`` is filled by ``resolve_external_links_batch``
-    with why each other Teams message got no link (``no_link_reason`` says it)."""
+    * Outlook (mail and calendar) opens an item only in the mailbox that holds that copy
+      (``ItemID`` links are per mailbox): ``mailboxes`` are the reader's own mailbox ids
+      (Entra object ids, lower case); ``find_copies(handles, mailboxes)`` maps a message
+      handle to the handle of the same message (its internet message id) in one of those
+      mailboxes, where the reader has one.
+    * Teams opens a chat or channel message only for the conversation's members: linked only
+      when one of ``mailboxes`` is among the members the capture read for its conversation.
+    * SharePoint opens a file or list item only for whom its permissions name: linked only when
+      the item's captured permissions grant one of ``identities`` (the reader's own object ids
+      and addresses, lower case) directly, or every staff member (SharePoint's "everyone"
+      claims). A grant through a group or a site group is not resolvable here (the capture
+      reads no group's members), so it gets no link: never one that may ask to sign in and
+      fail.
+    * Business Central opens only for a user with a BC account: linked only when one of
+      ``identities`` is among the accounts ``ontology/source_links.json`` names
+      (``systems.bc.users_env``); none named, no BC link for anyone.
+
+    ``unlinked`` is filled by ``resolve_external_links_batch`` with why each item got no link
+    (``no_link_reason`` says it)."""
     mailboxes: frozenset[str]
     find_copies: Optional[Callable[[Sequence[str], frozenset[str]], Mapping[str, str]]] = None
-    teams_unlinked: dict[str, str] = field(default_factory=dict, compare=False, hash=False, repr=False)
+    identities: frozenset[str] = frozenset()
+    unlinked: dict[str, str] = field(default_factory=dict, compare=False, hash=False, repr=False)
+
+    def own(self) -> frozenset[str]:
+        """The reader's own ids and addresses, lower case (mailbox ids among them)."""
+        return frozenset(i.strip().lower() for i in (*self.mailboxes, *self.identities)
+                         if isinstance(i, str) and i.strip())
+
+
+# the schemes whose link is given only where it opens for the reader (``LinkReader``)
+READER_CHECKED = ("graph-mail://", "teams-chat://", "teams-channel://", "calendar-event://",
+                  "sharepoint://", "sharepoint-list://", "bc://")
 
 
 _BC_ENTITY_TO_TYPE: dict[str, str] = {
@@ -738,6 +764,98 @@ def _teams_outside(conn: sqlite3.Connection, handle: str, ids: frozenset[str]) -
     return f"You are not in {where}, so Teams cannot open it for you; {_TEAMS_COPY}."
 
 
+_SP_COPY = "our captured copy opens here"
+
+
+def _acl_grants(acl: Any, own: frozenset[str]) -> Optional[bool]:
+    """Whether a captured SharePoint permission set (``source_acl``) grants one of ``own``
+    directly or every staff member; None when the permissions were not read."""
+    if isinstance(acl, str):
+        try:
+            acl = json.loads(acl)
+        except ValueError:
+            return None
+    if not isinstance(acl, Mapping) or acl.get("status", "read") != "read":
+        return None
+    ids = acl.get("identities")
+    if not isinstance(ids, list):
+        return None
+    named = {str(i).strip().lower() for i in ids if isinstance(i, str)}
+    if any(any(e in i for e in _SP_EVERYONE) for i in named):
+        return True
+    # "i:0#.f|membership|<address>": SharePoint's claim for one user
+    named |= {i.rsplit("|", 1)[-1] for i in named if i.startswith("i:0#.f|membership|")}
+    return bool(named & own)
+
+
+def _sharepoint_outside(acl: Any, own: frozenset[str], what: str) -> Optional[str]:
+    """Why SharePoint would not open an item whose captured permissions are ``acl`` for the
+    reader whose ids and addresses are ``own``, or None when they grant the reader."""
+    if not own:
+        return f"Your SharePoint account is not known here, so SharePoint may not open this {what} for you; {_SP_COPY}."
+    granted = _acl_grants(acl, own)
+    if granted is None:
+        return f"The permissions of this SharePoint {what} were not read, so a SharePoint link may not open for you; {_SP_COPY}."
+    if granted:
+        return None
+    return (f"This SharePoint {what} is shared with you through a group or not at all, so "
+            f"SharePoint may ask you to sign in or refuse it; {_SP_COPY}.")
+
+
+def _sharepoint_acl(conn: sqlite3.Connection, handle: str) -> Any:
+    base, path_no_ver = _split_version(handle, "sharepoint://")
+    row = conn.execute("SELECT source_acl FROM items WHERE l1_handle = ? "
+                       "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
+                       (base,)).fetchone()
+    if row is None and "/" in path_no_ver:
+        drive_raw, item_raw = path_no_ver.split("/", 1)
+        row = conn.execute("SELECT source_acl FROM items WHERE drive_id = ? AND item_id = ? "
+                           "ORDER BY (superseded_at IS NOT NULL) ASC, version_id DESC LIMIT 1",
+                           (unquote(drive_raw), unquote(item_raw))).fetchone()
+    return row[0] if row else None
+
+
+def _sharepoint_list_acl(conn: sqlite3.Connection, handle: str) -> Any:
+    candidates = _sp_list_paths(handle)
+    if not candidates:
+        return None
+    row = conn.execute("SELECT json_extract(payload, '$.meta.source_acl') FROM versions "
+                       f"WHERE kind = 'sharepoint_list' AND path IN ({','.join('?' for _ in candidates)}) "
+                       "ORDER BY (superseded_at IS NOT NULL) ASC, capture_id DESC LIMIT 1",
+                       candidates).fetchone()
+    return row[0] if row else None
+
+
+def bc_users(environ: Optional[Mapping[str, str]] = None,
+             config: Optional[Mapping[str, Any]] = None) -> frozenset[str]:
+    """The Business Central accounts (addresses or Entra object ids, lower case) named by the
+    setting ``ontology/source_links.json`` gives (``systems.bc.users_env``); none: empty."""
+    env = os.environ if environ is None else environ
+    if config is None:
+        from operating import alert_playbooks as ap
+        config = ap.load_links()
+    spec = ((config.get("systems") or {}).get("bc") or {}) if isinstance(config, Mapping) else {}
+    name = spec.get("users_env") if isinstance(spec, Mapping) else None
+    raw = str(env.get(str(name)) or "") if isinstance(name, str) and name else ""
+    return frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
+
+
+def _bc_outside(own: frozenset[str], users: frozenset[str]) -> Optional[str]:
+    """Why Business Central would not open for this reader, or None when they hold an account."""
+    if not users:
+        return ("Who holds a Business Central account is not set up here, so Business Central "
+                "may ask you to sign in or refuse it; the record opens here.")
+    if own & users:
+        return None
+    return ("You have no Business Central account known here, so Business Central would ask "
+            "you to sign in or refuse it; the record opens here.")
+
+
+def _calendar_mailbox(handle: str) -> str:
+    _, path = _split_version(handle, "calendar-event://")
+    return unquote(path.split("/", 1)[0]).strip().lower()
+
+
 def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     _, raw_path = _split_version(handle, "calendar-event://")
     candidates = [raw_path]
@@ -766,12 +884,12 @@ def _calendar_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
     return None
 
 
-def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
-    """Captured ``webUrl`` of a ``sharepoint-list://<site>/<list>/<item>@...`` item from
-    ``sharepoint-list-capture/capture.db`` (read-only, fail closed on missing)."""
+def _sp_list_paths(handle: str) -> list[str]:
+    """The capture paths a ``sharepoint-list://<site>/<list>/<item>@...`` handle may be stored
+    under (as written, canonical, encoded, decoded); none for a malformed handle."""
     _, raw_path = _split_version(handle, "sharepoint-list://")
     if not raw_path or "/" not in raw_path:
-        return None
+        return []
     candidates: list[str] = [raw_path]
     segs = raw_path.split("/")
     if len(segs) == 3:
@@ -784,6 +902,15 @@ def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]
         for cand in (canon, exact_enc, unq):
             if cand and cand not in candidates:
                 candidates.append(cand)
+    return candidates
+
+
+def _sharepoint_list_url(conn: sqlite3.Connection, handle: str) -> Optional[str]:
+    """Captured ``webUrl`` of a ``sharepoint-list://<site>/<list>/<item>@...`` item from
+    ``sharepoint-list-capture/capture.db`` (read-only, fail closed on missing)."""
+    candidates = _sp_list_paths(handle)
+    if not candidates:
+        return None
     placeholders = ",".join("?" for _ in candidates)
     url_expr = (
         "COALESCE("
@@ -1172,6 +1299,10 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
     """Why an item has no link into its original system, in plain words (said, never a dead
     link). The in-app view still opens it."""
     h = str(handle or "")
+    if reader is not None and h in reader.unlinked and not h.startswith("graph-mail://"):
+        # the reader's own reason (not a member, not granted, no account): said before any
+        # scheme's general one
+        return reader.unlinked[h]
     if h.startswith("sql://"):
         # before any system's reason: a calculation over Sage rows is still a calculation
         return ("A calculation over the records, not a record in another system: it opens here, "
@@ -1204,8 +1335,6 @@ def no_link_reason(handle: str, system: str = "", *, reader: Optional[LinkReader
     if h.startswith("record://"):
         return "A row as the answer read it, shown above; its record could not be matched to a single page."
     if h.startswith(("teams-chat://", "teams-channel://")):
-        if reader is not None and h in reader.teams_unlinked:
-            return reader.teams_unlinked[h]
         return "Teams gave no link for this message; it opens here."
     if h.startswith("sharepoint-list://"):
         return "SharePoint gave no web address for this list item; it opens here."
@@ -1265,10 +1394,10 @@ def resolve_external_links_batch(
         handle = str(item.get("handle") or "").strip()
         if not handle or handle in resolved or _is_short_ref(handle):
             continue
-        # a message's stored link is its own mailbox's, a Teams message's opens for the
-        # conversation's members only: with a reader both are checked below
-        reader_checked = reader is not None and handle.startswith(
-            ("graph-mail://", "teams-chat://", "teams-channel://"))
+        # a message's or event's stored link is its own mailbox's, a Teams message's opens for
+        # the conversation's members only, a SharePoint item's for whom its permissions name,
+        # Business Central's for its account holders: with a reader each is checked below
+        reader_checked = reader is not None and handle.startswith(READER_CHECKED)
         # a message's field link is the immutable-id link Outlook cannot open: with a
         # capture store to read, the link is built from the store's translated REST id
         mail_from_store = state_dir is not None and handle.startswith("graph-mail://")
@@ -1344,30 +1473,30 @@ def resolve_external_links_batch(
                     conn.close()
                     if links is not None:
                         links.close()
-        if sp_handles:
-            conn = _open_capture_store(base, "sharepoint-capture")
-            if conn is not None:
-                try:
-                    for h in sp_handles:
-                        url = _sharepoint_url(conn, h)
-                        if url:
-                            resolved[h] = (url, label_for_external_url(url, h))
-                except sqlite3.Error:
-                    pass
-                finally:
-                    conn.close()
-        if sp_list_handles:
-            conn = _open_capture_store(base, "sharepoint-list-capture")
-            if conn is not None:
-                try:
-                    for h in sp_list_handles:
-                        url = _sharepoint_list_url(conn, h)
-                        if url:
-                            resolved[h] = (url, label_for_external_url(url, h))
-                except sqlite3.Error:
-                    pass
-                finally:
-                    conn.close()
+        for handles, store, url_of, acl_of, what in (
+                (sp_handles, "sharepoint-capture", _sharepoint_url, _sharepoint_acl, "file"),
+                (sp_list_handles, "sharepoint-list-capture", _sharepoint_list_url,
+                 _sharepoint_list_acl, "list item")):
+            if not handles:
+                continue
+            conn = _open_capture_store(base, store)
+            if conn is None:
+                continue
+            try:
+                for h in handles:
+                    url = url_of(conn, h)
+                    if url and reader is not None:
+                        outside = _sharepoint_outside(acl_of(conn, h), reader.own(), what)
+                        if outside:
+                            reader.unlinked[h] = outside
+                            continue
+                    if url:
+                        resolved[h] = (url, label_for_external_url(url, h))
+            except sqlite3.Error:
+                # the items left open here as captured; said in the log, never silently
+                logging.getLogger(__name__).warning("sharepoint links unread", exc_info=True)
+            finally:
+                conn.close()
         if teams_handles:
             conn = _open_capture_store(base, "teams-capture")
             if conn is not None:
@@ -1377,7 +1506,7 @@ def resolve_external_links_batch(
                         if url and reader is not None:
                             outside = _teams_outside(conn, h, reader.mailboxes)
                             if outside:
-                                reader.teams_unlinked[h] = outside
+                                reader.unlinked[h] = outside
                                 continue
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
@@ -1392,14 +1521,25 @@ def resolve_external_links_batch(
             if conn is not None:
                 try:
                     for h in cal_handles:
+                        if reader is not None and _calendar_mailbox(h) not in reader.mailboxes:
+                            reader.unlinked[h] = (
+                                "This event is in another person's calendar, so Outlook cannot "
+                                "open it for you; it opens here as captured.")
+                            continue
                         url = _calendar_url(conn, h)
                         if url:
                             resolved[h] = (url, label_for_external_url(url, h))
                 except sqlite3.Error:
-                    pass
+                    logging.getLogger(__name__).warning("calendar links unread", exc_info=True)
                 finally:
                     conn.close()
 
+    if bc_items and reader is not None:
+        outside = _bc_outside(reader.own(), bc_users(environ))
+        if outside:
+            for h, _, _ in bc_items:
+                reader.unlinked[h] = outside
+            bc_items = []
     if bc_items:
         need_bc_store = state_dir is not None and any(not num for _, _, num in bc_items)
         bc_conn = _open_capture_store(Path(state_dir), "bc-capture") if need_bc_store else None

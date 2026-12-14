@@ -1,0 +1,28 @@
+# PLX Workbench plaintext meter (FINAL-PLAN section 3): one run of deploy/spark/plaintext_meter.sh.
+# Counts sensitive values stored in plaintext per data class and table (operating/crypto/
+# plaintext_meter.py over the coverage manifest) on a Spark's standby, checks the plaintext
+# copies on the box and the Sparks, and publishes the reading Admin -> Data health shows as
+# progress toward 0 (no alarm until encryption is switched on). Counts only, never a value.
+# Started by plx-plaintext-meter.timer.
+[Unit]
+Description=PLX plaintext meter (one run)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+# Reads no business system: the credentials that can send, write or reach one are dropped
+# (SEC-S-05; tests/test_deploy_release.py names the units that may keep them).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+ExecStart=@PLX_CURRENT@/deploy/spark/plaintext_meter.sh /data/scratch/plx-plaintext-meter
+Nice=19
+CPUWeight=20
+IOWeight=20
+IOSchedulingClass=idle
+MemoryMax=1G
+TimeoutStartSec=1h
+UMask=0077

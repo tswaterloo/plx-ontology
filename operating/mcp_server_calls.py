@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import time
 from typing import Any, Callable, Mapping
 
@@ -11,7 +13,8 @@ from ontology.core import Actor
 from . import (
     action_tools, agent_definitions, answer_gate, ask_shell, capability_guards, case_context_tools,
     host_peers, kind_confirmation, mcp_portfolio, ontology_tools, ontology_tools_packages,
-    ontology_tools_search, open_refs, search_whole, session_identity, tool_results
+    ontology_tools_search, open_refs, search_whole, session_identity, source_live, source_rows,
+    tool_results
 )
 from .case_tools_host import PagedRead
 from .session_identity import SessionIdentity, SessionIdentityRefused
@@ -30,6 +33,14 @@ from .mcp_server_evidence import (
 from .mcp_server_results import _FRESHNESS_UNIT_FIELDS, InputError
 
 SQL_TOOL = "plx.sql"
+
+
+def _search_documents(server: Any, wanted: dict[str, Any]) -> Any:
+    from .call_phases import documents_leg
+    from .mcp_server_catalog import ASK_AGENT
+    definition = getattr(getattr(server, "agent_run", None), "definition", None)
+    with documents_leg(getattr(definition, "id", None) == ASK_AGENT):
+        return server._generic_call(ontology_tools_search.DOCUMENTS, wanted)
 
 
 def _with_refs(result: dict[str, Any]) -> dict[str, Any]:
@@ -356,6 +367,19 @@ class CallsMixin:
                                for tool in self.tools if tool["name"] == name), {}))
 
     def _call(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """One tool call of this session. The Ask's (``ASK_AGENT``) reads, its workspace's
+        included, read the source systems' own rows and the captures, never the cleaned
+        business views (``ontology_tools_sql.SOURCES_ONLY``, owner 12-10)."""
+        from . import ontology_tools_sql as sqlt
+        from .mcp_server_catalog import ASK_AGENT
+        definition = getattr(getattr(self, "agent_run", None), "definition", None)
+        token = sqlt.SOURCES_ONLY.set(getattr(definition, "id", None) == ASK_AGENT)
+        try:
+            return self._call_one(name, arguments)
+        finally:
+            sqlt.SOURCES_ONLY.reset(token)
+
+    def _call_one(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         if name == ask_shell.TOOL_NAME:
             unknown = set(arguments) - {"command"}
             if unknown:
@@ -369,7 +393,7 @@ class CallsMixin:
 
             def read(wanted: dict[str, Any]) -> Any:
                 return ontology_tools_search.run(
-                    lambda w: self._generic_call(ontology_tools_search.DOCUMENTS, w),
+                    lambda w: _search_documents(self, w),
                     wanted,
                     call_read=lambda w: self._generic_call(ontology_tools_search.READ, w),
                     call_comms=lambda w: self._generic_call(
@@ -423,6 +447,10 @@ class CallsMixin:
                 arguments,
                 lambda wanted: self._generic_call(ontology_tools_search.COMMS_OPEN, wanted),
                 resolve=lambda citation: self._refs().resolve(citation)))
+        if name in (source_rows.TOOL_NAME, source_live.TOOL_NAME):
+            # the captured rows and the sources read now (the workspace's broker only: no
+            # model lists or calls them)
+            return self._generic_call(name, arguments)
         if name in GENERIC_TOOLS or name in AGENDA_TOOLS:
             result = self._generic_call(name, arguments)
             if name == SQL_TOOL:
@@ -468,15 +496,81 @@ class CallsMixin:
         this session's person (``_shell_read``)."""
         ws = getattr(self, "_shell_ws", None)
         if ws is None:
-            ws = self._shell_ws = ask_shell.Workspace(self._shell_read)
+            ws = self._shell_ws = ask_shell.Workspace(self._shell_read, give=self._shell_give)
         return ws
+
+    def _shell_give(self, files: list[dict[str, Any]]) -> Any:
+        """The files a workspace command gave the person (``plx-give``: each read out of
+        the sandbox into a private file of this host), kept for the session's person by the
+        session's app (``local_channel.GIVE_TOOL``, ``operator_api.file_build.give``); the
+        channel's refusal said when the session has none."""
+        from . import local_channel
+        got = self._local_call(local_channel.GIVE_TOOL, {"files": files})
+        if isinstance(got, Mapping) and got.get("ok") is False:
+            # not reached: said, with the way that does reach them
+            return {"kept": [], "not_kept": "files can't be given from this workspace in "
+                    f"this session ({got.get('message') or got.get('error')}); make the file "
+                    "with plx.build_file instead"}
+        return got
+
+    def _told_local(self, params: Any) -> None:
+        """The gate's notice of this session's app tools channel (``local_channel``): kept
+        when it names a socket of this user's in a private directory and tools of
+        ``local_channel.SHELL_TOOLS``; anything else is ignored (logged), and the workspace
+        then says the tool is not reachable."""
+        import stat
+        from . import local_channel
+        path = params.get("socket") if isinstance(params, Mapping) else None
+        tools = params.get("tools") if isinstance(params, Mapping) else None
+        try:
+            st = os.lstat(path) if isinstance(path, str) and os.path.isabs(path) else None
+            parent = os.lstat(os.path.dirname(path)) if st is not None else None
+        except OSError:
+            st = parent = None
+        if st is None or not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid() \
+                or parent is None or parent.st_mode & 0o077 or not isinstance(tools, list) \
+                or not set(tools) <= set(local_channel.SHELL_TOOLS):
+            why = ("not a private socket of this user" if st is None or parent is None
+                   or not stat.S_ISSOCK(st.st_mode) or st.st_uid != os.getuid()
+                   or parent.st_mode & 0o077 else "names a tool the workspace may not call")
+            self._local_why = why
+            logging.getLogger("operating.mcp_server").warning(json.dumps(
+                {"local_channel_notice_ignored": why}))
+            return
+        self._local = (path, frozenset(tools))
+
+    def _local_call(self, name: str, arguments: dict[str, Any]) -> Any:
+        """One of the session's app tools (``local_channel.SHELL_TOOLS``) for the
+        workspace, answered by the session's gate as the model's own call would be; the
+        workspace's own plx.sql results ride along as the session's reads (``@reads``, set
+        by the broker only)."""
+        from . import local_channel
+        reads = arguments.pop("@reads", [])
+        held = getattr(self, "_local", None)
+        if held is None or name not in held[1]:
+            why = getattr(self, "_local_why", None) or (
+                f"this session has no {name} (its app bound none of its own tools to it)"
+                if held is None else f"this session's app does not offer {name}")
+            return {"ok": False, "error": "not_in_this_session",
+                    "message": f"{name} is not reachable from this workspace: {why} (call it "
+                               "beside the shell instead)"}
+        try:
+            return local_channel.call(held[0], name, arguments, reads)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return {"ok": False, "error": "not_answered",
+                    "message": f"{name} did not answer: {type(exc).__name__}: {exc}"}
 
     def _shell_read(self, name: str, arguments: dict[str, Any]) -> Any:
         """One read the workspace's broker asks for, while this host's plx.shell call waits
         for its command: the host's own ``_call`` (the same gates and door as the model's
-        call); the call state the outer plx.shell call holds is put back after it."""
+        call); the call state the outer plx.shell call holds is put back after it. One of
+        the session's app tools (``local_channel.SHELL_TOOLS``) goes to the session's gate
+        (``_local_call``)."""
+        from . import local_channel
         if name not in ask_shell.BROKERED:
             raise InputError("unknown_tool")
+        if name in local_channel.SHELL_TOOLS:
+            return self._local_call(name, dict(arguments))
         saved = (getattr(self, "_unkept", None), getattr(self, "_text", None))
         try:
             return self._call(name, arguments)

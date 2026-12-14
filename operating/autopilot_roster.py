@@ -319,6 +319,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                                        staff_rows=staff_rows)
     finally:
         st.close()
+    from . import work_types
+    labels = work_types.status()
+    if labels["error"] is not None and labels["hits"] + labels["misses"]:
+        # 12-14: plx_eval could not read assist.work_types; every message was looked up as
+        # unread and the roster lost four roles' members, then replaced the good file. A roster
+        # derived without its labels is never written: the old one stays, the run fails, said.
+        for found in results.values():
+            if found["status"] == "complete":
+                found["status"] = "incomplete"
+                found["why"] = f"work types unreadable: {labels['error']}"[:300]
     out = Path(a.out)
     for role, found in results.items():
         if found["status"] == "complete":
@@ -326,7 +336,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             tmp = out.with_suffix(".tmp")
             tmp.write_text(json.dumps(merge_roles(out, role, found["members"]), indent=1))
             os.replace(tmp, out)
-        from . import work_types
         print(json.dumps({k: v for k, v in found.items() if k != "evidence"}
                          | {"evidence": list(found.get("evidence", {}).values()),
                             "work_types": work_types.status()}, indent=1))

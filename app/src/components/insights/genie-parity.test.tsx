@@ -325,14 +325,16 @@ describe("Genie One UX Unification: 3-Mode Flash | Chat | Agent Mode, Knowledge 
     expect(deep.getAttribute("title")).toContain("several steps");
     expect(screen.getByTestId("genie-one-submit")).toHaveTextContent("Ask");
     expect(screen.queryByTestId("genie-mode-hint")).toBeNull();   // 12-05 owner: no filler line under the plain box
-    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("What were our sales last month?");
+    // owner 12-09: no fixed sample questions; the chips are only the person's own recent ones
+    expect(await screen.findByTestId("genie-one-chips-unread")).toBeTruthy();
+    expect(screen.queryByText("What were our sales last month?")).toBeNull();
 
     // Deep on: persists, says what it does, and offers why questions (the Decision Bot's folded in)
     fireEvent.click(deep);
     expect(screen.getByTestId("genie-deep-switch")).toHaveAttribute("aria-checked", "true");
     expect(window.localStorage.getItem(GENIE_MODE_STORAGE_KEY)).toBe("agent");
     expect(screen.getByTestId("genie-mode-hint")).toHaveTextContent("It takes a few minutes");
-    expect(screen.getByTestId("genie-one-chips")).toHaveTextContent("What drove the change in revenue and gross margin last month?");
+    expect(screen.queryByText("What drove the change in revenue and gross margin last month?")).toBeNull();
     fireEvent.click(screen.getByTestId("genie-deep-switch"));
     expect(window.localStorage.getItem(GENIE_MODE_STORAGE_KEY)).toBe("chat");
 

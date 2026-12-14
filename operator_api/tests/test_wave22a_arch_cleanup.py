@@ -459,7 +459,7 @@ class SimpleAskArchitectureTests(unittest.TestCase):
 
         # Reopened chat where history turns omit documents recovers them from backend.work_log
         fake_work = SimpleNamespace(
-            events=lambda reader, thread, limit=50: (
+            events=lambda reader, thread, limit=50, offset=0: (
                 [
                     {
                         "seq": 1,
@@ -481,6 +481,18 @@ class SimpleAskArchitectureTests(unittest.TestCase):
             [{"role": "user", "text": "Make a sheet"}, {"role": "assistant", "text": "Done"}],
         )
         self.assertEqual(lines, ["[Previous turn document: file:f_99887766 (sheet.xlsx)]"])
+
+        # a long thread: every earlier turn's file, read page by page (none cut off)
+        turns = [{"seq": n, "verb": "asked", "detail": json.dumps({"documents": [
+            {"download_url": f"/api/instruct/files/f_{n:08d}", "name": f"v{n}.xlsx",
+             "kind": "xlsx"}]})} for n in range(1, 451)]
+        paged = SimpleNamespace(events=lambda reader, thread, limit=50, offset=0: (
+            list(reversed(turns))[offset:offset + limit], len(turns)))
+        lines = sa._prior_conversation_doc_lines(
+            SimpleNamespace(work_log=paged), SimpleNamespace(key="reader-1"), "conv-long",
+            [{"role": "user", "text": "Make a sheet"}, {"role": "assistant", "text": "Done"}])
+        self.assertEqual(len(lines), 450)
+        self.assertEqual(lines[0], "[Previous turn document: file:f_00000001 (v1.xlsx)]")
 
     def test_sql_profile_handles_list_and_mapping_columns(self) -> None:
         res_list = {

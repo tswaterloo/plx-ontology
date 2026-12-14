@@ -12,8 +12,10 @@ import { draftText } from "@/components/proactive-suggestions";
 import type { ActionResult, CardActionOffer, ProactiveSuggestion, SuggestionDraft } from "@/lib/types";
 import { ActionDialog } from "../card-actions";
 import { OpenRing } from "../ui/glyphs";
+import { useLater } from "@/lib/use-later";
 
 export function DraftSheet({ draft, who }: { draft: SuggestionDraft; who: string | null }) {
+  const later = useLater();
   const [copied, setCopied] = useState(false);
   const to = draft.to.address ? (draft.to.name ? `${draft.to.name} <${draft.to.address}>` : draft.to.address) : null;
   return (
@@ -34,7 +36,7 @@ export function DraftSheet({ draft, who }: { draft: SuggestionDraft; who: string
             navigator.clipboard?.writeText(draftText(draft)).then(
               () => {
                 setCopied(true);
-                setTimeout(() => setCopied(false), 1600);
+                later(() => setCopied(false), 1600);
               },
               () => undefined,
             )

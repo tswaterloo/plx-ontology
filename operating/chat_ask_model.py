@@ -79,7 +79,7 @@ def screened(event: Mapping[str, Any], people: Any, reader: str) -> Optional[str
     if not event.get("cleared"):
         return "not_cleared"
     try:
-        if not (people.identity_clear(str(event.get("sender") or "")) and
+        if not (people.participant_clear(str(event.get("sender") or "")) and
                 people.identity_clear(reader)):
             return "not_cleared"
     except Exception:  # noqa: BLE001 - undecidable: never read (fail closed)
@@ -360,12 +360,12 @@ def claude_classify(binary: Optional[str] = None, model: Optional[str] = None,
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
                 "--system-prompt", SYSTEM_PROMPT, "--exclude-dynamic-system-prompt-sections",
                 "--model", model or os.environ.get(MODEL_ENV) or MODEL]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = cfg_home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(cfg_home, ".claude")
-        limit = seconds or float(os.environ.get(SECONDS_ENV) or SECONDS)
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = cfg_home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(cfg_home, ".claude")
+            limit = seconds or float(os.environ.get(SECONDS_ENV) or SECONDS)
             done = run(argv, input=prompt, capture_output=True, text=True, timeout=limit,
                        env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")

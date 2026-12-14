@@ -72,6 +72,11 @@ until ``/etc/plx/ops-notify.json`` names a sender, 11-14: nobody may have to wat
   the chats past the cut are not discovered (``listing_cap_checks``).
 * ``entry_holds_unreadable``: the held-entry store skipped an unreadable line in the last
   day (``entry_holds_checks``).
+* ``api_route_speed`` / ``ask_first_words`` (high): the API's page p90 over 15 min, and
+  people's Ask time to first words, against their own 7 days (``operating.api_speed``).
+* ``ask_slot_wait`` (high): a question waited past ``PLX_ASK_WAIT_ALARM_SECONDS`` for one of
+  the box's Ask slots within the last hour; ``ask_slots_unshared``: an API could not use the
+  shared slots (``operating.ask_slots``).
 
 Pauses (``ops_alarms pause --key K --hours H --why W``; ``paused.json``): a check stopped
 on purpose (a migration window) is listed as paused, not open, and not mailed, until the
@@ -86,7 +91,8 @@ an incident keyed by its check; an incident recovers after two passing runs in a
 moves to the recovered list. An unknown result neither opens nor closes one.
 
 Writes ``<STATE>/ops-alarms/state.json`` (incidents, memory samples, the slow checks'
-readings), ``status.json`` (what the API serves the ops readers) and, through
+readings, with a private state-full.json or state-memory.json when the accounts
+differ), ``status.json`` (what the API serves the ops readers) and, through
 ``ops_notify``, its mail state. Exit 0 after a pass whatever it
 found (the alarm is the banner and /ops, not the unit's state), 2 with
 an unreadable state dir; a crash fails the unit and the API calls a status older than
@@ -113,12 +119,20 @@ from . import ops_health, ops_notify
 from . import ops_alarms_backup as _backup_stores
 from . import ops_alarms_delta as _delta_steps
 from . import ops_alarms_coverage as _coverage
+from . import ops_alarms_source_classes as _source_classes
+from . import ops_alarms_raw_sources as _raw_sources
 from . import ops_alarms_invoices as _invoices
 from . import ops_alarms_numbers as _numbers
 from . import ops_alarms_timers as _timers
 from . import ops_alarms_spend as _spend
 from . import ops_alarms_egress as _egress
+from . import session_breaker as _breaker
+from . import api_speed as _api_speed
+from . import ask_slots as _ask_slots
 from . import ops_alarms_watch as _watch
+from . import ops_alarms_portal as _portal
+from . import ops_alarms_portal_copies as _portal_copies
+from . import claude_logins as _logins
 from .ops_health import Check, _check, _minutes, targets
 
 ALARM_DIR, STATE_FILE, STATUS_FILE, LOCK_FILE = ("ops-alarms", "state.json", "status.json",
@@ -146,11 +160,41 @@ RUN_TO_END = ("plx-overnight-chain.service",)
 DELTA_UNIT = "plx-delta.service"
 INGEST_UNIT = "plx-ingest.service"   # reported by ``ingest_service`` with its reason
 BACKUP_UNITS = {"plx-backup.service": "backup", "plx-restore-test.service": "restore_test"}
+# backup units whose outcome a backup check states with its reason (never a bare unit line):
+# the off-box restore test is ``backup_offbox`` (its restore-status.json: failed, missing,
+# stale or a copy left behind are breaches there, ``ops_alarms_backup.restore_verdict``)
+BACKUP_CHECKED_UNITS = set(BACKUP_UNITS) | {"plx-offbox-restore-test.service"}
 UNIT_PROPS = ("Id", "Type", "LoadState", "ActiveState", "SubState", "Result",
               "UnitFileState", "NextElapseUSecRealtime", "NextElapseUSecMonotonic", "Unit",
-              "StateChangeTimestamp", "ExecMainExitTimestamp", "NRestarts")
+              "StateChangeTimestamp", "ExecMainExitTimestamp", "NRestarts", "TimeoutStartUSec")
+_SPAN_UNITS = {"us": 1e-6, "ms": 1e-3, "s": 1, "sec": 1, "min": 60, "m": 60, "h": 3600,
+               "hr": 3600, "d": 86400, "day": 86400, "days": 86400, "w": 604800}
+
+
+def span_hours(text: Any) -> Optional[float]:
+    """A systemd time span as ``systemctl show`` prints it ("22h", "45min", "1d 2h 3min")
+    in hours; None for "infinity", empty or anything not read whole."""
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([a-z]+)", str(text or "").strip())
+    if not parts or "".join(f"{n}{u}" for n, u in parts) != re.sub(r"\s+", "", str(text)):
+        return None
+    if any(u not in _SPAN_UNITS for _, u in parts):
+        return None
+    return sum(float(n) * _SPAN_UNITS[u] for n, u in parts) / 3600
+
+
+def activating_bound(uid: str, scope: str, u: Mapping[str, Any], t: Mapping[str, float]) -> float:
+    """How long a unit may be starting before it is "still starting": the delta's own bound,
+    else the generic ``unit_activating_hours``, or the unit's own longer ``TimeoutStartSec``
+    (a job that declares it runs that long, e.g. the rate-limited off-box copy's 22 h, is not
+    stuck before it: past it systemd fails it and the failure alarms)."""
+    if uid == DELTA_UNIT and scope == "system":
+        return t["delta_activating_hours"]
+    own = span_hours(u.get("TimeoutStartUSec"))
+    return max(t["unit_activating_hours"], own) if own is not None else t["unit_activating_hours"]
 RUNNING = ("active", "activating", "deactivating", "reloading")
 LABELS = {"disk_free": "Disk", "memory_available": "Memory",
+          "api_route_speed": "App pages slower than their week",
+          "ask_first_words": "Ask slower to its first words than its week",
           "memory_pressure": "Memory pressure (early warning)", "pg_connections": "Postgres",
           "pg_idle_in_transaction": "Postgres", "credential_expiry": "Credential expiry",
           "pg_follow": "Postgres copy", "link_marks": "Link marks cache",
@@ -165,25 +209,33 @@ LABELS = {"disk_free": "Disk", "memory_available": "Memory",
           "autopilot_fast_waiting": "Autopilot fast feed",
           "autopilot_fast_restarts": "Autopilot fast feed restart loop",
           "autopilot_settle_errors": "Autopilot items not checked for done",
+          "autopilot_propose": "Autopilot model pass (spend ceiling or failed calls)",
+          "autopilot_limits": "Autopilot limits hit (hourly cap, events per cycle, cycle time)",
+          "autopilot_decide": "Autopilot open decider (spend ceiling or failed calls)",
           "load_high": "Host overload", "delta_apply_cost": "Data refresh apply cost",
           "app_sessions_store": "App sign-in sessions store",
           "capture_mail_coverage": "Mail capture against Graph's counts",
           "capture_completeness": "Capture completeness",
           "search_dense_failing": "Search without meaning match",
+          "pg_upkeep_blocked": "Postgres upkeep blocked on a table",
           "truth_checked_share": "Truth check coverage",
           "ask_canary": "Live Ask canary",
           "exclusion_leak": "People exclusion leak scan",
           "maintenance_window": "Planned maintenance", _coverage.NAME: _coverage.LABEL,
-          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, _egress.NAME: _egress.LABEL, "mounts": "Disk mounts",
-          **_backup_stores.LABELS}
+          _source_classes.NAME: _source_classes.LABEL, _raw_sources.NAME: _raw_sources.LABEL,
+          _invoices.NAME: _invoices.LABEL, _numbers.NAME: _numbers.LABEL, _watch.NAME: _watch.LABEL, _spend.NAME: _spend.LABEL, _egress.NAME: _egress.LABEL, _breaker.NAME: _breaker.LABEL, "mounts": "Disk mounts",
+          **_backup_stores.LABELS, **_portal.LABELS, **_portal_copies.LABELS}
 # systemd's own result words, said plainly in the alarm line
 _RESULT_WORDS = {"exit-code": "it ended with an error", "timeout": "it ran out of time",
                  "signal": "it was cut off", "core-dump": "it crashed",
                  "oom-kill": "it ran out of memory", "start-limit-hit": "it kept failing at start",
                  "resources": "the machine had no room to start it"}
 PREFIX_LABELS = (("credential_expiry:", "Credential expiry"),
+                 ("model_account:", "App model account"),
+                 ("pg_upkeep_blocked:", "Postgres upkeep blocked on a table"),
                  (_backup_stores.DISK_PREFIX, "Host disk"),
                  ("disk_forecast:", "Disk forecast"),
+                 ("disk_capacity:", "Disk capacity for a year"),
                  ("exclusion_unavailable:", "People exclusion"),
                  ("capture_newest:", "Newest record"),
                  ("served_lag:", "Captured but not served"),
@@ -300,6 +352,8 @@ class Probes:
         default=lambda: drift_findings(Path(__file__).resolve().parents[1]))
     search_notes: Callable[[str], list[list[str]]] = field(
         default=lambda dsn: search_notes(dsn))
+    upkeep_blocked: Callable[[str], dict[str, dict[str, dict]]] = field(
+        default=lambda dsn: upkeep_blocked(dsn))
     notify: Optional[Callable[[Mapping[str, Any]], None]] = None   # the mail transport
     # the box's timers and failed units (ops_alarms_timers.PROBE_SHELL), the Sparks' from
     # spark_worker's health file, the box's replication slots
@@ -308,10 +362,15 @@ class Probes:
         default=lambda state, now: _spark_health(state, now))
     standby: Callable[[str], dict[str, Any]] = field(
         default=lambda dsn: _timers.standby_read(dsn))
+    logins: bool = False   # the model logins' token and probe checks (main: on; tests read no host login)
     slow: bool = False   # the forecast, Postgres health and drift checks (main: on)
     # the backup directory the backup ages are read from (main: PLX_BACKUP_DIR or
     # /data/backups); None: from systemd alone
     backup_root: Optional[Path] = None
+    # the usage meter's directory model spend is read from (main: PLX_USAGE_DIR or
+    # usage_report.DEFAULT_DIR); None: no model_spend check, so a test pass never reads the
+    # host's live usage files (12-11: a 3.6 GB day file opened a live spike in a fixture test)
+    usage_dir: Optional[Path] = None
 
 
 # ---- checks ------------------------------------------------------------------------------
@@ -374,7 +433,7 @@ def unit_checks(scope: str, units: Sequence[Mapping[str, str]], now: datetime,
     out = []
     for u in units:
         uid = u["Id"]
-        if uid in ignore or (scope == "system" and uid in BACKUP_UNITS) \
+        if uid in ignore or (scope == "system" and uid in BACKUP_CHECKED_UNITS) \
                 or u.get("LoadState") in ("not-found", "masked"):
             continue
         state, sub, result = u.get("ActiveState"), u.get("SubState"), u.get("Result", "")
@@ -389,8 +448,7 @@ def unit_checks(scope: str, units: Sequence[Mapping[str, str]], now: datetime,
             if not intentional:
                 detail = f"restarting again and again ({u.get('NRestarts', '?')} restarts)"
         elif state == "activating" and uid.endswith(".service") and since is not None \
-                and since > (t["delta_activating_hours"] if uid == DELTA_UNIT
-                             and scope == "system" else t["unit_activating_hours"]):
+                and since > activating_bound(uid, scope, u, t):
             detail = f"still starting after {since:g} h"
         elif state == "inactive" and uid.endswith(".service") \
                 and u.get("UnitFileState", "").startswith("enabled") \
@@ -473,7 +531,11 @@ def backup_checks(units: Optional[Sequence[Mapping[str, str]]], now: datetime,
         bound = t["backup_age_hours"] if name == "backup" else t["restore_test_age_hours"]
         u = by_id.get(uid) or {}
         timer = by_id.get(BACKUP_TIMERS[name])
-        stopped = (" (its timer is stopped)" if timer is not None
+        # a timer whose job runs now has no next time until the run ends (12-10: the
+        # restore test 2 h into its run read "its timer is stopped")
+        running = u.get("ActiveState") in ("active", "activating")
+        stopped = (" (running now)" if running else
+                   " (its timer is stopped)" if timer is not None
                    and (timer.get("ActiveState") != "active" or not _has_next(timer))
                    else "")
         if root is None:
@@ -909,6 +971,49 @@ def dense_check(dsn: Optional[str], t: Mapping[str, float], probes: "Probes") ->
     return [check]
 
 
+UPKEEP_BLOCKED_RUNS = 2   # runs (nights) a table may be skipped before it is an alarm
+
+
+def upkeep_blocked(dsn: str) -> dict[str, dict[str, dict]]:
+    """The maintenance slices runs skipped because a session held them
+    (``operating.pg.chunked.blocked_notes``): key -> {run -> {"at", "why"}}."""
+    import psycopg
+    from operating.pg import chunked
+    with psycopg.connect(dsn, connect_timeout=5, autocommit=True,
+                         options="-c statement_timeout=5000 "
+                                 "-c default_transaction_read_only=on") as conn:
+        if not conn.execute("SELECT to_regclass('ontology.load_state') IS NOT NULL"
+                            ).fetchone()[0]:
+            return {}
+        return chunked.blocked_notes(conn)
+
+
+def upkeep_blocked_checks(dsn: Optional[str], probes: "Probes") -> list[Check]:
+    """``pg_upkeep_blocked:<table or index>`` (high): skipped by ``UPKEEP_BLOCKED_RUNS`` or
+    more runs (a reader or an old snapshot held it each time; the runs carry on with the
+    rest and end exit 3, which the unit counts as success, so nothing else would say it).
+    The line names the runs and the last holder. Cleared by the slice's next success."""
+    if not dsn:
+        return []
+    try:
+        notes = probes.upkeep_blocked(dsn)
+    except Exception as exc:  # noqa: BLE001 - psycopg errors: said, never silent
+        return [_check("pg_upkeep_blocked", None, UPKEEP_BLOCKED_RUNS, None, "runs",
+                       f"blocked maintenance slices unreadable ({type(exc).__name__})")]
+    out = []
+    for key, runs in sorted(notes.items()):
+        if len(runs) < UPKEEP_BLOCKED_RUNS:
+            continue
+        ordered = sorted(runs.items(), key=lambda kv: float(kv[1].get("at") or 0))
+        last_why = str(ordered[-1][1].get("why") or "no reason recorded")
+        check = _check(f"pg_upkeep_blocked:{key}", len(runs), UPKEEP_BLOCKED_RUNS, True, "runs",
+                       f"{key} skipped by {len(runs)} maintenance runs "
+                       f"({', '.join(name for name, _ in ordered)}); last: {last_why}")
+        check["level"] = "high"
+        out.append(check)
+    return out
+
+
 GRAPH_SUBS_STALE_MINUTES = 60      # the renewer runs every 10 minutes
 
 
@@ -1055,7 +1160,8 @@ def canary_check(state: Path, now: datetime, t: Mapping[str, float], installed: 
 LEAK_LABELS = (("business_rows_not_owners", "business rows of the people set not the owner's"),
                ("comms_rows_unflagged", "mail and chat rows of the people set unflagged"),
                ("mailbox_versions", "records of an excluded mailbox outside the people set"),
-               ("chat_versions", "records of an excluded person's 1:1 chats outside the set"))
+               ("calendar_versions", "records of an excluded person's own calendar "
+                                     "outside the people set"))
 
 
 def leak_check(state: Path, now: datetime, t: Mapping[str, float], installed: bool
@@ -1139,6 +1245,7 @@ def outcome_checks(state: Path, now: datetime, t: Mapping[str, float], probes: "
     if sources:
         out.append(completeness_check(state, sources))
     out += dense_check(dsn, t, probes)
+    out += upkeep_blocked_checks(dsn, probes)
     out.append(truth_checked_check(state, now, t, held))
     out += listing_cap_checks(state)
     out += served_lag_checks(state, now, t)
@@ -1148,7 +1255,10 @@ def outcome_checks(state: Path, now: datetime, t: Mapping[str, float], probes: "
                   _coverage.coverage_check(state, now, _timer_enabled(units, _coverage.TIMER)),
                   _numbers.numbers_check(state, now, _timer_enabled(units, _numbers.TIMER)),
                   _watch.quality_check(state, now, _timer_enabled(units, _watch.TIMER)),
-                  _egress.egress_check(state, now, _timer_enabled(units, _egress.TIMER))):
+                  _egress.egress_check(state, now, _timer_enabled(units, _egress.TIMER)),
+                  _source_classes.classes_check(state),
+                  _raw_sources.lag_wait_check(state, now),
+                  _breaker.alarm_check(state, now)):
         if found is not None:
             out.append(found)
     return out
@@ -1551,14 +1661,24 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
     if dsn and probes.pg_follow:   # each business view: failing, quarantined or behind
         from operating.pg import view_state
         checks += guarded("view_state", lambda: view_state.alarm_checks(dsn))
+        from operating.pg import link_judge
+        checks += guarded("link_judgements", lambda: link_judge.alarm_checks(dsn))
         checks += guarded("invoice_lines", lambda: _invoices.invoice_line_checks(
             dsn, now, t, held))
-    checks += guarded("model_spend", lambda: _spend.spend_checks(state, now, environ))
+    if probes.usage_dir is not None:
+        checks += guarded("model_spend", lambda: _spend.spend_checks(
+            state, now, {**environ, _spend.USAGE_DIR_ENV: str(probes.usage_dir)}))
     checks += guarded("jobq", lambda: jobq_checks(state, now))
+    checks += guarded("ask_slots", lambda: _ask_slots.alarm_checks(state, now, environ))
+    checks += guarded("api_speed", lambda: _api_speed.alarm_checks(state, now.timestamp()))
     checks += guarded("autopilot", lambda: autopilot_checks(state, now))
     checks += guarded("entry_holds", lambda: entry_holds_checks(state, now))
     checks += guarded("credential_expiry", lambda: expiry_checks(state, now, t))
+    if probes.logins:
+        checks += guarded("claude_logins", lambda: _logins.login_checks(state, now, environ))
     checks += guarded("delta_cycle", lambda: delta_cycle_checks(state, now, t))
+    checks += guarded("portal_freshness", lambda: _portal.checks(state, now, dsn))
+    checks += guarded("portal_copies", lambda: _portal_copies.checks(state, now, dsn, environ))
     checks += guarded("delta_steps", lambda: _delta_steps.delta_step_checks(
         _delta_cycles(state)))
     checks += guarded("delta_awaited", lambda: _delta_steps.awaited_checks(
@@ -1591,6 +1711,7 @@ def collect(state: Path, now: datetime, environ: Mapping[str, str], probes: Prob
 from .ops_alarms_slow import (  # noqa: E402,F401
     DISK_ENV, DRIFT_EVERY_DAYS, FORECAST_TIERS, GROWTH_EVERY_MINUTES, GROWTH_KEEP_DAYS,
     GROWTH_MIN_SAMPLES, GROWTH_MIN_SPAN_HOURS, GROWTH_WINDOW_DAYS, PG_DATA_ENV,
+    CAPACITY_KEEP_DAYS, capacity_checks, capacity_lows,
     PG_HEALTH_EVERY_MINUTES, PG_HEALTH_SQL, PG_SIZE_SQL, _gb, _norm, _PIN, _slope_per_day,
     disk_usage, drift_check, drift_findings, forecast_checks, growth_floors, growth_sample,
     mount_check, pg_health_checks, pg_health_probe, pg_size, pg_table_sizes, slow_checks,
@@ -1611,6 +1732,12 @@ from .ops_alarms_holds import (  # noqa: E402,F401
 def line(check: Mapping[str, Any]) -> str:
     """One check in words for the banner and the status page."""
     name, value, detail = check["name"], check.get("value"), check.get("detail") or ""
+    if name == _invoices.NAME and check.get("state") in ("breach", "unknown"):
+        if check["state"] == "unknown":
+            headline = "Invoice totals could not be checked"
+        else:
+            headline = "1 invoice needs review" if value == 1 else f"{value} invoices need review"
+        return f"{headline}: {detail}" if detail else headline
     if name.startswith("unit:"):
         unit = name.split(":")[-1]
         return f"{unit} ({'user' if name.startswith('unit:user:') else 'system'}): {detail}"
@@ -1716,6 +1843,26 @@ def advance(held: dict[str, Any], checks: Sequence[Check], now: datetime,
 
 # ---- the pass ----------------------------------------------------------------------------
 
+def _pass_state(home: Path, memory_only: bool) -> tuple[Path, dict[str, Any]]:
+    """Keep the original shared history for passes running as the same user.
+
+    Different service accounts can replace each other's private files in the
+    shared directory even when they cannot read them. In that case continue
+    on a private file for this pass. A malformed file owned by this account
+    still starts a fresh history, as before.
+    """
+    shared = home / STATE_FILE
+    private = home / ("state-memory.json" if memory_only else "state-full.json")
+    path = private if private.exists() else shared
+    try:
+        if path == shared and path.stat().st_uid != os.geteuid():
+            return private, {}
+        held = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return path, {}
+    return path, held if isinstance(held, dict) else {}
+
+
 def _write(path: Path, value: Mapping[str, Any]) -> None:
     tmp = path.with_name(path.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1729,7 +1876,7 @@ def _public(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {k: incident[k] for k in keep if k in incident}
 
 
-SLOW_KEYS = ("growth", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
+SLOW_KEYS = ("growth", "capacity_lows", "table_sizes", "dir_sizes", "pg_health", "drift", "load_samples",
              "truth_checked", "timer_runs", _invoices.HELD_KEY)
 
 
@@ -1747,7 +1894,8 @@ def notify(held: Mapping[str, Any], checks: Sequence[Check], now: datetime,
               for k, i in (held.get("incidents") or {}).items() if i.get("paused")]
     extra = []
     if not memory_only:
-        lines = [c["detail"] for c in checks if c["name"].startswith("disk_forecast:")
+        lines = [c["detail"] for c in checks if c["name"].startswith(("disk_forecast:",
+                                                                      "disk_capacity:"))
                  and c.get("detail") and c["state"] != "breach"]
         if lines:
             extra.append("Disk forecast: " + "; ".join(lines) + ".")
@@ -1781,11 +1929,7 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"skipped": "another pass is running"}
-        try:
-            held = json.loads((home / STATE_FILE).read_text())
-            held = held if isinstance(held, dict) else {}
-        except (OSError, ValueError):
-            held = {}
+        state_path, held = _pass_state(home, memory_only)
         samples = list(held.get("memory_samples") or [])
         probes = probes or Probes()
         slow = {k: held[k] for k in SLOW_KEYS if k in held}
@@ -1807,7 +1951,7 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
                 tuple(c["name"] for c in checks) if failed else None)
         held = advance(held, checks, now, only=only, pauses=pauses)
         held.update(slow, memory_samples=samples)
-        _write(home / STATE_FILE, held)
+        _write(state_path, held)
         cfg = None
         if notify_config is not None:
             try:
@@ -1821,7 +1965,10 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
         checked_at = now.isoformat().replace("+00:00", "Z")
         if memory_only:
             try:
-                last = json.loads((home / STATUS_FILE).read_text())
+                status_path = home / STATUS_FILE
+                same_owner = (state_path == home / STATE_FILE and
+                              status_path.stat().st_uid == os.geteuid())
+                last = json.loads(status_path.read_text()) if same_owner else None
             except (OSError, ValueError):
                 last = None
             if not isinstance(last, dict) or last.get("schema") != STATUS_SCHEMA:
@@ -1829,7 +1976,7 @@ def run_pass(state_dir: Any, *, now: Optional[datetime] = None,
                         "checks": [dict(c, line=line(c)) for c in checks],
                         "open": [_public(i) for i in held["incidents"].values()
                                  if i["key"] in MEMORY_CHECKS],
-                        "note": "no full pass yet: status left to it"}
+                        "note": "no shared full status: left to the full pass"}
             checked_at = last.get("checked_at")
             checks = [c for c in last.get("checks") or () if isinstance(c, dict)
                       and c.get("name") not in MEMORY_CHECKS] + checks
@@ -1864,11 +2011,12 @@ def read_status(state_dir: Any, now: Optional[datetime] = None) -> dict[str, Any
             raise ValueError("status")
     except (OSError, ValueError, TypeError):
         return {"configured": True, "running": False, "checked_at": None, "open": [],
-                "recovered": [], "checks": []}
+                "recovered": [], "checks": [], "known": [], "waiting": [], "quality": []}
     age = _minutes(now, ops_health._parse(status.get("checked_at")))
     from . import ops_known     # owned alarms move from open to known (dated, with their owner)
-    return ops_known.apply(dict(status, configured=True,
-                                running=age is not None and age <= STALE_MINUTES), now)
+    from . import ops_triage    # one incident per failing job; quality scores apart from broken
+    return ops_known.apply(ops_triage.apply(dict(status, configured=True,
+                                                 running=age is not None and age <= STALE_MINUTES)), now)
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -1924,7 +2072,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
     probes = Probes()
     probes.slow = True
+    probes.logins = True
     probes.backup_root = Path(os.environ.get(BACKUP_DIR_ENV) or "/data/backups")
+    probes.usage_dir = _spend.usage_dir(os.environ)
     status = run_pass(args.state_dir, dsn=getattr(args, "pg_dsn", None) or None,
                       probes=probes, memory_only=args.cmd == "memory",
                       notify_config=Path(os.environ.get(ops_notify.CONFIG_ENV)

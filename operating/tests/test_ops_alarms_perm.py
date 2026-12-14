@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from operating import ops_alarms, ops_health, ops_notify
 from operating.tests.test_ops_alarms import Fake, healthy_units, unit
@@ -47,6 +49,17 @@ class BackupAgeTest(unittest.TestCase):
                          "newest complete backup is 50 h old (its timer is stopped)")
         self.assertEqual(got["restore_test"]["detail"],
                          "last restore test is 40 h old (its timer is stopped)")
+        # the restore test running now, its last good test long past twice its bound (12-10
+        # live: 131 h): its timer has no next time until the run ends, so not "stopped"
+        (root / "restore-test.json").write_text(json.dumps(
+            {"at": (NOW - timedelta(hours=200)).isoformat(), "ok": True}))
+        running = [unit("plx-backup.service"),
+                   unit("plx-restore-test.service", ActiveState="activating"),
+                   unit("plx-backup.timer", UnitFileState="enabled"),
+                   unit("plx-restore-test.timer", UnitFileState="enabled", ActiveState="active")]
+        got = self.by_name(running, root)
+        self.assertEqual(got["restore_test"]["state"], "breach")
+        self.assertEqual(got["restore_test"]["detail"], "last restore test is 200 h old (running now)")
         # units unreadable: still read from the files
         got = self.by_name(None, root)
         self.assertEqual(got["backup"]["state"], "breach")
@@ -147,6 +160,16 @@ class PassTest(unittest.TestCase):
         self.assertIn("growing most: /data/plx-state/usage +2.0 GB/day", data)
         self.assertIn("daily lows", data)
         self.assertNotIn("case-runtime", data)       # not growing: not named
+        # the year plan: daily lows carried pass to pass; 2 GB/day with ~80 GB left is
+        # far under a year, said as a warning with the rate a year allows
+        cap = checks["disk_capacity:/data"]
+        self.assertEqual((cap["state"], cap["level"]), ("breach", "warning"))
+        self.assertIn("growth +2.00 GB/day over 9 days", cap["detail"])
+        self.assertIn("365 days allow", cap["detail"])
+        home = self.root / ops_alarms.ALARM_DIR
+        kept = home / "state-full.json"
+        held = json.loads((kept if kept.exists() else home / ops_alarms.STATE_FILE).read_text())
+        self.assertEqual(len(held["capacity_lows"]["/data"]), 10)   # 9 done days + today
 
     def test_a_pass_without_a_notify_config_sends_nothing(self):
         fake = Fake(system=healthy_units() + [unit("plx-api.service", "failed")])
@@ -251,6 +274,55 @@ class PassTest(unittest.TestCase):
 
 
 class ForecastTest(unittest.TestCase):
+    def test_floor_needs_no_trend_but_above_floor_still_does(self):
+        growth = {"/": [[NOW.timestamp(), 100, 10]],
+                  "postgres": [[NOW.timestamp(), 100, 11]]}
+        got = {c["name"]: c for c in ops_alarms.forecast_checks(
+            growth, NOW, T, {"/": 10, "postgres": 10})}
+        root = got["disk_forecast:/"]
+        self.assertEqual((root["state"], root["level"], root["value"]),
+                         ("breach", "critical", 0.0))
+        self.assertEqual(got["disk_forecast:postgres"]["state"], "unknown")
+        self.assertEqual(got["disk_forecast:/data"]["state"], "unknown")
+
+    def test_capacity_names_a_new_grower_within_a_week_and_waits_for_days(self):
+        gb = 1024 ** 3
+        day0 = NOW.timestamp() // 86400 * 86400
+        floors = {"/": 10 * gb, "/data": 60 * gb, "/data2": 50 * gb}
+        flat = [[day0 - d * 86400, 300 * gb] for d in range(28, 0, -1)]
+        # 21 flat days, then 3 GB/day: the 28-day slope is mild, the last week's is not
+        jump = [[day0 - d * 86400, (300 - max(0, 7 - d) * 3) * gb] for d in range(28, 0, -1)]
+        few = [[day0 - d * 86400, 300 * gb] for d in range(3, 0, -1)]
+        got = {c["name"]: c for c in ops_alarms.capacity_checks(
+            {"/": flat, "/data": jump, "/data2": few}, NOW, T, floors)}
+        self.assertEqual(got["disk_capacity:/"]["state"], "ok")
+        self.assertIn("not growing", got["disk_capacity:/"]["detail"])
+        new = got["disk_capacity:/data"]
+        self.assertEqual((new["state"], new["level"]), ("breach", "warning"))
+        self.assertIn("+3.00 GB/day over the last 7", new["detail"])
+        self.assertLess(new["value"], 120)           # by the week's rate, not the month's
+        self.assertEqual(got["disk_capacity:/data2"]["state"], "unknown")
+        self.assertIn("3 of 7 days", got["disk_capacity:/data2"]["detail"])
+        # a day's low only goes down; today's partial day is never in the rate
+        lows = ops_alarms.capacity_lows({"capacity_lows": {"/": [[day0, 50.0]]}},
+                                        {"/": [[day0 + 60, 1.0, 70.0], [day0 + 120, 1.0, 40.0]]})
+        self.assertEqual(lows["/"], [[day0, 40.0]])
+        # the year's lows outlive the two-week growth series; past the keep they drop
+        old = ops_alarms.capacity_lows(
+            {"capacity_lows": {"/": [[day0 - 401 * 86400, 9.0], [day0 - 200 * 86400, 7.0]]}},
+            {"/": [[day0 + 60, 1.0, 70.0]]})
+        self.assertEqual(old["/"], [[day0 - 200 * 86400, 7.0], [day0, 70.0]])
+
+    def test_forecast_rounds_only_for_display(self):
+        for days, level in ((2.96, "critical"), (6.96, "high"), (13.96, "warning")):
+            with self.subTest(days=days):
+                points = [[NOW.timestamp() - h * 3600, 10000 - h, days * 24 + h]
+                          for h in range(24, -1, -4)]
+                got = {c["name"]: c for c in ops_alarms.forecast_checks(
+                    {"/": points}, NOW, dict(T, disk_forecast_days=14))}
+                root = got["disk_forecast:/"]
+                self.assertEqual((root["state"], root["level"]), ("breach", level))
+
     def test_days_to_full_from_a_week_of_samples(self):
         day = 86400
         start = NOW.timestamp() - 3 * day
@@ -350,8 +422,48 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(grown["/"], [[NOW.timestamp(), 10.0, 90.0]])
         self.assertEqual(grown["postgres"], [[NOW.timestamp(), 5.0, 90.0]])
 
+    def test_cold_forecast_uses_only_mounted_volume_samples_and_its_own_floor(self):
+        from operating import ops_alarms_slow as slow
+        gb = 1024 ** 3
+        held = {}
+        class Probe:
+            def disk_usage(self, path):
+                if path == "/data2":
+                    return (i * gb, (40 - i) * gb)
+                return (10 * gb, 110 * gb)
+        with patch.object(slow.os.path, "ismount", return_value=True):
+            for i in range(13):
+                held["growth"] = slow.growth_sample(
+                    held, NOW - timedelta(hours=12 - i), Probe(), {}, None)
+        floors = slow.growth_floors({"PLX_DISK_FLOOR_GB_DATA2": "16"})
+        checks = {c["name"]: c for c in slow.forecast_checks(held["growth"], NOW, T, floors)}
+        self.assertEqual(checks["disk_forecast:/data2"]["value"], 0.5)
+        self.assertEqual(checks["disk_forecast:/data2"]["level"], "critical")
+        self.assertEqual(checks["disk_forecast:/data"]["state"], "ok")
+        with patch.object(slow.os.path, "ismount", return_value=False):
+            self.assertNotIn("/data2", slow.growth_sample({}, NOW, Probe(), {}, None))
+            later = slow.growth_sample(held, NOW + timedelta(hours=2), Probe(), {}, None)
+        self.assertEqual(later["/data2"], held["growth"]["/data2"])
+
 
 class DirSizesTest(unittest.TestCase):
+    def test_hard_links_are_charged_once_and_mounted_and_linked_files_are_skipped(self):
+        from operating import ops_alarms_slow as slow
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for d in ("z", "a", "cold"):
+                (root / d).mkdir()
+            file = root / "z" / "shared"
+            file.write_bytes(b"x" * 8192)
+            os.link(file, root / "a" / "copy")
+            os.link(file, root / "z" / "other")
+            (root / "cold" / "backup").write_bytes(b"y" * 8192)
+            (root / "a" / "sym").symlink_to(file)
+            (root / "linked").symlink_to(root / "cold", target_is_directory=True)
+            with patch.object(slow.os.path, "ismount", side_effect=lambda p: Path(p).name == "cold"):
+                got = slow.dir_sizes(tmp, depth=1)
+            self.assertEqual(got, {str(root / "a"): file.stat().st_blocks * 512})
+
     def test_bytes_are_summed_per_directory_at_the_depth_and_a_slow_walk_fails_loudly(self):
         from operating import ops_alarms_slow
         with tempfile.TemporaryDirectory() as tmp:

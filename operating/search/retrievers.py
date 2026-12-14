@@ -26,7 +26,8 @@ import math
 import re
 import threading
 import time
-from typing import Any, Iterable, Sequence
+from contextlib import contextmanager
+from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from operating.search import codes
 
@@ -154,15 +155,12 @@ def _vector(values: Sequence[float], dim: int | None = None) -> str:
 
 
 def column_dim(conn: Any) -> int | None:
-    """The dimension of ``search.chunks.embedding`` (its type modifier), None if unread."""
+    """The active chunk vector width, or None if unreadable."""
+    from operating.pg import chunk_vectors
     try:
-        row = conn.execute(
-            """SELECT a.atttypmod FROM pg_attribute a
-               WHERE a.attrelid = 'search.chunks'::regclass AND a.attname = 'embedding'"""
-        ).fetchone()
+        return chunk_vectors.column_dim(conn)
     except Exception:  # noqa: BLE001 - unpadded; a mismatch fails the dense list only
         return None
-    return int(row[0]) if row and row[0] and row[0] > 0 else None
 
 
 # Index tuples one filtered HNSW walk may visit (pgvector ``hnsw.max_scan_tuples``): past
@@ -184,11 +182,15 @@ def _kinds_shape(conn: Any, scope: dict[str, Any]) -> Any:
 
 
 def dense(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[float]], model: str,
-          limit: int, *, ef_search: int = 100, timeout_ms: int | None = None
-          ) -> list[tuple[str, float]]:
+          limit: int, *, ef_search: int = 100, timeout_ms: int | None = None,
+          lend: Callable[[], Any] | None = None) -> list[tuple[str, float]]:
     """kNN per query vector (the question and each rewrite), best cosine similarity per
     chunk. Only chunks embedded by ``model`` (the query's model) are compared.
-    ``timeout_ms``: this list's own statement timeout (the connection's otherwise)."""
+    ``timeout_ms``: this list's own statement timeout (the connection's otherwise).
+    ``lend``: a context manager factory lending another connection to the same database
+    (``core._Borrowed``); given, the narrow table's kind partitions are walked at once, each
+    on a connection of its own (``_narrow_walks``), instead of one after another in one
+    statement."""
     if not vectors:
         return []
     from operating import sealed_search
@@ -206,6 +208,9 @@ def dense(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[float]], 
     if chunk_vectors.narrow(conn):
         # the narrow table: one HNSW per kind partition, walked together (the bit index
         # and the per-kind partials are search.chunks' own)
+        if lend is not None:
+            return _narrow_walks(conn, lend, scope, vectors, model, limit, dim, deep,
+                                 ef_search, timeout_ms=timeout_ms)
         return _dense_run(conn, scope, vectors, model, limit, dim, deep, False, "vectors",
                           ef_search, timeout_ms=timeout_ms)
     if dim is not None and _bits_reader(conn, scope):
@@ -280,14 +285,8 @@ def _dense_run(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[floa
         # permission predicate on the chunk row (a vector alone names no chunk); the walk
         # goes on (iterative scan) until ``deep`` visible chunks or max_scan_tuples
         cand = 0
-        inner = f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
-                    FROM search.chunk_vectors v
-                    JOIN search.chunks c ON c.kind = v.kind AND c.content_sha = v.content_sha
-                    WHERE v.embed_model = %(model)s AND {PERM} {KINDS}
-                      AND (%(kinds)s::text[] IS NULL OR v.kind = ANY(%(kinds)s::text[]))
-                    ORDER BY v.embedding <=> %(v)s::halfvec
-                    LIMIT %(deep)s"""
-        ef = min(max(int(ef_search), deep, pgd.NARROW_EF_SEARCH), 1000)
+        inner = _narrow_inner()
+        ef = _narrow_ef(ef_search, deep)
     elif shape == "exact":
         # PLX_SEARCH_KINDS, a narrow reader: the exact nearest of the visible rows ("+ 0"
         # keeps the planner off the HNSW indexes; the audience btree finds the rows).
@@ -363,6 +362,200 @@ def _dense_run(conn: Any, scope: dict[str, Any], vectors: Sequence[Sequence[floa
                     best[chunk_id] = float(sim)
         if timeout_ms is not None:
             conn.execute("SELECT set_config('statement_timeout', %s, true)", (before,))
+    return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
+
+
+def _narrow_inner(part: str = "") -> str:
+    """The narrow table's nearest visible chunks (``chunk_id, s``, at most ``deep``, nearest
+    first): the vectors' HNSW in distance order, each joined to the chunks holding its text,
+    the reader's permission predicate on the chunk row (a vector alone names no chunk); the
+    walk goes on (iterative scan) until ``deep`` visible chunks or max_scan_tuples. ``part``:
+    a condition on ``v.kind`` naming the kind partitions walked (all of them when empty)."""
+    return f"""SELECT c.chunk_id, 1 - (v.embedding <=> %(v)s::halfvec) AS s
+                FROM search.chunk_vectors v
+                JOIN search.chunks c ON c.kind = v.kind AND c.content_sha = v.content_sha
+                WHERE v.embed_model = %(model)s AND {PERM} {KINDS}
+                  AND (%(kinds)s::text[] IS NULL OR v.kind = ANY(%(kinds)s::text[])) {part}
+                ORDER BY v.embedding <=> %(v)s::halfvec
+                LIMIT %(deep)s"""
+
+
+def _narrow_ef(ef_search: int, deep: int) -> int:
+    from operating.pg import dense as pgd
+    return min(max(int(ef_search), deep, pgd.NARROW_EF_SEARCH), 1000)
+
+
+# Threads that run kind-partition walks in one process (each walk first takes a host-wide
+# slot, ``WalkSlots``, which is what bounds the connections; these threads only wait).
+NARROW_WALKS = 32
+_WALKS = None
+_WALKS_LOCK = threading.Lock()
+
+
+def _walk_pool() -> Any:
+    global _WALKS
+    import concurrent.futures as cf
+    with _WALKS_LOCK:
+        if _WALKS is None:
+            _WALKS = cf.ThreadPoolExecutor(max_workers=NARROW_WALKS,
+                                           thread_name_prefix="plx-dense-walk")
+        return _WALKS
+
+
+# The share of the server's ``max_connections`` the partition walks of every process on this
+# host may hold at once (200 on the box: 40). Each Ask session runs its tools in a process of
+# its own (``operating.host mcp``), so a per-process bound would multiply by the sessions; the
+# slots are files under one directory locked with ``flock`` (``WalkSlots``): host-wide, freed by
+# the kernel when a holder dies. A walk past them waits for a slot (said in the log and the
+# call's ``dense.slot_wait`` phase), never refused and never left out.
+WALK_SHARE = 0.2
+SLOTS_ENV = "PLX_PG_WALK_SLOTS_DIR"
+SLOT_WAIT_SAID_SECONDS = 1.0
+
+
+class WalkSlots:
+    """``with WALK_SLOTS.hold(conn):`` one host-wide slot for a partition walk's connection.
+    ``count``: ``max(1, int(max_connections * WALK_SHARE))`` of the server ``conn`` reads (read
+    once per process), unless given."""
+
+    def __init__(self, directory: str | None = None, count: int | None = None) -> None:
+        self.directory, self.count = directory, count
+        self._lock = threading.Lock()
+
+    def _dir(self) -> str:
+        import os
+        import tempfile
+        path = self.directory or os.environ.get(SLOTS_ENV) or os.path.join(
+            "/dev/shm" if os.path.isdir("/dev/shm") else tempfile.gettempdir(),
+            f"plx-pg-walk-slots-{os.getuid()}")
+        os.makedirs(path, mode=0o700, exist_ok=True)
+        return path
+
+    def _count(self, conn: Any) -> int:
+        with self._lock:
+            if self.count is None:
+                most = int(conn.execute("SHOW max_connections").fetchone()[0])
+                self.count = max(1, int(most * WALK_SHARE))
+            return self.count
+
+    @contextmanager
+    def hold(self, conn: Any) -> Iterator[None]:
+        import fcntl
+        import logging
+        import os
+        import random
+        from operating.call_phases import phase
+        count, path = self._count(conn), self._dir()
+        started, said, fd = time.monotonic(), False, None
+        with phase("dense.slot_wait"):
+            while fd is None:
+                for i in random.sample(range(count), count):
+                    f = os.open(os.path.join(path, f"slot-{i}"), os.O_RDWR | os.O_CREAT, 0o600)
+                    try:
+                        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        os.close(f)
+                        continue
+                    fd = f
+                    break
+                if fd is None:
+                    if not said and time.monotonic() - started >= SLOT_WAIT_SAID_SECONDS:
+                        said = True
+                        logging.getLogger("operating.search").warning(
+                            "dense walk waits for a connection slot: all %d host-wide slots "
+                            "held (%s)", count, path)
+                    time.sleep(0.02)
+        waited = time.monotonic() - started
+        if said:
+            logging.getLogger("operating.search").warning(
+                "dense walk had a connection slot after %.1f s", waited)
+        try:
+            yield
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+WALK_SLOTS = WalkSlots()
+
+
+def _narrow_walks(conn: Any, lend: Callable[[], Any], scope: dict[str, Any],
+                  vectors: Sequence[Sequence[float]], model: str, limit: int,
+                  dim: int | None, deep: int, ef_search: int, *,
+                  timeout_ms: int | None = None,
+                  slots: "WalkSlots | None" = None) -> list[tuple[str, float]]:
+    """``_dense_run``'s "vectors" shape with each kind partition walked on its own lent
+    connection, all at once (12-09: the one statement walked the 13 partitions' HNSW one
+    after another, ~1 s of cold random reads each, and ran past the list's 8 s statement
+    limit in 159 of 159 searches in 24 h, so every meaning ranking ran without it).
+
+    The same rows: each partition's walk is the same walk the merged statement makes of it
+    (strict order, the same ef_search and max_scan_tuples, the same predicate), read to its
+    own ``deep`` nearest visible chunks; the merged statement's ``deep`` nearest are the
+    ``deep`` nearest of those, which is what is kept per vector here; then the same
+    ``_per_item`` cut on the main connection. A partition walk that fails (its statement
+    limit included) fails the list, as the one statement did: never a list without it.
+    Partitions are read from the catalog (``chunk_vectors.attached``), plus the default
+    partition's rows (any kind none of them holds). Each walk holds one of the host-wide
+    ``slots`` (``WalkSlots``) while its connection is open: past them it waits, never fails."""
+    from operating.pg import chunk_vectors
+    slots = WALK_SLOTS if slots is None else slots
+    slots._count(conn)   # read here, on this thread's own connection
+    parts = chunk_vectors.attached(conn)
+    wanted = scope.get("kinds")
+    kinds = sorted(k for k in parts if wanted is None or k in wanted)
+    if not all(chunk_vectors.KIND.match(k) for k in parts):
+        raise ValueError("kind_invalid")
+    # each kind a literal, so the planner keeps one partition even in a generic plan (a
+    # parameter list is pruned only in a custom one: 3.7 s of sequential reads measured)
+    walks = [f"AND v.kind = '{k}'" for k in kinds]
+    # the default partition: every kind no partition is attached for
+    walks.append("AND v.kind <> ALL(ARRAY[" + ",".join(f"'{k}'" for k in sorted(parts))
+                 + "]::text[])" if parts else "")
+    ef = _narrow_ef(ef_search, deep)
+
+    def walk(part: str, vector: str) -> list[tuple[str, float]]:
+        with slots.hold(conn), lend() as c:
+            with c.transaction():
+                # the merged statement's settings, sent in one round trip
+                c.execute("; ".join(filter(None, (
+                    f"SET LOCAL statement_timeout = {max(int(timeout_ms), 1)}"
+                    if timeout_ms is not None else "",
+                    "SET LOCAL hnsw.iterative_scan = strict_order",
+                    f"SET LOCAL hnsw.ef_search = {ef}",
+                    f"SET LOCAL hnsw.max_scan_tuples = {MAX_SCAN_TUPLES}"))))
+                rows = c.execute(_narrow_inner(part), _params(
+                    scope, v=vector, model=model, deep=deep)).fetchall()
+            return [(str(cid), float(s)) for cid, s in rows if s is not None]
+
+    pool = _walk_pool()
+    literal = [_vector(v, dim) for v in vectors]
+    futures = [[pool.submit(walk, part, vec) for part in walks] for vec in literal]
+    best: dict[str, float] = {}
+    error: BaseException | None = None
+    for per_vector in futures:
+        found: list[tuple[str, float]] = []
+        for future in per_vector:
+            try:
+                found += future.result()
+            except BaseException as exc:  # noqa: BLE001 - the first failure fails the list
+                error = error or exc
+        if error is not None:
+            continue
+        found.sort(key=lambda kv: (-kv[1], kv[0]))
+        found = found[:deep]
+        if not found:
+            continue
+        rows = conn.execute(
+            _per_item("SELECT u.chunk_id, u.s FROM unnest(%(ids)s::text[], "
+                      "%(ss)s::float8[]) AS u(chunk_id, s)"),
+            {"ids": [cid for cid, _ in found], "ss": [s for _, s in found],
+             "limit": limit}).fetchall()
+        for chunk_id, sim in rows:
+            if sim is not None and float(sim) > best.get(chunk_id, -2.0):
+                best[chunk_id] = float(sim)
+    if error is not None:
+        raise error
     return sorted(best.items(), key=lambda kv: (-kv[1], kv[0]))[:limit]
 
 
@@ -477,23 +670,37 @@ class _Common:
 
 COMMON = _Common()
 
-_COUNT_OF = f"""SELECT l, (SELECT count(*) FROM (SELECT 1 FROM search.chunks c
-                                WHERE c.tsv @@ quote_literal(l)::tsquery AND {PERM} {KINDS}
+# Each lexeme's tsquery is made once, before the chunk scan (a MATERIALIZED row set): the
+# scan's condition is then ``tsv @@ <a value>``, one leakproof operator, which row-level
+# security lets run first on the word index. Written in the scan as
+# ``tsv @@ quote_literal(l)::tsquery`` it holds a non-leakproof call over a column, so under
+# the search policy the reader's scan filtered every readable row instead (BM25 5x slower
+# for a reader; Spark copy 12-10). The rows and the plan without RLS are the same.
+_LEXEMES = """WITH l AS MATERIALIZED (SELECT x AS lexeme, quote_literal(x)::tsquery AS q
+                                         FROM unnest(%(scan)s::text[]) AS x)"""
+_COUNT_OF = f"""{_LEXEMES}
+               SELECT l.lexeme, (SELECT count(*) FROM (SELECT 1 FROM search.chunks c
+                                WHERE c.tsv @@ l.q AND {PERM} {KINDS}
                                 LIMIT %(cap)s) x)
-                FROM unnest(%(scan)s::text[]) AS l"""
-_ROWS_OF = f"""SELECT l.lexeme, c.chunk_id, length(c.tsv),
+                FROM l"""
+_ROWS_OF = f"""{_LEXEMES}
+               SELECT l.lexeme, c.chunk_id, length(c.tsv),
                    {_ITEM_KEY.replace("i.", "c.")},
                    ARRAY(SELECT u.lexeme || ' ' || coalesce(array_length(u.positions, 1), 1)
                          FROM unnest(c.tsv) u WHERE u.lexeme = ANY(%(lexemes)s::text[]))
-               FROM unnest(%(scan)s::text[]) AS l(lexeme),
+               FROM l,
                LATERAL (SELECT c.chunk_id, c.tsv, c.source_handle FROM search.chunks c
-                        WHERE c.tsv @@ quote_literal(l.lexeme)::tsquery AND {PERM} {KINDS}
+                        WHERE c.tsv @@ l.q AND {PERM} {KINDS}
                         LIMIT %(cap)s) c"""
 
 
-def bm25(conn: Any, scope: dict[str, Any], texts: Sequence[str], limit: int
-         ) -> list[tuple[str, float]]:
-    """Okapi BM25 over the rows this reader may read, ranked before anything is cut:
+def bm25(conn: Any, scope: dict[str, Any], texts: Sequence[str], limit: int, *,
+         box_index: bool = True) -> list[tuple[str, float]]:
+    """Okapi BM25 over the rows this reader may read, ranked before anything is cut.
+
+    With ``PLX_SEARCH_WORDS_PROCESS=1`` the list is the search process's (exact over every
+    readable row, ``sealed_search.words_service``); ``box_index=False`` for a database the
+    process does not index (the old-mail store), which is always read here. Otherwise:
 
     * a lexeme Postgres's column statistics hold as common (``COMMON``, 1% of the rows
       or more) is never scanned; its document frequency is its share of the readable
@@ -513,7 +720,13 @@ def bm25(conn: Any, scope: dict[str, Any], texts: Sequence[str], limit: int
     if not lexemes:
         return []
     from operating import sealed_search
-    if sealed_search.enabled():   # switch OFF in production (docs/sealed-search.md)
+    if box_index and sealed_search.words_routed():   # the process's exact list (bm25-exact-1210)
+        try:
+            return sealed_search.words_service().bm25(scope, lexemes, limit)
+        except sealed_search.SealedSearchUnavailable as exc:
+            # fail safe: the database's list below, logged and named in the search's notes
+            sealed_search.note_fallback("bm25", exc)
+    elif sealed_search.enabled():   # switch OFF in production (docs/sealed-search.md)
         try:
             return sealed_search.service().bm25(scope, lexemes, limit)
         except sealed_search.SealedSearchUnavailable as exc:

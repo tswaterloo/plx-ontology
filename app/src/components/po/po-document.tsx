@@ -171,24 +171,43 @@ export function custodyLine(c: Custody): string {
   return parts.join(" · ");
 }
 
+// the order's money as each system states it (the page's facts, each named by its system) and
+// each system's own status word: shown as stated, never one chosen
+const MONEY_FACT = /^(Total|Before tax|Tax|Outstanding with tax|Lines total|Received)\b/;
+const SYSTEM_WORD = /^(FileMaker says|Portal says|BC says|Sage complete)$/;
+
 export function PoDocument({ door, lifecycle, read, custody, number, linesVsHeader }: { door: BizPage; lifecycle: LifecyclePo | null; read: LifecycleRead; custody: Custody | null; number: string; linesVsHeader?: { lines: { amount: string; currency: string }; header: { amount: string; currency: string } } | null }) {
   const stepOf = (k: string) => lifecycle?.steps.find((s) => s.step === k);
-  const total = fact(door, "Total");
+  const moneyFacts = door.facts.filter((x) => MONEY_FACT.test(x.label));
+  const total = moneyFacts[0]?.value ?? fact(door, "Total");
+  const words = door.facts.filter((x) => SYSTEM_WORD.test(x.label));
   return (
     <div className="space-y-8 py-5" data-testid="po-document">
       <section aria-label="Order header">
         <dl className="grid grid-cols-2 gap-x-8 gap-y-5 sm:grid-cols-4" data-testid="detail-stats">
           <Field label="PO number" value={{ text: door.title || number, day: null, number: null, money: null, href: null, hidden: false, why: null } as BizCell} />
           <Field label="Supplier" value={fact(door, "Supplier")} />
-          <Field label="Status" value={fact(door, "Status")} />
+          <div>
+            <Field label="Status" value={fact(door, "Status")} />
+            {words.map((w) => (
+              <dd key={w.label} className="mt-1 text-[14px] leading-5 text-muted" data-testid="system-status">
+                {w.label} {w.value.text ?? ""}
+              </dd>
+            ))}
+          </div>
           <Field label="Ordered" value={fact(door, "Ordered", "Order date")} />
           <Field label="Needed by" value={fact(door, "Needed by")} />
           <Field label="Promised" value={fact(door, "Promised")} />
           <Field label="Buyer" value={fact(door, "Buyer", "Buyer name")} />
           {fact(door, "Days late") && <Field label="Days late" value={fact(door, "Days late")} />}
           <div>
-            <dt className="text-[14px] leading-5 text-muted">{door.facts.find((x) => x.label.startsWith("Total"))?.label ?? "Total"}</dt>
+            <dt className="text-[14px] leading-5 text-muted">{moneyFacts[0]?.label ?? door.facts.find((x) => x.label.startsWith("Total"))?.label ?? "Total"}</dt>
             <dd className="mt-0.5 text-[20px] leading-7 font-semibold tabular-nums text-fg">{empty(total) ? <span className="text-[16px] font-normal text-muted">{NONE}</span> : <Cell c={total as BizCell} />}</dd>
+            {moneyFacts.slice(1).map((m) => (
+              <dd key={m.label} className="mt-1 text-[14px] leading-5 text-muted tabular-nums" data-testid="po-money">
+                {m.label}: <Cell c={m.value} />
+              </dd>
+            ))}
             {linesVsHeader && (
               <dd className="mt-1 text-[14px] leading-5 text-muted" data-testid="lines-vs-header">
                 Lines add to {money(linesVsHeader.lines as never)}. Order header says {money(linesVsHeader.header as never)}

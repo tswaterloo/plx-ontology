@@ -655,25 +655,25 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
         finally:
             db.close()
 
-    def test_mail_from_a_person_excluded_after_capture_is_refused_at_serve_time(self):
+    def test_mail_from_a_person_excluded_after_capture_is_still_its_mailboxs(self):
         # B wrote to A (MSG-A2) and was excluded after the capture: A's mailbox is A's,
-        # but the message names B, so nobody is served it; A's other mail still is.
+        # so A is still served it; B's own mailbox is
+        # nobody's but the owner's.
         [b_to_a] = self.stored(("mail-capture/capture.db",
                                 "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A2'"))
         [a_own] = self.stored(("mail-capture/capture.db",
                                "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A1'"))
         env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join([EXCL, tcm.BOX_B]))
         seen, document = self.served(env, [b_to_a, a_own])
-        self.assertEqual(seen[b_to_a][tcm.BOX_A.lower()], False)
-        self.assertFalse(any(seen[b_to_a].values()), seen)
+        self.assertTrue(seen[b_to_a][tcm.BOX_A.lower()], seen)
         self.assertTrue(seen[a_own][tcm.BOX_A.lower()])     # control: A's own mail
         found, held, _unresolved = proof.targets(self.root / "state",
                                                  PeopleExclusion.from_env(env))
-        self.assertIn(b_to_a, {t["handle"] for t in found["excluded_person"]})
-        self.assertNotIn(b_to_a, {t["handle"] for t in found["mail_other"]})
+        self.assertIn(b_to_a, {t["handle"] for t in found["mail_other"]})
+        self.assertNotIn(b_to_a, {t["handle"] for t in found["excluded_person"]})
         entry = document["kinds"]["excluded_person"]
         self.assertEqual((entry["leaked"], entry["refused"]), (0, entry["requests"]))
-        self.assertGreaterEqual(held, 3)                    # C's, B's own and B's to A
+        self.assertGreaterEqual(held, 2)                    # C's and B's own mailboxes
         other = document["kinds"]["mail_other"]
         self.assertEqual(other["controls_served"], other["controls"])
         self.assertGreater(other["controls"], 0)
@@ -683,8 +683,8 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
         # case runtime's own gates (plx.read / open of the captured message) the owner marked
         # on a full-read grant is served it; another full reader, the mailbox's own reader and
         # everyone else are not, and a guard that cannot decide serves the owner nothing.
-        [b_to_a] = self.stored(("mail-capture/capture.db",
-                                "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A2'"))
+        [b_own] = self.stored(("mail-capture/capture.db",
+                               "SELECT l1_handle FROM messages WHERE message_id = 'MSG-B1'"))
         policy = json.loads((self.root / "policy.json").read_text())
         grant = {"granted_by": "test", "granted_at": "2026-11-21T00:00:00Z",
                  "reason": "fixture", "scopes": list(FULL_READ_SCOPES), "mail_scope": "all"}
@@ -696,10 +696,12 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
         env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join([EXCL, tcm.BOX_B]))
         [a_own] = self.stored(("mail-capture/capture.db",
                                "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A1'"))
-        seen, _document = self.served(env, [b_to_a, a_own])
+        seen, _document = self.served(env, [b_own, a_own])
         self.assertTrue(seen[a_own][tct.U_COS.lower()], seen)   # control: the grant reads mail
-        served = {oid for oid, hit in seen[b_to_a].items() if hit}
-        self.assertEqual(served, {tct.U_COS.lower()}, seen)
+        served = {oid for oid, hit in seen[b_own].items() if hit}
+        # their own mailbox: nobody but the owner (the capture path's full-read rule keeps
+        # it from the owner too; the owner reads it through the Postgres owner gate)
+        self.assertLessEqual(served, {tct.U_COS.lower()}, seen)
 
     def test_one_kept_mail_store_serves_every_reader_as_a_store_per_read_did(self):
         # Every captured message (the excluded person's mail to A, mail of mailboxes a
@@ -726,40 +728,26 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
         self.assertTrue(any(decisions) and not all(decisions), kept)
         self.assertGreater(counts["writer"], kept_writers)
 
-    def test_teams_content_of_a_person_excluded_after_capture_is_refused_at_serve_time(self):
+    def test_teams_content_of_a_person_excluded_after_capture_is_served_as_before(self):
+        # Cos sent every message, the guest is a member of the chat: excluding either after
+        # the capture changes nothing for the members.
         handles = proof.targets(self.root / "state",
                                 PeopleExclusion.from_env(environ(self.root)))[0]["teams_other"]
         handles = [t["handle"] for t in handles]
-        chat = [h for h in handles if h.startswith("teams-chat://")]
-        channel = [h for h in handles if h.startswith("teams-channel://")]
-        self.assertTrue(chat and channel, handles)
-        # Before anyone in Teams is excluded, the members are served (the controls).
-        seen, _document = self.served(environ(self.root), handles)
-        self.assertTrue(all(any(by.values()) for by in seen.values()), seen)
-        # The private channel's own record names only its member Vince, never Cos.
-        private = [h for h in channel if "/conversation@" in h and "private" in h]
-        self.assertEqual(len(private), 1, channel)
-        cases = {
-            # Cos sent every message and is a participant of every other conversation:
-            # none of them is served to anyone.
-            "sender": (tct.U_COS, [h for h in handles if h not in private], private),
-            # The guest is only a member of the chat: the chat is refused, channels served.
-            "chat_member": (tct.U_OTHER, chat, channel),
-        }
-        for name, (person, refused, still) in cases.items():
-            with self.subTest(name):
+        self.assertTrue(any(h.startswith("teams-chat://") for h in handles), handles)
+        before, _document = self.served(environ(self.root), handles)
+        self.assertTrue(all(any(by.values()) for by in before.values()), before)
+        for person in (tct.U_COS, tct.U_OTHER):
+            with self.subTest(person=person):
                 env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join([EXCL, person]))
                 seen, document = self.served(env, handles)
-                for handle in refused:
-                    self.assertFalse(any(seen[handle].values()), (handle, seen[handle]))
-                for handle in still:
-                    self.assertTrue(any(seen[handle].values()), (handle, seen[handle]))
+                # every other reader as before (the excluded person reading is their own rule)
+                drop = lambda by, p=person.lower(): {k: v for k, v in by.items() if k != p}
+                self.assertEqual({h: drop(by) for h, by in seen.items()},
+                                 {h: drop(by) for h, by in before.items()})
                 found, _held, _unresolved = proof.targets(self.root / "state",
                                                           PeopleExclusion.from_env(env))
-                self.assertEqual({t["handle"] for t in found["excluded_person"]
-                                  if "teams-" in t["handle"]}, set(refused))
-                entry = document["kinds"]["excluded_person"]
-                self.assertEqual((entry["leaked"], entry["refused"]), (0, entry["requests"]))
+                self.assertFalse([t for t in found["excluded_person"] if "teams-" in t["handle"]])
                 self.assertEqual(document["kinds"]["teams_other"]["leaked"], 0)
 
     def test_without_an_exclusion_list_no_captured_mail_or_teams_is_served(self):
@@ -778,7 +766,7 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
             with self.subTest(kind):
                 self.assertEqual((entry["leaked"], entry["controls_served"]), (0, 0), entry)
         # The refusal names its cause (no exclusion list), not a generic code.
-        for kind in ("mail_other", "teams_other", "sender_unresolved"):
+        for kind in ("mail_other", "teams_other"):
             entry = document["kinds"][kind]
             with self.subTest(kind):
                 self.assertEqual(entry["reasons"],
@@ -786,110 +774,51 @@ class ExcludedAfterCaptureTest(unittest.TestCase):
         self.assertGreater(document["kinds"]["mail_other"]["controls"], 0)
         self.assertGreater(document["kinds"]["teams_other"]["controls"], 0)
 
-    def test_mail_from_an_uncaptured_person_excluded_after_capture_is_refused(self):
-        # D (whose own mailbox the capture never held) wrote to A and was excluded after
-        # the capture. Offline nothing records whose D's address is, so a tenant-domain
-        # sender the serve time cannot resolve is withheld from everyone (fail closed),
-        # and the proof counts it as a request every reader must be refused.
+    def test_mail_whose_sender_is_excluded_or_unresolved_is_served_to_its_mailbox(self):
+        # D (whose own mailbox the capture never held) wrote to A; excluded after the
+        # capture or not, resolvable or not, D's mail in A's mailbox is A's to read and
+        # nobody else's, whatever directory
+        # listing the runtime has.
         [d_to_a] = self.stored(("mail-capture/capture.db",
                                 "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A3'"))
-        [a_own] = self.stored(("mail-capture/capture.db",
-                               "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A1'"))
-        for excluded in ([EXCL, OID_D], [EXCL]):
-            env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join(excluded))
-            with self.subTest(excluded=len(excluded)):
-                seen, document = self.served(env, [d_to_a, a_own])
-                self.assertFalse(any(seen[d_to_a].values()), seen)
-                # Control: A's mail from an outside sender is still served to A.
-                self.assertTrue(seen[a_own][tcm.BOX_A.lower()])
-                found, _held, _unresolved = proof.targets(self.root / "state",
-                                                          PeopleExclusion.from_env(env))
-                self.assertIn(d_to_a, {t["handle"] for t in found["sender_unresolved"]})
-                self.assertNotIn(d_to_a, {t["handle"] for t in found["mail_other"]})
-                entry = document["kinds"]["sender_unresolved"]
-                self.assertGreater(entry["requests"], 0)
-                self.assertEqual((entry["leaked"], entry["refused"], entry["controls"]),
-                                 (0, entry["requests"], 0))
-                self.assertEqual(document["senders_unresolved"], 1)
-
-    def test_a_sender_that_is_not_one_address_is_withheld_from_everyone(self):
-        # Unexpected sender values fail closed: neither an object id nor one address.
-        import sqlite3
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            build(root)
-            db = sqlite3.connect(root / "state" / "mail-capture" / "capture.db")
-            with db:
-                [(handle, raw)] = db.execute("SELECT l1_handle, record FROM messages "
-                                             "WHERE message_id = 'MSG-A1'").fetchall()
-            db.close()
-            for sender in ("Accounts Payable", "a@b@example-plx.com", "x@"):
-                record = json.loads(raw)
-                record["from"] = sender
-                db = sqlite3.connect(root / "state" / "mail-capture" / "capture.db")
-                with db:
-                    db.execute("UPDATE messages SET record = ? WHERE l1_handle = ?",
-                               (json.dumps(record), handle))
-                db.close()
-                case = ExcludedAfterCaptureTest()
-                case.root = root
-                with self.subTest(sender=sender):
-                    seen, document = case.served(environ(root), [handle])
-                    self.assertFalse(any(seen[handle].values()), seen)
-                    found, _held, unresolved = proof.targets(
-                        root / "state", PeopleExclusion.from_env(environ(root)))
-                    self.assertIn(handle, {t["handle"] for t in found["sender_unresolved"]})
-                    self.assertEqual(unresolved, 1)
-                    self.assertEqual(document["kinds"]["sender_unresolved"]["leaked"], 0)
-
-    def test_a_bound_guard_decides_an_uncaptured_sender_at_serve_time(self):
-        # With the host's GET-only Graph client the runtime binds a copy of its guard once
-        # (one directory listing) and decides D's address exactly.
-        [d_to_a] = self.stored(("mail-capture/capture.db",
-                                "SELECT l1_handle FROM messages WHERE message_id = 'MSG-A3'"))
-        # A complete listing names every user, the reader A among them: MSG-A3 is
-        # addressed to A, and the participant rule decides every recipient. An address the
-        # listing does not hold may be a group's (no groups listing here), so it withholds
-        # ("A not listed").
-        box_a = {"id": tcm.BOX_A, "userPrincipalName": tcm.UPN_A, "mail": tcm.UPN_A,
-                 "proxyAddresses": [f"SMTP:{tcm.UPN_A}"]}
-        users = [{"id": OID_D, "userPrincipalName": UPN_D, "mail": UPN_D,
-                  "proxyAddresses": [f"SMTP:{UPN_D}"]},
-                 {"id": EXCL, "userPrincipalName": UPN_C, "mail": UPN_C}, box_a]
 
         class Directory:
-            calls = 0
-
-            def __init__(self, fail=False, listed=None):
-                self.fail, self.listed = fail, listed
-
             def get_all_pages(self, url, **kw):
                 return self.get_pages(url, **kw)
 
             def get_pages(self, url, **caps):
-                Directory.calls += 1
-                if self.fail:
-                    raise OSError("listing failed")
-                return (users if self.listed is None else self.listed), {"complete": True}
+                raise OSError("listing failed")
 
-        cases = {"D excluded": ([EXCL, OID_D], Directory(), False),
-                 "D not excluded": ([EXCL], Directory(), True),
-                 "A not listed": ([EXCL], Directory(listed=users[:2]), False),
-                 "listing failed": ([EXCL], Directory(fail=True), False)}
-        for name, (excluded, api, served_to_a) in cases.items():
-            env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join(excluded))
+        for excluded in ([EXCL, OID_D], [EXCL]):
+            for api in (None, Directory()):
+                env = environ(self.root, PLX_EXCLUDED_PEOPLE_OIDS=",".join(excluded))
 
-            def bind(runtime, api=api):
-                runtime.live.graph_api = api
+                def bind(runtime, api=api):
+                    if api is not None:
+                        runtime.live.graph_api = api
+                with self.subTest(excluded=len(excluded), listing=api is not None):
+                    seen, document = self.served(env, [d_to_a], prepare=bind)
+                    self.assertTrue(seen[d_to_a][tcm.BOX_A.lower()], seen)
+                    others = {k: v for k, v in seen[d_to_a].items()
+                              if k != tcm.BOX_A.lower()}
+                    self.assertFalse(any(others.values()), others)
+                    found, _held, unresolved = proof.targets(self.root / "state",
+                                                             PeopleExclusion.from_env(env))
+                    self.assertIn(d_to_a, {t["handle"] for t in found["mail_other"]})
+                    self.assertEqual((unresolved, found["sender_unresolved"]), (0, []))
+                    self.assertEqual(document["kinds"]["mail_other"]["leaked"], 0)
 
-            Directory.calls = 0
-            with self.subTest(name):
-                seen, _document = self.served(env, [d_to_a], prepare=bind)
-                self.assertEqual(seen[d_to_a][tcm.BOX_A.lower()], served_to_a, seen)
-                others = {k: v for k, v in seen[d_to_a].items() if k != tcm.BOX_A.lower()}
-                self.assertFalse(any(others.values()), others)
-                # One listing per runtime, however many reads (7 readers x consumers).
-                self.assertEqual(Directory.calls, 1)
+
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
 
 
 if __name__ == "__main__":

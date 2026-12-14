@@ -22,7 +22,14 @@ A table's conversion is a spec (JSON), written by whoever owns the encrypted col
                   "drop_source": true}],
      "tablespace": "plx_data2", "parts": 64, "workers": 8,
      "drop_indexes": ["emails_subject_trgm"], "views_sql": "path/to/views.sql",
-     "keyring": "production"}
+     "keyring": "production", "label": {"access_class": "access_class", "handle": "handle"}}
+
+``label`` (required) names the row's access label as the crypto service's door reads it (its
+``access_class`` and ``handle`` SQL over the row, the same as the service's column config):
+every value is sealed as a v2 envelope bound to it, so a row relabelled afterwards does not
+open through the door until it is sealed again with its new label. ``"label": null`` says the
+column is not served through the door (v1, unbound; the door refuses such values). A missing
+``label`` fails closed: the spec must say which.
 
 ``scope_sql`` and ``period_sql`` are SQL expressions over the row (the scope an opaque id); a
 row whose source value is not NULL but whose scope or period is NULL stops the run (never
@@ -74,7 +81,7 @@ import psycopg
 from psycopg import sql
 
 from operating.crypto.classes import DataClass
-from operating.crypto.envelope import Envelope, Field
+from operating.crypto.envelope import AccessLabel, Envelope, Field
 from operating.crypto.errors import CryptoError
 from operating.crypto.keys import KeyRing
 
@@ -87,7 +94,8 @@ DEFAULT_MAX_MINUTES = 110.0
 EXACT_PARTS_MAX_ROWS = 5_000_000
 SPEC_FIELDS = {"table", "key", "columns", "tablespace", "parts", "workers", "drop_indexes",
                "views_sql", "keyring", "batch_rows", "min_free_gb", "drop_columns",
-               "constraints_sql"}
+               "constraints_sql", "label"}
+LABEL_FIELDS = {"access_class", "handle"}
 COLUMN_FIELDS = {"source", "target", "class", "scope_sql", "period_sql", "drop_source",
                  "only_where"}
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
@@ -120,6 +128,14 @@ class Column:
     only_where: Optional[str] = None   # seal only these rows (the rest keep their plaintext)
 
 
+@dataclass(frozen=True)
+class Label:
+    """The SQL of a row's access label (``envelope.AccessLabel``): its class (an integer) and
+    its handle (text, or None when the door reads no handle)."""
+    access_class_sql: str
+    handle_sql: Optional[str]
+
+
 @dataclass
 class Spec:
     schema: str
@@ -146,6 +162,8 @@ class Spec:
     parent: Optional[str] = None
     bound: Optional[str] = None
     parent_drops: tuple[str, ...] = ()
+    # the row's access label every value is bound to (None: explicitly unbound, v1)
+    label: Optional[Label] = None
 
     @property
     def key(self) -> str:
@@ -249,13 +267,26 @@ def load_spec(data: dict | str | Path) -> Spec:
     if any(not _IDENT.match(c) for c in drops) or set(drops) & (
             {c.source for c in columns} | {c.target for c in columns} | set(keys)):
         raise ConvertError("drop_columns must be other columns than the key and the sealed ones")
+    if "label" not in data:
+        raise ConvertError("spec needs \"label\": the row's access label the values are bound "
+                           "to ({\"access_class\": sql, \"handle\": sql or null}), or null "
+                           "for values the crypto service's door never serves")
+    raw_label, label = data["label"], None
+    if raw_label is not None:
+        if not isinstance(raw_label, dict) or set(raw_label) - LABEL_FIELDS \
+                or not isinstance(raw_label.get("access_class"), str) \
+                or not raw_label["access_class"].strip() \
+                or not isinstance(raw_label.get("handle"), (str, type(None))) \
+                or (isinstance(raw_label.get("handle"), str) and not raw_label["handle"].strip()):
+            raise ConvertError("label is {\"access_class\": sql, \"handle\": sql or null}")
+        label = Label(raw_label["access_class"], raw_label.get("handle"))
     schema, name = table.split(".")
     return Spec(schema, name, keys, columns, data.get("tablespace"),
                 int(data.get("parts") or 16), int(data.get("workers") or 4),
                 int(data.get("batch_rows") or 5000), list(data.get("drop_indexes") or []),
                 data.get("views_sql"), data.get("keyring"),
                 float(data.get("min_free_gb", DEFAULT_MIN_FREE_GB)), drops,
-                data.get("constraints_sql"))
+                data.get("constraints_sql"), label=label)
 
 
 def rehearsal_keyring() -> KeyRing:
@@ -280,9 +311,17 @@ def _frag(text: str) -> sql.SQL:
 
 
 def production_keyring() -> KeyRing:
-    """The Postgres key table and AWS KMS: built with the comms key store (not in this
-    library yet), so a production conversion cannot start before it exists."""
-    raise ConvertError("the production keyring (Postgres key table + KMS) is not built yet")
+    """The crypto service's key table with an ENCRYPT-ONLY writer (``operating.crypto_service.
+    capture.writer_keyring``, config ``PLX_CRYPTO_SERVICE_CONFIG``): the conversion seals with
+    fresh per-run keys it can never unwrap, so no process but the crypto service ever holds a
+    key that opens the converted rows. A spec's ``scope_sql`` must then be a capture-batch
+    scope (``'all:capture-batch:<run>'``) and ``period_sql`` a month; anything else is refused
+    by the key provider. ``rollback`` after a swap needs the rows opened: not possible here."""
+    from operating.crypto_service.capture import writer_keyring
+    path = os.environ.get("PLX_CRYPTO_SERVICE_CONFIG") or ""
+    if not path:
+        raise ConvertError("PLX_CRYPTO_SERVICE_CONFIG is not set")
+    return writer_keyring(Path(path))
 
 
 KEYRINGS: dict[str, Callable[[], KeyRing]] = {"rehearsal": rehearsal_keyring,
@@ -741,9 +780,11 @@ def _copy_rows(conn, spec: Spec, envelope: Envelope, where: sql.Composable, para
                                            for c in cols)
     scopes = [sql.SQL("({})::text").format(_frag(c.scope_sql)) for c in cols]
     periods = [sql.SQL("({})::text").format(_frag(c.period_sql)) for c in cols]
-    query = sql.SQL("SELECT {rk}, {k}, {cols}, {scopes}, {periods} FROM {src} WHERE ({w}){only}").format(
+    query = sql.SQL("SELECT {rk}, {k}, {cols}, {scopes}, {periods}, {label} FROM {src} "
+                    "WHERE ({w}){only}").format(
         rk=_row_key_sql(spec), k=sql.SQL(", ").join(keys), cols=sql.SQL(", ").join(read),
-        scopes=sql.SQL(", ").join(scopes), periods=sql.SQL(", ").join(periods), src=src, w=where,
+        scopes=sql.SQL(", ").join(scopes), periods=sql.SQL(", ").join(periods),
+        label=_label_sql(spec), src=src, w=where,
         only=sql.SQL(" AND ({})").format(staged_only) if selective else sql.SQL(""))
     staged = []
     with conn.cursor() as cur:
@@ -751,7 +792,8 @@ def _copy_rows(conn, spec: Spec, envelope: Envelope, where: sql.Composable, para
         for row in cur:
             k, kv = row[0], row[1:1 + nk]
             values = row[1 + nk:1 + nk + n]
-            sc, pe = row[1 + nk + n:1 + nk + 2 * n], row[1 + nk + 2 * n:]
+            sc, pe = row[1 + nk + n:1 + nk + 2 * n], row[1 + nk + 2 * n:1 + nk + 3 * n]
+            label = _label_of(spec, row[1 + nk + 3 * n:])
             out = []
             for col, value, scope, period in zip(cols, values, sc, pe):
                 if value is None:
@@ -763,9 +805,9 @@ def _copy_rows(conn, spec: Spec, envelope: Envelope, where: sql.Composable, para
                 where_ = Field(col.data_class, spec.sealed_table, col.target, scope)
                 if direction == "seal":
                     out.append(envelope.seal(where_, k, bytes(value) if isinstance(
-                        value, (bytes, bytearray, memoryview)) else value, period))
+                        value, (bytes, bytearray, memoryview)) else value, period, label))
                 else:
-                    out.append(envelope.open(where_, k, bytes(value)))
+                    out.append(envelope.open(where_, k, bytes(value), label))
             if any(v is not None for v in out):
                 staged.append((*kv, *out))
     sig = hashlib.sha256(json.dumps([key_types, n]).encode()).hexdigest()[:12]
@@ -821,6 +863,19 @@ def _copy_rows(conn, spec: Spec, envelope: Envelope, where: sql.Composable, para
             src=src, tmp=tmp, join=join, w=where), params)
         copied = cur.rowcount
     return copied, len(staged)
+
+
+def _label_sql(spec: Spec) -> sql.Composable:
+    """The two label columns of a copy statement (NULLs when the spec is unbound)."""
+    if spec.label is None:
+        return sql.SQL("NULL::integer, NULL::text")
+    handle = (sql.SQL("({})::text").format(_frag(spec.label.handle_sql))
+              if spec.label.handle_sql else sql.SQL("NULL::text"))
+    return sql.SQL("({})::integer, {}").format(_frag(spec.label.access_class_sql), handle)
+
+
+def _label_of(spec: Spec, got: Sequence[Any]) -> Optional[AccessLabel]:
+    return None if spec.label is None else AccessLabel(got[0], got[1])
 
 
 def _part_where(spec: Spec, lo: Optional[str], hi: Optional[str], key_type: str) -> tuple:
@@ -1194,12 +1249,49 @@ def rollback(conn, spec: Spec, envelope: Envelope, *, lock_timeout: str = "10s")
     return step
 
 
+KEY_TABLES = ("crypto_svc.data_keys",)   # the wrapped keys the sealed rows need to open
+RESTORE_RECORD = "restore-test.json"     # deploy/backup/plx_backup.py record_restore_test
+
+
+def restorable_backup(conn, spec: Spec, root: Optional[Path] = None) -> dict:
+    """The restore test that makes dropping the plaintext safe, or ``ConvertError``: the last
+    restore test (``plx-restore-test.service``: ``plx_backup.py restore-test`` restores the
+    newest daily set into a throwaway database and records ``<PLX_BACKUP_DIR>/restore-test.json``)
+    passed, restored this table and the key table, and its backup set was taken after the swap
+    (so it holds the sealed rows and the keys they were sealed under). Missing, unreadable,
+    failed, older or partial: refused."""
+    base = root or Path(os.environ.get("PLX_BACKUP_DIR") or "/data/backups")
+    try:
+        record = json.loads((base / RESTORE_RECORD).read_text("utf-8"))
+    except (OSError, ValueError) as error:
+        raise ConvertError(f"no readable restore-test record in {base}: run the restore "
+                           "test after the next backup first") from error
+    if not isinstance(record, dict) or record.get("schema") != "plx-restore-test/v1" \
+            or record.get("ok") is not True:
+        raise ConvertError("the last restore test did not pass")
+    restored = set(record.get("restored_tables") or ())
+    missing = [t for t in (spec.table, *KEY_TABLES) if t not in restored]
+    if missing:
+        raise ConvertError(f"the last restore test did not restore {', '.join(missing)}")
+    row = conn.execute("SELECT at FROM crypto.convert_state WHERE tbl = %s",
+                       (spec.table,)).fetchone()
+    try:
+        import calendar
+        taken = calendar.timegm(time.strptime(str(record.get("stamp")), "%Y%m%dT%H%M%SZ"))
+    except ValueError as error:
+        raise ConvertError("the restore-test record names no backup stamp") from error
+    if row is None or taken <= row[0].timestamp():
+        raise ConvertError("the last restored backup was taken before the swap")
+    return record
+
+
 def finish(conn, spec: Spec) -> dict:
     """Drop ``t__plain`` (the old plaintext row versions go with its files) and the capture
     tables."""
     step, _ = step_of(conn, spec)
     if step != "swapped":
         raise ConvertError(f"{spec.table} is at step {step}, not swapped")
+    restorable_backup(conn, spec)
     size = conn.execute("SELECT pg_total_relation_size(%s)",
                         (_regclass(conn, spec.schema, spec.plain),)).fetchone()[0]
     _drop_capture(conn, spec, spec.name)

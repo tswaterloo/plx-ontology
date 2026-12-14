@@ -201,6 +201,60 @@ class EnvelopeTests(Base):
         with self.assertRaises(DecryptError):
             self.env.open(MAIL, "msg-1", swapped)
 
+    def test_access_label_binding(self):
+        """v2 binds the row's access label (the door's access_class and handle): any other
+        label, or none, does not open; v1 opens only where no label is checked; a header
+        flipped between versions, an unknown version and a malformed label are refused."""
+        from operating.crypto.envelope import (ENVELOPE_V1, ENVELOPE_V2, AccessLabel, open_rows,
+                                               parse_header)
+        from operating.crypto.errors import LabelError
+        lab = AccessLabel(4, "h-1")
+        v2 = self.env.seal(MAIL, "r", "hello", "2026-11", lab)
+        v1 = self.env.seal(MAIL, "r", "hello", "2026-11")
+        self.assertEqual((v2[0], v1[0], len(v2), len(v1)), (ENVELOPE_V2, ENVELOPE_V1, len(v1), len(v1)))
+        self.assertEqual(self.env.open(MAIL, "r", v2, AccessLabel(4, "h-1")), b"hello")
+        self.assertEqual(open_rows(self.ring, MAIL, ["r"], [v2], [lab]), [b"hello"])
+        self.assertEqual(self.env.open(MAIL, "r", v1), b"hello")
+        for other in (AccessLabel(5, "h-1"), AccessLabel(4, "h-2"), AccessLabel(None, "h-1"),
+                      AccessLabel(4, None), AccessLabel(None, None), AccessLabel(4, ""),
+                      AccessLabel(-4, "h-1")):
+            with self.subTest(label=other):
+                with self.assertRaises(DecryptError):
+                    self.env.open(MAIL, "r", v2, other)
+                with self.assertRaises(DecryptError):
+                    open_rows(self.ring, MAIL, ["r"], [v2], [other])
+        # NULL and "" are different labels; so are a None class and none at all
+        nul = self.env.seal(MAIL, "r", "x", "2026-11", AccessLabel(None, None))
+        with self.assertRaises(DecryptError):
+            self.env.open(MAIL, "r", nul, AccessLabel(None, ""))
+        self.assertEqual(self.env.open(MAIL, "r", nul, AccessLabel(None, None)), b"x")
+        with self.assertRaises(LabelError):
+            self.env.open(MAIL, "r", v2)                         # v2 without its label
+        with self.assertRaises(LabelError):
+            open_rows(self.ring, MAIL, ["r"], [v2])
+        with self.assertRaises(LabelError):
+            self.env.open(MAIL, "r", v1, lab)                    # v1 where a label is checked
+        with self.assertRaises(LabelError):
+            open_rows(self.ring, MAIL, ["r"], [v1], [lab])
+        got = self.env.open_many(MAIL, [("r", v1), ("r", v2)], strict=False, labels=[lab, lab])
+        self.assertIsInstance(got[0], Unreadable)
+        self.assertIsInstance(got[0].error, LabelError)
+        self.assertEqual(got[1], b"hello")
+        for flip, label in ((bytes([ENVELOPE_V1]) + v2[1:], None),
+                            (bytes([ENVELOPE_V2]) + v1[1:], lab)):
+            with self.assertRaises(DecryptError):            # a downgrade or upgrade
+                self.env.open(MAIL, "r", flip, label)
+        with self.assertRaises(FormatError):
+            parse_header(bytes([3]) + v2[1:])
+        for bad in (AccessLabel(True, "h"), AccessLabel("4", "h"), AccessLabel(4.0, "h"),
+                    AccessLabel(4, b"h"), (4, "h")):
+            with self.subTest(bad=bad), self.assertRaises(FormatError):
+                self.env.seal(MAIL, "r", "x", "2026-11", bad)
+        with self.assertRaises(FormatError):
+            open_rows(self.ring, MAIL, ["r"], [v2], [AccessLabel("4", "h-1")])
+        with self.assertRaises(FormatError):
+            open_rows(self.ring, MAIL, ["r", "s"], [v2, v2], [lab])
+
     def test_nonces_never_repeat(self):
         blobs = [self.env.seal(MAIL, "r", b"same", "2026-11") for _ in range(20_000)]
         nonces = {b[18:30] for b in blobs}
@@ -342,6 +396,19 @@ class RotationTests(Base):
         self.assertEqual(self.env.open(MAIL, "m59", new["m59"]), b"t59")
         again = list(rotation.reencrypt(self.env, MAIL, [(k, b, "2026-11") for k, b in new.items()]))
         self.assertEqual(sum(b.already_current for b in again), 60)
+        # a label-bound value keeps its binding (sealed again with the row's label); one
+        # given without its label is refused, never re-sealed unbound
+        from operating.crypto.envelope import AccessLabel
+        from operating.crypto.errors import LabelError
+        lab = AccessLabel(2, "h")
+        bound = self.env.seal(MAIL, "b", "kept", "2026-11", lab)
+        self.ring.rotate(DataClass.COMMS, "mbx-0001", "2026-11")
+        with self.assertRaises(LabelError):
+            list(rotation.reencrypt(self.env, MAIL, [("b", bound, "2026-11")]))
+        moved = [r for b in rotation.reencrypt(self.env, MAIL, [("b", bound, "2026-11", lab)])
+                 for r in b.rows]
+        self.assertEqual(moved[0][1][0], 2)
+        self.assertEqual(self.env.open(MAIL, "b", moved[0][1], lab), b"kept")
 
 
 class BlindIndexTests(Base):

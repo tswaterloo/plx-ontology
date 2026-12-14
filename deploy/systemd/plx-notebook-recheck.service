@@ -1,0 +1,33 @@
+# The notebook's nightly re-check (operator_api/notebook_recheck.py): every current fact with a
+# stored check has its statement re-run read-only (READ ONLY transaction, 30 s per statement)
+# on PLX_PG_DSN from the API's environment. A fact whose evidence no longer holds is marked
+# contradicted with what changed, and retired after the grace period (kept, never deleted).
+# A check that cannot run exits 1 (the unit fails, so the failure reaches a person). Writes
+# only the API's notebook under its state directory.
+[Unit]
+Description=PLX notebook re-check (facts whose evidence no longer holds are marked contradicted)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/workbench-api.env
+# Reads no business system: only the business views (SEC-S-05).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+# the API's own state directory (its PLX_API_ARGS --state-dir, from workbench-api.env above)
+ExecStart=/data/venv/bin/python3 -m operator_api.notebook_recheck nightly
+Slice=plx-bg.slice
+Nice=15
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=1G
+MemoryMax=2G
+MemorySwapMax=256M
+TimeoutStartSec=1h
+UMask=0077

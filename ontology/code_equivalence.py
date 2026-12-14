@@ -91,6 +91,24 @@ _IMAGE_OCR: Mapping[str, tuple[str | None, str]] = {
         "fa8c5c80af674319c8e0e12c9417664627e00fc01684e455af1835deb9367e6c"),
 }
 
+# The PDF structural walk's operand visitor:
+# ``document_understanding.pdf_page_text`` gains the
+# keyword ``operand_visitor`` (pypdf's ``visitor_operand_before``), so ``operator_api.
+# doc_layout`` and ``report_pages`` open PDFs through the one reader. Without it the function
+# runs exactly as before (the new branch is taken only when it is passed), and no line
+# outside ``pdf_page_text`` moved. Nothing that derives, reads, keeps members, projects,
+# runs the delta or extracts mentions calls ``pdf_page_text`` at all (call graph:
+# ontology/tests/test_code_equivalence.py PdfOperandPinTest); its callers are the Workbench's
+# document tools (doc_fill, doc_style, doc_layout, report_pages). Measured on 200 real PDFs
+# (100 mail attachments, 100 SharePoint files) on a Spark: read_pages, extract_document and
+# every pdf_page_text mode equal, output for output, in both trees. ``then`` is main's file
+# (0b006ab428, the T11 train's), the one the current keys were made with.
+_PDF_OPERANDS: Mapping[str, tuple[str | None, str]] = {
+    "integrations/document_understanding.py": (
+        "e0a4d70a3f0001c0236105476583c234c1b711bc192f1844863c2133c6515b72",
+        "5f86a8c094e1d67db07d91356da9b7188318736e037cebd309f3764e7affbd08"),
+}
+
 # The transport out of the derivation (writes owner, 11-18): the mail
 # source's people relation (``ontology.project``'s ``_exclusion``, read as records like
 # capture_mail's) imported ``integrations.people_exclusion``, which imports
@@ -130,11 +148,14 @@ VALUES: Mapping[str, Mapping[str, str]] = {"document_code": {
 # ``derivation``: ``project.derivation_files``
 # paths; ``readings_code``: ``captured_text.READING_MODULES`` module names (of which only
 # captured_text moved).
+# _IMAGE_OCR is retired from the groups: document_understanding moved past its ``now`` at
+# 0b006ab428 (the T11 train, a declared migration that re-keyed), so it can never hold
+# again; _PDF_OPERANDS lists the same file at main's version, and a file sits in one group.
 CHANGES: Mapping[str, tuple[Mapping[str, tuple[str | None, str]], ...]] = {
-    "derivation": (_ZSTD, _ACL_STATE, _IMAGE_OCR, _TRANSPORT_OUT),
+    "derivation": (_ZSTD, _ACL_STATE, _PDF_OPERANDS, _TRANSPORT_OUT),
     "readings_code": ({"integrations.captured_text": _ZSTD["integrations/captured_text.py"]},
                       {"integrations.document_understanding":
-                       _IMAGE_OCR["integrations/document_understanding.py"]}),
+                       _PDF_OPERANDS["integrations/document_understanding.py"]}),
 }
 
 

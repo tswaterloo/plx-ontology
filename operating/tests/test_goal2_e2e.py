@@ -2447,14 +2447,14 @@ class FollowUpOnTheTwinTest(unittest.TestCase):
 
 class AnswererTests(Goal2World):
     """gap-follow-ups-one-path (LOG-07, EXE-07): every who_can_answer goal 2 and the action
-    path write is a Portal Department code (seed-rules.ts@48d76e835:19-38 ROUTING_DEPARTMENTS,
-    read here through employee_permissions' own copy) or a typed ``undeclared:`` label, from
+    path write is a Portal Department code (the process format's owner_role, the codes
+    ``operating.answerers`` routes to) or a typed ``undeclared:`` label, from
     the one resolver (operating/answerers.py)."""
 
     def routed(self, who):
-        from operating.employee_permissions import PORTAL_DEPARTMENT_CODES
+        from operating import answerers
         for label in who:
-            self.assertTrue(label in set(PORTAL_DEPARTMENT_CODES.values())
+            self.assertTrue(label in answerers.departments()
                             or (label.startswith("undeclared:") and len(label) > 11), label)
 
     def test_follow_ups_and_the_mc_escalation_name_a_department_or_an_undeclared_owner(self):

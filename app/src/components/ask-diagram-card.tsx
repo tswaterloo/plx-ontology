@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, Code2, Copy, Download, Eye, Maximize2, Workflow, X } from "@/lib/icons";
 import { sanitizeSvg } from "@/lib/sanitize-svg";
+import { useLater } from "@/lib/use-later";
 
 const TOOLBAR_BTN =
   "inline-flex h-7 items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-colors hover:border-border hover:bg-surface-2 hover:text-fg cursor-pointer disabled:opacity-50";
@@ -59,6 +60,7 @@ export function AskDiagramCard({
   lang: "svg" | "mermaid";
   source: string;
 }) {
+  const later = useLater();
   const [showSource, setShowSource] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -81,7 +83,7 @@ export function AskDiagramCard({
   const handleCopy = async () => {
     if (await copyString(source)) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      later(() => setCopied(false), 1800);
     }
   };
 

@@ -54,7 +54,10 @@ TEXT_PATH = "row.content_text"
 ATTACHED_TO = "Attachment.attached_to"
 IN_ATTACHMENT = "ContainerMember.in_attachment"
 SENT_BY = {"customer": "Email.sent_by_customer", "supplier": "Email.sent_by_supplier"}
-RETIRED = re.compile(r"(?i)\b(do ?n[o']?t use|don'?t use|not in use|inactive|obsolete)\b")
+# "use BICW12 only": a redirect to the code that replaced the account (0746bb943e; dropped by
+# 27d930ea09's merge of the definitions), a code carrying a digit so "use of" is no redirect
+RETIRED = re.compile(r"(?i)\b(do ?n[o']?t use|don'?t use|not in use|inactive|obsolete"
+                     r"|use\s+[a-z0-9][a-z0-9-]*\d[a-z0-9-]*)\b")
 
 
 def is_retired(name: Any) -> bool:

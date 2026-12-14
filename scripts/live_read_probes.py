@@ -300,14 +300,15 @@ QUERYABLE_ROWS = 100   # x bindings per type stays inside probe_binding's 20 x 5
 GROUP_SIZE = 50   # the live verifier MAX_ITEMS: a longer recorded list is only a count
 # The reads' deadline: the catalog read, then the bound relations read QUERYABLE_READERS at a
 # time (the mirror's sync reads up to four at once; the service refuses a sixth concurrent
-# request), each reader its own fixed share in name order. The catalog pinned from the
-# 2026-10-26 live read binds 248: if every read takes the client's whole 40 s timeout, one
-# reader's 62 reads are 2,480 s, so the catalog read plus every share fits this deadline with
-# room for the catalog to grow to ~470 bound relations (one reader alone would be 9,920 s,
-# past it). Pages already read are still projected and probed for up to the grace after it
-# (seconds for 248 x 100 rows), so a slow read phase never wastes what it read; the daily
-# spec's 5400 s timeout covers budget + one read in flight + grace.
-QUERYABLE_BUDGET_SECONDS = 4800.0
+# request), each reader its own fixed share in name order. Since the 12-06 binding steps the
+# schema binds 588: if every read takes the client's whole 40 s timeout, one reader's 147
+# reads are 5,880 s, so the catalog read plus every share fits this deadline with room to
+# ~596 bound relations (one reader alone would be 23,520 s, past it). Pages already read are
+# still projected and probed for up to the grace after it, so a slow read phase never wastes
+# what it read; the daily spec's 6,400 s timeout covers budget + one read in flight + grace,
+# under the daily ceiling (7,200 s): past ~650 bound relations this needs a fifth reader the
+# service does not allow, so tests.test_schema_queryable_probe fails first (said, not cut).
+QUERYABLE_BUDGET_SECONDS = 6000.0
 QUERYABLE_GRACE_SECONDS = 300.0
 QUERYABLE_READERS = 4
 # The spec declares the floor (expect.json_min.queryable_share: the share of bound relations

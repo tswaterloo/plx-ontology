@@ -943,13 +943,13 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
         # 12-05: test records are a stated bucket (record_class), the last; an undated live
         # order is counted and flagged (undated), never left out, as a BC pilot order is
         # (bc_pilot, record_class = 'pilot')
-        self.assertEqual(open_ids, ["copy_of_record", "order_entry_forms", "not_live",
+        self.assertEqual(open_ids, ["copy_of_record", "order_entry_forms", "nothing_outstanding",
                                     "test_records", "undated", "bc_pilot"])
         booked_ids = [p["id"] for p in ms.parameters_of(all_m["orders_booked"])]
-        self.assertEqual(booked_ids, ["order_entry_forms", "not_in_sage", "test_records",
+        self.assertEqual(booked_ids, ["copy_of_record", "order_entry_forms", "not_in_sage", "test_records",
                                       "bc_pilot"])
         late_ids = [p["id"] for p in ms.parameters_of(all_m["late_orders"])]
-        self.assertEqual(late_ids, ["copy_of_record", "order_entry_forms", "not_live",
+        self.assertEqual(late_ids, ["copy_of_record", "order_entry_forms", "nothing_outstanding",
                                     "test_records", "bc_pilot"])
 
         # Waterfall predicates: bucket 0 negates nothing; bucket 1 negates only bucket 0;
@@ -957,18 +957,20 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
         m_open = all_m["open_orders"]
         w0 = ms.effective_where(m_open, {}, only="copy_of_record")
         self.assertIn("= 'copy_of_record'", w0)
-        self.assertNotIn("<> 'live'", w0)
+        self.assertNotIn("= 'nothing_outstanding'", w0)
         self.assertNotIn("filemaker", w0)
 
         w1 = ms.effective_where(m_open, {}, only="order_entry_forms")
         self.assertIn("(= 'copy_of_record')" if False else "'copy_of_record') IS NOT TRUE", w1)
         self.assertIn("coalesce(source_systems, '') = 'filemaker'", w1)
-        self.assertNotIn("<> 'live'", w1)
+        self.assertNotIn("= 'nothing_outstanding'", w1)
 
-        w2 = ms.effective_where(m_open, {}, only="not_live")
+        # 12-08: the third bucket is a stated fact (nothing owed), never "not live" (stale)
+        w2 = ms.effective_where(m_open, {}, only="nothing_outstanding")
         self.assertIn("'copy_of_record') IS NOT TRUE", w2)
         self.assertIn("= 'filemaker') IS NOT TRUE", w2)
-        self.assertIn("<> 'live'", w2)
+        self.assertIn("= 'nothing_outstanding'", w2)
+        self.assertNotIn("'live'", w2)
 
     @unittest.skipUnless(_pg_available(), "Postgres test cluster not reachable")
     def test_disjoint_waterfall_exact_partition_in_scratch_pg(self) -> None:
@@ -1030,13 +1032,13 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
                 (
                     "open_orders",
                     {},
-                    [{}, {"copy_of_record": True}, {"order_entry_forms": True}, {"not_live": True},
+                    [{}, {"copy_of_record": True}, {"order_entry_forms": True}, {"nothing_outstanding": True},
                      {"test_records": True}],
                 ),
                 (
                     "late_orders",
                     {},
-                    [{}, {"not_live": True}, {"order_entry_forms": True}],
+                    [{}, {"nothing_outstanding": True}, {"order_entry_forms": True}],
                 ),
                 (
                     "orders_booked",
@@ -1092,9 +1094,11 @@ class MeasuresDisjointWaterfallTests(unittest.TestCase):
                         if mid == "open_orders" and not params:
                             self.assertEqual(buckets["copy_of_record"], {"h5", "h6"})
                             self.assertEqual(buckets["order_entry_forms"], {"h7", "h8"})
-                            self.assertEqual(buckets["not_live"], {"h9", "h10"})
+                            # 12-08: only the stated fact (nothing owed) is left out; the
+                            # quiet h9 (stale on an old table) is owed and counted
+                            self.assertEqual(buckets["nothing_outstanding"], {"h10"})
                             self.assertEqual(buckets["test_records"], {"h13"})
-                            self.assertEqual(buckets["__included__"], {"h1", "h2", "h3", "h4", "h11"})
+                            self.assertEqual(buckets["__included__"], {"h1", "h2", "h3", "h4", "h9", "h11"})
                         if mid == "orders_booked" and not params:
                             self.assertEqual(buckets["order_entry_forms"], {"h6", "h7", "h8"})
                             self.assertEqual(buckets["not_in_sage"], {"h3", "h4", "h5", "h15"})
@@ -1115,7 +1119,7 @@ class ViewColumnsTests(unittest.TestCase):
         def _cell(val, *, handle, marks="[]", path="row.p", num=None, currency=None, unit=None):
             return bv.Cell(
                 value=val, num=num, currency=currency, field_path=path,
-                rank=1, marks=marks, handle=handle, unit=unit,
+                recorded_at=None, marks=marks, handle=handle, unit=unit,
             )
 
         sp_h = "sharepoint-list://site-a/list-1/42@g1-10"
@@ -1201,7 +1205,7 @@ class ViewColumnsTests(unittest.TestCase):
         def _c(val, *, handle, path, marks="[]", num=None, currency=None, unit=None):
             return bv.Cell(
                 value=val, num=num, currency=currency, field_path=path,
-                rank=1, marks=marks, handle=handle, unit=unit,
+                recorded_at=None, marks=marks, handle=handle, unit=unit,
             )
 
         so_h = "api://sage.oe_order_header/SO-100"

@@ -398,7 +398,7 @@ class Hygiene:
     """Item 2: no core dumps anywhere; key holders never dump; Postgres and sealed search never swap."""
     name = "hygiene"
     SYSCTLS = ("kernel.core_pattern", "fs.suid_dumpable")
-    UNITS = ("plx-api.service", "postgresql@17-main.service")
+    UNITS = ("plx-api.service", "plx-ingest.service", "postgresql@17-main.service")
 
     @staticmethod
     def dropins() -> list[tuple[str, str]]:
@@ -610,19 +610,36 @@ class PgLog:
             blockers.append(f"a role or database setting overrides the file: {line}")
         return blockers
 
+    AUTO_RECORD = "/etc/plx/doors/pglog-auto-before.json"
+
+    def auto_conf(self, host: Host) -> dict[str, str]:
+        """The privacy settings ALTER SYSTEM set (postgresql.auto.conf is read after conf.d, so
+        each one would override the file): name -> the value as written there."""
+        names = ", ".join(f"'{n}'" for n in self.settings())
+        return json.loads(host.sql(
+            "SELECT coalesce(json_object_agg(name, setting), '{}') FROM pg_file_settings "
+            f"WHERE sourcefile LIKE '%/postgresql.auto.conf' AND name IN ({names})") or "{}")
+
     def apply(self, host: Host, args) -> list[Act]:
         names = ", ".join(f"'{n}'" for n in self.settings())
         before = host.sql(f"SELECT json_object_agg(name, setting) FROM pg_settings "
                           f"WHERE name IN ({names})")
+        auto = self.auto_conf(host)
         target = f"{args.conf_d}/{PG_PRIVACY_CONF.name}"
-        return _record(host, "/etc/plx/doors/pglog-before.json",
-                       "the values before, for the record", before + "\n") + [
+        acts = _record(host, "/etc/plx/doors/pglog-before.json",
+                       "the values before, for the record", before + "\n")
+        if auto:
+            acts += _record(host, self.AUTO_RECORD, "the ALTER SYSTEM values, for undo",
+                            json.dumps(auto, sort_keys=True) + "\n")
+        return acts + [
             Act("the privacy settings (loads last in conf.d)", path=target,
                 text=PG_PRIVACY_CONF.read_text()),
             Act("the server reads the files without an error (before any reload)",
                 sql="SELECT count(*) FROM pg_file_settings WHERE error IS NOT NULL",
                 expect=lambda out: None if out.strip() == "0" else
                 f"{out.strip()} config lines have errors", put_back_on_fail=True),
+            *[Act(f"ALTER SYSTEM's {name} would override the file", sql=f"ALTER SYSTEM RESET {name}")
+              for name in sorted(auto)],
             Act("reload (no restart, no effect on queries)", sql="SELECT pg_reload_conf()")]
 
     def verify(self, host: Host, args) -> list[str]:
@@ -642,7 +659,11 @@ class PgLog:
         return problems
 
     def undo(self, host: Host, args) -> list[Act]:
-        return [Act("the conf file removed, the record removed", restore=True),
+        saved = _read(host, self.AUTO_RECORD)
+        auto = json.loads(saved) if saved else {}
+        return [*[Act(f"ALTER SYSTEM's {name} as it was", sql=f"ALTER SYSTEM SET {name} = "
+                      "'" + value.replace("'", "''") + "'") for name, value in sorted(auto.items())],
+                Act("the conf file removed, the records removed", restore=True),
                 Act("reload", sql="SELECT pg_reload_conf()")]
 
 

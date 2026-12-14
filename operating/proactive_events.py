@@ -1326,9 +1326,9 @@ def vendor_no_reply(st: Any, as_of: date, *, gap: Callable, cites: Callable,
             senders = {o: (values[o].get("sender") or "").strip().casefold()
                        for o in copies.get(conversation, ())}
             told = {o: recipients(values[o]) for o in copies.get(conversation, ())}
-            if any(not s or "@" not in s or (internal(s) and not people.identity_clear(s))
+            if any(not s or "@" not in s or (internal(s) and not people.participant_clear(s))
                    for s in senders.values()) or any(
-                    found is False or any(internal(a) and not people.identity_clear(a)
+                    found is False or any(internal(a) and not people.participant_clear(a)
                                           for a in found or ())
                     for found in told.values()):
                 uncleared.add(order)   # someone of ours not cleared (or no sender): unjudged

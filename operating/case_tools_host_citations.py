@@ -129,24 +129,6 @@ class CapturedCitations(RuntimeCitations):
         return super().field_text(handle, field_path, actor)
 
 
-def _carried_withheld(citations: Any, stores: Callable[[], Any], handle: str,
-                      memo: dict) -> bool:
-    """Whether a mail attachment citation (or a member, or a page of it) is withheld
-    from every reader for the mail it carries (DOC-008:
-    ``MailCaptureStore.carried_withholds`` with the runtime's people guard), decided once
-    per call (``memo``); any failure withholds it."""
-    if "#" not in handle:
-        return False
-    key = ("carried", handle)
-    if key not in memo:
-        try:
-            with stores() as store:
-                memo[key] = store.carried_withholds(handle, citations._people())
-        except Exception:  # noqa: BLE001 - not decided: withheld
-            memo[key] = True
-    return memo[key]
-
-
 def _member_container(handle: str) -> str | None:
     """The container handle of a container member citation (with or without a page;
     ``integrations.captured_text.member_handle``), else None."""

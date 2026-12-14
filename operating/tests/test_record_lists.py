@@ -6,6 +6,7 @@ import unittest
 
 from operating import page_reads, record_lists as rl
 from operating.pg import business_views as bv
+from operating.pg.copies_sql import disputes_select
 
 
 class RecordListSpecs(unittest.TestCase):
@@ -40,12 +41,31 @@ class RecordListSpecs(unittest.TestCase):
         self.assertNotIn("requested_date", po)
         self.assertEqual(rl.specs()["purchase_orders"].sort, "order_date")
 
-    def test_the_batches_on_hold_filter_is_the_measures_own_definition(self):
+    def test_a_yes_no_filter_is_the_columns_own_value_never_a_measure(self):
+        """12-09: no measure re-reads a column (whether a batch is really held is the model's
+        judgement, asked): the batches' on-hold filter is the stored flag, NULL its own third
+        choice, as every other yes/no filter."""
         from operating import measures
         sql = rl.queries()["list__batches__count"].sql
-        self.assertIn(measures.where_sql("batches_on_hold"), sql)   # cancelled batches are on no hold
-        self.assertNotIn('"on_hold" IS NOT DISTINCT', sql)
-        # every other yes/no filter is the column's own value, a NULL one its own third choice
+        self.assertNotIn(measures.where_sql("batches_on_hold"), sql)
+        self.assertIn("(%(f_on_hold)s = 'no' AND NOT \"on_hold\")", sql)
+        self.assertIn(("unknown", "Not recorded"), rl.boolean_values("batches", "on_hold"))
+
+    def test_on_hold_yes_leaves_out_records_their_own_status_says_cancelled(self):
+        """Review 12-10: every cancelled batch carries the on-hold flag (2,073 of 2,632 live),
+        so "yes" leaves out rows whose own status is the source's exact "Cancelled" and offers
+        them as a choice of their own, said in its label: no row lost, none guessed."""
+        sql = rl.queries()["list__batches__count"].sql
+        self.assertIn("(%(f_on_hold)s = 'yes' AND \"on_hold\" AND NOT coalesce(\"status\" IN "
+                      "('Cancelled'), false))", sql)
+        self.assertIn("(%(f_on_hold)s = 'ended' AND \"on_hold\" AND coalesce(\"status\" IN "
+                      "('Cancelled'), false))", sql)
+        values = dict(rl.boolean_values("batches", "on_hold"))
+        self.assertEqual(set(values), {"yes", "no", "ended", "unknown"})
+        self.assertIn("Cancelled", values["yes"])
+        # a flag with no ended status declared stays the plain column
+        self.assertNotIn("ended", dict(rl.boolean_values("lots", "on_hold")))
+        self.assertNotIn(("unknown", "Not recorded"), rl.boolean_values("purchase_orders", "pilot"))
         sql = rl.queries()["list__sales_orders__count"].sql
         self.assertIn('"of_record" = (%(f_of_record)s = \'yes\')', sql)
         self.assertIn('"of_record" IS NULL', sql)
@@ -62,7 +82,10 @@ class RecordListSpecs(unittest.TestCase):
                 for direction in ("asc", "desc"):
                     q = reads[rl.list_name(spec.view, c.name, direction)]
                     self.assertEqual(set(q.params), set(re.findall(r"%\((\w+)\)s", q.sql)))
-                    self.assertIn("handle, withheld FROM", q.sql)
+                    # the row's handle, withheld cells and disputed copies (said in place
+                    # of a blank, ``copies_sql.said``)
+                    self.assertIn("handle, withheld, " + disputes_select(spec.view) + " FROM",
+                                  q.sql)
                     self.assertTrue(q.sql.rstrip().endswith("OFFSET %(offset)s"))
             self.assertIn(f"list__{spec.view}__count", reads)
         # they are the ones the page door answers (an unknown name is refused there)
@@ -101,12 +124,20 @@ class RecordListSpecs(unittest.TestCase):
         self.assertIn(measures.base_where_sql("orders_booked"), sql)
         self.assertIn("'quotes'", rl.queries()["list__sales_orders__left_out"].sql)
 
-    def test_a_late_sort_reads_the_days_of_the_rows_the_late_measure_counts(self):
+    def test_days_late_and_the_verdict_are_the_stored_columns_never_a_measure(self):
+        """A list cell is the column as the view holds it: no late measure blanks a row's days
+        or turns a verdict into "late (not counted)" (12-09: what is really late is the model's)."""
         from operating import measures
-        for view, measure in (("sales_orders", "late_orders"), ("purchase_orders", "late_purchase_orders")):
+        for view, measure in (("sales_orders", "late_orders"),
+                              ("purchase_orders", "late_purchase_orders")):
             sql = rl.queries()[rl.list_name(view, "days_late", "desc")].sql
-            self.assertIn(f"CASE WHEN coalesce({measures.where_sql(measure)}, false) THEN \"days_late\" END", sql)
+            self.assertNotIn(measures.where_sql(measure), sql)
+            self.assertIn('SELECT "', sql)
             self.assertIn('ORDER BY "days_late" DESC NULLS LAST', sql)
+            self.assertEqual(rl.shown_sql(view, "days_late"), '"days_late"')
+        self.assertEqual(rl.shown_sql("purchase_orders", "verdict"), '"verdict"')
+        self.assertNotIn("not counted", rl.queries()["list__purchase_orders__choices"].sql)
+        self.assertFalse(hasattr(rl, "measured_filters"))
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@ import {
 } from "@/lib/icons";
 import { useEffect, useRef, useState } from "react";
 import { loadStoredBenchmarks, saveStoredBenchmarks } from "@/components/insights/benchmarks-panel";
-import { WhyDidItChange } from "@/components/insights/why";
 import { human } from "@/components/charts/scale";
 import { sendNoteFeedback } from "@/lib/api";
 import { cn } from "@/lib/cn";
@@ -410,14 +409,12 @@ export function DeepResearchPanel({
   item,
   data,
   initialMode = null,
-  hasMeasureWhy = false,
   onAskPrompt,
   onPreserveScroll,
 }: {
   item: InsightInfo;
   data: InsightResult;
   initialMode?: ResearchMode | null;
-  hasMeasureWhy?: boolean;
   onAskPrompt?: (prompt: string) => void;
   onPreserveScroll?: (fn: () => void) => void;
 }) {
@@ -461,7 +458,8 @@ export function DeepResearchPanel({
     });
 
     if (nextMode === "why") {
-      if (!hasMeasureWhy && onAskPrompt) {
+      if (onAskPrompt) {
+        // the model works out why it changed, asked in the page's box, on this click
         onAskPrompt(`Why did "${item.title}" change recently? Break down the main drivers.`);
       }
       return;
@@ -617,7 +615,7 @@ export function DeepResearchPanel({
     <div className="space-y-2.5 rounded-lg border border-border/80 bg-surface/40 p-2.5" data-testid={`deep-research-${item.id}`}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Deep analysis actions">
-          <button
+          {onAskPrompt && <button
             type="button"
             aria-pressed={mode === "why"}
             onClick={() => void runAnalysis("why")}
@@ -626,7 +624,7 @@ export function DeepResearchPanel({
           >
             <GitBranch className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
             Why did this change?
-          </button>
+          </button>}
           <button
             type="button"
             aria-pressed={mode === "forecast"}
@@ -729,17 +727,6 @@ export function DeepResearchPanel({
       )}
 
       {/* Active Deep Research Output */}
-      {mode === "why" && hasMeasureWhy && (
-        <div className="rounded-md border border-border/70 bg-bg p-2.5" data-testid={`deep-why-${item.id}`}>
-          <WhyDidItChange
-            id={item.id}
-            testId={`deep-why-body-${item.id}`}
-            autoStart
-            currency={data.drawn?.currency ?? null}
-          />
-        </div>
-      )}
-
       {(mode === "forecast" || mode === "anomalies") && (
         <div className="space-y-2 rounded-md border border-border/70 bg-bg p-2.5 text-[12px]" data-testid={`deep-${mode}-${item.id}`}>
           {busy ? (

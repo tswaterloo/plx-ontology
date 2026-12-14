@@ -85,7 +85,7 @@ def keyed_invoice(rec: Any, kind: str | None, record_class: str | None,
        ("shipment_handle", "text", f"handle of linked shipment ({AR_OPEN}.shipment; join shipments on handle)")],
       reads=(AR_OPEN, "Customer", "SalesOrder", "SalesInvoice", "Shipment"),
       memos=("customers", "chains", "ar_open", "invoices", "ar_invoices"),
-      covers=False, version=6, classed=True,
+      covers=False, version=8, classed=True,
       grain=("customer_code", "document_number", "document_type"))   # every AR document stays in records too
 def _receivable_documents(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)

@@ -471,8 +471,8 @@ describe("AnswerCard", () => {
   });
 
   it("marks the early verdict as not confirmed when the answer errors or is stopped", () => {
-    for (const error of ["The Workbench server failed on this request. Try again.", "Stopped. Ask again whenever you're ready."]) {
-      const { unmount } = render(<AnswerCard turn={{ id: "t", question: "q", phase: "error", streamed: "", steps: [], verdict: "PO 90412 is 12 days late.", error }} />);
+    for (const error of ["The Workbench server failed on this request. Try again.", "Stopped."]) {
+      const { unmount } = render(<AnswerCard turn={{ id: "t", question: "q", phase: "error", streamed: "", steps: [], verdict: "PO 90412 is 12 days late.", error, ...(error === "Stopped." ? { stopped: true } : {}) }} />);
       const shown = screen.getByTestId("direct-answer");
       expect(shown).toHaveTextContent(/^Early reading, not confirmed/);
       expect(shown).toHaveTextContent("PO 90412 is 12 days late.");
@@ -998,12 +998,23 @@ describe("AnswerCard: the analyst's shape", () => {
 });
 
 describe("answer prose", () => {
-  it("spaces PO numbers one way and says the late sentence once, short", async () => {
+  it("formats explicit record numbers and dates without changing the wording", async () => {
     const { prose } = await import("./answer-card");
     expect(prose("PO100095: 111 days late. An open purchase order needed by 2026-07-14 has no supplier confirmation")).toBe(
-      "PO 100095: 111 days late, needed by 14 Jul 2026; no supplier confirmation",
+      "PO 100095: 111 days late. An open purchase order needed by 14 Jul 2026 has no supplier confirmation",
     );
     expect(prose("See PO 4809 and SO77120.")).toBe("See PO 4809 and SO 77120.");
+  });
+
+  it("preserves uncertainty, missing records and untyped identifiers", async () => {
+    const { prose } = await import("./answer-card");
+    for (const line of [
+      "Oldest: 12345",
+      "Longest late: 123456",
+      "I can't find that purchase order: 12345",
+      "I couldn't find records you can see that answer this.",
+      "I found related records but could not confirm an answer from what you can see.",
+    ]) expect(prose(line)).toBe(line);
   });
 });
 

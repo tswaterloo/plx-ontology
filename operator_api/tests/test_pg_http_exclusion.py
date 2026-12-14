@@ -8,11 +8,12 @@ and projected while nobody was excluded. First, each mailbox's reader (no owner)
 their own mailbox's mail on Postgres and not the other's. Then mailbox A's owner is
 excluded the way an operator does it while the API runs (the list file rewritten; nothing
 restarted or rebuilt). From then on no route a reader uses (suggest, the record page and
-its history, explore, record pack and brief views, a mail record's or the person's own
-page, Ask and what its planner was shown, Home, the briefing and late lists) returns any of
-that person's mail or record, to the mailbox's own reader, to the other mailbox's reader,
-or to the owner-equivalent reader granted every mailbox and relation; the supplier's mail
-stays visible to its readers (the exclusion takes out exactly that person's records).
+its history, explore, record pack and brief views, a mail record's page, Ask and what its
+planner was shown, Home, the briefing and late lists) returns anything of that person's
+own mailbox, to the mailbox's own reader, to the other mailbox's reader, or to the
+owner-equivalent reader granted every mailbox and relation. What that person wrote to
+mailbox B is B's and stays visible to its readers, as the supplier's mail does (owner
+decisions 2026-11-21 and 2026-11-23: only their own data is withheld).
 
 Found by this test (CT-T-06): a case runtime kept the list it started with, so after a
 person was excluded the record page and Ask of a reader already served kept showing mail
@@ -69,8 +70,8 @@ OPS, QUALITY, PURCHASING = (case_fixtures.OPERATIONS, case_fixtures.QUALITY,
                             case_fixtures.PURCHASING)
 READERS = {"mailbox A reader": (ORDERS, OPS), "mailbox B reader": (FINANCE, OPS),
            "owner": (ORDERS, FINANCE, OPS, QUALITY, PURCHASING)}
-# Words only the excluded person's mail carries, and the person's own identifiers.
-HIDDEN = ("ZEDHIDEAONE", "ZEDHIDEBONE", "MSG-A1", "MSG-B1", UPN_A, BOX_A)
+# Words only the excluded person's own mailbox carries.
+HIDDEN = ("ZEDHIDEAONE", "MSG-A1")
 KEPT = "ZEDKEEPBTWO"   # the supplier's mail to mailbox B
 NOBODY = "0e0e0e0e-0000-4000-8000-00000000e0e1"   # the capture's own excluded id
 
@@ -283,17 +284,19 @@ class ExclusionEndToEnd(unittest.TestCase):
                       for hidden in HIDDEN if hidden in text]
             if name == "mailbox A reader":
                 continue
-            # the supplier's mail stays: its page, its suggestion and what Ask read
-            kept = [path for path, text in got.items() if KEPT in text]
-            self.assertIn(f"/api/object/Email/{quote(self.mail_id('MSG-B2'), safe='')}",
-                          kept, name)
-            self.assertIn("/api/suggest?q=zedkeep", kept, name)
+            # the supplier's mail stays, and so does what A wrote to B: their pages
+            for message, word in (("MSG-B2", KEPT), ("MSG-B1", "ZEDHIDEBONE")):
+                kept = [path for path, text in got.items() if word in text]
+                self.assertIn(f"/api/object/Email/{quote(self.mail_id(message), safe='')}",
+                              kept, (name, message))
+            self.assertIn("/api/suggest?q=zedkeep",
+                          [path for path, text in got.items() if KEPT in text], name)
         self.assertEqual(leaks, [])
-        # the excluded person's own records are not found at all, for any reader
+        # the excluded person's own mailbox is not found at all, for any reader; their
+        # mail in mailbox B is
         owner = self.client(READERS["owner"])
-        for object_id in (self.mail_id("MSG-A1"), self.mail_id("MSG-B1"),
-                          next(p for p in self.people if BOX_A in p)):
-            self.assertEqual(self.page(owner, object_id).status_code, 404, object_id)
+        self.assertEqual(self.page(owner, self.mail_id("MSG-A1")).status_code, 404)
+        self.assertEqual(self.page(owner, self.mail_id("MSG-B1")).status_code, 200)
 
 
 if __name__ == "__main__":

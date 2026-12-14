@@ -216,6 +216,8 @@ class ColdFolderCadenceTests(unittest.TestCase):
                     mock.patch.object(MailScope, "builtin", lambda: SYNTHETIC), \
                     mock.patch.object(capture_mail.MailCaptureStore, "store_bytes",
                                       side_effect=AssertionError("store_bytes must be skipped")), \
+                    mock.patch.object(capture_mail.MailCaptureStore, "_measure_keys_bytes",
+                                      side_effect=AssertionError("unexpected dbstat scan")), \
                     mock.patch.object(capture_mail.MailCapture, "_coverage",
                                       side_effect=AssertionError("_coverage must be skipped")):
                 code = graph_read.main([

@@ -4,8 +4,7 @@
    ``past_eta`` fix, and persistent MCP subprocess reuse in ``_LiveSqlSession``.
 2. Entra directory binding on ``operator_api`` ``people_guard()`` / ``_instruct_guard()`` /
    ``Memory.for_backend()`` (fail-closed preserved), group-readable SharePoint blob modes
-   (``0o750``/``0o640``), ``PermissionError`` warning in ``_read_sp_blob``, and read-only
-   ``doc_read_tool`` ``egress_withheld`` message ("so it is not opened here").
+   (``0o750``/``0o640``) and ``PermissionError`` warning in ``_read_sp_blob``.
 3. Scheduled calendar reminders excluded from ``memory.asked_to_keep()`` and suppressed in
    ``simple_ask.told_stated()`` when calendar ``plx.prepare_write`` succeeded.
 4. Primary vs secondary/caveat entity anchoring in ``Active Thread State``.
@@ -31,7 +30,6 @@ from integrations import people_exclusion as pe
 from operating import ontology_tools_sql as sqlt
 from operator_api import ask_evidence as ae
 from operator_api import backend_warm as bw
-from operator_api import doc_read_tool as drt
 from operator_api import feedback as fb
 from operator_api import instruct_api as ia
 from operator_api import memory as mem
@@ -114,15 +112,14 @@ class Fix2DirectoryBindingBlobModesAndReadMsgTests(unittest.TestCase):
             with mock.patch.object(bw, "_people_exclusion", return_value=unbound):
                 bound = b.people_guard()
             self.assertIn("petra.example", bound.known_domains())
-            # External supplier email in a PDF is allowed (not falsely withheld!)
-            self.assertIsNone(pa.DocumentEditMixin._pw_withheld("Invoice from orders@supplier.example", bound))
-            # Excluded colleague email & OID are STILL withheld (fail closed!)
-            self.assertIsNotNone(pa.DocumentEditMixin._pw_withheld("Contact exec@petra.example", bound))
-            self.assertIsNotNone(pa.DocumentEditMixin._pw_withheld(f"Owner {EXCLUDED_OID}", bound))
-            # Unknown internal tenant address is STILL withheld (fail closed!)
-            self.assertIsNotNone(pa.DocumentEditMixin._pw_withheld("Unknown mystery@petra.example", bound))
-            # Cleared colleague in directory is allowed!
-            self.assertIsNone(pa.DocumentEditMixin._pw_withheld("Prepared by ana@petra.example", bound))
+            # the bound guard decides a person by address (who is excluded, as an actor or a
+            # mailbox): an outsider is not, the excluded colleague is, an unknown internal
+            # address is undecided (fail closed), a cleared colleague is not
+            self.assertFalse(fb._excluded_address(bound, "orders@supplier.example"))
+            self.assertTrue(fb._excluded_address(bound, "exec@petra.example"))
+            self.assertTrue(fb._excluded_id(bound, EXCLUDED_OID))
+            self.assertTrue(fb._excluded_address(bound, "mystery@petra.example"))
+            self.assertFalse(fb._excluded_address(bound, "ana@petra.example"))
 
             # _instruct_guard also binds directory when people_guard returns an unbound guard
             class _InstructHost(ia.InstructMixin):
@@ -141,9 +138,7 @@ class Fix2DirectoryBindingBlobModesAndReadMsgTests(unittest.TestCase):
                 with mock.patch.object(bw, "_people_exclusion", return_value=pe.PeopleExclusion([EXCLUDED_OID])):
                     still_unbound = empty_b.people_guard()
                 self.assertEqual(still_unbound.known_domains(), frozenset())
-                self.assertIsNotNone(
-                    pa.DocumentEditMixin._pw_withheld("Invoice from orders@supplier.example", still_unbound)
-                )
+                self.assertTrue(fb._excluded_address(still_unbound, "orders@supplier.example"))
 
     def test_memory_for_backend_wires_backends_people_guard(self) -> None:
         sentinel = pe.PeopleExclusion([EXCLUDED_OID])
@@ -231,19 +226,6 @@ class Fix2DirectoryBindingBlobModesAndReadMsgTests(unittest.TestCase):
                 got = pa.DocumentEditMixin._read_sp_blob(fake_store, digest)
             self.assertIsNone(got)
             self.assertTrue(any("permission denied" in line.lower() for line in cm.output), cm.output)
-
-    def test_doc_read_tool_egress_withheld_says_opened_not_edited(self) -> None:
-        raw = ("That document names a person whose data the assistant may not read, "
-               "so it is not edited here: edit it in SharePoint.")
-        err = drt._egress_withheld_error(raw)
-        self.assertEqual(err["error"]["code"], "egress_withheld")
-        self.assertIn("so it is not opened here.", err["error"]["message"])
-        self.assertNotIn("edited here", err["error"]["message"])
-
-        unavail = "Documents can't be edited right now; nothing was changed. Try again in a few minutes."
-        err2 = drt._egress_withheld_error(unavail)
-        self.assertIn("can't be opened right now", err2["error"]["message"])
-        self.assertNotIn("edited", err2["error"]["message"])
 
 
 class Fix3CalendarReminderMemoryTests(unittest.TestCase):

@@ -16,8 +16,7 @@ asked for.
   permission (``GRAPH_PERMISSIONS``); otherwise nothing is sent (a definite refusal).
   Teams posts take only a person's delegated token, which no code here holds: no Teams
   transport.
-* Portal: the Portal's Workbench write API (``PortalWriteTransport``), not built upstream
-  yet; its key and address come from ``PORTAL_WRITE_KEY``/``PORTAL_WRITE_URL``.
+* Portal: writes require the human confirmer and change identity. Configuration uses ``PORTAL_WRITE_KEY``/``PORTAL_WRITE_URL``.
 * BC: the ``BC_*`` app's token for ``BC_SCOPE``; the request's ``{tenant}`` is the BC
   tenant id; live needs ``write_intents.live_gate`` too (the owner's production or sandbox
   flag and Vince's scopes grant ``PLX_WRITES_SCOPES_GRANTED=bc``).
@@ -43,6 +42,7 @@ from integrations import live_source_guard as guard
 GRAPH_PERMISSIONS = {
     "planner": frozenset({"Tasks.ReadWrite.All"}),
     "calendar": frozenset({"Calendars.ReadWrite"}),
+    "onlinemeeting": frozenset({"OnlineMeetings.ReadWrite.All"}),
     "sharepoint": frozenset({"Sites.ReadWrite.All", "Sites.Selected", "Sites.Manage.All",
                              "Sites.FullControl.All", "Files.ReadWrite.All"}),
 }
@@ -223,9 +223,9 @@ class BCWriteTransport(_Transport):
 
 
 class PortalWriteTransport(_Transport):
-    """The Portal's staff routes that take a ``workbench_write`` key (TASK-5101;
+    """The Portal's staff routes that take a ``workbench_write_as`` key (TASK-5405;
     ``live_source_guard.PORTAL_WRITE_SHAPES``) at ``PORTAL_WRITE_URL`` on that key,
-    ``PORTAL_WRITE_KEY`` (``Bearer plx_...``, bound by the Portal to one staff user; never
+    ``PORTAL_WRITE_KEY`` (``Bearer plx_...``, acting only for the verified confirmer; never
     a person's session, never the read-only reporting key). Each request carries the
     executor's idempotency key as ``Idempotency-Key``."""
 
@@ -241,7 +241,7 @@ class PortalWriteTransport(_Transport):
         if not key:
             out.append(f"the Portal write key is not configured ({self.KEY_ENV})")
         elif not key.startswith("plx_"):
-            out.append(f"{self.KEY_ENV} is not a Portal workbench_write key (plx_...)")
+            out.append(f"{self.KEY_ENV} is not a Portal workbench_write_as key (plx_...)")
         return out
 
     def _url(self, request: Mapping[str, Any]) -> str:

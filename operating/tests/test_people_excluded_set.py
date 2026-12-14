@@ -343,35 +343,47 @@ class SetTests(unittest.TestCase):
         guard = PeopleExclusion([OID_X])
         keys = [f"mail:{OID_X}", f"mail:{OID_OK}", "mail:not-an-oid",
                 f"meetings:calendar:{OID_X}", f"meetings:organizer:{OID_OK}",
+                f"meetings:organizer:{OID_X}", "meetings:organizer:not-an-oid",
                 f"meetings:plan:{OID_X}", "meetings:unknown:x", "meetings:calendar:",
                 "sharepoint:site", "teams:chat"]
+        # the transcripts of a meeting the excluded person organised are not theirs alone
+        # (owner 2026-12-13): only an organizer unit of no object id is in the set
         self.assertEqual(people_excluded.own_unit_keys(keys, guard), sorted([
             f"mail:{OID_X}", "mail:not-an-oid", f"meetings:calendar:{OID_X}",
-            "meetings:unknown:x", "meetings:calendar:"]))
+            "meetings:organizer:not-an-oid", "meetings:unknown:x", "meetings:calendar:"]))
         # an unavailable guard decides nobody clear: every person's unit
         closed = people_excluded.own_unit_keys(keys, PeopleExclusion(unavailable="excluded_people_oids_absent"))
         self.assertIn(f"mail:{OID_OK}", closed)
 
-    def test_teams_and_meetings_rows_name_every_identity_the_gate_reads(self):
-        directory = mock.Mock(unavailable=None)
-        from integrations.people_exclusion import PeopleExclusion
-        guard = PeopleExclusion([OID_X])
-        row = {"from": {"user": {"id": OID_OK}}, "participants": [{"id": OID_OK}]}
-        acl = {"source_acl": {"identities": [OID_X]}}
-        self.assertTrue(people_excluded.capture_withheld("teams-chat", row, acl, guard,
-                                                         directory))
-        # a channel message is not decided by the chat ACL (as the gate)
-        with mock.patch("operating.excluded_people.participants_withheld",
-                        return_value=False):
-            self.assertFalse(people_excluded.capture_withheld("teams-channel", row, acl,
-                                                              guard, directory))
-            self.assertTrue(people_excluded.capture_withheld(
-                "calendar-event", {"attendees": [{"emailAddress": {"address": OID_X}}]}, {},
-                guard, directory))
-        with mock.patch("operating.excluded_people.participants_withheld",
-                        side_effect=RuntimeError("down")):
-            self.assertTrue(people_excluded.capture_withheld("planner-task", {}, {}, guard,
-                                                             directory))
+    def test_who_took_part_never_puts_a_version_in_the_set(self):
+        """A message in someone else's mailbox, a chat
+        or a meeting an excluded person sent, received or took part in is not in the set;
+        only an excluded person's own mailbox (or one not captured) and a version the
+        capture no longer holds are."""
+        boxes = frozenset({"box-ok"})
+        self.assertEqual(people_excluded._mail_reason("box-ok", boxes), "-")
+        self.assertEqual(people_excluded._mail_reason("box-x", boxes), "own_unit")
+        self.assertEqual(people_excluded.REASONS, ("own_unit", "uncaptured"))
+
+        class Store:
+            """A Teams capture holding the chat version whatever its people."""
+            def execute(self, sql, params):
+                assert "payload" not in sql   # nobody in the row is read
+                return types.SimpleNamespace(fetchone=lambda: (1,) if params[0] == 7
+                                             else None)
+
+            def close(self):
+                pass
+        held = "teams-chat://chat/m@g1-7"
+        gone = "teams-chat://chat/m@g1-8"
+        kind = types.SimpleNamespace(name="chat_message")
+        with mock.patch("integrations.capture_store.parse_handle",
+                        side_effect=lambda h: (kind, (), "g1", int(h[-1]))), \
+                mock.patch.object(people_excluded, "_store_generation", return_value="g1"):
+            rows = people_excluded.capture_rows(
+                mock.Mock(), {"teams": Store()},
+                [(held, "TeamsMessage:x:1"), (gone, "TeamsMessage:x:2")])
+        self.assertEqual(rows, [(gone, "TeamsMessage:x:2", "uncaptured")])
 
     def test_write_refuses_an_undecided_list_or_a_bad_row(self):
         with self.assertRaises(ValueError):

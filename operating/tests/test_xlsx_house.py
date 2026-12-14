@@ -22,6 +22,7 @@ from operating import instruct_files as files
 from operator_api.auth import Reader, fixture_identity
 from operator_api.errors import UserFacing
 from operator_api.mock import MockBackend
+from operator_api.tests.test_file_build import sandbox_runs as _sandbox_runs
 
 ANA = "20000000-2222-4333-8444-555555555555"
 BEN = "21000000-2222-4333-8444-555555555555"
@@ -53,8 +54,8 @@ def fmt_of(p: dict[str, str], cell_xml: str) -> str:
 INVOICES = {
     "name": "Invoices", "title": "Robertet invoices", "subtitle": "Paid in Sage",
     "columns": [{"name": "Invoice", "type": "id"}, {"name": "Date", "type": "date"},
-                {"name": "Amount", "type": "money", "currency": "USD"},
-                {"name": "Unit price", "type": "money", "currency": "USD", "total": False},
+                {"name": "Amount", "type": "money", "currency": "USD", "total": True},
+                {"name": "Unit price", "type": "money", "currency": "USD"},
                 {"name": "Kg", "type": "integer"}, {"name": "Note", "type": "text"}],
     "rows": [["5099056", "2025-07-16", 2775.0, "55.50", 50, None],
              [5101504, "2025-10-06", "2,902.65", 58.053, 50, "=SUM(A1:A9)"],
@@ -106,7 +107,7 @@ class HouseWorkbook(unittest.TestCase):
         # the total: money only, exact in Decimal, cached for readers without recalculation
         total = cell(sh, "C7")
         self.assertIn("<v>5677.75</v>", total)
-        self.assertNotIn("<f>", cell(sh, "D7"))   # unit price: total false
+        self.assertNotIn("<f>", cell(sh, "D7"))   # unit price: money, never declared a total
         self.assertNotIn("<f>", cell(sh, "E7"))   # an integer column is not totalled
         self.assertIn(">Total<", cell(sh, "A7"))
         # printed: landscape, header repeated
@@ -115,7 +116,7 @@ class HouseWorkbook(unittest.TestCase):
 
     def test_no_total_row_unless_a_column_is_totalled_and_never_across_currencies(self) -> None:
         mixed = {"name": "Mixed", "columns": [
-            {"name": "Ref", "type": "id"}, {"name": "Amount", "type": "money",
+            {"name": "Ref", "type": "id"}, {"name": "Amount", "type": "money", "total": True,
                                              "currency_column": "Currency"},
             {"name": "Currency", "type": "text"}],
             "rows": [["A", 10, "USD"], ["B", 20, "CAD"]]}
@@ -132,7 +133,7 @@ class HouseWorkbook(unittest.TestCase):
 
     def test_money_total_is_exact_decimal(self) -> None:
         sheet = {"name": "Cents", "columns": [{"name": "Amount", "type": "money",
-                                                "currency": "CAD"}],
+                                                "currency": "CAD", "total": True}],
                  "rows": [[0.1], [0.2], ["0.3"]]}
         book = files.report_of("xlsx", "", sheets=[sheet])
         self.assertEqual(Decimal(book["sections"][0]["totals"]["0"]), Decimal("0.6"))
@@ -153,8 +154,10 @@ class HouseWorkbook(unittest.TestCase):
         sec = book["sections"][0]
         self.assertEqual([c["type"] for c in sec["columns"]],
                          ["text", "money", "integer", "date", "text"])
-        self.assertEqual(sec["columns"][1].get("currency"), "CAD")
-        self.assertEqual(sec["totals"], {"1": "300.50"})
+        # each row's currency stays its own cell (no column name names a currency for it)
+        self.assertEqual([r[4] for r in sec["rows"]], ["CAD", "CAD"])
+        # no total of ours: what a statement's rows add up to is the writer's to state
+        self.assertEqual(sec["totals"], {})
         self.assertEqual(book["as_of"], "2026-12-04")
         p = parts(files.make("xlsx", "[table 1]", tables=[t]))
         self.assertEqual(tabs(p), ["Read Me", "Open POs", "Sources"])
@@ -165,7 +168,7 @@ class HouseWorkbook(unittest.TestCase):
         for n in (1, 10, 60):
             sheet = {"name": "Rows", "columns": [{"name": "Ref", "type": "id"},
                                                  {"name": "Amount", "type": "money",
-                                                  "currency": "USD"}],
+                                                  "currency": "USD", "total": True}],
                      "rows": [[f"R{i}", f"{i}.10"] for i in range(n)]}
             book = files.report_of("xlsx", "", sheets=[sheet])
             self.assertEqual(len(book["sections"][0]["rows"]), n)
@@ -401,15 +404,54 @@ class ReportPage(unittest.TestCase):
             self.backend.instruct_file_report(self.ben, fid)
         self.assertEqual(ctx.exception.status, 404)
 
-    def test_file_made_before_reports_were_kept_says_so(self) -> None:
-        desk = self.backend.instruct_uploads
-        row = desk.prepare(self.ana.key, name="old.xlsx", kind="xlsx",
-                           data=files.make("xlsx", "| A | B |\n|---|---|\n| 1 | 2 |"),
-                           target=None)
+    def _kept(self, name: str, kind: str, data: bytes) -> str:
+        """A file kept with no report (as ``plx.build_file`` keeps a sandbox-built file)."""
+        return self.backend.instruct_uploads.prepare(self.ana.key, name=name, kind=kind,
+                                                     data=data, target=None)["file_id"]
+
+    # the file is read in the build sandbox, as the server reads it; a host that refuses
+    # bubblewrap its namespaces (sb4ec, 12-13 suite) cannot (operator_api.tests.test_file_build)
+    @unittest.skipUnless(_sandbox_runs(), "this host does not let bubblewrap make namespaces")
+    def test_a_file_with_no_kept_report_shows_its_own_content_never_a_404(self) -> None:
+        from operator_api import models as m
+        # a workbook built in the sandbox: every sheet and every row, at 1, 10 and 60 rows
+        for n in (1, 10, 60):
+            body = "\n".join(f"| R{i} | {i}.50 |" for i in range(n))
+            fid = self._kept(f"built{n}.xlsx", "xlsx",
+                             files.make("xlsx", f"| Ref | Amount |\n|---|---|\n{body}"))
+            rep = self.backend.instruct_file_report(self.ana, fid)
+            m.InstructReport(**rep)   # the payload the frozen app renders
+            sec = next(x for x in rep["sections"] if x["name"] != "Read Me")
+            self.assertEqual(len(sec["rows"]), n, n)
+            self.assertEqual([c["name"] for c in sec["columns"]], ["Ref", "Amount"])
+            self.assertEqual(sec["rows"][-1][0], f"R{n - 1}")
+            self.assertIsNone(rep.get("page_url"))   # the app's table view, not a frame
+        # a Word file: its headings and paragraphs, and its table
+        docx = files.make("docx", "# Findings\nAll paid on time.\n\n| PO | Days |\n|---|---|\n"
+                                  "| 5447 | 3 |")
+        rep = self.backend.instruct_file_report(self.ana, self._kept("memo.docx", "docx", docx))
+        m.InstructReport(**rep)
+        self.assertIn("All paid on time.", [x["text"] for x in rep["notes"]])
+        self.assertIn(["5447", "3"], [r for sec in rep["sections"] for r in sec["rows"]])
+        # an interactive page: its visible text, never its script
+        page = (b"<html><head><script>var secret='x'</script></head><body><h1>Late POs</h1>"
+                b"<p>3 open</p></body></html>")
+        rep = self.backend.instruct_file_report(self.ana, self._kept("late.html", "html", page))
+        texts = [x["text"] for x in rep["notes"]]
+        self.assertIn("Late POs", texts)
+        self.assertIn("3 open", texts)
+        self.assertNotIn("secret", " ".join(texts))
+        # a picture, and a file that does not parse: the payload says so (no 404, no guess)
+        for name, kind, data in (("chart.png", "png", b"\x89PNG\r\n"),
+                                 ("broken.xlsx", "xlsx", b"not a zip")):
+            rep = self.backend.instruct_file_report(self.ana, self._kept(name, kind, data))
+            m.InstructReport(**rep)
+            self.assertEqual(rep["sections"], [])
+            self.assertIn("open the file itself", rep["notes"][0]["text"])
+        # the file's own door still decides: another person gets its 404
         with self.assertRaises(UserFacing) as ctx:
-            self.backend.instruct_file_report(self.ana, row["file_id"])
+            self.backend.instruct_file_report(self.ben, fid)
         self.assertEqual(ctx.exception.status, 404)
-        self.assertIn("before report pages", ctx.exception.message)
 
     def test_unknown_file_id_is_not_found(self) -> None:
         for fid in ("f_" + "0" * 24, "../../etc", ""):

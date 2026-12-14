@@ -71,6 +71,208 @@ class Base(unittest.TestCase):
 
 
 class ReadDocument(Base):
+    def test_exact_offsets_belong_only_to_ask_document_reads(self):
+        from operator_api import autopilot_context, simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=A&sha256=" + "a" * 64
+        text = "[page 1]\n" + "αβγ" * 1100 + "\n[page 2]\nfinal line"
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", None, text) if r.key == self.ana.key and c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        standard = self.tools(self.ana)["plx.read_document"]
+        assist = autopilot_context._session_read_document_tool(self.b.state_dir, None, OWNER[0])
+        args = {"citation": att, "offset": 1000, "chars": 1000}
+        full = ask.call({"citation": att})["content"]["untrusted_text"]
+        self.assertIn("final line", full)
+        self.assertEqual(ask.call(args)["content"]["untrusted_text"], full[1000:2000])
+        expected = full.index("\n") + 1
+        self.assertEqual(standard.call(args)["offset"], expected)
+        with mock.patch.object(autopilot_context._SessionDocBackend, "_pw_mail_attachment",
+                               return_value=("Example.pdf", None, text)):
+            self.assertEqual(assist.call(args)["offset"], expected)
+        for tool in (ask, standard, assist):
+            self.assertNotIn("exact_offset", tool.spec["inputSchema"]["properties"])
+            denied = tool.call({**args, "exact_offset": True})
+            self.assertEqual(denied["error"]["code"], "invalid_input")
+        first = ask.call({"citations": [att], "chars": 1000})["documents"][0]
+        parts = [first["content"]["untrusted_text"]]
+        offset = first["next_offset"]
+        while offset is not None:
+            page = ask.call({**args, "offset": offset})
+            self.assertEqual(page["offset"], offset)
+            parts.append(page["content"]["untrusted_text"])
+            following = page["next_offset"]
+            if following is not None:
+                self.assertGreater(following, offset)
+            offset = following
+        self.assertEqual("".join(parts), full)
+        match = ask.call({"citation": att, "find": "final"})["matches"][0]
+        self.assertEqual(match["offset"], full.index("final"))
+        self.assertEqual(ask.call({**args, "offset": match["offset"]})["content"]
+                         ["untrusted_text"], full[match["offset"]:])
+        self.assertEqual(ask.call({**args, "offset": len(full)})["returned"], 0)
+
+    def test_ask_find_shows_late_matches_in_single_and_batch_reads(self):
+        from operator_api import simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=X&sha256=" + "c" * 64
+        tail = "Orchid 2031-05-27"
+        text = "[page 3]\n" + "x" * 3000 + tail
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", None, text) if r.key == self.ana.key and c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        with mock.patch.object(doc_read, "FIND_LINE_CHARS", 600):
+            args = {"citation": att, "find": "orchid"}
+            one = ask.call(args)
+            batch = ask.call({"citations": [att], "find": "orchid"})["documents"][0]
+            default = self.tools(self.ana)["plx.read_document"].call(args)
+        self.assertEqual(default["matches"][0]["line"], "x" * 600)
+        self.assertEqual(one["matches"], batch["matches"])
+        hit, = one["matches"]
+        self.assertEqual(hit["in"], "page 3")
+        self.assertEqual(len(hit["line"]), 600)
+        self.assertIn(tail, hit["line"])
+        self.assertIn(tail, batch["content"]["untrusted_text"])
+        more = ask.call({"citation": att, "offset": hit["offset"]})
+        self.assertEqual(more["content"]["untrusted_text"], hit["line"])
+        other = next(t for t in simple_ask.ask_tools(self.b, self.sam)
+                     if t.spec["name"] == "plx.read_document")
+        self.assertEqual(other.call(args)["error"]["code"], "not_readable")
+
+    def test_ask_find_repeated_single_byte_cuts_preserve_match_and_offsets(self):
+        from operator_api import doc_read_tool as drt, simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=X&sha256=" + "d" * 64
+        line = "😀" * 3000 + "Orchid 2031"
+        text = "[page 2]\n" + line
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", None, text) if r.key == self.ana.key and c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        args = {"citation": att, "find": "orchid 2031"}
+        for width in (2400, len(line)):
+            with self.subTest(width=width), mock.patch.object(doc_read, "FIND_LINE_CHARS", width), \
+                    mock.patch.object(drt, "SINGLE_MAX_BYTES", 4096):
+                got = ask.call(args)
+                self.assertLessEqual(drt._json_bytes(got), 4096)
+                hit, = got["matches"]
+                self.assertLess(len(hit["line"]), width // 2)
+                self.assertEqual(hit["line_offset"], text.index(line))
+                self.assertEqual(hit["line_chars"], len(line))
+                self.assertEqual(hit["in"], "page 2")
+                self.assertTrue(hit["truncated"])
+                self.assertIn("Orchid 2031", hit["line"])
+                self.assertEqual(text[hit["offset"]:], hit["line"])
+                self.assertEqual(text[hit["match_start"]:hit["match_end"]], "Orchid 2031")
+                self.assertEqual(got["content"]["untrusted_text"],
+                                 drt._format_find_matches(got["matches"]))
+                legacy = self.tools(self.ana)["plx.read_document"].call(args)["matches"][0]
+                self.assertEqual(legacy["offset"], text.index(line))
+                self.assertNotIn("match_start", legacy)
+                self.assertNotIn("Orchid", legacy["line"])
+
+    def test_ask_find_batch_byte_cuts_keep_late_matches_in_every_document(self):
+        from operator_api import doc_read_tool as drt, simple_ask
+
+        refs = [f"graph-mail://mbx/msg@ck#attachment={i}&sha256={i:064x}"
+                for i in range(drt.BATCH_MAX)]
+        line = "😀" * 3000 + "Orchid"
+        text = "[page 4]\n" + line
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", None, text) if r.key == self.ana.key and c in refs else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        for width in (2400, len(text)):
+            with self.subTest(width=width), mock.patch.object(doc_read, "FIND_LINE_CHARS", width):
+                batch = ask.call({"citations": refs, "find": "orchid"})
+                self.assertEqual(batch["succeeded"], len(refs))
+                self.assertLessEqual(drt._json_bytes(batch), drt.BATCH_MAX_BYTES)
+                self.assertEqual([d["citation"] for d in batch["documents"]], refs)
+                self.assertTrue(any(d["matches"][0]["offset"] > len(text) - min(width, len(line))
+                                    for d in batch["documents"]))
+                for doc in batch["documents"]:
+                    hit, = doc["matches"]
+                    self.assertIn("Orchid", hit["line"])
+                    self.assertEqual(text[hit["offset"]:], hit["line"])
+                    self.assertEqual(hit["match_start"], text.index("Orchid"))
+                    self.assertEqual(hit["match_end"], len(text))
+                    self.assertEqual(doc["content"]["untrusted_text"],
+                                     drt._format_find_matches(doc["matches"]))
+
+    def test_ask_unpaged_pdf_preserves_offsets_without_guessing_pages(self):
+        from integrations import document_understanding as du
+        from operator_api import doc_read_tool as drt, simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=U&sha256=" + "e" * 64
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", b"%PDF-1.7 synthetic", None) if c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        legacy = self.tools(self.ana)["plx.read_document"]
+        args = {"citation": att}
+        body = "Cover\n[page 9]\nOrchid"
+        reading = du.Reading("fixture", "extracted", "markitdown", body)
+        for first in (legacy, ask):
+            with self.subTest(first=first is ask), mock.patch.object(drt, "KEPT", drt._Kept()), \
+                    mock.patch.object(du, "read_pages", return_value=reading) as pages:
+                first.call(args)
+                old = legacy.call(args)["content"]["untrusted_text"]
+                self.assertEqual(old, "[page 1]\n" + body)
+                new = ask.call(args)
+                self.assertFalse(new["page_numbers_available"])
+                self.assertEqual(new["outline"], [])
+                self.assertEqual(new["total_chars"], len(old))
+                self.assertEqual(new["content"]["untrusted_text"].strip(), body)
+                hit, = ask.call({"citations": [att], "find": "Orchid"})["documents"][0]["matches"]
+                self.assertIsNone(hit["in"])
+                self.assertEqual(hit["offset"], old.index("Orchid"))
+                self.assertEqual(ask.call(dict(args, offset=hit["offset"]))["content"]
+                                 ["untrusted_text"], "Orchid")
+                table = ask.call(dict(args, table=True))
+                self.assertNotEqual(table["result"], legacy.call(dict(args, table=True))["result"])
+                cells = [row["cells"] for row in table["rows"]]
+                self.assertEqual([row[1] for row in cells], body.splitlines())
+                self.assertTrue(all(not row[0] and row[2] == "document text" for row in cells))
+                pages.assert_called_once()
+
+    def test_ask_image_ocr_keeps_its_provenance(self):
+        from operator_api import doc_read_tool as drt, simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=I&sha256=" + "b" * 64
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.png", b"\x89PNG\r\n\x1a\nfixture", None) if c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        reading = doc_read.Reading("image", "Orchid", parts=1, ocr_pages=1)
+        with mock.patch.object(drt, "KEPT", drt._Kept()), \
+                mock.patch.object(doc_read, "_image", return_value=reading):
+            table = ask.call({"citation": att, "table": True})
+            self.assertNotIn("page_numbers_available", table)
+            self.assertEqual(table["rows"][0]["cells"][1:], ["Orchid", "ocr"])
+
+    def test_ask_paged_pdf_keeps_real_page_numbers_after_blank_cover(self):
+        from integrations import document_understanding as du
+        from operator_api import doc_read_tool as drt, simple_ask
+
+        att = "graph-mail://mbx/msg@ck#attachment=P&sha256=" + "f" * 64
+        self.b.prepared_mail_attachment = lambda r, c: (
+            "Example.pdf", b"%PDF-1.7 paged", None) if c == att else None
+        ask = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                   if t.spec["name"] == "plx.read_document")
+        reading = du.Reading("fixture", "extracted", "markitdown", "Orchid",
+                             (du.Page(1, "", "markitdown"), du.Page(2, "Orchid", "markitdown")))
+        with mock.patch.object(drt, "KEPT", drt._Kept()), \
+                mock.patch.object(du, "read_pages", return_value=reading), \
+                mock.patch.object(doc_read, "_ocr_pdf", return_value=({1: "Cover"}, 1, [], [])):
+            got = ask.call({"citation": att})
+            self.assertEqual(got["outline"], ["page 1", "page 2"])
+            self.assertEqual(got["ocr_pages"], 1)
+            self.assertNotIn("page_numbers_available", got)
+            hit, = ask.call({"citation": att, "find": "Orchid"})["matches"]
+            self.assertEqual(hit["in"], "page 2")
+
     def test_own_and_opened_files_are_read_to_the_end(self):
         read = self.tools(self.ana)["plx.read_document"]
         cite = self.own_file(self.ana, csv_bytes(4000))
@@ -163,29 +365,72 @@ class ReadDocument(Base):
                     {"citation": mine, "offset": -1}, {"citation": mine, "sum": "Price"}):
             with self.subTest(bad=bad):
                 self.assertEqual(read.call(bad)["error"]["code"], "invalid_input")
-        # an excluded person named far past the first page: nothing at all
-        for tail in (f"IT-9,1,ask {HIDDEN[0]}",):
-            cite = self.own_file(self.ana, csv_bytes(6000, tail))
-            for args in ({}, {"offset": 0}, {"find": "IT-00001"}, {"where": []}):
-                with self.subTest(tail=tail[:12], args=args):
-                    got = read.call({"citation": cite, **args})
-                    self.assertEqual(got["error"]["code"], "egress_withheld")
-                    self.assertNotIn("IT-00001", str(got))
-        # a person excluded after a reading was kept: the next call answers nothing
-        named = self.own_file(self.ana, csv_bytes(10, f"IT-9,1,ask {STAFF[0]}"))
-        self.assertNotIn("error", read.call({"citation": named}))
-        later = PeopleExclusion([STAFF[1], HIDDEN[1]])
-        later.attach_directory([(OWNER[1], OWNER[0], []), (STAFF[1], STAFF[0], []),
-                                (HIDDEN[1], HIDDEN[0], [])])
-        self.guard = later
-        self.assertEqual(read.call({"citation": named})["error"]["code"], "egress_withheld")
-        self.guard = PeopleExclusion(unavailable="excluded_people_oids_absent")
-        self.assertEqual(read.call({"citation": mine})["error"]["code"], "not_ready")
+
+    def test_a_document_naming_an_excluded_person_is_read_whole_by_its_reader(self):
+        """Bug 12-08: a supplier price list attached to mail in the reader's own mailbox
+        was withheld whole because its recipient line named an excluded partner. The reader the host
+        opens it for reads it whole (every page, find, batch), whether the exclusion names
+        the person now, later, or the list is not loaded; a reader the host does not open
+        it for still reads nothing."""
+        read = self.tools(self.ana)["plx.read_document"]
+        att = "graph-mail://mbx/msg@ck#attachment=PL&sha256=" + "b" * 64
+        price_list = (f"Price list valid from 16.11.2026\nTo: {OWNER[0]}; cc: {HIDDEN[0]}\n"
+                      f"Contact id {HIDDEN[1]}\n" + "filler line\n" * 4000
+                      + "BCI Isopropanol 99% USP | 4.8639 CAD/kg\n")
+        self.b.prepared_mail_attachment = lambda r, c: (
+            f"Price list {HIDDEN[0]}.PDF", None, price_list) \
+            if r.key == self.ana.key and c == att else None
+        whole, offset = "", 0
+        while offset is not None:
+            page = read.call({"citation": att, "offset": offset})
+            self.assertNotIn("error", page, page)
+            whole += page["content"]["untrusted_text"]
+            offset = page.get("next_offset")
+        self.assertIn(HIDDEN[0], whole)
+        self.assertIn("BCI Isopropanol 99% USP | 4.8639 CAD/kg", whole)
+        found = read.call({"citation": att, "find": "Isopropanol"})
+        self.assertEqual(len(found["matches"]), 1, found)
+        self.assertIn("4.8639 CAD/kg", str(found["matches"]))
+        mine = self.own_file(self.ana, csv_bytes(6000, f"IT-9,1,ask {HIDDEN[0]}"))
+        batch = read.call({"citations": [att, mine], "find": "IT-9,1"})
+        self.assertEqual((batch["succeeded"], batch["failed"]), (2, 0), batch)
+        # named later, or the list not loaded: the same reading
+        for guard in (PeopleExclusion([HIDDEN[1], STAFF[1]]),
+                      PeopleExclusion(unavailable="excluded_people_oids_absent")):
+            with self.subTest(guard=getattr(guard, "unavailable", None) or "later"):
+                self.guard = guard
+                got = read.call({"citation": att, "find": "Isopropanol"})
+                self.assertEqual(len(got["matches"]), 1, got)
+        theirs = self.tools(self.sam)["plx.read_document"].call({"citation": att})
+        self.assertEqual(theirs["error"]["code"], "not_readable")
+        self.assertNotIn("Isopropanol", str(theirs))
+
+    def test_ask_document_spec_matches_batch_find_for_capture_handles(self):
+        from operator_api import simple_ask
+
+        read = next(t for t in simple_ask.ask_tools(self.b, self.ana)
+                    if t.spec["name"] == "plx.read_document")
+        maximum = read.spec["inputSchema"]["properties"]["citations"]["maxItems"]
+        description = read.spec["description"]
+        for field in ("attachments.handle", "sharepoint_files.handle", f"up to {maximum} documents"):
+            self.assertIn(field, description)
+        handles = [SP] + [f"graph-mail://mbx/msg@ck#attachment=A{i}&sha256={i:064x}"
+                          for i in range(1, maximum)]
+        self.b.prepared_doc_read = lambda r, c: ("Plan.csv", csv_bytes(1), '"e,1"') if c == SP else None
+        self.b.prepared_mail_attachment = lambda r, c: ("Memo.pdf", None, "IT-00000 recorded") \
+            if c in handles[1:] else None
+        found = read.call({"citations": handles, "find": "IT-00000"})
+        self.assertEqual(found["succeeded"], maximum)
+        self.assertEqual([doc["citation"] for doc in found["documents"]], handles)
+        self.assertTrue(all(doc["matches"] for doc in found["documents"]))
+        error = read.call({"citation": SP, "citations": handles})["error"]
+        self.assertEqual(error["code"], "invalid_input")
+        self.assertIn(f"up to {maximum}", error["message"])
 
     def test_batch_citations_reads_multiple_attachments_with_strict_per_ref_acl(self):
-        """Wave 20F: batch ``citations: [...]`` reads up to 6 attachments/files in one
-        turn, enforcing the exact same per-citation ACL & people-exclusion gate on every
-        ref while keeping total output bounded."""
+        """Wave 20F: batch ``citations: [...]`` reads several attachments/files in one
+        turn, enforcing the exact same per-citation ACL gate on every ref while keeping
+        total output bounded."""
         from operator_api import doc_read_tool as drt
         read_ana = self.tools(self.ana)["plx.read_document"]
         read_sam = self.tools(self.sam)["plx.read_document"]
@@ -211,8 +456,8 @@ class ReadDocument(Base):
         self.assertIn("410.00 CAD", got["documents"][1]["content"]["untrusted_text"])
         self.assertIn("IT-00024", got["documents"][2]["content"]["untrusted_text"])
 
-        # Mixed ACL & people-exclusion batch: denied / excluded items return errors without
-        # leaking content or blocking the reader's own permitted citations.
+        # Mixed ACL batch: denied items return errors without leaking content or blocking
+        # the reader's own permitted citations.
         sam_got = read_sam.call({"citations": [att1, att2, att3]})
         self.assertEqual((sam_got["count"], sam_got["succeeded"], sam_got["failed"]), (3, 1, 2))
         self.assertIn("250.00 CAD", sam_got["documents"][0]["content"]["untrusted_text"])
@@ -220,10 +465,10 @@ class ReadDocument(Base):
         self.assertEqual(sam_got["documents"][2]["error"]["code"], "not_readable")
         self.assertNotIn("410.00", str(sam_got))
 
+        # a document naming an excluded person is read like any other (owner 2026-11-21)
         ana_mixed = read_ana.call({"citations": [att1, att_hidden]})
-        self.assertEqual((ana_mixed["succeeded"], ana_mixed["failed"]), (1, 1))
-        self.assertEqual(ana_mixed["documents"][1]["error"]["code"], "egress_withheld")
-        self.assertNotIn(HIDDEN[0], str(ana_mixed))
+        self.assertEqual((ana_mixed["succeeded"], ana_mixed["failed"]), (2, 0))
+        self.assertIn(HIDDEN[0], ana_mixed["documents"][1]["content"]["untrusted_text"])
 
         # Batch find works across all readable attachments in one call.
         found = read_ana.call({"citations": [att1, att2, att3], "find": "1002"})
@@ -423,9 +668,10 @@ class LongScans(Base):
             time.sleep(1.5)
 
 
-    def test_sidecar_pages_are_screened_and_only_the_files_own_digest_counts(self):
-        """Excluded or Freightcom text only in sidecar pages is withheld on the next read;
-        a sidecar written for other bytes is not used (a fresh OCR cap applies)."""
+    def test_sidecar_pages_are_read_and_only_the_files_own_digest_counts(self):
+        """Pages read in the background (a sidecar) are read on the next call, one naming
+        an excluded person too; a sidecar written for other bytes is not used (a fresh OCR
+        cap applies)."""
         import hashlib
         import json
         from operator_api import ocr_background
@@ -443,14 +689,10 @@ class LongScans(Base):
         write(clean)
         self.assertEqual(sorted(ocr_background.known(desk, file_id)), list(range(1, 13)))
         self.assertNotIn("ocr_pending_pages", read.call({"citation": cite}))
-        for late in (f"ask {HIDDEN[0]}",):
-            with self.subTest(late=late[:12]):
-                write({**clean, 12: late})
-                got = read.call({"citation": cite})
-                self.assertEqual(got["error"]["code"], "egress_withheld")
-                self.assertNotIn("content", got)
-                self.assertEqual(read.call({"citation": cite, "find": "ask"})["error"]["code"],
-                                 "egress_withheld")
+        write({**clean, 12: f"ask {HIDDEN[0]}"})
+        found = read.call({"citation": cite, "find": "ask"})
+        self.assertNotIn("error", found, found)
+        self.assertIn(HIDDEN[0], str(found["matches"]))
         write(clean, digest="0" * 64)               # another file's pages: never used
         self.assertIsNone(ocr_background.known(desk, file_id))
         self.assertEqual(read.call({"citation": cite})["ocr_pending_pages"], 2)
@@ -667,25 +909,20 @@ class Tables(Base):
             doc_tables.read_all(lambda q: next(pages), "SELECT a FROM t")
         self.assertIn("larger than one read", str(why.exception))
 
-    def test_model_rows_past_a_sheet_are_refused_not_cut(self):
+    def test_model_rows_are_never_cut_or_capped(self):
+        """Owner 12-08: no row count of ours: 2,500 typed rows are all in the file (never
+        refused, never cut)."""
+        import io
+        import zipfile
         content = "\n".join(f"OR-{i} | {i}" for i in range(2500))
         got = self.tools(self.ana)["plx.make_document"].call(
             {"name": "x", "kind": "xlsx", "content": content})
-        self.assertIn("tables", got["refused"])
-
-
-    def test_the_row_limit_counts_data_rows_only(self):
-        """Review minor 11-21: [table N] and divider lines are no rows (the file maker's own
-        count): 1,990 rows with table pointers and dividers are no refusal, 2,001 data rows
-        are, and the same lines through files.data_rows agree."""
-        from operating import instruct_files as files
-        make = self.tools(self.ana)["plx.make_document"]
-        rows = [f"OR-{i} | {i}" for i in range(1990)]
-        padded = "\n".join(rows + ["[table 1]", "[table 2]", "|---|---|", "---", ""] * 3)
-        self.assertEqual(files.data_rows(padded), 1990)
-        self.assertNotIn("refused", make.call({"name": "x", "kind": "xlsx", "content": padded}))
-        over = "\n".join(f"OR-{i} | {i}" for i in range(2001))
-        self.assertIn("tables", make.call({"name": "x", "kind": "xlsx", "content": over})["refused"])
+        self.assertNotIn("refused", got)
+        data, _kind, _name = self.b.instruct_file(self.ana, got["file_id"])
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            text = "".join(z.read(n).decode("utf-8", "ignore") for n in z.namelist()
+                           if n.startswith("xl/"))
+        self.assertIn("OR-2499", text)
 
 
 class OrderKeys(unittest.TestCase):
@@ -739,63 +976,32 @@ class DocumentCitationsApiTest(Base):
         self.assertNotIn("refused", got)
         self.assertIn("file_id", got)
 
-    def test_citations_and_measures_cleaned_and_rechecked_for_excluded_people(self):
-        from operator_api.errors import UserFacing
-        # Excluded person in citation title, sql, measure fields and chart measure is withheld
-        doc = self.b._prepare_document(
-            self.ana, {"kind": "docx", "name": "Cited", "content": "# Summary\nText."}, [],
-            self.guard,
-            charts=[{"kind": "bar", "title": "C", "x": "a", "labels": ["x"],
-                     "series": [{"name": "y", "values": [1.0]}],
-                     "sql": f"SELECT '{HIDDEN[0]}'",
-                     "measure": {"id": HIDDEN[1], "name": f"By {HIDDEN[0]}",
-                                 "owner": HIDDEN[0], "version": "v1",
-                                 "definition": f"For {HIDDEN[0]}"}}],
-            tables=[{"title": f"Tbl {HIDDEN[0]}", "lines": "| a |\n| 1 |", "count": 1,
-                     "sql": f"SELECT '{HIDDEN[0]}'",
-                     "measure": {"id": "t1", "name": f"TM {HIDDEN[0]}", "owner": HIDDEN[0],
-                                 "version": "v1", "definition": f"TDef {HIDDEN[0]}"}}],
-            citations=[{"title": f"Cite {HIDDEN[0]}", "sql": f"SELECT '{HIDDEN[0]}'",
-                        "measure": {"id": "c1", "name": f"CM {HIDDEN[0]}",
-                                    "owner": HIDDEN[0], "version": "v1",
-                                    "definition": f"CDef {HIDDEN[0]}"}}],
-        )
-        file_id = doc.download_url.rsplit("/", 1)[-1]
-        raw_bytes = self.b._uploads().file(self.ana.key, file_id)
-        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as z:
-            all_xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist())
-        self.assertNotIn(HIDDEN[0], all_xml)
-        self.assertNotIn(HIDDEN[1], all_xml)
-
-        # Non-excluded person (STAFF) in table title/sql and citation fields is tracked in
-        # people so excluding them after draft blocks serving the file
-        cases = [
-            ("table_sql", {"tables": [{"title": "T", "lines": "| a |\n| 1 |", "count": 1,
-                                       "sql": f"SELECT '{STAFF[0]}'"}], "citations": []}),
-            ("table_title", {"tables": [{"title": f"T {STAFF[0]}", "lines": "| a |\n| 1 |",
-                                         "count": 1, "sql": "SELECT 1"}], "citations": []}),
-            ("cite_title", {"tables": [], "citations": [{"title": f"F {STAFF[0]}", "sql": "SELECT 1"}]}),
-            ("cite_sql", {"tables": [], "citations": [{"label": "F", "sql": f"SELECT '{STAFF[0]}'"}]}),
-            ("cite_measure", {"tables": [], "citations": [
-                {"label": "F", "measure": {"id": "m", "name": "M", "owner": STAFF[0],
-                                           "version": "v1", "definition": "D"}}]}),
-        ]
-        for case_name, extra in cases:
+    def test_citations_and_measures_naming_an_excluded_person_are_kept_and_served(self):
+        """A document the Ask makes keeps every name its
+        citations, tables and measures carry, and is served to its reader even after a
+        person it names is excluded."""
+        cases = {
+            "table_sql": {"tables": [{"title": "T", "lines": "| a |\n| 1 |", "count": 1,
+                                      "sql": f"SELECT '{HIDDEN[0]}'"}], "citations": []},
+            "cite_title": {"tables": [], "citations": [{"title": f"F {HIDDEN[0]}",
+                                                        "sql": "SELECT 1"}]},
+            "cite_measure": {"tables": [], "citations": [
+                {"label": "F", "measure": {"id": HIDDEN[1], "name": "M", "owner": HIDDEN[0],
+                                           "version": "v1", "definition": "D"}}]},
+        }
+        for case_name, extra in cases.items():
             with self.subTest(case=case_name):
                 self.guard = PeopleExclusion([HIDDEN[1]])
-                self.guard.attach_directory([(OWNER[1], OWNER[0], []), (STAFF[1], STAFF[0], []),
-                                             (HIDDEN[1], HIDDEN[0], [])])
                 d = self.b._prepare_document(
-                    self.ana, {"kind": "docx", "name": f"Check {case_name}", "content": "# Hi\nBody."},
-                    [], self.guard, **extra)
+                    self.ana, {"kind": "docx", "name": f"Check {case_name}",
+                               "content": "# Hi\nBody."}, [], self.guard, **extra)
                 fid = d.download_url.rsplit("/", 1)[-1]
-                self.b.instruct_file(self.ana, fid)
+                data, _kind, _name = self.b.instruct_file(self.ana, fid)
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    xml = "".join(z.read(n).decode("utf-8", "replace") for n in z.namelist())
+                self.assertIn(HIDDEN[0], xml)
                 self.guard = PeopleExclusion([HIDDEN[1], STAFF[1]])
-                self.guard.attach_directory([(OWNER[1], OWNER[0], []), (STAFF[1], STAFF[0], []),
-                                             (HIDDEN[1], HIDDEN[0], [])])
-                with self.assertRaises(UserFacing):
-                    self.b.instruct_file(self.ana, fid)
-
+                self.assertEqual(self.b.instruct_file(self.ana, fid)[0], data)
 
 if __name__ == "__main__":
     unittest.main()

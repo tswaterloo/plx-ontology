@@ -26,10 +26,7 @@ TEAMS_NAME_BATCH = 500
 
 
 def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
-                     limit: int = TEAMS_NAME_BATCH, skipped: Counter | None = None,
-                     ask_rules: Iterable[str] = (), now: str | None = None,
-                     judge: Any = None, people: Any = None,
-                     addresses_of: Mapping[str, Any] | None = None) -> int:
+                     limit: int = TEAMS_NAME_BATCH, skipped: Counter | None = None) -> int:
     """Open Teams message items with no line of their text yet (prepared before the item
     carried who wrote and what, or typed from a store with no text index): each gets the
     sender's name as the stored message states it (``from.display_name``; else their
@@ -38,16 +35,12 @@ def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
     and title are written again from them (``reply_summary``). Once per item (an item with
     a ``snippet`` or a ``snippet_missing`` is done); an item whose message the served store
     does not hold yet waits for a later cycle; at most ``limit`` a cycle. Returns how many
-    were named. An item of an autopilot in ``ask_rules`` (its rule needs an ask) prepared
-    while the text was not read yet is closed (done, "no_ask", at ``now``) once the read
-    text certainly asks nothing (``autopilot_events.chat_ask``) or, with a ``judge``
-    (``chat_ask_model.Judge``, its screen read against ``people``), the model reads that it
-    asks the item's owner nothing (a failure keeps the item). An unreadable store names none this cycle (the next one tries again); an
+    were named (no item is closed here: the model decided it, 12-09). An unreadable store names none this cycle (the next one tries again); an
     item or event row that does not parse is left as it is and counted in ``skipped``
     (``teams_item_unreadable``), never failing the cycle."""
     from . import autopilot_engine as engine
     from . import proactive_threads as pt
-    from .autopilot_events import chat_ask, teams_bodies, teams_sender_name
+    from .autopilot_events import teams_bodies, teams_sender_name
     from .autopilot_work import reply_summary
     # a body that is not JSON is never read by json_extract (it would fail the query)
     rows = queue.conn.execute(
@@ -67,8 +60,6 @@ def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
     if not rows:
         return 0
     items = []
-    asking = set(ask_rules)
-    rule_of = {item_id: rule for item_id, _b, _e, rule in rows}
     for item_id, body, event, _rule in rows:
         try:
             parsed = (item_id, json.loads(body), json.loads(event or "{}"))
@@ -95,7 +86,6 @@ def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
         if "@" in address:
             address_of.setdefault(person, address)
     named = 0
-    later: list[tuple[str, dict[str, Any], str]] = []
     with queue.conn:
         for item_id, body, event in items:
             happened = dict(body.get("happened") or {})
@@ -110,15 +100,6 @@ def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
             snippet = engine.message_snippet(event.get("text")) or engine.message_snippet(
                 pt._own(bodies.get(str((event.get("handles") or [""])[0])) or ""))
             happened.update({"snippet": snippet} if snippet else {"snippet_missing": "no_text"})
-            read = str(event.get("text") or "").strip() or \
-                pt._own(bodies.get(str((event.get("handles") or [""])[0])) or "")
-            ask_rule = rule_of.get(item_id) in asking
-            no_ask = ask_rule and not chat_ask(read, mentioned=bool(event.get("mentioned")))
-            if ask_rule and not no_ask and read and judge is not None and \
-                    people is not None:
-                held = queue.item(item_id)
-                if held is not None:
-                    later.append((item_id, {**event, "text": read}, str(held["owner"])))
             body["happened"] = happened
             prepared = body.get("prepared")
             title = None
@@ -129,22 +110,7 @@ def name_teams_items(st: Any, queue: Queue, directory: Mapping[str, str],
             queue.conn.execute(
                 "UPDATE items SET body = ?, title = COALESCE(?, title) WHERE item_id = ?",
                 (json.dumps(body, sort_keys=True, default=str), title, item_id))
-            if no_ask:
-                queue.settle_item(item_id, "done", "no_ask", now or _iso(_utcnow()))
-                if skipped is not None:
-                    skipped["teams_item_no_ask"] += 1
             named += 1
-    if later:
-        stamp = now or _iso(_utcnow())
-        got = judge.ask(queue, [
-            (item_id, event, owner, (_reader_names(owner, addresses_of or {}) or [""])[0]
-             .capitalize()) for item_id, event, owner in later], people, stamp)
-        with queue.conn:
-            for item_id, _event, _owner in later:
-                if got.get(item_id, True) is False:
-                    queue.settle_item(item_id, "done", "no_ask", stamp)
-                    if skipped is not None:
-                        skipped["teams_item_no_ask"] += 1
     return named
 
 

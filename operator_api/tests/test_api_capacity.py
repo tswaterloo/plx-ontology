@@ -227,11 +227,11 @@ class Blocking(MockBackend):
         super().__init__()
         self.release, self.inside, self._count = release, 0, threading.Lock()
 
-    def late_list(self, reader, *, offset=0, limit=25):
+    def sidebar(self, reader):
         with self._count:
             self.inside += 1
         self.release.wait(20)
-        return super().late_list(reader, offset=offset, limit=limit)
+        return super().sidebar(reader)
 
 
 class CheapRoutesNeverQueue(unittest.TestCase):
@@ -247,7 +247,7 @@ class CheapRoutesNeverQueue(unittest.TestCase):
             self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
             pool = ThreadPoolExecutor(max_workers=waiting)
             try:
-                futures = [pool.submit(client.get, "/api/late") for _ in range(waiting)]
+                futures = [pool.submit(client.get, "/api/sidebar") for _ in range(waiting)]
                 deadline = time.monotonic() + 10
                 while backend.inside < waiting and time.monotonic() < deadline:
                     time.sleep(0.02)

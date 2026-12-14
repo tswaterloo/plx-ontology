@@ -74,7 +74,7 @@ from .autopilot_records import (
     OWN_POSTS_DAYS, _digest, _instant, _iso, _linked, _read, _v)
 from .autopilot_queue import (
     CONDITIONS, DONE_RULES, EVENT_TYPES, HANDLER_TRIES, OWNER_RULES, POOL_PREFIX, QUEUE_FILE,
-    Queue, ROLE_OWNER, RegistryInvalid, SCHEMA, SUMMARY_CHARS, killed, matches, pool_role)
+    Queue, ROLE_OWNER, RegistryInvalid, SCHEMA, SUMMARY_CHARS, killed, pool_role)
 from .autopilot_events import (
     FEED_CONSUMER, FOLLOW_HORIZON, HORIZON_EVENTS, _people_maps, _value_window, handle_person)
 from .autopilot_handlers import (
@@ -85,9 +85,8 @@ from .autopilot_engine import (
     item_roles, load_draft, pay_or_hr, settle, with_draft, SwitchGate)
 from .autopilot_reading import (
     _plain, _store, digest)
-from . import autopilot_agent_io, autopilot_engine, autopilot_handlers, prepare_when
-from .autopilot_triage import (_ask_wanted, _judge_asks, earlier_for,  # noqa: F401
-                               recheck_open_replies)
+from . import (autopilot_agent_io, autopilot_decide, autopilot_engine, autopilot_handlers,
+               autopilot_offer, autopilot_propose, prepare_when)
 from .autopilot_waits import cycle as _waits
 from .autopilot_teams_names import (  # noqa: F401  (re-exported)
     OLD_LABELS, RETITLE_BATCH, TEAMS_NAME_BATCH, name_teams_items, retitle_old_labels)
@@ -108,82 +107,14 @@ def load_registry(path: Path | str | None = None) -> dict[str, Any]:
     return validate_registry(raw)
 
 
-def _check_when(when: Any, name: str, *, nested: bool = False) -> None:
-    """An autopilot's ``when``: known conditions with readable values (``any_of``: a list of
-    one or more condition sets, each checked the same way, never nested again); anything
-    else is ``RegistryInvalid`` (fail closed)."""
-    if not isinstance(when, Mapping) or set(when) - set(CONDITIONS):
+def _check_when(when: Any, name: str) -> None:
+    """An autopilot's ``when``: plumbing only (``CONDITIONS``: the record types its handler
+    reads, a due source's tag or a record's state), each a list of names; anything else is
+    ``RegistryInvalid`` (fail closed): no condition decides what deserves work."""
+    if not isinstance(when, Mapping) or set(when) - set(CONDITIONS) or not all(
+            isinstance(v, list) and v and all(isinstance(x, str) for x in v)
+            for v in when.values()):
         raise RegistryInvalid(f"registry_condition:{name}")
-    quiet = when.get("quiet_sender")
-    if quiet is not None and not (
-            isinstance(quiet, list) and len(quiet) == 3 and isinstance(quiet[0], int)
-            and quiet[0] >= 1 and isinstance(quiet[1], (int, float))
-            and 0 < quiet[1] <= 1 and isinstance(quiet[2], list)
-            and set(quiet[2]) <= {"internal", "customer", "supplier", "unknown"}):
-        raise RegistryInvalid(f"registry_condition:{name}")
-    share = when.get("answers_sender")
-    if share is not None and not (
-            isinstance(share, list) and len(share) == 2 and isinstance(share[0], int)
-            and share[0] >= 1 and isinstance(share[1], (int, float))
-            and 0 < share[1] <= 1):
-        raise RegistryInvalid(f"registry_condition:{name}")
-    turn = when.get("after_own_post")
-    if turn is not None and not (
-            isinstance(turn, list) and len(turn) == 2
-            and all(isinstance(x, int) and not isinstance(x, bool) and x >= 1
-                    for x in turn)):
-        raise RegistryInvalid(f"registry_condition:{name}")
-    usual = when.get("usual_answerer")
-    if usual is not None and not (
-            isinstance(usual, list) and len(usual) == 2 and isinstance(usual[0], int)
-            and not isinstance(usual[0], bool) and usual[0] >= 1
-            and isinstance(usual[1], (int, float)) and not isinstance(usual[1], bool)
-            and 0 < usual[1] <= 1):
-        raise RegistryInvalid(f"registry_condition:{name}")
-    kinds = when.get("triage_none")
-    if kinds is not None:
-        from .chat_ask_model import KINDS
-        if not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)
-                and "reply" not in kinds):
-            raise RegistryInvalid(f"registry_condition:{name}")
-    for key in ("triage_work_in", "triage_work_none"):
-        kinds = when.get(key)
-        if kinds is not None:
-            from .chat_ask_model import KINDS
-            if not (isinstance(kinds, list) and kinds and all(k in KINDS for k in kinds)):
-                raise RegistryInvalid(f"registry_condition:{name}")
-    cc_min = when.get("cc_min")
-    if cc_min is not None and not (isinstance(cc_min, int) and not isinstance(cc_min, bool)
-                                   and cc_min >= 1):
-        raise RegistryInvalid(f"registry_condition:{name}")
-    branches = when.get("any_of")
-    if branches is not None:
-        if nested or not isinstance(branches, list) or not branches or not all(
-                isinstance(b, Mapping) and b for b in branches):
-            raise RegistryInvalid(f"registry_condition:{name}")
-        for branch in branches:
-            _check_when(branch, name, nested=True)
-
-
-def _needs_ask(when: Mapping[str, Any]) -> bool:
-    """Whether a ``when`` (or one of its ``any_of`` sets) reads the message's ask or its
-    triage (``asks``, ``engaged_or_asks``, ``triage_none``, ``triage_work_in``: the work a
-    reading names). ``triage_work_none`` alone asks for no reading: an unread message
-    passes it."""
-    def reads(w: Mapping[str, Any]) -> bool:
-        return w.get("asks") is True or "engaged_or_asks" in w or "triage_none" in w \
-            or "triage_work_in" in w
-    return reads(when) or any(isinstance(b, Mapping) and reads(b)
-                              for b in when.get("any_of") or ())
-
-
-def conditions_of(when: Mapping[str, Any]) -> set[str]:
-    """Every condition a ``when`` names, those inside its ``any_of`` sets too."""
-    out = set(when)
-    for branch in when.get("any_of") or ():
-        if isinstance(branch, Mapping):
-            out |= set(branch)
-    return out
 
 
 def validate_registry(raw: Any) -> dict[str, Any]:
@@ -210,6 +141,9 @@ def validate_registry(raw: Any) -> dict[str, Any]:
         if owner not in OWNER_RULES and not ROLE_OWNER.match(str(owner)):
             raise RegistryInvalid(f"registry_owner:{ap['id']}")
         _check_when(ap.get("when") or {}, ap["id"])
+        role = ap.get("offered_to_role")
+        if role is not None and not (isinstance(role, str) and re.fullmatch(r"[a-z_]{2,40}", role)):
+            raise RegistryInvalid(f"registry_offered_to_role:{ap['id']}")
         if ap.get("done_when") not in DONE_RULES:
             raise RegistryInvalid(f"registry_done:{ap['id']}")
         if not isinstance(ap.get("due_minutes"), int) or ap["due_minutes"] <= 0:
@@ -430,11 +364,8 @@ def owners_of(rule: str, event: Mapping[str, Any], *, directory: Mapping[str, st
         owner = str(event.get("mailbox") or "")
         if not owner or not (addresses_of.get(owner) or event.get("channel") == "teams"):
             return [], "owner_unknown"
-        if not event.get("to_me") and not event.get("unaddressed") and not (
-                event.get("named_me") and event.get("asks")):
-            # Cc or Bcc: the To owner prepares it, unless the message asks this person
-            # by name ("Vince, can you ...")
-            return [], "owner_not_addressed"
+        # copied (Cc/Bcc) or not addressed at all: offered too; whether it needs this
+        # person is the model's to read (owner 12-09)
         return [owner], None
     if rule == "assignee":
         found = []
@@ -554,6 +485,93 @@ def _looks(lookers: Sequence[str], now: datetime, people: Any, skipped: Any,
         pg.close()
 
 
+def backfill_needs(st: Any, queue: Queue, *, people: Any, registry: Mapping[str, Any],
+                   gate: Callable[..., bool] | None, now: datetime,
+                   environ: Mapping[str, str], proposer: Any) -> dict[str, Any]:
+    """The model's judgement over the work items already open (owner 12-09: Home's list is
+    the model's words and order, never leftovers of the rules before it). Every open item's
+    event is put to the per-person pass for the item's owner, exactly as a new event is
+    (``autopilot_offer.candidates``: the screens, routing, business rules and opt-in; the
+    context read beside a message; the ceilings): what it chooses work for becomes one of
+    their needs (``needs_judgement.keep``), what it says needs nothing does not. An event
+    decided before is never asked again ($0), so a second run asks nothing. An open item
+    whose event is gone from the queue, or is no longer offered to its owner, is counted and
+    said (never judged by a guess)."""
+    summary: dict[str, Any] = {"schema": SCHEMA, "feed": "needs-backfill", "status": "complete"}
+    if proposer is None:
+        return {**summary, "status": "blocked",
+                "reason": f"the model pass is off ({autopilot_propose.MODEL_ENV} unset)"}
+    if people is None or getattr(people, "unavailable", None):
+        return {**summary, "status": "blocked", "reason": "people_exclusion_unavailable"}
+    rows = queue.conn.execute(
+        "SELECT i.event_id, i.owner, e.body FROM items i LEFT JOIN events e "
+        "ON e.event_id = i.event_id WHERE i.state = 'open' ORDER BY i.created_at").fetchall()
+    said: Counter = Counter()
+    wanted: dict[str, set[str]] = defaultdict(set)
+    events: dict[str, dict[str, Any]] = {}
+    for event_id, owner, body in rows:
+        if body is None:
+            said["event_gone"] += 1
+            continue
+        try:
+            event = json.loads(body)
+        except ValueError:
+            said["event_unreadable"] += 1
+            continue
+        event.setdefault("event_id", event_id)
+        events[event_id] = event
+        wanted[event_id].add(str(owner))
+    directory, addresses_of, domains = _people_maps(people)
+    roles = _roles(environ, queue.path.parent)
+    owners = {o for v in wanted.values() for o in v}
+    cands = [c for c in autopilot_offer.candidates(
+        st, queue, list(events.values()), registry, people=people, directory=directory,
+        addresses_of=addresses_of, roles=roles, now=now, only_owners=owners, gate=gate)
+        if c.owner in wanted.get(str(c.event.get("event_id")), ())]
+    offered = {(str(c.event.get("event_id")), c.owner) for c in cands}
+    said["not_offered_now"] += sum(1 for e, os_ in wanted.items() for o in os_
+                                   if (e, o) not in offered)
+    persons = autopilot_offer.persons((c.owner for c in cands), addresses_of, roles, directory)
+    proposer.context = proposer.context or autopilot_offer.context_reader(
+        st, queue, people, addresses_of, now.date(), domains)
+    summary.update({"open_items": len(rows), "candidates": len(cands),
+                    "said": {k: v for k, v in said.items() if v}})
+    summary["proposals"] = proposer.decide(queue, cands, registry, persons, now).as_json(
+        _iso(now))
+    if summary["proposals"].get("failed") or summary["proposals"].get("ceiling"):
+        summary["status"] = "partial"
+    return summary
+
+
+BACKFILL_DONE = "needs_backfill_done"
+
+
+def backfill_once(st: Any, queue: Queue, *, people: Any, registry: Mapping[str, Any],
+                  gate: Callable[..., bool] | None, now: datetime,
+                  environ: Mapping[str, str], proposer_of: Callable[[], Any]
+                  ) -> dict[str, Any]:
+    """``backfill_needs`` run by the follow cycle until one run judged every open item
+    (``complete``: nothing failed, no ceiling reached); then remembered on the queue
+    (``BACKFILL_DONE``) and never run again: new items are judged as they arrive. A
+    blocked, partial or failed run is said in the cycle's summary and tried next cycle
+    (an event already decided is never asked again, so a retry costs only the rest)."""
+    done = queue.meta(BACKFILL_DONE)
+    if done:
+        return {"status": "done", "at": done.get("at") if isinstance(done, Mapping) else done}
+    try:
+        got = backfill_needs(st, queue, people=people, registry=registry, gate=gate, now=now,
+                             environ=environ, proposer=proposer_of())
+    except Exception as exc:  # noqa: BLE001 - said in the summary; the follow cycle stands
+        print(f"autopilot: needs backfill failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr)
+        return {"status": "failed", "error": f"{type(exc).__name__}: {exc}"[:300]}
+    if got.get("status") == "complete":
+        with queue.conn:
+            queue.set_meta(BACKFILL_DONE, {"at": _iso(now),
+                                           "open_items": got.get("open_items")})
+    return got
+
+
 def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
               registry: Mapping[str, Any] | None = None, as_of: date | None = None,
               environ: Mapping[str, str] | None = None, now: datetime | None = None,
@@ -564,8 +582,9 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
               feed_lag: Mapping[str, timedelta] | None = None,
               read_work_log: bool = False, event_queue: bool = False,
               horizon: datetime | None = None, discover_store: Any = None,
-              due: bool = True, ask_judge: Any = None,
-              decided: Mapping[str, Mapping[str, Any]] | None = None) -> dict[str, Any]:
+              due: bool = True,
+              decided: Mapping[str, Mapping[str, Any]] | None = None,
+              proposer: Any = None, decider: Any = None) -> dict[str, Any]:
     """One cycle: type the changed records, store each event once, prepare the work of each
     new event every matching autopilot declares, settle items their evidence closed.
     ``only_owners``: prepare only for these people (a replay of one role); ``gate(owner,
@@ -585,11 +604,14 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
     ``discover_store``: the records ``ids`` are typed in this store instead (the fast feed's
     scratch store of just-captured messages, ``discover`` ``base``); handled over ``st``.
     ``due`` False: no due-date events this cycle (the fast feed; follow reads them).
-    ``ask_judge``: a ``chat_ask_model.Judge`` that reads whether a chat message the cheap
-    rules leave (``ask_check``) asks its reader something, for a rule that needs an ask
-    (``when.asks``): such events wait in a batch, one model call per batch, then are
-    processed (``_judge_asks``); None (a replay unless it passes one, ``chat_ask_model``
-    off): every such message is kept."""
+    ``proposer``: an ``autopilot_propose.Proposer``: the model decides, per person, which of
+    the cycle's events deserve which autopilot's work. None (the model setting unset): no
+    event gets work; every one waits (``propose_waiting``) and the ``autopilot_propose``
+    alarm says the model pass is off. Nothing else decides. The cycle notes the plumbing
+    limits it hit (``LIMITS_NOTE``, the ``autopilot_limits`` alarm).
+    ``decider``: step 3's open decider (``autopilot_decide``; ``PLX_AUTOPILOT_DECIDE``): off,
+    nothing; shadow, it decides beside ``proposer`` and only keeps its decisions; on, it
+    decides in place of ``proposer``. None: the live queue's from the settings."""
     environ = os.environ if environ is None else environ
     registry = registry or load_registry()
     now = now or datetime.now(timezone.utc)
@@ -714,18 +736,9 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
             queue.set_meta("rd_due_day", rd_day)
         if collections_day:
             queue.set_meta("collections_due_day", collections_day)
-    named = name_teams_items(st, queue, directory, skipped=summary["skipped"],
-                             ask_rules={a["id"] for a in registry["autopilots"]
-                                        if (a.get("when") or {}).get("asks") is True},
-                             now=stamp, judge=ask_judge, people=people,
-                             addresses_of=addresses_of)
+    named = name_teams_items(st, queue, directory, skipped=summary["skipped"])
     if named:
         summary["teams_items_named"] = named
-    if ask_judge is not None:
-        rechecked = recheck_open_replies(queue, registry, ask_judge, people, addresses_of,
-                                         stamp)
-        if rechecked["read"]:
-            summary["replies_rechecked"] = rechecked
     retitled = retitle_old_labels(queue, registry)
     if retitled:
         summary["items_retitled"] = retitled
@@ -739,12 +752,10 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
             return _plain(summary)
     feed = ordered.events(int(limits["max_events_per_cycle"])) if ordered else \
         iter(queue.pending(int(limits["max_events_per_cycle"])))
-    answered_rule = any("answers_sender" in conditions_of(a.get("when") or {})
-                        for a in registry.get("autopilots") or ())
-    window = answer_window_hours() if answered_rule else None
-    asking = [a for a in registry["autopilots"] if _needs_ask(a.get("when") or {})]
-    waiting: list[tuple[dict[str, Any], tuple[str, str, str]]] = []
-    earlier = earlier_for(st, queue, people, addresses_of, as_of, domains) if ask_judge else None
+    window = answer_window_hours()       # the sender's answered history, read by the model
+    if proposer is None:
+        # no decider: nothing is prepared, every event waits, and the alarm says why
+        proposer = autopilot_propose.Proposer(None)
     # the live queue's model drafts run on the writer's pool (``autopilot_drafter.Writer``):
     # an event waiting on its draft is handed back once the draft is done, in this cycle
     drafting = queue.__dict__.setdefault("_draft_context", {})
@@ -758,7 +769,8 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
                                  domains=domains, as_of=as_of, now=now, summary=summary,
                                  only_owners=None if only_owners is None else set(only_owners),
                                  gate=gate, rate_by_event_hour=rate_by_event_hour,
-                                 read_work_log=read_work_log, over=discover_store)
+                                 read_work_log=read_work_log, over=discover_store,
+                                 proposed=autopilot_propose.decided(queue, event["event_id"]))
         if state == "pending":
             drafts_waiting.append(event)
             return
@@ -767,13 +779,8 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
         if ordered:
             ordered.settle(event["event_id"], state, reason)   # after the mark: a crash between redelivers
 
-    def judged() -> None:
-        if waiting:
-            _judge_asks(ask_judge, queue, waiting, people, stamp, summary, earlier)
-            for held, _who in waiting:
-                handle(held)
-            waiting.clear()
-
+    taken = 0
+    batch: list[dict[str, Any]] = []
     while True:
         if time.monotonic() - started > limits["cycle_seconds"]:
             summary["status"] = "partial"      # the rest stay new: the next cycle goes on
@@ -781,17 +788,32 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
         event = next(feed, None)
         if event is None:
             break
+        taken += 1
         _meeting_extra(st, event, domains)
-        _engage(queue, event, window if answered_rule else None)
-        who = _ask_wanted(queue, event, asking, now=now, live=read_work_log,
-                          addresses_of=addresses_of) if ask_judge is not None else None
-        if who is not None:
-            waiting.append((event, who))       # read by the model with its batch, then handled
-            if len(waiting) >= ask_judge.batch:
-                judged()
-            continue
+        _engage(queue, event, window)
+        batch.append(event)                    # decided per person below, then handled
+    # the model's pass over every person's events of this cycle (``autopilot_propose``);
+    # every event taken is then handled, also after a partial cycle
+    only = None if only_owners is None else set(only_owners)
+    cands = autopilot_offer.candidates(
+        st, queue, batch, registry, people=people, directory=directory,
+        addresses_of=addresses_of, roles=roles, now=now, only_owners=only, gate=gate)
+    persons = autopilot_offer.persons((c.owner for c in cands), addresses_of, roles, directory)
+    proposer.context = proposer.context or autopilot_offer.context_reader(
+        st, queue, people, addresses_of, as_of, domains)
+    how, opened = autopilot_decide.for_cycle(environ, queue, decider, summary)
+    if opened is not None:
+        opened.context = opened.context or proposer.context
+        opened.recent = opened.recent or autopilot_decide.recent_reader(
+            st, queue, {o: addresses_of.get(o, ()) for o in persons}, now,
+            autopilot_decide.recent_days(environ))
+    summary["proposals"] = (opened if how == "on" and opened is not None else proposer).decide(
+        queue, cands, registry, persons, now).as_json(stamp)
+    if how == "shadow" and opened is not None:
+        summary["decide_shadow"] = opened.decide(queue, cands, registry, persons,
+                                                 now).as_json(stamp)
+    for event in batch:
         handle(event)
-    judged()        # also after a partial cycle: an event taken from the feed is handled
     def defer(event: dict[str, Any]) -> None:
         with queue.conn:
             queue.mark(event["event_id"], "deferred", "draft_busy", stamp)
@@ -805,6 +827,7 @@ def run_cycle(st: Any, queue: Queue, ids: Iterable[str], *, people: Any,
             summary["skipped"]["unknown_event_type"] += ordered.unknown
         ordered.close()
     summary["discover_seconds"] = round(discovered - started, 2)
+    autopilot_offer.note_limits(queue, summary, taken, int(limits["max_events_per_cycle"]), stamp)
     if settle_items:
         summary["settled"] = settle(st, queue, registry, people, now=now, decided=decided)
     summary["seconds"] = round(time.monotonic() - started, 2)
@@ -928,9 +951,9 @@ def _prepared_card_title(label: str, work: Mapping[str, Any], event: Mapping[str
 
 
 def _dead_or_noise_card_reason(work: Mapping[str, Any], event: Mapping[str, Any]) -> Optional[str]:
-    """Refuse to queue automated ops/bot spam, model self-noop cards with no actionable
-    jobs/drafts, or dead blank cards."""
-    from .assist_readings import is_automated_system_alert, is_noop_model_summary
+    """Refuse to queue a dead card: nothing actionable and no words of its own. What a message
+    is (an automated notice, a "no reply needed") is the model's call in its reading and its
+    prepared work, never a sender list or a regex over its text (audit 12-08 F4)."""
     has_actionable = bool(
         work.get("jobs")
         or work.get("also_jobs")
@@ -941,23 +964,8 @@ def _dead_or_noise_card_reason(work: Mapping[str, Any], event: Mapping[str, Any]
         or work.get("write")
         or work.get("writes")
     )
-    todos_text = " ".join(
-        f"{t.get('record') or ''} {t.get('system') or ''} {t.get('what') or ''}"
-        for t in (work.get("todos") or ()) if isinstance(t, Mapping)
-    )
-    if is_automated_system_alert(
-        sender=event.get("sender") or "",
-        subject=event.get("subject") or "",
-        summary=work.get("summary") or "",
-        note=work.get("note") or "",
-        message=" ".join(p for p in (str(event.get("text") or event.get("message") or ""), todos_text) if p),
-    ):
-        return "system_noise"
-    if not has_actionable:
-        if is_noop_model_summary(work.get("summary")) or is_noop_model_summary(work.get("note")):
-            return "nothing_to_do"
-        if not _card_summary(work, event):
-            return "empty_card"
+    if not has_actionable and not _card_summary(work, event):
+        return "empty_card"
     return None
 
 
@@ -973,91 +981,42 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
              roles: Mapping[str, list[str]], domains: Sequence[str], as_of: date,
              now: datetime, summary: dict[str, Any], only_owners: set[str] | None = None,
              gate: Callable[..., bool] | None = None, rate_by_event_hour: bool = False,
-             read_work_log: bool = False, over: Any = None) -> tuple[str, str | None]:
-    """``over``: the fast feed's scratch store, read first for an MC approval's closure."""
-    from . import workflows as wf
+             read_work_log: bool = False, over: Any = None,
+             proposed: Mapping[str, Any]) -> tuple[str, str | None]:
+    """``over``: the fast feed's scratch store, read first for an MC approval's closure.
+    ``proposed``: owner -> the model's decision for this event (``autopilot_propose``): an
+    autopilot prepares only for an owner the model chose it for, and an owner the model has
+    not decided for yet leaves the event waiting (``propose_waiting``)."""
     limits = registry["limits"]
     drafting = queue.__dict__.setdefault("_draft_context", {})
-    if event.get("event_type") == "message.received" and not event.get("cleared") or \
-            autopilot_handlers.meeting_cleared(event, people):
-        summary["skipped"]["participants_not_cleared"] += 1
-        return "skipped", "participants_not_cleared"
-    if pay_or_hr(event):
-        summary["skipped"]["pay_or_hr"] += 1       # never prepared, never shown
-        return "skipped", "pay_or_hr"
-    deferred = pending = False
+    screened = autopilot_offer.screen(event, people)
+    if screened:
+        summary["skipped"][screened] += 1       # never prepared, never shown
+        return "skipped", screened
+    deferred = pending = undecided = False
     reasons = []
     failed: list[str] = []     # handler failures and timeouts: the event is tried again
-    general = agent_mode()
-    everyone = general and agent_people() is None
     for ap in registry["autopilots"]:
-        if ap["on"] != event["event_type"] or not matches(ap.get("when") or {}, event):
+        if not autopilot_propose.routes(ap, event):
             continue
         if ap.get("enabled") is False:
             continue                       # switched off in the registry (``off_reason``)
-        mine = ap.get("draft") == "agent"
-        if mine and not (general and ap["on"] in AGENT_EVENTS) or not mine and ap["on"] in \
-                AGENT_EVENTS and everyone:
-            # the assistant decides an event of its kinds (``AGENT_ENV`` on) in place of
-            # every rule-matched autopilot of that kind; off: only the rules; on for listed
-            # people only (``AGENT_PEOPLE_ENV``): each owner gets one or the other below
-            continue
-        if ap.get("draft") in ("job", "agent") and queue.path.parent.name != "autopilot" \
-                and not ap.get("standing"):
-            continue                       # a replay never starts a job session
-        when = ap.get("when") or {}
-        if event.get("unaddressed") and not {"after_own_post", "usual_answerer"} & \
-                conditions_of(when) and not (ap.get("draft") == "agent"
-                                             and autopilot_agent_io.in_exchange(event)):
-            # a group message not addressed to the owner: only a turn rule answers it (their
-            # own turn in the exchange, or the sender's question they usually answer); the
-            # assistant decides it when the owner is in that exchange (wrote there lately,
-            # or is the one who answers this sender there)
-            continue
-        box = str(event.get("mailbox") or "")
-        role = when.get("mailbox_role")
-        if role and box not in _role_members(role, roles, directory):
-            continue
-        role = when.get("mailbox_role_none")
-        if role and box in _role_members(role, roles, directory):
-            continue
-        decided = None
-        if ap["owner"] == "approvers":
-            try:
-                project = mc_project(str(event.get("audience") or ""))
-                decided = deciders(st, directory, min(_instant(event.get("at")) or now, now),
-                                   project=project) if project else None
-            except sqlite3.Error:
-                decided = None
-        owners, why = owners_of(ap["owner"], event, directory=directory,
-                                addresses_of=addresses_of, roles=roles, decided=decided)
+        owners, pools, why, said = autopilot_offer.owners_for(
+            st, queue, ap, event, people=people, directory=directory,
+            addresses_of=addresses_of, roles=roles, now=now, only_owners=only_owners,
+            gate=gate)
         if why:
             summary["skipped"][f"{ap['id']}:{why}"] += 1
-            reasons.append(why)
+            if said:
+                reasons.append(why)
             continue
-        # a pooled item's people are each cleared where it is read (``autopilot_reading``)
-        pools = {o: sorted(m for m in _role_members(pool_role(o) or "", roles, directory)
-                           if people.identity_clear(m)) for o in owners if pool_role(o)}
-        owners = [o for o in owners if (pools[o] if o in pools else people.identity_clear(o))]
         if not owners:
-            summary["skipped"][f"{ap['id']}:owner_not_cleared"] += 1
             continue
-        if general and not everyone and ap["on"] in AGENT_EVENTS:
-            owners = [o for o in owners if agent_for(o, addresses_of) == mine]
-            if not owners:
-                continue                       # the assistant's people / the rules' people
-        if only_owners is not None:
-            owners = [o for o in owners if o in only_owners
-                      or set(pools.get(o, ())) & set(only_owners)]
-            if not owners:
-                continue                       # another role's work (a role's replay)
-        if gate is not None:
-            workflow = wf.of_item(ap["id"], event)
-            owners = [o for o in owners if any(gate(m, workflow, item_roles(ap))
-                                               for m in pools.get(o, [o]))]
-            if not owners:
-                summary["skipped"][f"{ap['id']}:workflow_not_passed"] += 1
-                continue
+        if any(o not in proposed for o in owners):
+            undecided = True               # the model has not decided for them yet: waits
+        owners = [o for o in owners if o in proposed and proposed[o].capability == ap["id"]]
+        if not owners:
+            continue
         if ap.get("fallback"):
             if deferred or pending:     # another still prepares it: it comes back, theirs
                 summary["skipped"][f"{ap['id']}:another_preparing"] += 1
@@ -1128,7 +1087,11 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                 continue
             if prepared is None:
                 # the fast feed's approval reads its closure from the scratch store first
-                prepared = _prepare(st, ap, event, as_of, domains,
+                # the work the model read for this person (its ``why``): what a handler
+                # that prepares "the work a message leaves" (``triage_work``) works from
+                read = {"triage_work": proposed[owner].why} if owner in proposed and \
+                    not event.get("triage_work") else {}
+                prepared = _prepare(st, ap, {**event, **read}, as_of, domains,
                                     float(limits["handler_seconds"]),
                                     over=over if event.get("object_type") == "MCApproval"
                                     else None)
@@ -1238,7 +1201,9 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
             card_summary = _card_summary(work, event)
             if card_summary and not str(work.get("summary") or "").strip():
                 work = {**work, "summary": card_summary}
-            card_title = _prepared_card_title(ap["label"], work, event)
+            # the model's own kind for the work (step 3, ``autopilot_decide``), else the label
+            label = (proposed[owner].kind if owner in proposed else "") or ap["label"]
+            card_title = _prepared_card_title(label, work, event)
             # the assistant's changes beside its reply or question: their own job item
             # (one card per kind of work: the queue shows a job's proposals on a job card)
             also = work.pop("also_jobs", None)
@@ -1254,7 +1219,7 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                         "body": {"happened": _happened(event),
                                  "prepared": {"kind": "job", "summary": work.get("summary"),
                                               "jobs": also, "drafted_by": "model"},
-                                 "done_when": ap["done_when"], "label": ap["label"]},
+                                 "done_when": ap["done_when"], "label": label},
                         "audiences": prepared["audiences"],
                         "markings": sorted(set(ap.get("markings") or ())
                                            | prepared["markings"]),
@@ -1267,8 +1232,10 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
                     "item_id": item_id, "event_id": event["event_id"], "autopilot": ap["id"],
                     "owner": owner, "title": card_title,
                     "body": {"happened": _happened(event), "prepared": work,
-                             "done_when": ap["done_when"], "label": ap["label"],
-                             **({"context_used": used} if used else {})},
+                             "done_when": ap["done_when"], "label": label,
+                             **({"context_used": used} if used else {}),
+                             **({"proposed": proposed[owner].as_json()}
+                                if proposed and owner in proposed else {})},
                     "audiences": prepared["audiences"],
                     "markings": sorted(set(ap.get("markings") or ()) | prepared["markings"]),
                     "citations": prepared["citations"], "due_at": _iso(due),
@@ -1289,7 +1256,12 @@ def _process(st: Any, queue: Queue, event: dict[str, Any], registry: Mapping[str
         return "pending", "draft_pending"
     if deferred:
         return "deferred", "rate_limited"
+    if undecided:
+        return "deferred", PROPOSE_WAITING
     return "processed", ",".join(sorted(set(reasons))) or None
+
+
+PROPOSE_WAITING = "propose_waiting"
 
 
 # how long past the cycle's own time its started drafts are waited for before their events are
@@ -1541,33 +1513,41 @@ class _DryQueue:
 def dry_drafts(st: Any, registry: Mapping[str, Any], people: Any, ids: Sequence[str],
                queue_path: Path, *, owners: set[str] | None = None, force: str = "",
                environ: Mapping[str, str] | None = None,
-               now: Optional[datetime] = None) -> list[dict[str, Any]]:
+               now: Optional[datetime] = None, proposer: Any = None) -> list[dict[str, Any]]:
     """The model's reply drafts for the records ``ids`` as the live cycle would write them
-    (same events, owners, screens, handler, material, style and writer), for a person to
+    (same events, owners, screens, the model's per-person pass deciding which get work
+    (``proposer``; default ``autopilot_propose.from_environ``; none: no draft, said),
+    handler, material, style and writer), for a person to
     grade: nothing is written to any queue, nothing is sent, no gate is consulted (a grade
     asks what the draft would be, not who switched it on). ``owners``: only these people
-    (mailbox ids or addresses); ``force``: the autopilot that drafts an event no live rule
-    matched (``matched: false``). ``now``: the moment the drafts are written at (a
+    (mailbox ids or addresses); ``force``: the autopilot that drafts an event the model
+    chose no draft for (``matched: false``). ``now``: the moment the drafts are written at (a
     replay of a past event: its arrival; default now). One row per (event, owner): the
     draft or why not."""
     import tempfile
     with tempfile.TemporaryDirectory(prefix="plx-drafts-dry-") as tmp:
         history = _history_copy(Path(queue_path), Path(tmp))
+        if history is None:
+            history = Queue(Path(tmp) / "fresh" / QUEUE_FILE)   # the pass keeps its reading
+        if proposer is None:
+            proposer = autopilot_propose.from_environ(
+                os.environ if environ is None else environ,
+                state_dir=Path(queue_path).parent.parent)
         try:
             return _dry_drafts(st, registry, people, ids, queue_path, history, owners=owners,
-                               force=force, environ=environ, now=now)
+                               force=force, environ=environ, now=now, proposer=proposer)
         finally:
             if history is not None:
                 history.close()
 
 
 def _dry_drafts(st: Any, registry: Mapping[str, Any], people: Any, ids: Sequence[str],
-                queue_path: Path, history: Optional[Queue], *, owners: set[str] | None,
+                queue_path: Path, history: Queue, *, owners: set[str] | None,
                 force: str, environ: Mapping[str, str] | None,
-                now: Optional[datetime] = None) -> list[dict[str, Any]]:
+                now: Optional[datetime] = None, proposer: Any = None) -> list[dict[str, Any]]:
     """``dry_drafts`` over ``history``, a private copy of the live queue: each event gets
-    what a live cycle puts on it before the rules match (``_engage``; the chat-ask model's
-    verdict, ``_ask_wanted``/``_judge_asks``, cached only in the copy)."""
+    what a live cycle puts on it (``_engage``) and the model's pass decides it per person
+    (``autopilot_propose``; its decisions kept only in the copy)."""
     from . import autopilot_drafter as ad
     environ = os.environ if environ is None else environ
     events, skipped = discover(st, ids, registry, people)
@@ -1580,21 +1560,17 @@ def _dry_drafts(st: Any, registry: Mapping[str, Any], people: Any, ids: Sequence
     out: list[dict[str, Any]] = [
         {"object_id": oid, "why": "no_event", "skipped": dict(skipped)}
         for oid in ids if oid not in seen]
-    asking = [a for a in registry["autopilots"] if _needs_ask(a.get("when") or {})]
-    answered_rule = any("answers_sender" in conditions_of(a.get("when") or {})
-                        for a in registry.get("autopilots") or ())
-    judge = None
-    if history is not None:
-        from .chat_ask_model import from_environ as chat_ask_judge
-        judge = chat_ask_judge(environ)
     for event in events:
-        if history is not None:
-            _engage(history, event, answer_window_hours() if answered_rule else None)
-            who = _ask_wanted(history, event, asking, now=now, live=False,
-                              addresses_of=addresses_of) if judge is not None else None
-            if who is not None:
-                _judge_asks(judge, history, [(event, who)], people, _iso(now),
-                            {"skipped": Counter()})
+        _engage(history, event, answer_window_hours())
+    if proposer is not None:
+        cands = autopilot_offer.candidates(
+            st, history, events, registry, people=people, directory=directory,
+            addresses_of=addresses_of, roles=roles, now=now, only_owners=None, gate=None)
+        proposer.decide(history, cands, registry, autopilot_offer.persons(
+            (c.owner for c in cands), addresses_of, roles, directory), now)
+    for event in events:
+        chosen = {o: d.capability for o, d in autopilot_propose.decided(
+            history, str(event.get("event_id"))).items()}
         base = {"object_id": event.get("object_id"), "sender": event.get("sender"),
                 "subject": event.get("subject"), "at": event.get("at")}
         if event.get("event_type") == "message.received" and not event.get("cleared"):
@@ -1605,23 +1581,25 @@ def _dry_drafts(st: Any, registry: Mapping[str, Any], people: Any, ids: Sequence
             continue
         done: set[str] = set()
         live = [ap for ap in registry["autopilots"]
-                if ap.get("draft") == "model" and ap["on"] == event["event_type"]
-                and ap.get("enabled") is not False and matches(ap.get("when") or {}, event)]
+                if ap.get("draft") == "model" and ap["id"] in chosen.values()
+                and ap.get("enabled") is not False]
         if not live and force:
-            # the live cycle would prepare nothing (its rules saw no ask): the grade still
-            # asks what the draft would have been, marked ``matched: false``
+            # the model chose no draft (or no model is set): the grade still asks what the
+            # draft would have been, marked ``matched: false``
             live = [ap for ap in registry["autopilots"] if ap["id"] == force]
             base["matched"] = False
         elif live:
             base["matched"] = True
         else:
-            out.append({**base, "why": "no_workflow_matched"})
+            out.append({**base, "why": "no_workflow_matched" if proposer is not None
+                        else "model_pass_off"})
             continue
         before = len(out)
         for ap in live:
             got, why = owners_of(ap["owner"], event, directory=directory,
                                  addresses_of=addresses_of, roles=roles, decided=None)
             got = [o for o in (got or ()) if people.identity_clear(o) and o not in done
+                   and (not base["matched"] or chosen.get(o) == ap["id"])
                    and (owners is None or o in owners
                         or o.rsplit(":", 1)[-1].lower() in owners
                         or bool(set(addresses_of.get(o, ())) & owners))]
@@ -1724,13 +1702,20 @@ def _lessons(queue: Queue) -> Any:
 def _drain(st: Any, queue: Queue, people: Any, registry: Mapping[str, Any],
            now: datetime, **scope: Any) -> dict[str, int]:
     """A replay's further cycles until no event waits (each cycle bounded in time); the
-    rate limit's hour moves on with each cycle, as it would live."""
+    rate limit's hour moves on with each cycle, as it would live. A cycle that moved no
+    event on (the model off or failing: the rest wait) ends it, counted
+    (``drain_stalled``: the waiting events)."""
     total: Counter = Counter()
+    before = None
     for n in range(1, 500):
         left = queue.conn.execute("SELECT COUNT(*) FROM events WHERE state IN ('new', "
                                   "'deferred')").fetchone()[0]
         if not left:
             break
+        if left == before:
+            total["drain_stalled"] = left
+            break
+        before = left
         out = run_cycle(st, queue, [], people=people, registry=registry,
                         now=now + timedelta(hours=n), settle_items=False, **scope)
         total.update(out.get("prepared") or {})
@@ -1747,7 +1732,7 @@ def _utcnow() -> datetime:
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python3 -m operating.autopilot")
     p.add_argument("command", choices=("follow", "fast", "replay", "drafts-dry", "assist-drafts",
-                                          "supersede", "unsupersede"))
+                                          "supersede", "unsupersede", "needs-backfill"))
     p.add_argument("--state-dir", default=None,
                    help="the served generation's store and <state>/autopilot/ queue")
     p.add_argument("--store", default=None)
@@ -1881,7 +1866,7 @@ def _open_run(a: argparse.Namespace, queue: "Queue") -> tuple[Any, Any, Any, Any
     people = pe._people(store)
     st = _with_captures(_store(a.store), a)
     try:
-        if a.command in ("follow", "fast"):
+        if a.command in ("follow", "fast", "needs-backfill"):
             # live: prepared only for a person who switched the workflow's drafts on
             # themselves, or in Draft for them (the owner's own items): ``SwitchGate``.
             # The replay gate decides only what may be performed (``write_state``).
@@ -2037,24 +2022,29 @@ def _run(a: argparse.Namespace, registry: Mapping[str, Any], queue: "Queue") -> 
         if not passed:                # off until someone switched drafts on (``SwitchGate``)
             print(json.dumps({"schema": SCHEMA, "status": "off",
                               "reason": "nobody_switched_drafts_on" if a.command in
-                              ("follow", "fast") else "no_workflow_passed_replay"}))
+                              ("follow", "fast", "needs-backfill") else "no_workflow_passed_replay"}))
             return 0
         if a.command == "fast":
             from . import autopilot_fast
             summary = autopilot_fast.run(Path(a.state_dir), st, queue, people, registry,
                                          gate=gate, environ=os.environ, clock=_utcnow)
             summary["workflows_on"] = {"owners": len(passed)}
+        elif a.command == "needs-backfill":
+            summary = backfill_needs(st, queue, people=people, registry=registry, gate=gate,
+                                     now=_utcnow(), environ=os.environ,
+                                     proposer=autopilot_propose.from_environ(
+                                         os.environ, state_dir=a.state_dir))
         elif a.command == "follow":
             now = _utcnow()
             ids, taken, read, batch = follow_ids(st, layers_at, queue, registry, now)
-            from .chat_ask_model import from_environ as chat_ask_judge
             from . import autopilot_outcomes as ao
             summary = run_cycle(st, queue, ids, people=people, registry=registry, gate=gate,
                                 now=now, read_work_log=True, event_queue=True,
                                 horizon=now - FOLLOW_HORIZON,
-                                ask_judge=chat_ask_judge(os.environ),
                                 decided=ao.read_decisions(Path(a.state_dir) / ao.DECISIONS_FILE)
-                                if a.state_dir else None)
+                                if a.state_dir else None,
+                                proposer=autopilot_propose.from_environ(
+                                    os.environ, state_dir=a.state_dir))
             summary["read"] = read
             summary["workflows_on"] = {"owners": len(passed),
                                        "workflows": sorted({w for v in passed.values()
@@ -2073,14 +2063,25 @@ def _run(a: argparse.Namespace, registry: Mapping[str, Any], queue: "Queue") -> 
                         ontology_reader.dsn(), batch)
             summary["layers_taken"] = len(taken)
             summary["outcomes"] = _outcomes_line(a, queue, now)
+            # the one-time judgement of the items already open, in the service's own
+            # environment (12-09: the hand-run command could not reach the store)
+            summary["needs_backfill"] = backfill_once(
+                st, queue, people=people, registry=registry, gate=gate, now=now,
+                environ=os.environ, proposer_of=lambda: autopilot_propose.from_environ(
+                    os.environ, state_dir=a.state_dir))
+            if summary["needs_backfill"].get("status") == "failed" \
+                    and summary["status"] == "complete":
+                summary["status"] = "partial"
         else:
             until = a.until or _iso(datetime.now(timezone.utc))
             since = _iso(_instant(until) - timedelta(days=a.days))
             ids = window_ids(st, registry, since, until)
+            proposer = autopilot_propose.from_environ(os.environ, state_dir=a.state_dir)
             summary = run_cycle(st, queue, ids, people=people, registry=registry,
-                                now=_instant(until), settle_items=False, gate=gate)
+                                now=_instant(until), settle_items=False, gate=gate,
+                                proposer=proposer)
             summary["drained"] = _drain(st, queue, people, registry, _instant(until),
-                                        gate=gate)
+                                        gate=gate, proposer=proposer)
             if a.layer:
                 with contextlib.closing(sqlite3.connect(f"file:{a.layer}?mode=ro", uri=True)
                                         ) as conn:
@@ -2089,9 +2090,11 @@ def _run(a: argparse.Namespace, registry: Mapping[str, Any], queue: "Queue") -> 
                 try:
                     summary["layer"] = run_cycle(lst, queue, owned, people=people,
                                                  registry=registry, now=_instant(until),
-                                                 settle_items=False, gate=gate)
+                                                 settle_items=False, gate=gate,
+                                                 proposer=proposer)
                     summary["layer"]["drained"] = _drain(lst, queue, people, registry,
-                                                         _instant(until), gate=gate)
+                                                         _instant(until), gate=gate,
+                                                         proposer=proposer)
                 finally:
                     lst.close()
             summary["window"] = [since, until]

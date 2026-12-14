@@ -116,6 +116,8 @@ function Detail({ e, admin, onStatus, saveError }: { e: FeedbackEntry; admin: bo
   const title = headline(e);
   const showNote = !!e.note && (e.kind === "answer" || e.kind === "alert" || e.note.trim() !== title.trim());
   const appMeta = e.app_version ? `App ${e.app_version}` : "";
+  // the Ask conversation the entry is about: opened with the viewer's own access
+  const conversation = e.conversation_id && /^[A-Za-z0-9_-]{1,80}$/.test(e.conversation_id) ? e.conversation_id : null;
   return (
     <article className="space-y-5 px-6 py-5" data-testid="feedback-detail" aria-label="Feedback detail">
       <header className="space-y-1.5 border-b border-border pb-4">
@@ -124,10 +126,19 @@ function Detail({ e, admin, onStatus, saveError }: { e: FeedbackEntry; admin: bo
             {KIND_WORDS[e.kind]}
             {e.reader_name ? ` · ${e.mine ? "You" : e.reader_name}` : ""} · {formatDateTime(e.at)}
           </p>
-          {e.kind === "answer" && e.question && (
-            <Link href={`/ask?q=${encodeURIComponent(e.question)}`} className="text-[12px] font-medium text-accent hover:underline">
-              Re-run in Ask
-            </Link>
+          {(conversation || (e.kind === "answer" && e.question)) && (
+            <span className="flex flex-wrap gap-x-3">
+              {conversation && (
+                <Link href={`/ask?c=${encodeURIComponent(conversation)}`} className="text-[12px] font-medium text-accent hover:underline" data-testid="feedback-open-answer">
+                  Open the answer
+                </Link>
+              )}
+              {e.kind === "answer" && e.question && (
+                <Link href={`/ask?q=${encodeURIComponent(e.question)}`} className="text-[12px] font-medium text-accent hover:underline">
+                  Re-run in Ask
+                </Link>
+              )}
+            </span>
           )}
         </div>
         <h2 className="text-[15.5px] leading-6 font-semibold tracking-[-0.01em] whitespace-pre-wrap first-letter:uppercase">{title}</h2>
@@ -164,6 +175,7 @@ function Detail({ e, admin, onStatus, saveError }: { e: FeedbackEntry; admin: bo
       )}
       <dl className="space-y-4">
         {showNote && <Field label={e.kind === "answer" ? "What was wrong" : "Note"}>{e.note}</Field>}
+        {e.kind !== "answer" && e.question && <Field label="Question asked">{e.question}</Field>}
         {e.expected && <Field label="The right answer is">{e.expected}</Field>}
         {e.answer && <Field label="The answer given">{e.answer}</Field>}
         {(e.claims ?? []).length > 0 && (

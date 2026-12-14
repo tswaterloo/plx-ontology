@@ -262,17 +262,18 @@ class InventoryViews(unittest.TestCase):
             self.assertEqual(self.rows(f"SELECT 1 AS x FROM {view} WHERE "
                                        "source_systems LIKE '%gen%'"), [], view)
 
-    def test_a_location_states_its_costs_in_sages_currency_and_blanks_what_sage_never_fills(self):
+    def test_a_location_states_its_costs_in_sages_currency_and_keeps_its_stated_zeros(self):
         (calm,) = self.rows("SELECT standard_unit_cost, standard_unit_cost_currency, "
                             "recent_unit_cost, recent_unit_cost_currency, total_cost_currency, "
                             "committed, cost_currency_basis FROM item_stock_by_location WHERE item_code = 'FP-CALM'")
-        self.assertIsNone(calm["standard_unit_cost"])      # Sage's 0: no standard cost set
-        self.assertIsNone(calm["standard_unit_cost_currency"])
+        # a stated 0 is kept (owner 12-09, a1867b7c62: never blanked by rule); the reader
+        # judges a 0 standard cost, nothing hides it
+        self.assertEqual(Decimal(str(calm["standard_unit_cost"])), Decimal("0"))
         self.assertEqual(Decimal(str(calm["recent_unit_cost"])), Decimal("3.5"))
         self.assertEqual((calm["recent_unit_cost_currency"], calm["total_cost_currency"]),
                          ("CAD", "CAD"))
         self.assertEqual(calm["cost_currency_basis"], "inferred_home_currency")
-        self.assertIsNone(calm["committed"])                # the field's default 0: no figure
+        self.assertEqual(Decimal(str(calm["committed"])), Decimal("0"))   # stated 0, kept
         (rec,) = self.rows("SELECT standard_unit_cost, standard_unit_cost_currency, committed "
                            "FROM item_stock_by_location WHERE item_code = 'FP-RECON'")
         self.assertEqual((Decimal(str(rec["standard_unit_cost"])),
@@ -304,7 +305,8 @@ class InventoryViews(unittest.TestCase):
         self.assertEqual(Decimal(str(row["on_hand"])), Decimal("29.122"))
         # the supplier item it counts and its supplier: the key a whole-item count has not
         self.assertEqual(row["supplier_item_number"], "2118")
-        self.assertIn(row["supplier"], ("Croda Canada", "CRODA"))
+        # its copies' names differ: none picked, every one shown
+        self.assertEqual(row["supplier"], "Croda Canada / CRODA")
         self.assertTrue(row["supplier_handle"])
         whole = self.rows("SELECT supplier, supplier_handle, supplier_item_number FROM "
                           "stock_monthly WHERE NOT per_supplier_item")

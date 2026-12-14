@@ -8,7 +8,6 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timezone
-from decimal import Decimal
 from pathlib import Path
 
 from operating import numbers_check as nc
@@ -32,67 +31,50 @@ class Rules(unittest.TestCase):
         got, rules = run_rules()
         self.assertTrue(got and all(r.status == "match" for r in got.values()),
                         {k: r.detail for k, r in got.items() if r.status != "match"})
-        for key in ("late.card_vs_list", "late.buckets_vs_total", "po_value.total_basis",
-                    "owed.above_total", "currency.rows_across", "lists.count_vs_measure"):
+        for key in ("po_value.system_value_without_copy", "owed.above_total",
+                    "currency.rows_across"):
             self.assertEqual(rules[key]["count"], 0, key)
-
-    def test_late_surfaces_that_count_apart_are_counted(self):
-        _got, rules = run_rules(
-            routes={"sidebar": {"late_total": 4}, "late?offset=0&limit=1": {
-                "total": 1, "buckets": [{"id": "lead_time", "kind": "listed", "count": 3},
-                                        {"id": "unplaced", "kind": "listed", "count": 1}]}})
-        self.assertEqual(rules["late.sidebar_vs_list"]["count"], 3)
-        self.assertEqual(rules["late.buckets_vs_total"]["count"], 3)
-        self.assertEqual(rules["late.unplaced"]["count"], 1)
+        # retired 12-09: the late purchase orders are the model's answer (numbers_checks
+        # late_pos holds the surfaces to its one count) and no list filter is a measure
+        self.assertFalse([k for k in got if k.startswith(("invariant.late", "invariant.lists"))])
+        self.assertFalse([k for k in rules if k.startswith(("late.", "lists."))])
 
     def test_po_value_and_owed_and_currency_rules_count_rows(self):
         _got, rules = run_rules(answers={
-            "po_value_lines": [(578, 4)], "po_value": [(5000, 2, 6000, 7, 5000, 376, 9)],
+            "po_value_lines": [(578, 4)], "po_value": [(6000, 7, 9)],
             "owed": [(100, 90, 5, 6)], "owed_empty": [(10, 3)], "currency_rows": [(100, 8)]})
-        want = {"po_value.unverified_line_priced": 4, "po_value.total_not_positive": 2,
-                "po_value.total_basis": 7, "po_value.lines_total_zero": 376,
-                "po_value.header_lines_differ": 9, "owed.above_total": 5, "owed.negative": 6,
+        want = {"po_value.unverified_line_unstated": 4,
+                "po_value.system_value_without_copy": 7, "po_value.amount_without_currency": 9,
+                "owed.above_total": 5, "owed.negative": 6,
                 "owed.empty_with_receivable": 3, "currency.rows_across": 8}
         self.assertEqual({k: rules[k]["count"] for k in want}, want)
-        self.assertEqual(rules["po_value.total_basis"]["of"], 6000)
+        self.assertEqual(rules["po_value.system_value_without_copy"]["of"], 6000)
 
-    def test_a_list_that_counts_apart_from_its_measure_is_counted(self):
-        _got, rules = run_rules(routes={
-            "records/list?view=batches&f=on_hold:yes&limit=1&facets=false": {"total": 8}})
-        self.assertEqual(rules["lists.count_vs_measure"]["count"], 5)
+    def test_every_statement_passes_psycopg_placeholder_parsing(self):
+        # 12-14: po_value's LIKE '%,x,%' made psycopg refuse the statement ("got '%,'") and the
+        # whole invariant read unreadable every night; the fake database never parsed SQL
+        try:
+            from psycopg import adapt
+            from psycopg._queries import PostgresQuery
+        except ImportError:   # pragma: no cover
+            self.skipTest("psycopg not installed")
+        sent: list[tuple[str, tuple]] = []
 
-    def test_a_tile_off_the_stored_values_is_counted_and_an_unreadable_one_said(self):
-        _got, rules = run_rules(answers={"measure_values": lambda p: [("now", "", 99, 0)]})
-        self.assertGreater(rules["tiles.value_vs_measure"]["count"], 0)
-        self.assertGreater(rules["tiles.unread"]["count"], 0)   # the world serves a few tiles
+        class Recording(FakeDb):
+            def q(self, sql, params=()):
+                sent.append((sql, tuple(params)))
+                return super().q(sql, params)
+        base_routes, base_answers = world()
+        db = Recording(base_answers)
+        nc.run_checks(nc.Ctx(api_for(FakeApp(base_routes)), db, NIGHT[0]), "invariant")
+        self.assertIn("po_value", db.sqls)
+        for sql, params in sent:
+            with self.subTest(sql[:60]):
+                PostgresQuery(adapt.Transformer()).convert(sql, params)
 
-    def declared_world(self, usd_held="396553.00"):
-        """A world whose two linked built-in tiles are served beside their stored values."""
-        from operating import insight_links as links
-        month = links.period_key({"period": "this_month"})
-        shown = {"receivables_overdue_net": [("now", "CAD", 1, "120481.07"), ("now", "USD", 1, usd_held)],
-                 "revenue": [(month, "CAD", 1, "5000.00")]}
-
-        def held(p):
-            return shown.get(p[0], [("now", "", 3, 3)])
-        routes = {"insights/revenue_this_month_outlook": {
-            "columns": ["currency", "month_so_far", "full_months"], "rows": [["CAD", "5000.00", 12]]}}
-        linked = set(links.declared_links())
-        self.assertEqual(linked, {"receivables_to_chase", "revenue_this_month_outlook"})
-        return run_rules(routes=routes, answers={"measure_values": held})[1]
-
-    def test_a_declared_builtin_total_equal_to_its_measure_breaks_no_rule(self):
-        rules = self.declared_world()
-        self.assertEqual((rules["tiles.builtin_vs_measure"]["count"], rules["tiles.builtin_vs_measure"]["of"],
-                          rules["tiles.builtin_unread"]["count"]), (0, 3, 0))
-
-    def test_a_declared_builtin_total_off_its_measure_is_counted(self):
-        rules = self.declared_world(usd_held="1.00")
-        self.assertEqual(rules["tiles.builtin_vs_measure"]["count"], 1)
-
-    def test_a_surface_that_cannot_be_read_is_unreadable_never_a_pass(self):
-        got, _rules = run_rules(routes={"sidebar": lambda p: (503, {"error": {"code": "down"}})})
-        self.assertEqual(got["invariant.late"].status, "unreadable")
+    def test_a_figure_that_cannot_be_read_is_unreadable_never_a_pass(self):
+        got, _rules = run_rules(answers={"owed": RuntimeError("standby down")})
+        self.assertEqual(got["invariant.owed"].status, "unreadable")
 
     def test_the_catalogue_states_a_currency_on_every_money_measure(self):
         self.assertFalse([k for k, m in inv.money_measures().items()
@@ -100,41 +82,6 @@ class Rules(unittest.TestCase):
         self.assertFalse(inv.states_currency({"unit": "money", "per": "", "sql": "SELECT 1"}))
         self.assertTrue(inv.states_currency(
             {"per": "", "sql": "SELECT sum(t) FROM x GROUP BY total_currency"}))
-
-    def test_a_tile_with_a_breakdown_is_not_compared(self):
-        body = {"columns": ["customer", "value"], "rows": [["a", "1"]]}
-        self.assertIsNone(inv._tile_points(body, ""))
-        aux = {"columns": ["month", "c", "value", "row_count"], "rows": [["2026-11-01", "CAD", "2", "3"]]}
-        self.assertEqual(inv._tile_points(aux, "c"), {("month:2026-11", "CAD"): "2"})
-
-
-class LinesSumOfZero(unittest.TestCase):
-    def settle(self, **values):
-        from types import SimpleNamespace
-        from operating.pg import business_views  # noqa: F401 - its submodules import in this order
-        from operating.pg.business_views_supply_pricing import settle_total
-        row = SimpleNamespace(values=dict(values), cites={"lines_total": ["h", "p"]},
-                              col_marks={"lines_total": "x"})
-        settle_total(row)
-        return row.values
-
-    def test_lines_that_all_state_zero_sum_to_no_price_never_zero(self):
-        got = self.settle(total=None, lines_total=Decimal("0.00"), lines_total_currency="CAD",
-                          lines_basis="verified")
-        self.assertEqual((got["lines_total"], got["lines_total_currency"], got["lines_basis"]),
-                         (None, None, None))
-        self.assertIsNone(got["header_lines_differ"])
-
-    def test_a_header_total_stays_beside_lines_of_zero_and_priced_lines_stay(self):
-        got = self.settle(total=Decimal("50"), total_basis="header", lines_total=Decimal("0"),
-                          lines_total_currency="CAD", lines_basis="verified")
-        self.assertEqual((got["total"], got["lines_total"]), (Decimal("50"), None))
-        kept = self.settle(total=Decimal("100"), total_basis="header",
-                           lines_total=Decimal("95"), lines_total_currency="CAD",
-                           total_currency="CAD", lines_basis="verified")
-        self.assertEqual((kept["lines_total"], kept["header_lines_differ"]),
-                         (Decimal("95"), False))
-
 
 class Mechanism(unittest.TestCase):
     """The one share-change mechanism: only a rising share breaches."""

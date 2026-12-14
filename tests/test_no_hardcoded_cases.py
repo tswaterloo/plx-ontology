@@ -662,5 +662,91 @@ class BaseAllowlistTests(unittest.TestCase):
                 self.assertIn(f"allowlist expired: {self.OTHER}", report)
 
 
+# ---------------------------------------------------------------------------------------------
+# Fixed lists and rules taken out of the product (owner 12-08/12-09: no hardcoded definitions,
+# categories, limits or labels; the model reasons over the data). Each entry is a removal that
+# must not come back: (files it may not reappear in, the pattern, what it was and what replaced
+# it). Scanned: product code and deploy units; tests, evals, docs and migrations (history) are
+# not. Only ever add an entry when a fixed list is removed.
+PRODUCT_ROOTS = ("operating", "operator_api", "integrations", "ontology", "deploy", "tools")
+PRODUCT_SUFFIXES = (".py", ".json", ".sh", ".service", ".timer", ".path", ".conf", ".sql")
+REMOVED_FIXED_LISTS = (
+    ("operating/pg/alerts.py", r"^\s*(RULES\s*[:=]|class Rule\b|def run_rule\b)",
+     "the fixed-threshold alert rules (late/due/undated/price/margin/demand/reply-owed): "
+     "replaced by the model's judgement, operating.alert_judge"),
+    ("*", r"\b(OWED_TESTS|AUTO_REPLY_SENDER_RE|AUTO_REPLY_SUBJECT_RE)\b",
+     "the reply rule's sender/subject word patterns deciding a mail is automated: the readings' "
+     "own is_bulk / bulk_sender flags and the model decide"),
+    ("*", r"\b(is_automated_reply_alert|is_filtered_reply_alert|is_below_demand_drop_floor)\b",
+     "regex and dollar-floor filters over alert text: removed with the rules"),
+    ("*", r"operating\.pg\.alerts run|OnSuccess=plx-alerts|operating\.pg\.alerts_parity",
+     "the rules' runner, its timer and its parity check"),
+    ("*", r"insights_builtin\.json|import insights_fast|insights_fast import|insight_links import|"
+     r"import insight_links|BUILTIN_REF",
+     "the declared built-in Insights tiles (fixed formulas for every reader) and their fast "
+     "copies and measure links: each person's own tiles, answered by the model, replace them"),
+    ("*", r"\b(entra_job_title_keywords|job_title_matches|count_job_titles)\b",
+     "the Entra job-title keyword path standing in for department membership (purchas, buyer, "
+     "quality ...): membership comes from Portal departments and explicit owner grants"),
+    ("*", r"\b(_ORDER_NUMBER_PREFIX_RX|MAX_DISCOVERED_COLUMNS|_is_summable_money_header|"
+     r"printed_table)\b",
+     "an order-number regex deciding a code is no customer code, a SharePoint column cap, code "
+     "choosing which columns get totals, a card showing an answer's table by position: the "
+     "source value with its origin, every column, the writer's (model's) totals, the model's pick"),
+    ("*", r"a source the Workbench does not read\"",
+     "a fixed phrase standing in for a 'where' the model did not give: show nothing instead"),
+    ("operator_api/ask_checking.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
+     "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
+    ("operator_api/ask_blocks.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
+     "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
+    ("operator_api/ask_person.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
+     "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
+    ("operator_api/ask_progress.py", r"^MAX_\w+(\s*=\s*MAX_\w+)*\s*=\s*(?!20000\b)\d+|\[:MAX_\w+\]",
+     "a small cap on the model's own words shown to people: only the 20000 abuse guard stays, refused visibly, never cut"),
+)
+
+
+def _product_files():
+    for top in PRODUCT_ROOTS:
+        for path in sorted((ROOT / top).rglob("*")):
+            rel = path.relative_to(ROOT).as_posix()
+            if not path.is_file() or path.suffix not in PRODUCT_SUFFIXES:
+                continue
+            if "/tests/" in f"/{rel}" or "/migrations/" in rel or "node_modules" in rel:
+                continue
+            yield rel, path
+
+
+class RemovedFixedListsStayOut(unittest.TestCase):
+    """A fixed list or rule the owner had removed never comes back under its old name."""
+
+    def test_no_removed_fixed_list_or_rule_is_back(self):
+        import re
+        found = []
+        files = list(_product_files())
+        self.assertGreater(len(files), 100)   # the scan reads the real tree
+        for where, pattern, why in REMOVED_FIXED_LISTS:
+            rx = re.compile(pattern, re.MULTILINE)
+            for rel, path in files:
+                if where != "*" and rel != where:
+                    continue
+                if rel == "tests/test_no_hardcoded_cases.py":
+                    continue
+                text = path.read_text(encoding="utf-8", errors="replace")
+                for m in rx.finditer(text):
+                    line = text.count("\n", 0, m.start()) + 1
+                    found.append(f"{rel}:{line} {m.group(0)!r} ({why})")
+        self.assertEqual(found, [])
+
+    def test_the_scan_catches_a_planted_return(self):
+        import re
+        for where, pattern, _why in REMOVED_FIXED_LISTS:
+            sample = {"operating/pg/alerts.py": "RULES: dict = {}\n"}.get(where)
+            if sample is None:
+                continue
+            self.assertTrue(re.search(pattern, sample, re.MULTILINE), pattern)
+        self.assertTrue(re.search(REMOVED_FIXED_LISTS[1][1], "x = OWED_TESTS"))
+
+
 if __name__ == "__main__":
     unittest.main()

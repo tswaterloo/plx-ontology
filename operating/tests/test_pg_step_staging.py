@@ -20,6 +20,25 @@ class StagedRunTests(CommittedRunTests):
     test_a_layer_scoped_to_documents_replaces_only_their_links = None
     test_a_step_that_skipped_documents_is_refused = None
 
+    def setUp(self):
+        super().setUp()
+        # The staged apply's wipe guard reads the step registry for each step's prefixes
+        # (2e83340d89: a staged step it owns none for is refused, staged_step_unknown). The
+        # fixture's probe step is known to that guard alone, for its call: registering it
+        # for the whole run would move the steps digest the apply checks (other_steps).
+        from unittest import mock
+        from ontology import step_migrate
+        from operating.pg import ontology_migrate
+        probe = {"probe": self.case.specs()["probe"]}
+        real = ontology_migrate._check_staged_step_wipe
+
+        def guard(cur, steps):
+            with mock.patch.dict(step_migrate.STEPS, probe):
+                return real(cur, steps)
+        patch = mock.patch.object(ontology_migrate, "_check_staged_step_wipe", guard)
+        patch.start()
+        self.addCleanup(patch.stop)
+
     def _run(self, plan, work, **kwargs):
         from ontology import pg_step_inplace as ip
         from ontology.tests.test_projection import normalizer
@@ -690,6 +709,15 @@ class ExtractorNarrowingTests(CommittedRunTests):
                                         [(read, (PREFIX, PREFIX[:-1] + ";"))] * 2))
         for rows_seen, _ in got:
             self.assertEqual(rows_seen, applied)
+
+
+class StagedWipeGuardTests(unittest.TestCase):
+    def test_a_staged_step_the_registry_owns_no_prefixes_for_is_refused(self):
+        from unittest import mock
+        from operating.pg import ontology_migrate
+        with mock.patch("ontology.pg_byte_order.key_collate", return_value=""):
+            got = ontology_migrate._check_staged_step_wipe(mock.Mock(), ["no_such_step"])
+        self.assertEqual(got, ["staged_step_unknown:no_such_step"])
 
 
 if __name__ == "__main__":

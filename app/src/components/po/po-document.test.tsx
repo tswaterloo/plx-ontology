@@ -37,6 +37,23 @@ describe("purchase order document", () => {
     expect(screen.queryByTestId("custody")).toBeNull();
   });
 
+  it("shows each system's own figures and status word, none chosen (owner 12-10)", () => {
+    const sys = { ...door, facts: [
+      { label: "Status", value: c({ text: "Closed" }) }, { label: "FileMaker says", value: c({ text: "Cancel" }) },
+      { label: "Portal says", value: c({ text: "Cancel" }) },
+      { label: "Total (Portal, FileMaker)", value: c({ money: { amount: "317706.55", currency: "CAD" } }) },
+      { label: "Before tax (FileMaker)", value: c({ money: { amount: "309711.36", currency: "CAD" } }) },
+      { label: "Received (Sage, before tax)", value: c({ money: { amount: "191178", currency: "USD" } }) },
+    ] } as unknown as BizPage;
+    render(<PoDocument door={sys} lifecycle={lifecycle([])} read={ready} custody={null} number="PO5482" />);
+    const head = screen.getByTestId("detail-stats");
+    expect(head).toHaveTextContent("Total (Portal, FileMaker)");
+    expect(head).toHaveTextContent("$317,706.55 CAD");
+    expect(screen.getAllByTestId("po-money").map((x) => x.textContent)).toEqual(
+      [expect.stringMatching(/^Before tax \(FileMaker\): \S*309,711\.36 CAD$/), expect.stringMatching(/^Received \(Sage, before tax\): \S*191,178\.00 USD$/)]);
+    expect(screen.getAllByTestId("system-status").map((x) => x.textContent)).toEqual(["FileMaker says Cancel", "Portal says Cancel"]);
+  });
+
   it("shows each invoice and receipt as columns from its stored values, never the record's key=value text", () => {
     const invoices = [
       inv({ number: "88101", amount: "3581.420", currency: "CAD", amount_due: "0", due_currency: "CAD", paid: null, due_date: null, payment: "paid" }, "amount=3581.420 CAD; paid in full (amount_due=0)"),

@@ -37,7 +37,7 @@ def _cell(value: Any, *, prop: str = "x", num: Any = None, currency: str | None 
           unit: str | None = None, handle: str = "api://h", lineage: str = "test") -> bv.Cell:
     return bv.Cell(
         value=value, num=num, currency=currency, field_path=prop,
-        rank=1, marks="[]", handle=handle, unit=unit, tax_basis=None, lineage=lineage)
+        recorded_at=None, marks="[]", handle=handle, unit=unit, tax_basis=None, lineage=lineage)
 
 
 class _MiniReader(bv.Reader):
@@ -253,6 +253,7 @@ class Mission3ReceiptsPoHandleAlignmentTests(unittest.TestCase):
         r_rows = list(bv.VIEWS["receipts"].build(rd, self.AS_OF))
         self.assertEqual(len(r_rows), 1)
         self.assertEqual(r_rows[0].values["po_handle"], expected_handle)
+        # the BC copy is a posting of the Portal's order: plumbing, its BC-77 never speaks
         self.assertEqual(r_rows[0].values["po_number"], "PO-77")
         self.assertIn("purchase_orders", bv.VIEWS["receipts"].memos)
 

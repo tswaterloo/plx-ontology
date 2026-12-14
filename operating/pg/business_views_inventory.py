@@ -150,7 +150,7 @@ HISTORY_COLS = [
       HISTORY_COLS,
       reads=(RAW_MOVE, PACK_MOVE, BULK_MOVE, FP_MOVE, LOT_MOVE, PORTAL_LOT, BIN, BULK_LOT,
              SAGE_MOVE, "Product", "Batch", "AssemblyOrder", "ItemUnitOfMeasure"),
-      memos=("products", "unit_factors"), version=4, grain=RECORD_GRAIN)
+      memos=("products", "unit_factors"), version=6, grain=RECORD_GRAIN)
 def _stock_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
     yield from _fm_moves(rd, products, pthings)
@@ -368,7 +368,7 @@ def _monthly_supplier(row: Row, item: Thing, supplier: Thing | None,
        ("status", "text", "FileMaker's status of the line (Available, Conflict, ...)")],
       reads=(RAW_MONTH, TRADE_MONTH, PACK_MONTH, BULK_MONTH, FP_MONTH, "SupplierItem", "Product",
              "Supplier"),
-      memos=("products", "suppliers"), version=4,
+      memos=("products", "suppliers"), version=7,
       grain=("month", "category", "product_handle", "supplier_handle", "supplier_item_number"))
 def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg.business_views_stock import fill_item_unit
@@ -439,7 +439,7 @@ def _stock_monthly(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         "expire\" placeholder and reads as none)"),
        ("received_date", "date", "the day it was received, when stated"),
        ("last_changed_date", "date", "the day the Portal last changed the lot")],
-      reads=(PORTAL_LOT, BIN, "Product"), memos=("products",), version=3, grain=("lot",))
+      reads=(PORTAL_LOT, BIN, "Product"), memos=("products",), version=5, grain=("lot",))
 def _lot_stock(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(PORTAL_LOT, ("lot_number", "quantity_on_hand", "quantity_available",
                                    "quantity_reserved", "uom", "status", "ownership",
@@ -524,7 +524,7 @@ SAGE_COSTS = frozenset({"standard_unit_cost", "recent_unit_cost", "last_unit_cos
        ("last_receipt_date", "date", "the day of the last receipt"),
        ("last_shipment_date", "date", "the day of the last shipment"),
        ("last_used_date", "date", "the day the item was last used")],
-      reads=(SAGE_STOCK, "Product"), memos=("products",), version=4,
+      reads=(SAGE_STOCK, "Product"), memos=("products",), version=7,
       grain=("item_code", "location"))
 def _item_stock_by_location(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(SAGE_STOCK, ("location", "costunit", "lastrcptdt", "lastshipdt",

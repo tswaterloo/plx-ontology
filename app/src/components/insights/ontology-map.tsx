@@ -962,6 +962,7 @@ export function OntologyAndMeasuresPanel({
                                     <span className="text-faint">{m.domain}</span>
                                     <span className="h-2.5 w-px bg-border" aria-hidden />
                                     <Link
+                                      prefetch={false}
                                       href={m.recordsHref}
                                       className="truncate rounded-sm border border-border/80 bg-surface/60 px-1.5 py-0.5 font-mono text-[11px] text-muted hover:border-border-strong hover:text-fg"
                                     >

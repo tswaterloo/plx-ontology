@@ -1,64 +1,81 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { clean, DATA_CHECK, FORMULA_MODS, HEAD_TITLE_CLASS, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, MODULES, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, startLayout, viewAsHomeMods } from "./home-modules";
+import { clean, DATA_CHECK, HEAD_TITLE_CLASS, shownOfTotal, FILLING_MAX_RETRIES, fillingRetryDelay, fitLayout, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, totalsPerCurrency, monthFigure, NEEDS_ORDER, needsOrder, SECTIONS, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, presetFor, presetLayout, viewAsHomeMods } from "./home-modules";
 import { isPercentageMetric } from "@/components/insights/bento-layout";
 import { leftOutLines } from "@/lib/left-out";
 import { isDecision, isPricingAlert } from "../_core/data";
 import type { HomeNeedItem, InsightInfo } from "@/lib/types";
 
-describe("Home start: people, not boxes (owner 12-08)", () => {
-  it("everyone starts from the same Home: no department, role or title picks it, and no start holds a formula", () => {
-    const mods = startLayout().mods;
-    expect(mods.map((m) => m.type)).toEqual(["ask", "tiles", "needs", "today", "assist"]);
-    expect(mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
-    // Needs you lists every section: what is in each is the reader's own, never a department's set
-    expect(needsOrder(mods.find((m) => m.type === "needs")?.sections)).toEqual(SECTIONS);
-    expect(startLayout()).not.toHaveProperty("preset");
+describe("home-modules presets and department defaults", () => {
+  it("excludes customers ordering less from non-sales defaults (exec, finance, purchasing, quality, production)", () => {
+    expect(NEEDS_ORDER.purchasing).not.toContain("customers");
+    expect(NEEDS_ORDER.quality).not.toContain("customers");
+    expect(NEEDS_ORDER.production).not.toContain("customers");
+    expect(NEEDS_ORDER.exec).not.toContain("customers");
+    expect(NEEDS_ORDER.finance).not.toContain("customers");
+    expect(NEEDS_ORDER.sales).toContain("customers");
   });
 
-  it("a layout saved under an old department preset keeps what the person arranged and drops the preset", () => {
-    const saved = { v: 2, preset: "production", density: "compact", tilesReasoned: true,
-      mods: [{ key: "ask", type: "ask", size: "xl" }, { key: "n", type: "needs", size: "l", sections: ["holds", "waiting"] }, { key: "s", type: "schedule", size: "xl" }] };
-    const got = clean(saved, startLayout());
-    expect(got).not.toHaveProperty("preset");
-    expect(got.mods.map((m) => m.type)).toEqual(["ask", "needs", "schedule"]);
-    expect(got.mods[1].sections).toEqual(["holds", "waiting"]);
-    expect(got.density).toBe("compact");
+  it("maps accounting/finance roles to finance before sales and never defaults unknown non-owners to exec", () => {
+    expect(presetFor(["Accounting"], false)).toBe("finance");
+    expect(presetFor(["Accounts Payable Clerk"], false)).toBe("finance");
+    expect(presetFor(["Inside Account Manager"], false)).toBe("sales");
+    expect(presetFor(["QA/QC Technician"], false)).toBe("quality");
+    expect(presetFor(["Junior Formulations Chemist"], false)).toBe("quality");
+    expect(presetFor(["Warehouse Associate"], false)).toBe("production");
+    expect(presetFor(["Maintenance Technician"], false)).toBe("production");
+    expect(presetFor(["Sourcing and Procurement Coordinator"], false)).toBe("purchasing");
+    expect(presetFor([], false)).toBe("production");
+    expect(presetFor([], true)).toBe("exec");
   });
 
-  it("the production schedule is a module the person adds, never shown by a title word", () => {
-    expect(MODULES.some((m) => m.type === "schedule")).toBe(true);
-    expect(startLayout().mods.some((m) => m.type === "schedule")).toBe(false);
+  it("grants exec preset with finance/sales KPIs to executive, full-read, and finance-access leaders even when not owner", () => {
+    expect(presetFor(["CEO"], false)).toBe("exec");
+    expect(presetFor(["Executive"], false)).toBe("exec");
+    expect(presetFor(["IT"], false, { accessLabel: "Viewing with full-read access" })).toBe("exec");
+    expect(presetFor([], false, { canReadFinance: true })).toBe("exec");
+    expect(presetFor([], false, { fullRead: true })).toBe("exec");
+    expect(presetFor([], false, { teamLeader: true })).toBe("exec");
+    // Operational non-leader roles keep their operational preset
+    expect(presetFor(["Sourcing and Procurement Coordinator"], false, { canReadFinance: false })).toBe("purchasing");
   });
 
-  it("a saved layout's measure cards, Pulse, late POs and lists come off; the tiles module takes the first one's place once, and taking it off sticks", () => {
-    const saved = {
-      v: 2, preset: "exec", density: "comfortable",
-      mods: [
-        { key: "ask", type: "ask", size: "xl" },
-        { key: "kpi-1", type: "kpi", size: "s", insight: "measure_revenue" },
-        { key: "needs", type: "needs", size: "l", sections: ["decisions"] },
-        { key: "late", type: "late", size: "s" },
-        { key: "pulse", type: "pulse", size: "s", metrics: ["measure_revenue"] },
-        { key: "list", type: "insight", size: "m", insight: "receivables_to_chase" },
-        { key: "today", type: "today", size: "s" },
-      ],
-    };
-    const once = clean(saved, startLayout());
-    expect(once.mods.map((m) => m.type)).toEqual(["ask", "tiles", "needs", "today"]);
-    expect(once.tilesReasoned).toBe(true);
-    const off = { ...once, mods: once.mods.filter((m) => m.type !== "tiles") };
-    expect(clean(off, startLayout()).mods.map((m) => m.type)).toEqual(["ask", "needs", "today"]);
-    // a formula module pinned later (an old pin) never shows
-    const pinned = { ...off, mods: [...off.mods, { key: "pin", type: "kpi" as const, size: "s" as const, insight: "measure_revenue" }] };
-    expect(clean(pinned, startLayout()).mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
+  it("viewAsHomeMods renders the executive KPI strip when the viewed reader's scoped catalog includes finance metrics, and hides finance KPIs otherwise", () => {
+    const execCatalog = [
+      { id: "measure_revenue" },
+      { id: "measure_gross_margin" },
+      { id: "measure_orders_booked" },
+      { id: "measure_receivables_overdue_net" },
+      { id: "receivables_to_chase" },
+      { id: "customers_waiting" },
+    ];
+    const execMods = viewAsHomeMods(execCatalog, presetLayout("production").mods);
+    expect(execMods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual([
+      "measure_revenue",
+      "measure_gross_margin",
+      "measure_orders_booked",
+    ]);
+    expect(execMods.filter((m) => m.type === "insight").map((m) => m.insight)).toEqual([
+      "receivables_to_chase",
+      "customers_waiting",
+    ]);
+
+    const buyerCatalog = [{ id: "measure_purchases_ordered" }, { id: "supplier_lead_time" }];
+    const buyerMods = viewAsHomeMods(buyerCatalog, presetLayout("exec").mods);
+    expect(buyerMods.filter((m) => m.type === "kpi")).toEqual([]);
+    expect(buyerMods.filter((m) => m.type === "insight")).toEqual([]);
+    expect(buyerMods.some((m) => m.type === "needs")).toBe(true);
   });
 
-  it("viewing as someone never lays out a formula module", () => {
-    const mods = viewAsHomeMods([...startLayout().mods, { key: "k", type: "kpi", size: "s", insight: "measure_revenue" }]);
-    expect(mods.some((m) => FORMULA_MODS.has(m.type))).toBe(false);
-    expect(mods.some((m) => m.type === "tiles")).toBe(true);
+  it("non-finance operational presets do not start with finance-marked KPIs", () => {
+    for (const preset of ["production", "quality"] as const) {
+      const layout = presetLayout(preset);
+      const kpis = layout.mods.filter((m) => m.type === "kpi").map((m) => m.insight);
+      expect(kpis).not.toContain("measure_revenue");
+      expect(kpis).not.toContain("measure_gross_margin");
+      expect(kpis).not.toContain("measure_receivables_overdue_net");
+    }
   });
 });
 
@@ -77,11 +94,23 @@ describe("Needs you: decisions are people's asks; pricing alerts are not (walk 1
   });
 
   it("owner 12-02: pricing alerts are not asks: no desk lists a Pricing section, and a layout saved with one loses it", () => {
-    expect(SECTIONS as string[]).not.toContain("pricing");
+    for (const p of ["exec", "sales", "finance", "purchasing", "quality", "production"] as const) expect(NEEDS_ORDER[p] as string[]).not.toContain("pricing");
     const saved = { v: 2, preset: "exec", density: "comfortable", pricingSplit: true, asksOnly: true, pricingBack: true, mods: [{ key: "n", type: "needs", size: "l", sections: ["decisions", "waiting", "pricing"] }] };
-    expect(clean(saved, startLayout()).mods[0].sections).toEqual(["decisions", "waiting"]);
+    expect(clean(saved, presetLayout("exec")).mods[0].sections).toEqual(["decisions", "waiting"]);
   });
 
+  it("owner 12-02: the company-wide Home lists overdue receivables and, beside them, the customers waiting on us; a layout that lost the waiting list gets it back once", () => {
+    const execMods = presetLayout("exec").mods;
+    const lists = execMods.filter((m) => m.type === "insight").map((m) => m.insight);
+    expect(lists).toEqual(["receivables_to_chase", "customers_waiting"]);
+    // Pulse precedes the two 6-col list cards so late+assist+pulse (4+4+4) and list+list-waiting (6+6) fill 12 cols with no right chasm
+    expect(execMods.findIndex((m) => m.type === "pulse")).toBeLessThan(execMods.findIndex((m) => m.insight === "receivables_to_chase"));
+    const saved = { v: 2, preset: "exec", density: "comfortable", pricingSplit: true, asksOnly: true, pricingBack: true, mods: [{ key: "list", type: "insight", size: "l", insight: "receivables_to_chase" }] };
+    const once = clean(saved, presetLayout("exec"));
+    expect(once.mods.map((m) => m.insight)).toEqual(["receivables_to_chase", "customers_waiting"]);
+    const removed = { ...once, mods: once.mods.filter((m) => m.insight !== "customers_waiting") };
+    expect(clean(removed, presetLayout("exec")).mods.map((m) => m.insight)).toEqual(["receivables_to_chase"]);
+  });
 });
 
 describe("KPI change badges (walk 12-01: '+29%' was CAD only while USD fell 29%)", () => {
@@ -125,6 +154,115 @@ describe("a by-month card shows ONE month for every currency (12-02 walk: CA$821
   it("a measure with only the running month says so far and has no month before", () => {
     const f = monthFigure([{ currency: "", month: "2026-12-01", value: 9 }], "2026-12-01")!;
     expect([f.running, f.value, f.prev, f.sofar]).toEqual([true, 9, null, null]);
+  });
+});
+
+describe("viewAsHomeMods department preset inference", () => {
+  it("picks production KPIs for a scheduler without finance measures and exec KPIs for finance/exec readers", () => {
+    const execFallback = presetLayout("exec").mods;
+    const prodMods = viewAsHomeMods(
+      [
+        { id: "stock_vs_open_orders" },
+        { id: "measure_batches_produced" },
+        { id: "measure_stock_on_hand" },
+        { id: "measure_open_orders" },
+      ],
+      execFallback,
+    );
+    expect(prodMods.some((m) => m.type === "kpi" && m.insight === "measure_batches_produced")).toBe(true);
+    expect(prodMods.some((m) => m.insight === "measure_revenue")).toBe(false);
+
+    const buyMods = viewAsHomeMods(
+      [
+        { id: "supplier_lead_time" },
+        { id: "measure_purchases_ordered" },
+        { id: "measure_purchase_orders_placed" },
+      ],
+      execFallback,
+    );
+    expect(buyMods.some((m) => m.type === "kpi" && m.insight === "measure_purchases_ordered")).toBe(true);
+    expect(buyMods.some((m) => m.insight === "measure_revenue")).toBe(false);
+
+    const execMods = viewAsHomeMods(
+      [{ id: "measure_revenue" }, { id: "measure_gross_margin" }],
+      execFallback,
+    );
+    expect(execMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue")).toBe(true);
+  });
+});
+
+describe("fitLayout: Home's start learned from the person's work", () => {
+  it("takes the server's scalar measures as cards in order, three on top and the rest in the pulse", () => {
+    const l = fitLayout({ basis: "work", measures: ["measure_late_purchase_orders", "measure_payables_open", "measure_purchases_ordered", "measure_purchase_orders_placed"] }, "sales");
+    expect(l?.mods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual(["measure_late_purchase_orders", "measure_payables_open", "measure_purchases_ordered"]);
+    expect(l?.mods.find((m) => m.type === "pulse")?.metrics).toEqual(["measure_purchase_orders_placed"]);
+    // no list panels or department sections from the org chart's department
+    expect(l?.mods.some((m) => m.type === "insight" || m.type === "late")).toBe(false);
+    expect(l?.mods.find((m) => m.type === "needs")?.sections).toEqual(["decisions", "waiting"]);
+  });
+  it("filters non-scalar grouped breakdown measures out of KPI cards and Pulse slots", () => {
+    const measures = [
+      { id: "late_purchase_orders", sql: "SELECT count(DISTINCT handle) AS value FROM purchase_orders" },
+      { id: "po_count_and_value_by_supplier", sql: "SELECT supplier, total_currency AS currency, count(DISTINCT handle) AS po_count, sum(total) AS po_value FROM purchase_orders GROUP BY supplier, total_currency" },
+      { id: "purchases_ordered", sql: "SELECT date_trunc('month', issued_at) AS month, sum(total) AS value FROM purchase_orders GROUP BY m" },
+      { id: "purchase_orders_placed", sql: "SELECT date_trunc('month', issued_at) AS month, count(DISTINCT handle) AS value FROM purchase_orders GROUP BY m" },
+      { id: "open_orders", sql: "SELECT count(DISTINCT handle) AS value FROM sales_orders" },
+      { id: "awaiting_reply_by_person", sql: "SELECT person, count(*) AS threads_waiting FROM emails GROUP BY person" },
+    ];
+    expect(isNonScalarMeasure("measure_po_count_and_value_by_supplier", measures)).toBe(true);
+    expect(isNonScalarMeasure("measure_awaiting_reply_by_person", measures)).toBe(true);
+    expect(isNonScalarMeasure("measure_purchases_ordered", measures)).toBe(false);
+    expect(isNonScalarMeasure("measure_purchases_by_category")).toBe(false);
+
+    const l = fitLayout(
+      {
+        basis: "work",
+        measures: [
+          "measure_late_purchase_orders",
+          "measure_po_count_and_value_by_supplier",
+          "measure_purchases_ordered",
+          "measure_purchase_orders_placed",
+          "measure_awaiting_reply_by_person",
+          "measure_open_orders",
+        ],
+      },
+      "purchasing",
+      measures,
+    );
+    expect(l?.mods.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual([
+      "measure_late_purchase_orders",
+      "measure_purchases_ordered",
+      "measure_purchase_orders_placed",
+    ]);
+    expect(l?.mods.find((m) => m.type === "pulse")?.metrics).toEqual(["measure_open_orders"]);
+  });
+  it("keeps the 12-08 company desk for the company basis: every panel in its place, the cards the person's own tiles", () => {
+    const exec = presetLayout("exec").mods;
+    const none = fitLayout({ basis: "company" }, "production")!.mods;
+    // no own tile: no card, and every other module of the desk stays where it was
+    expect(none.map((m) => m.key)).toEqual(exec.filter((m) => m.type !== "kpi" && m.type !== "pulse").map((m) => m.key));
+    expect(none.some((m) => m.type === "late")).toBe(true);
+    expect(none.filter((m) => m.type === "insight").map((m) => m.insight)).toEqual(exec.filter((m) => m.type === "insight").map((m) => m.insight));
+    const two = fitLayout({ basis: "company", measures: ["t0000000000000001", "t0000000000000002"] }, "production")!.mods;
+    expect(two.filter((m) => m.type === "kpi").map((m) => m.insight)).toEqual(["t0000000000000001", "t0000000000000002"]);
+    const five = fitLayout({ basis: "company", measures: ["t1", "t2", "t3", "t4", "t5"] }, "production")!.mods;
+    expect(five.find((m) => m.type === "pulse")?.metrics).toEqual(["t4", "t5"]);
+    expect(five.findIndex((m) => m.type === "late")).toBe(exec.findIndex((m) => m.type === "late"));
+  });
+  it("gives no start without measured work (the org-chart start stands)", () => {
+    expect(fitLayout({ basis: "none", measures: [] }, "sales")).toBeNull();
+    expect(fitLayout({ basis: "unread" }, "sales")).toBeNull();
+    expect(fitLayout(null, "sales")).toBeNull();
+  });
+  it("a person with no tiles of their own gets no metric cards (owner 12-09: nothing preloaded)", () => {
+    const l = fitLayout({ basis: "work", measures: [] }, "sales");
+    expect(l).not.toBeNull();
+    expect(l!.mods.filter((m) => m.type === "kpi" || m.type === "pulse")).toEqual([]);
+    expect(l!.mods.map((m) => m.type)).toEqual(["ask", "needs", "today", "assist"]);
+  });
+  it("a saved layout from the fitted start passes clean unchanged (Customize keeps it)", () => {
+    const l = fitLayout({ basis: "work", measures: ["measure_batches_on_hold"] }, "quality")!;
+    expect(clean(JSON.parse(JSON.stringify(l)), presetLayout("quality")).mods).toEqual(l.mods);
   });
 });
 
@@ -218,6 +356,24 @@ describe("TA10: Customers gone quiet revenue ordering, column pick, and purchasi
       "last_invoiced",
       "days_since_last_invoice",
     ]);
+  });
+
+  it("keeps Customers gone quiet off the purchasing preset and migrates saved purchasing layouts once while preserving sales/exec/finance", () => {
+    expect(presetLayout("purchasing").mods.some((m) => m.insight === "customers_lost")).toBe(false);
+    expect(presetLayout("purchasing").mods.some((m) => m.insight === "supplier_lead_time")).toBe(true);
+    expect(presetLayout("sales").mods.some((m) => m.insight === "customers_lost")).toBe(true);
+
+    const savedBuyer = {
+      v: 2,
+      preset: "purchasing",
+      density: "comfortable",
+      mods: [{ key: "list", type: "insight", size: "l", insight: "customers_lost" }],
+    };
+    const cleaned = clean(savedBuyer, presetLayout("purchasing"));
+    expect(cleaned.mods.map((m) => m.insight)).toEqual(["supplier_lead_time"]);
+    // Manual re-add after migration sticks
+    const manual = { ...cleaned, mods: [...cleaned.mods, { key: "custom", type: "insight" as const, size: "m" as const, insight: "customers_lost" }] };
+    expect(clean(manual, presetLayout("purchasing")).mods.map((m) => m.insight)).toEqual(["supplier_lead_time", "customers_lost"]);
   });
 });
 
@@ -321,6 +477,25 @@ describe("Home KPI layout safety and percent formatting (P1-1, P2-3)", () => {
     expect(latePoBadgeState({ days_late: 0, stale: false })).toBeNull();
     expect(latePoBadgeState({ days_late: -3, stale: false })).toBeNull();
     expect(latePoBadgeState({ days_late: Number.NaN, stale: false })).toBeNull();
+
+    // Legacy saved exec layout with size:"l" on receivables_to_chase normalizes to paired 6+6 ("m")
+    const legacyExec = {
+      v: 2,
+      preset: "exec",
+      density: "comfortable",
+      asksOnly: true,
+      waitingBack: true,
+      execGridBalanced: true,
+      mods: [
+        { key: "list", type: "insight", size: "l", insight: "receivables_to_chase" },
+        { key: "list-waiting", type: "insight", size: "m", insight: "customers_waiting" },
+      ],
+    };
+    const migrated = clean(legacyExec, presetLayout("exec"));
+    expect(migrated.mods.map((m) => [m.insight, m.size])).toEqual([
+      ["receivables_to_chase", "m"],
+      ["customers_waiting", "m"],
+    ]);
   });
 });
 
@@ -372,7 +547,7 @@ describe("a Home list in more than one currency shows a total per currency (12-0
 
 describe("needs-you sections never hide a current item", () => {
   it("lists the chosen sections first, then every other section", () => {
-    expect(needsOrder(["decisions", "waiting"])).toEqual(["decisions", "waiting", "holds", "customers", "other"]);
+    expect(needsOrder(NEEDS_ORDER.exec)).toEqual(["decisions", "waiting", "holds", "customers", "other"]);
     expect(needsOrder(undefined)).toEqual(SECTIONS);
   });
   it("lists only its own section for a card made for one section", () => {
@@ -400,5 +575,33 @@ describe("Home card headings", () => {
     expect(HEAD_TITLE_CLASS).not.toMatch(/\btruncate\b/);
     expect(HEAD_TITLE_CLASS).toMatch(/\bline-clamp-2\b/);
     expect(HEAD_TITLE_CLASS).toMatch(/\bbreak-words\b/);
+  });
+});
+
+import { servedIds, servedMods } from "./home-modules";
+
+describe("a saved Home layout naming an id the server no longer serves (12-09: GET measure_stock_on_hand -> 404 every visit)", () => {
+  const mods = [
+    { key: "ask", type: "ask", size: "xl" },
+    { key: "kpi-1", type: "kpi", size: "s", insight: "measure_stock_on_hand" },
+    { key: "kpi-2", type: "kpi", size: "s", insight: "t0123456789abcdef" },
+    { key: "kpi-3", type: "kpi", size: "s", insight: "@late" },
+    { key: "list", type: "insight", size: "m", insight: "receivables_to_chase" },
+    { key: "list-gone", type: "insight", size: "m", insight: "planner_open" },
+    { key: "pulse", type: "pulse", size: "s", metrics: ["measure_revenue", "t0123456789abcdef"] },
+    { key: "pulse-gone", type: "pulse", size: "s", metrics: ["measure_revenue"] },
+    { key: "late", type: "late", size: "s" },
+  ] as Parameters<typeof servedMods>[0];
+  const served = servedIds([{ id: "t0123456789abcdef" }], [{ panel: "receivables_to_chase" }]);
+
+  it("leaves off every card reading a gone id and keeps the rest, pulse narrowed to what is served", () => {
+    const got = servedMods(mods, served, false);
+    expect(got.map((m) => m.key)).toEqual(["ask", "kpi-2", "kpi-3", "list", "pulse", "late"]);
+    expect(got.find((m) => m.key === "pulse")?.metrics).toEqual(["t0123456789abcdef"]);
+  });
+
+  it("reads no id before the served list is in (no request for a gone card), and keeps all when that list failed", () => {
+    expect(servedMods(mods, null, false).map((m) => m.key)).toEqual(["ask", "late"]);
+    expect(servedMods(mods, null, true)).toHaveLength(mods.length);
   });
 });

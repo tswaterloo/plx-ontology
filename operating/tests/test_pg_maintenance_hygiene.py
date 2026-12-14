@@ -8,7 +8,10 @@ from __future__ import annotations
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import os
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 
@@ -210,6 +213,37 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
         self.assertIn("operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60", svc)
         self.assertIn("TimeoutStopSec=120", svc)
         self.assertIn("[ $rc -eq 0 ] || exit $rc", svc)
+        # the backup's pg_dump snapshot blocks REINDEX CONCURRENTLY: upkeep waits for it
+        after = [ln for ln in svc.splitlines() if ln.startswith("After=")]
+        self.assertTrue(any("plx-backup.service" in ln.split("=", 1)[1].split()
+                            for ln in after), after)
+
+    def test_upkeep_chain_runs_the_repack_after_a_blocked_reindex_and_ends_3(self) -> None:
+        # the unit's own shell, with a stub interpreter whose exit code is set per job
+        svc = (ROOT / "deploy/systemd/plx-pg-upkeep.service").read_text()
+        start = next(ln for ln in svc.splitlines() if ln.startswith("ExecStart="))
+        script = start.split("/bin/bash -c '", 1)[1].rstrip("'")
+        with tempfile.TemporaryDirectory() as tmp:
+            stub, ran = Path(tmp, "py"), Path(tmp, "ran")
+            stub.write_text("#!/bin/bash\njob=${4##*:}; echo $job >> " + str(ran) +
+                            "\nv=RC_$job; exit ${!v:-0}\n")
+            stub.chmod(0o755)
+            body = script.replace("/data/venv/bin/python3", str(stub))
+            for rcs, want_rc, want_ran in (
+                    ({}, 0, ["autovacuum_tuning", "reindex", "bloat_repack"]),
+                    ({"RC_reindex": "3"}, 3, ["autovacuum_tuning", "reindex", "bloat_repack"]),
+                    ({"RC_bloat_repack": "3"}, 3, ["autovacuum_tuning", "reindex",
+                                                   "bloat_repack"]),
+                    ({"RC_reindex": "1"}, 1, ["autovacuum_tuning", "reindex"]),
+                    ({"RC_reindex": "3", "RC_bloat_repack": "1"}, 1,
+                     ["autovacuum_tuning", "reindex", "bloat_repack"]),
+                    ({"RC_autovacuum_tuning": "3"}, 3, ["autovacuum_tuning"])):
+                with self.subTest(rcs=rcs):
+                    ran.write_text("")
+                    done = subprocess.run(["/bin/bash", "-c", body], env={**os.environ, **rcs},
+                                          capture_output=True, text=True, timeout=30)
+                    self.assertEqual(done.returncode, want_rc, done.stderr)
+                    self.assertEqual(ran.read_text().split(), want_ran)
 
     def test_ops_health_disk_usage_tiers_cover_root_data_and_data2(self) -> None:
         t = ops_health.targets({})
@@ -220,7 +254,7 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
         fake_du = {
             "/": _DU(100 * GB, 50 * GB, 50 * GB),        # 50% -> ok
             "/data": _DU(1000 * GB, 780 * GB, 220 * GB), # 78% -> breach (warning)
-            "/data2": _DU(1000 * GB, 850 * GB, 150 * GB), # 85.0% -> breach (critical, >=)
+            "/data2": _DU(1000 * GB, 850 * GB, 150 * GB), # 85.0%, far above its floor: warning
         }
         checks = {
             c["name"]: c for c in ops_health.disk_usage_checks(
@@ -234,10 +268,54 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
                          ("breach", "warn"))
         self.assertEqual(checks["disk_used:/data"]["level"], "warning")
         self.assertEqual((checks["disk_used:/data2"]["state"], checks["disk_used:/data2"]["tier"]),
-                         ("breach", "critical"))
-        self.assertEqual(checks["disk_used:/data2"]["level"], "critical")
+                         ("breach", "warn"))
+        self.assertEqual(checks["disk_used:/data2"]["level"], "warning")
+        self.assertIn("140 GiB above its 10 GiB floor", checks["disk_used:/data2"]["detail"])
 
-    def test_ops_alarms_backup_disks_warns_box_at_75_not_sparks_and_critical_at_85(self) -> None:
+    def test_box_disk_is_critical_only_at_its_floor(self) -> None:
+        """12-13: /data 90.7% used with 86e9 bytes free paged critical; its floor (the line job
+        admission refuses writes below, operating.disk_floor) is 60 GB. Critical means at or
+        below the floor, whatever the percentage; the floor comes from the one table."""
+        t = ops_health.targets({})
+        floor = ops_health.mount_floor_bytes("/data")
+        cases = [("live 12-13", 90.7, int(86e9), "warning", "80.1 GiB free, 20.1 GiB above its 60 GiB floor"),
+                 ("one byte above", 99.0, floor + 1, "warning", "above its 60 GiB floor"),
+                 ("at the floor", 93.6, floor, "critical", "at or below its 60 GiB floor"),
+                 ("below, low percentage", 40.0, floor - GB, "critical", "refused"),
+                 ("roomy", 50.0, 400 * GB, None, "340 GiB above")]
+        for label, pct, free, level, words in cases:
+            with self.subTest(label):
+                c = ops_health.box_disk_check("disk_used:/data", "/data", pct, free, t)
+                self.assertEqual(c.get("level"), level, c)
+                self.assertEqual(c["state"], "ok" if level is None else "breach")
+                self.assertIn(words, c["detail"])
+        # the one floor table decides: a host override moves the line
+        c = ops_health.box_disk_check("disk_used:/data", "/data", 90.7, int(86e9), t,
+                                      {"PLX_DISK_FLOOR_GB_DATA": "100"})
+        self.assertEqual(c["level"], "critical")
+
+    def test_box_small_mount_never_reads_against_the_root_floor(self) -> None:
+        """12-13 live: box /boot (881 MiB, 25% used, 0.6 GiB free) paged critical 'at or below
+        its 10 GiB floor', the root disk's floor it inherited. /boot has its own floor (room for
+        two kernel sets); a mount whose inherited floor is not below its whole size says it
+        needs a floor of its own (a warning), never 'full'."""
+        now = datetime(2026, 12, 13, 23, 0, tzinfo=timezone.utc)
+        t = ops_health.targets({})
+        size = 923_746_304
+        status = {"disks": {"box": {"at": (now - timedelta(minutes=5)).isoformat(), "mounts": [
+            {"mount": "/boot", "used_pct": 24.7, "avail": 661_000_000, "size": size},
+            {"mount": "/boot", "used_pct": 99.0, "avail": 150_000_000, "size": size},
+            {"mount": "/srv/small", "used_pct": 20.0, "avail": 4 * GB, "size": 5 * GB},
+        ]}}}
+        ok, full, small = ops_alarms_backup._disks(status, now, t)
+        self.assertEqual((ok["state"], ok["tier"]), ("ok", "ok"), ok)
+        self.assertIn("above its 0.2 GiB floor", ok["detail"])
+        self.assertEqual(full["level"], "critical", full)      # really full is still critical
+        self.assertEqual((small["state"], small["level"]), ("breach", "warning"), small)
+        self.assertIn("no disk floor fits it", small["detail"])
+        self.assertIn("operating/disk_floor.py", small["detail"])
+
+    def test_ops_alarms_backup_disks_box_by_its_floor_sparks_critical_at_85(self) -> None:
         now = datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
         t = ops_health.targets({})
         status = {
@@ -268,7 +346,8 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
             ("breach", "warning"))
         self.assertEqual(
             (checks["disk_used:box:/data2"]["state"], checks["disk_used:box:/data2"]["level"]),
-            ("breach", "critical"))
+            ("breach", "warning"))
+        self.assertTrue(checks["disk_used:box:/data2"]["detail"].startswith("box /data2 85% used"))
         self.assertEqual(
             (checks["disk_used:box:/mnt/missing"]["state"],
              checks["disk_used:box:/mnt/missing"]["tier"]),

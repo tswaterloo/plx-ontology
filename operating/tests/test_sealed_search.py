@@ -48,12 +48,13 @@ def corpus(n: int, seed: int = 1) -> list[dict]:
     return rows
 
 
-def cat() -> dict:
-    return {"units": UNITS, "kinds": KINDS, "markings": MARKS, "embed_model": MODEL, "dim": DIM}
+def cat(words_only: bool = False) -> dict:
+    return {"units": UNITS, "kinds": KINDS, "markings": MARKS, "embed_model": MODEL, "dim": DIM,
+            "words_only": words_only}
 
 
 class Built:
-    def __init__(self, tmp: Path, rows: list[dict], segments: int = 2):
+    def __init__(self, tmp: Path, rows: list[dict], segments: int = 2, words_only: bool = False):
         self.dir = tmp / "idx"
         self.dir.mkdir()
         self.key_file = LocalDevProvider.create_key_file(tmp / "k.json", ["comms-kek"])
@@ -63,12 +64,15 @@ class Built:
         sealer = Sealer(keyring, self.index_id)
         segs, per = {}, max(1, -(-len(rows) // segments))
         for s in range(segments):
-            w = b.SegmentWriter(sealer, self.dir, s, cat())
+            w = b.SegmentWriter(sealer, self.dir, s, cat(words_only))
             for r in rows[s * per:(s + 1) * per]:
                 w.add(r["chunk_id"], r["key"], r["markings"], r["kind"], r["item"], r["vector"],
                       r["lx"], r["tf"], r["header"])
             segs[s] = w.finish()
-        b.seal_manifest(keyring, self.dir, self.index_id, cat(), segs)
+        c = cat(words_only)
+        if words_only:   # the build's one lexicon (build.global_lexicon)
+            c["lexicon"] = b.global_lexicon(sealer, self.dir, segs)
+        b.seal_manifest(keyring, self.dir, self.index_id, c, segs)
 
     def load(self, key_file=None) -> ix.SealedIndex:
         return ix.SealedIndex.load(self.dir, b.keyring_for(self.dir, str(key_file or
@@ -525,6 +529,110 @@ class DeltaSegmentTest(unittest.TestCase):
                              kinds=kinds, cutoff={})
 
 
+    def test_words_only_process_answers_the_word_list_alike_and_follows_deltas(self):
+        """bm25-exact-1210: loaded ``words_only`` (no headers, sign bits, vectors) the word
+        list is the full index's, before and after a delta (deleted, rewritten and new rows,
+        a new unit), at 1, 10 and 60 changed rows; the meaning list is refused by name."""
+        rng = np.random.default_rng(12)
+        for n in (1, 10, 60):
+            base = corpus(120, seed=n)
+            sub = self.tmp / f"w{n}"
+            sub.mkdir()
+            built = Built(sub, base)
+            full, words = built.load(), ix.SealedIndex.load(
+                built.dir, b.keyring_for(built.dir, str(built.key_file)), words_only=True)
+            self.assertTrue(words.words_only)
+            self.assertLess(words.memory()["total"], full.memory()["total"])
+            with self.assertRaises(ix.IndexInputError):
+                words.dense(SCOPES["owner"], [[0.1] * DIM], MODEL, 5)
+            fresh = corpus(n + 3, seed=2000 + n)
+            gone = [r["chunk_id"] for r in base[1:1 + n]]
+            rewritten = [dict(r, chunk_id=base[60 + i]["chunk_id"])
+                         for i, r in enumerate(fresh[:min(n, 50)])]
+            new = [dict(r, chunk_id=f"wnew{i:03d}") for i, r in enumerate(fresh[min(n, 50):])]
+            new[0] = dict(new[0], key="mail:u-new")
+            units = UNITS + ["mail:u-new"]
+            w = b.SegmentWriter(None, None, 9, {"units": units, "kinds": KINDS,
+                                                "markings": MARKS, "dim": DIM})
+            for r in rewritten + new:
+                w.add(r["chunk_id"], r["key"], r["markings"], r["kind"], r["item"],
+                      r["vector"], r["lx"], r["tf"], r["header"])
+            replaced = set(gone) | {r["chunk_id"] for r in rewritten}
+            now = [r for r in base if r["chunk_id"] not in replaced] + rewritten + new
+            for index in (full, words):
+                with index.rw.write():
+                    index.extend(w.arrays(), w.vectors(), gone=gone, units=units, kinds=KINDS,
+                                 cutoff={"column": "written_xid", "snapshot": "9:9:",
+                                         "value": "8"})
+            scopes = {**SCOPES, "new_unit": {"allowed": ["mail:u-new"], "held": MARKS,
+                                             "kinds": None}}
+            for name, scope in scopes.items():
+                for _ in range(3):
+                    lex = rng.choice(WORDS + [PLANT_LEX], size=3).tolist()
+                    got = words.bm25(scope, lex, 7)
+                    self.assertEqual(got, full.bm25(scope, lex, 7), (n, name))
+                    self.assertEqual([c for c, _ in got],
+                                     [c for c, _ in ref_bm25(now, scope, lex, 7)], (n, name))
+
+
+    def test_one_lexicon_refuses_two_lexemes_with_one_hash(self):
+        """The one lexicon lets a segment name a lexeme by hash alone; two different texts with
+        one hash would make that wrong, so the build stops (fail closed)."""
+        key = LocalDevProvider.create_key_file(self.tmp / "kc.json", ["comms-kek"])
+        d = self.tmp / "coll"
+        d.mkdir()
+        keyring = b.keyring_for(d, str(key))
+        iid = os.urandom(8).hex()
+        keyring.write_key(DATA_CLASS, SCOPE, iid)
+        sealer = Sealer(keyring, iid)
+
+        def seg(i, words, hashes):
+            blob = "".join(words).encode()
+            offs = np.cumsum([0] + [len(w.encode()) for w in words]).astype(np.uint32)
+            return {"arrays": {
+                "lex_hash": sealer.write_array(d / f"h{i}", f"h{i}", np.array(hashes, np.int64)),
+                "lex_blob": sealer.write_array(d / f"b{i}", f"b{i}", np.frombuffer(blob, np.uint8)),
+                "lex_offs": sealer.write_array(d / f"o{i}", f"o{i}", offs)}}
+        same = {0: seg(0, ["alpha", "beta"], [1, 2]), 1: seg(1, ["alpha", "gamma"], [1, 3])}
+        meta = b.global_lexicon(sealer, d, same)          # one text per hash: fine
+        self.assertEqual(sealer.read_array(d, meta["g_hash"], 1).tolist(), [1, 2, 3])
+        for clash in ({0: seg(2, ["alpha"], [7]), 1: seg(3, ["alphb"], [7])},
+                      {0: seg(4, ["alpha"], [7]), 1: seg(5, ["alph"], [7])}):
+            with self.assertRaises(b.BuildError):
+                b.global_lexicon(sealer, d, clash)
+
+    def test_compact_postings_answer_exactly_at_1_10_60(self):
+        """The compact form (variable-byte gaps, nibble frequencies; a words-only build's):
+        the exact list equals the definition and the plain form's, with frequencies past the
+        nibble (tf 16..256), at 1, 10 and 60 rows (its size is measured on the real table)."""
+        rng = np.random.default_rng(21)
+        for n in (1, 10, 60):
+            rows = corpus(n, seed=300 + n)
+            for i, r in enumerate(rows):   # frequencies past the nibble on some rows
+                if i % 3 == 0 and r["tf"]:
+                    r["tf"] = [min(256, t * 40) for t in r["tf"]]
+            sub = self.tmp / f"c{n}"
+            sub.mkdir()
+            (sub / "p").mkdir()
+            (sub / "c").mkdir()
+            plain, compact = Built(sub / "p", rows), Built(sub / "c", rows, words_only=True)
+            a = plain.load()
+            c = ix.SealedIndex.load(compact.dir, b.keyring_for(compact.dir,
+                                                                str(compact.key_file)),
+                                    words_only=True)
+            self.assertIsInstance(c.segments[0].pd, __import__(
+                "operating.sealed_search.packed", fromlist=["VarPacked"]).VarPacked)
+            self.assertIsNotNone(c.segments[0].lexicon)      # one lexicon, no segment texts
+            self.assertEqual(c.segments[0].lex_blob, b"")
+            for name, scope in SCOPES.items():
+                for _ in range(4):
+                    lex = rng.choice(WORDS + [PLANT_LEX, "absent"], size=3).tolist()
+                    got = c.bm25(scope, lex, 7)
+                    self.assertEqual(got, a.bm25(scope, lex, 7), (n, name, lex))
+                    self.assertEqual([x for x, _ in got],
+                                     [x for x, _ in ref_bm25(rows, scope, lex, 7)], (n, name))
+
+
 class FollowerTest(unittest.TestCase):
     """``delta.Follower`` on a real Postgres with the train's stamps (``dp_train
     stamp-search``): after inserts (a new unit and kind among them), a rewritten chunk (its
@@ -546,6 +654,63 @@ class FollowerTest(unittest.TestCase):
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.FixtureDb = FixtureDb
 
+    def test_narrow_build_and_follow_use_only_the_active_vectors(self):
+        import psycopg
+        from operating.pg import dp_train
+        from operating.sealed_search import delta
+        from operating.tests import search_fixture as sf
+
+        for narrow in (True, False):
+            sql = b.rows_sql(words_only=True, narrow=narrow)
+            self.assertNotIn("embedding", sql)
+            self.assertNotIn("chunk_vectors", sql)
+            self.assertNotIn("c.header", sql)
+        self.assertNotIn("c.embedding", b.rows_sql(words_only=False, narrow=True))
+        key = LocalDevProvider.create_key_file(self.tmp / "key.json", ["comms-kek"])
+        scope = {"allowed": [sf.PURCHASING], "held": [], "kinds": None}
+        q = sf.HashEmbedder().embed(["castile soap"])
+        with self.FixtureDb() as db, psycopg.connect(db.dsn, autocommit=True) as c:
+            dp_train.stamp_search(c)
+            c.execute("UPDATE search.vector_mode SET mode = 'narrow'")
+            base = dict(sf.chunks()[0], dup_group=None)
+
+            def add(row):
+                db.add([row])
+                c.execute("INSERT INTO search.chunk_vectors (kind, content_sha, embed_model, embedding) "
+                          "SELECT kind, content_sha, embed_model, embedding FROM search.chunks "
+                          "WHERE chunk_id = %s", (row["chunk_id"],))
+                c.execute("UPDATE search.chunks SET embedding = NULL, embed_model = NULL "
+                          "WHERE chunk_id = %s", (row["chunk_id"],))
+
+            add(base)
+            # A different model on the same hash must never fan out the chunk.
+            c.execute("INSERT INTO search.chunk_vectors (kind, content_sha, embed_model, embedding) "
+                      "SELECT kind, content_sha, 'other', embedding FROM search.chunk_vectors")
+            indexes = []
+            for words in (False, True):
+                path = self.tmp / ("words" if words else "dense")
+                b.build(db.dsn, path, dev_key_file=str(key), workers=1, segment_blocks=1000,
+                        sub_blocks=100, words_only=words, log=lambda *_a, **_k: None)
+                index = ix.SealedIndex.load(path, b.keyring_for(path, str(key)), words_only=words)
+                self.assertEqual(index.n_docs, 1)
+                indexes.append(index)
+            full, words = indexes
+            self.assertEqual([k for k, _ in full.dense(scope, q, sf.MODEL, 5)], [base["chunk_id"]])
+            # Distinct source items so the retriever's per-item grouping does not
+            # obscure whether the pending chunk is still in the lexical index.
+            add(dict(base, chunk_id="additional#0", source_handle="graph-mail://purchasing/extra",
+                     body="castile soap shipment"))
+            db.add([dict(base, chunk_id="pending#0", source_handle="graph-mail://purchasing/pending",
+                         body="castile soap awaiting a vector")])
+            for index in indexes:
+                delta.chunk_delta(c, index, c.execute("SELECT pg_current_snapshot()::text").fetchone()[0])
+                self.assertEqual(index.n_docs, 3)
+                self.assertEqual({k for k, _ in index.bm25(scope, ["soap"], 5)},
+                                 {base["chunk_id"], "additional#0", "pending#0"})
+            self.assertEqual({k for k, _ in full.dense(scope, q, sf.MODEL, 5, collapse=False)},
+                             {base["chunk_id"], "additional#0"})
+            self.assertEqual(len(words.vec_doc), 0)
+
     def test_followed_index_equals_a_fresh_build_at_1_10_60(self):
         import psycopg
         from operating.pg import dp_train
@@ -566,6 +731,14 @@ class FollowerTest(unittest.TestCase):
                                             b.keyring_for(self.tmp / f"base{n}", str(key)))
                 follower = delta.Follower(index, lambda: psycopg.connect(db.dsn))
                 index.follower = follower
+                # the word list's own build and process (bm25-exact-1210), followed alike
+                b.build(db.dsn, self.tmp / f"words{n}", dev_key_file=str(key), workers=1,
+                        segment_blocks=1000, sub_blocks=100, words_only=True, log=quiet)
+                wkeys = b.keyring_for(self.tmp / f"words{n}", str(key))
+                with self.assertRaises(ix.IndexInputError):    # no vectors: never a full load
+                    ix.SealedIndex.load(self.tmp / f"words{n}", wkeys)
+                words = ix.SealedIndex.load(self.tmp / f"words{n}", wkeys, words_only=True)
+                words.follower = delta.Follower(words, lambda: psycopg.connect(db.dsn))
                 # the writes: n new chunks (the first in a new unit and kind), one rewritten
                 # (text and vector), one deleted, one in a transaction open across a catch-up
                 new = [dict(base_rows[i % len(base_rows)], chunk_id=f"new{i}#0",
@@ -586,6 +759,7 @@ class FollowerTest(unittest.TestCase):
                              "('late#0', 'x://late', 'mail', 'late header shipment', "
                              "'late castile soap', %s, %s, 2, now())", ('a' * 64, sf.PURCHASING))
                 follower.ensure()                   # sees the n new, the rewrite, the delete
+                words.follower.ensure()
                 late.commit()
                 late.close()
                 # a request after that commit: answered after a catch-up that saw it
@@ -597,6 +771,9 @@ class FollowerTest(unittest.TestCase):
                 self.assertIn("late#0", [r[0] for r in got["rows"]])
                 self.assertNotIn("behind", got)
                 self.assertEqual(follower.status["catch_ups"], 2)
+                got_w = server.answer(words, {"op": "bm25", "scope": scope,
+                                              "lexemes": ["late"], "limit": 5}, {})
+                self.assertIn("late#0", [r[0] for r in got_w["rows"]])
                 b.build(db.dsn, self.tmp / f"fresh{n}", dev_key_file=str(key), workers=1,
                         segment_blocks=1000, sub_blocks=100, log=quiet)
                 fresh = ix.SealedIndex.load(self.tmp / f"fresh{n}",
@@ -613,6 +790,8 @@ class FollowerTest(unittest.TestCase):
                                 ["9001"]):
                         self.assertEqual(index.bm25(sc, lex, 10, mode="exact"),
                                          fresh.bm25(sc, lex, 10, mode="exact"), (n, lex))
+                        self.assertEqual(words.bm25(sc, lex, 10), fresh.bm25(sc, lex, 10),
+                                         (n, lex))
                     fz = sorted(c for c, _ in index.fuzzy(sc, ["shipmnet", "pallts"], 50))
                     self.assertEqual(fz, sorted(c for c, _ in fresh.fuzzy(
                         sc, ["shipmnet", "pallts"], 50)))
@@ -780,6 +959,25 @@ class SearchProcessTest(unittest.TestCase):
         self.assertIn("--follow-dsn", done.stderr)
         self.assertFalse((self.tmp / "nofollow.sock").exists())
 
+    def test_refuses_to_load_when_the_host_cannot_spare_the_memory(self):
+        """Incident 2026-12-11: a restart loaded 7-8 GB into a box already out of memory. Under
+        --min-available-gb the process exits 4 before opening anything; no socket is bound."""
+        p, sock = self._start("short", "--min-available-gb", "100000")
+        self.assertEqual(p.wait(timeout=60), 4)
+        self.assertIn("MemAvailable", p.stderr.read())
+        self.assertFalse(sock.exists())
+        from operating.sealed_search import server
+        self.assertIsNone(server.available_gb(str(self.tmp / "no-meminfo")))
+        (self.tmp / "meminfo").write_text("MemTotal: 64771524 kB\nMemAvailable: 1048576 kB\n")
+        self.assertEqual(server.available_gb(str(self.tmp / "meminfo")), 1.0)
+
+    def test_lock_is_deferred_only_when_the_cgroup_cannot_swap(self):
+        from operating.sealed_search import server
+        cg = self.tmp / "cgroup"
+        cg.write_text("0::/plx-search.slice/x.service\n")
+        self.assertFalse(server.swap_forbidden(str(cg)))   # no such cgroup here: lock first
+        self.assertFalse(server.swap_forbidden(str(self.tmp / "none")))
+
     def test_refuses_to_start_when_memory_cannot_be_locked(self):
         import resource
 
@@ -828,6 +1026,52 @@ class SearchProcessTest(unittest.TestCase):
                     rt.dense(Conn(), SCOPES["owner"], q, MODEL, 5)
             self.assertEqual(sealed_search.fallback_count(), count + 1)
         sealed_search.reset()
+
+
+    def test_word_list_from_the_process_exact_scoped_and_fails_safe_to_the_database(self):
+        """bm25-exact-1210: with PLX_SEARCH_WORDS_PROCESS=1 the BM25 list is the process's
+        exact list (every readable row, exact statistics, the reader's scope applied in the
+        process); a process that does not answer falls back to the database's list, counted
+        and logged; the old-mail store (box_index=False) never asks the process."""
+        from operating import sealed_search
+        from operating.search import retrievers as rt
+        a, sock = self._start("a")
+        self._ready(a)
+
+        class Reached(Exception):
+            pass
+
+        class Conn:   # the database's list: its first statement proves it ran
+            info = None
+
+            def execute(self, *a, **k):
+                raise Reached()
+        env = {sealed_search.WORDS: "1", sealed_search.SOCKETS: str(sock)}
+        lexemes = ["alpha", "beta", PLANT_LEX]
+        with mock.patch.dict(os.environ, env), \
+                mock.patch.object(rt, "_lexemes", return_value=lexemes):
+            for name, scope in SCOPES.items():
+                got = rt.bm25(Conn(), scope, ["alpha beta"], 7)
+                want = ref_bm25(self.rows, scope, lexemes, 7)
+                self.assertEqual([c for c, _ in got], [c for c, _ in want], name)
+                for (_, g), (_, w) in zip(got, want):
+                    self.assertAlmostEqual(g, w, places=9)
+                visible = {r["chunk_id"] for r in self.rows if readable(r, scope)}
+                self.assertTrue({c for c, _ in got} <= visible, name)
+            with self.assertRaises(Reached):      # another store: its own list, always
+                rt.bm25(Conn(), SCOPES["owner"], ["alpha beta"], 7, box_index=False)
+            a.kill()
+            a.wait()
+            count = sealed_search.fallback_count()
+            with self.assertLogs("plx.sealed_search", "WARNING") as said, \
+                    self.assertRaises(Reached):
+                rt.bm25(Conn(), SCOPES["owner"], ["alpha beta"], 7)
+            self.assertEqual(sealed_search.fallback_count(), count + 1)
+            self.assertIn("sealed_search_fallback:sql retriever=bm25", said.output[0])
+        with mock.patch.dict(os.environ, {sealed_search.WORDS: "1", sealed_search.SOCKETS: ""}), \
+                mock.patch.object(rt, "_lexemes", return_value=lexemes), \
+                self.assertRaises(Reached):       # switched on with no socket named: same
+            rt.bm25(Conn(), SCOPES["owner"], ["alpha beta"], 7)
 
 
 class TrigramKernelTest(unittest.TestCase):

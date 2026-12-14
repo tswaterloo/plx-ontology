@@ -887,14 +887,29 @@ def measure_values_ddl(write: Any, src: str, dst: str) -> str:
         withheld_parts.append(f"CASE WHEN {val_cond} THEN 'sum' END")
     if per_cases:
         withheld_parts.append(f"CASE WHEN {per_cond} THEN '_per' END")
+    # The masked dimensions: each one's condition written ONCE, in one array (``w.dims``, a
+    # LATERAL beside the row). The dims shown are the row's with every withheld one's value
+    # set to JSON null by one object merge. 12-10/11: the view nested
+    # ``CASE WHEN d THEN jsonb_set(<prev>) ELSE <prev> END`` per masked dimension, doubling
+    # the expression each time (10 masked dimensions = 1,023 copies of the base, an 8 MB
+    # view); the planner (which does not stop on statement_timeout while it plans) took
+    # 33-44 GB planning one read of it and the box's Postgres was OOM-killed. The view's
+    # size is now linear in the number of measures and masked dimensions.
+    dim_parts: list[str] = []
     for d in sorted(dim_mids):
         mids_sql = ", ".join(lit(x) for x in sorted(dim_mids[d]))
         d_cond = f"(t.measure IN ({mids_sql}) AND (t.dims ? {lit(d)}) AND ({hides(d)}))"
-        dims_expr = (f"(CASE WHEN {d_cond} THEN jsonb_set({dims_expr}, "
-                     f"ARRAY[{lit(d)}], 'null'::jsonb) ELSE {dims_expr} END)")
-        withheld_parts.append(f"CASE WHEN {d_cond} THEN {lit(d)} END")
+        dim_parts.append(f"CASE WHEN {d_cond} THEN {lit(d)} END")
+    lateral = ""
+    if dim_parts:
+        lateral = (" CROSS JOIN LATERAL (SELECT array_remove(ARRAY["
+                   + ", ".join(dim_parts) + "]::text[], NULL) AS dims) w")
+        dims_expr = (f"(CASE WHEN cardinality(w.dims) = 0 THEN {dims_expr} ELSE {dims_expr} "
+                     "|| (SELECT jsonb_object_agg(k, 'null'::jsonb) FROM unnest(w.dims) k) END)")
     withheld = ("array_remove(ARRAY[" + ", ".join(withheld_parts) + "]::text[], NULL)"
                 if withheld_parts else "'{}'::text[]")
+    if dim_parts:
+        withheld = f"({withheld} || w.dims)"
     known_sql = ", ".join(lit(mid) for mid in known_ids)
     where = [f"({held_class_sql()})", f"t.measure IN ({known_sql})", *row_hides]
     # as of the measure's last build (``measure_values.STAMPS``, migration 0109): a build
@@ -906,7 +921,7 @@ def measure_values_ddl(write: Any, src: str, dst: str) -> str:
     return (f"CREATE VIEW {dst}.measure_values WITH (security_barrier) AS SELECT "
             f"t.measure, t.version, {dims_expr} AS dims, t.period, {n_expr} AS n, "
             f"{sum_expr} AS sum, {as_of}, t.handle, {withheld} AS withheld "
-            f"FROM {src}.measure_values t{join} WHERE " + " AND ".join(where))
+            f"FROM {src}.measure_values t{join}{lateral} WHERE " + " AND ".join(where))
 
 
 # ---------------------------------------------------------------------- the reader's side

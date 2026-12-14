@@ -656,7 +656,7 @@ class NeverServedCold(_NeverServedColdBase):
 
         def alert_home(*a, **kw):
             calls.append("home")
-            return 2, [], "2026-11-19", [], {}, 0, 0
+            return [], 2, "2026-11-19"
 
         stopped = errors.UserFacing("alerts_stale", "Late purchase orders are unavailable")
 
@@ -672,8 +672,8 @@ class NeverServedCold(_NeverServedColdBase):
                     digest_preview="")), \
                 mock.patch.object(page_sql, "alert_briefing_items", items):
             home = b._home_alerts(who)
-            self.assertEqual((home.needs_attention.status, home.needs_attention.late_total),
-                             ("read", 2))
+            self.assertEqual((home.needs_attention.status,
+                              home.needs_attention.at_risk_total), ("read", 2))
             self.assertEqual(b.briefing(who).status, "read")
             with mock.patch.object(page_sql, "alert_home", items):   # rules not running
                 other = reader("grp-b")
@@ -1567,8 +1567,15 @@ class FirstReadAnswersReading(LastGoodPage.__base__):
         backend._screen_inputs = lambda **k: None
         backend._serving = lambda who, name, read, inputs_of=None, reading=None: reading()
         who = reader("grp-a")
-        pages = [backend.home(who), backend.late_list(who, offset=25, limit=25),
-                 backend.briefing(who), backend.suggestions(who), backend.reply_triage(who)]
+        from operator_api import page_sql
+        # Home's first read is its model alerts (``_home_alerts``); its late purchase orders are
+        # the model's pinned answer, read after it (``_with_panel_late``), never while reading.
+        # The late view is that answer too (``panel_answers.late_list``): no reading page of
+        # its own (``test_panel_answers``)
+        with mock.patch.object(page_sql, "alerts_on", lambda: True):
+            home = backend.home(who)
+        pages = [home, backend.briefing(who), backend.suggestions(who),
+                 backend.reply_triage(who)]
         others = [backend.approvals_queue(who), backend.upcoming_meetings(who)]
         for got in others:   # the slower other screens: empty, zero, marked reading
             dumped = got.model_dump(mode="json")
@@ -1580,11 +1587,10 @@ class FirstReadAnswersReading(LastGoodPage.__base__):
             dumped = got.model_dump(mode="json")
             self.assertIs(dumped["reading"], True, type(got).__name__)
             type(got).model_validate(dumped)
-        home, late, brief, sugg, replies = pages
+        home, brief, sugg, replies = pages
         self.assertEqual((home.greeting_name, home.needs_attention.status,
                           home.needs_attention.late_pos, home.needs_attention.late_total,
                           home.freshness.sources), ("Test", "unavailable", [], None, []))
-        self.assertEqual((late.total, late.items, late.offset, late.more), (0, [], 25, False))
         self.assertEqual((brief.status, brief.count, brief.items, brief.groups),
                          ("unavailable", 0, [], []))
         self.assertEqual((sugg.status, sugg.total, sugg.items), ("unavailable", 0, []))
@@ -1800,7 +1806,7 @@ class SnapshotFirst(LastGoodPage.__base__):
         who = reader("grp-a")
         reads = []
 
-        def door(backend, w, *, alerts, offset, limit, stale=False):
+        def door(backend, w, *, offset, limit, stale=False):
             reads.append((offset, limit))
             return late_page.LatePage(3, [], "2026-11-19T00:00:00+00:00", [])
         with mock.patch.object(page_sql, "alerts_on", lambda: True), \

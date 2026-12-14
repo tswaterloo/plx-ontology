@@ -36,4 +36,9 @@ STEPS = ((1, "initial", """
  (4, "chat_asks", """
             CREATE TABLE IF NOT EXISTS chat_asks (message_id TEXT NOT NULL,
                 reader TEXT NOT NULL, asks INTEGER NOT NULL, reason TEXT, model TEXT,
-                at TEXT NOT NULL, PRIMARY KEY (message_id, reader));"""),)
+                at TEXT NOT NULL, PRIMARY KEY (message_id, reader));"""),
+ (5, "needs", """
+            CREATE TABLE IF NOT EXISTS needs (owner TEXT NOT NULL, event_id TEXT NOT NULL,
+                decided_at TEXT NOT NULL, at TEXT, body TEXT NOT NULL,
+                PRIMARY KEY (owner, event_id));
+            CREATE INDEX IF NOT EXISTS needs_owner ON needs(owner, at);"""),)

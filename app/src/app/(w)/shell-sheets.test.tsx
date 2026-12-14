@@ -352,6 +352,41 @@ describe("SearchSheet Cmd+K re-query stability & duplicate order subtitles", () 
   });
 });
 
+describe("RecordSheet reading view", () => {
+  it.each([
+    { fromAsk: true, desktop: true, reader: true },
+    { fromAsk: true, desktop: false, reader: false },
+    { fromAsk: false, desktop: true, reader: false },
+  ])("fromAsk=$fromAsk desktop=$desktop", async ({ fromAsk, desktop, reader }) => {
+    const onClose = vi.fn();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: desktop && query === "(min-width: 1024px)",
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    try {
+      render(<RecordSheet fromAsk={fromAsk} handle="sage://AROBL/CUST01|IN00000366" onClose={onClose} />);
+      const dialog = await screen.findByTestId("record-sheet");
+      const back = within(dialog).queryByRole("button", { name: "Back to Ask" });
+      if (reader) {
+        expect(dialog).not.toHaveClass("sheet");
+        expect(back).toBeInTheDocument();
+        const system = within(dialog).getByTestId("record-sheet-system");
+        expect(system).toHaveTextContent("Sage 300 · On premises");
+        expect(within(system).getByTestId("record-onprem-badge")).toBeInTheDocument();
+        expect(within(dialog).getByTestId("record-copy-ref")).toBeInTheDocument();
+        await userEvent.click(back!);
+        expect(onClose).toHaveBeenCalledTimes(1);
+      } else {
+        expect(dialog).toHaveClass("sheet");
+        expect(back).toBeNull();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
 describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links", () => {
   it("renders a real executive title, plain-English formatted fields, collapsed raw ERP noise, and 1-click actions for Sage 300 AROBL", async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -416,7 +451,7 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     // 4. Always-clickable action bar: Open full record + Copy ref + On-prem Sage 300 badge
     const openFull = screen.getByTestId("record-open-full");
     expect(openFull).toHaveTextContent("Open full record");
-    expect(openFull).toHaveAttribute("href", "/ask?find=IN00000366");
+    expect(openFull).toHaveAttribute("href", "/source?handle=sage%3A%2F%2FAROBL%2FCUST01%7CIN00000366");
 
     const onPremBadge = screen.getByTestId("record-onprem-badge");
     expect(onPremBadge).toHaveTextContent("On-prem Sage 300 · Ref IN00000366");
@@ -459,9 +494,9 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(split.summary).toContainEqual(["Invoice total (doc currency)", "USD $10,000.00"]);
     expect(split.raw).toContainEqual(["Amtbase2hc", "0.000"]);
 
-    expect(pageHrefFromHandle("sage://AROBL/CUST01|IN00000366")).toBe("/ask?find=IN00000366");
+    expect(pageHrefFromHandle("sage://AROBL/CUST01|IN00000366")).toBe("/source?handle=sage%3A%2F%2FAROBL%2FCUST01%7CIN00000366");
     expect(pageHrefFromHandle("filemaker://orders/PO100109")).toBe("/po/PO100109");
-    expect(pageHrefFromHandle("api://sage.oe_order_header/OR1000152752")).toBe("/ask?find=OR1000152752");
+    expect(pageHrefFromHandle("api://sage.oe_order_header/OR1000152752")).toBe("/source?handle=api%3A%2F%2Fsage.oe_order_header%2FOR1000152752");
     expect(pageHrefFromHandle("sage://AROBL/opaque-row-7")).toBe("/source?handle=sage%3A%2F%2FAROBL%2Fopaque-row-7");
   });
 
@@ -498,6 +533,28 @@ describe("RecordSheet Sage 300 executive cleanup & always-clickable exact links"
     expect(screen.getByText("SharePoint Quality")).toBeInTheDocument();
     expect(screen.queryByText(/All files/)).toBeNull();
     expect(screen.queryByText(/named like/)).toBeNull();
+  });
+
+  it.each([
+    { amount: null, expected: "No price on record" },
+    { amount: "0.00", expected: "0.00 USD" },
+    { amount: "1234.56", expected: "1,234.56 USD" },
+  ])("preserves the PO Total fact and its supplied value ($expected)", async ({ amount, expected }) => {
+    const handle = "bc://co/prod/purchaseOrders/PO100414-self";
+    const key = `purchase_order::${handle}`;
+    const page = BIZ_FIXTURES[key];
+    const value = amount === null
+      ? { text: expected, hidden: false }
+      : { money: { amount, currency: "USD" }, hidden: false };
+    BIZ_FIXTURES[key] = { ...page, facts: [...page.facts, { label: "Total", value }] };
+    try {
+      render(<RecordSheet handle={handle} onClose={vi.fn()} />);
+      const peek = within(await screen.findByTestId("order-peek"));
+      expect(peek.getByText("Total").nextElementSibling).toHaveTextContent(expected);
+      expect(peek.queryByText("Invoice total")).toBeNull();
+    } finally {
+      BIZ_FIXTURES[key] = page;
+    }
   });
 
   it("hides Also numbered in RecordSheet when the alias repeats the primary PO header", async () => {

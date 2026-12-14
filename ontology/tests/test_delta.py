@@ -105,6 +105,94 @@ class DeltaCase(unittest.TestCase):
 
 
 
+class RestampHistoryTests(unittest.TestCase):
+    def test_every_run_and_lineage_since_the_held_version_count(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            CREATE TABLE capture(capture_id INTEGER PRIMARY KEY, reason TEXT);
+            CREATE TABLE row_removal(relation TEXT, key_json TEXT);
+            CREATE TABLE row_version(relation TEXT, key_json TEXT, capture_id INTEGER,
+                                     run_index INTEGER, row_json TEXT);
+            CREATE TABLE row_current AS SELECT * FROM row_version;
+            INSERT INTO capture VALUES (1, 'lineage_reclassification'), (2, 'sync'), (3, 'sync');
+            INSERT INTO row_version VALUES ('r', 'k', 1, 0, '{"a":1}'), ('r', 'k', 1, 1, '{"a":2}'),
+                                           ('r', 'k', 2, 1, '{"a":2}'), ('r', 'k', 2, 0, '{"a":1}');
+            INSERT INTO row_current SELECT relation, key_json, 3, run_index, row_json
+                                    FROM row_version WHERE capture_id = 1;
+        """)
+        plan = mock.Mock(by_relation={("portal_api", "r"): ["binding"]})
+        plan.read_paths.return_value = {"a"}
+
+        def same():
+            return delta._restamped(conn, plan, ("r", "k"), 1, True)
+
+        self.assertTrue(same())  # the held capture's own reclassification is already served
+        for capture in (2, 3):
+            conn.execute("UPDATE capture SET reason = 'lineage_reclassification' WHERE capture_id = ?",
+                         (capture,))
+            self.assertFalse(same())
+            conn.execute("UPDATE capture SET reason = 'sync' WHERE capture_id = ?", (capture,))
+        conn.execute("UPDATE row_version SET run_index = 1 - run_index WHERE capture_id = 2")
+        self.assertFalse(same())  # intermediate reordering, since reverted
+        conn.execute("DELETE FROM row_version WHERE capture_id = 2 AND run_index = 0")
+        self.assertFalse(same())  # first value matches, second is missing
+
+
+    def test_repeated_restamps_recheck_the_tail_and_invalidate_on_changed_inputs(self):
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.executescript("""
+            CREATE TABLE capture(capture_id INTEGER PRIMARY KEY, reason TEXT);
+            CREATE TABLE row_removal(relation TEXT, key_json TEXT);
+            CREATE TABLE row_version(relation TEXT, key_json TEXT, capture_id INTEGER,
+                                     run_index INTEGER, row_json TEXT);
+            CREATE TABLE row_current AS SELECT * FROM row_version;
+            INSERT INTO capture VALUES (1, 'sync'), (2, 'sync'), (3, 'sync'),
+                                       (4, 'sync'), (5, 'sync');
+        """)
+        for capture in (1, 2, 3):
+            table = "row_current" if capture == 3 else "row_version"
+            conn.executemany(f"INSERT INTO {table} VALUES ('r', 'k', ?, ?, ?)",
+                             [(capture, i, json.dumps({"a": i, "b": capture == 2}))
+                              for i in (0, 1)])
+        plan = mock.Mock(by_relation={("portal_api", "r"): ["binding"]})
+        plan.read_paths.return_value = {"a"}
+        with tempfile.TemporaryDirectory() as tmp:
+            state = delta.State(Path(tmp) / "state.sqlite")
+            try:
+                def check(capture, mark=1):
+                    return delta.Restamps(state, plan, True).same(conn, ("r", "k"), mark, capture)
+
+                initial = delta.Restamps(state, plan, True)
+                self.assertTrue(initial.same(conn, ("r", "k"), 1, 3))
+                with state.transaction():
+                    initial.save()
+                for version in (4, 5):
+                    conn.execute("INSERT INTO row_version SELECT * FROM row_current")
+                    conn.execute("UPDATE row_current SET capture_id = ?", (version,))
+                with mock.patch("ontology.delta_restamp.json", wraps=json) as reader:
+                    self.assertTrue(check(5))
+                    # Both endpoints, intervening version 4, and current, no version 2.
+                    self.assertEqual(reader.loads.call_count, 8)
+                plan.read_paths.return_value = {"a", "b"}
+                self.assertFalse(check(5))  # version 2 changed b
+                plan.read_paths.return_value = {"a"}
+                conn.execute("UPDATE capture SET reason = 'lineage_reclassification' WHERE capture_id=4")
+                self.assertFalse(check(5))
+                conn.execute("UPDATE capture SET reason = 'sync' WHERE capture_id=4")
+                conn.execute("UPDATE row_version SET row_json = '{}' WHERE capture_id=4")
+                self.assertFalse(check(5))  # A -> B -> A after the previous comparison
+                conn.execute("UPDATE row_version SET row_json = json_object('a',run_index) WHERE capture_id=4")
+                conn.execute("DELETE FROM row_version WHERE capture_id=2 AND run_index=1")
+                self.assertFalse(check(5))  # partial prune
+                self.assertTrue(check(5, mark=3))
+                conn.execute("INSERT INTO row_removal VALUES ('r', 'k')")
+                self.assertFalse(check(5))
+            finally:
+                state.close()
+
+
 class DeltaEquivalenceTests(DeltaCase):
 
     def test_a_line_read_before_its_order_is_linked_when_the_order_arrives(self):
@@ -997,6 +1085,91 @@ class DeltaReopenCardinalityTests(unittest.TestCase):
                 self.assertEqual((counts["gone"], counts["dropped"], counts["truncated_listing"],
                                   counts["absent"], counts["messages"], counts["served"]),
                                  (n, n, n, 1, 4 * n + 1, 8 * n + 1), counts)
+
+
+class CandidateMarkTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = delta.State(Path(tmp.name) / "state.sqlite")
+        self.addCleanup(self.state.close)
+
+    def test_dense_decode_matches_json_loads_for_old_and_current_keys(self):
+        rows = [(json.dumps(("Ω", 'a\x00b"\\☃💡')), None),
+                (' ["legacy", "leading"]', "one"),
+                ('["legacy", "trailing"]\n', "two"),
+                ('"text"', "three"), ('42', "four"),
+                (b'["bytes", "key"]', "five")]
+        self.state.conn.executemany(
+            "INSERT INTO changed(source,key,seen_at,mark) VALUES('portal_api',?,'t',?)", rows)
+        expected = {delta._tuple(json.loads(raw)): mark for raw, mark in rows}
+        self.assertEqual(self.state.marks("portal_api"), expected)
+
+    def test_dense_decode_rejects_trailing_data(self):
+        self.state.conn.execute(
+            "INSERT INTO changed(source,key,seen_at) VALUES('portal_api',?,'t')",
+            ('["r","k"] ["other","key"]',))
+        with self.assertRaises(json.JSONDecodeError):
+            self.state.restamp_marks("portal_api", [("r", "k")])
+
+    def test_marks_match_history_across_batches_and_queue_states(self):
+        keys = [("r", json.dumps({"key": i})) for i in range(1100)]
+        keys.append(("r", "Ω'\\☃"))
+        marks = {k: str(n) for n, k in enumerate(keys) if n}
+        self.state.add("portal_api", keys, marks)
+        self.state.add("graph_mail", keys, {k: "different" for k in keys})
+        self.state.close_over({}, {"portal_api": keys[1:4]})
+        self.state.hold({"portal_api": {keys[2]: {"digest"}}}, {})
+        expected = self.state.marks("portal_api")
+        wanted = keys[:-2] + [keys[-1], keys[0], ("r", "absent")]
+        got = self.state.marks_for("portal_api", wanted)
+        self.assertEqual(got, {k: expected[k] for k in wanted if k in expected})
+        self.assertIsNone(got[keys[0]])
+        self.assertEqual(got[keys[2]], marks[keys[2]])
+
+    def test_restamp_plan_uses_source_cardinality_and_preserves_inputs(self):
+        keys = [("r", str(i)) for i in range(7)]
+        wanted = [keys[0], keys[1], ("r", "missing")]
+        self.state.add("graph_mail", keys, {k: "other" for k in keys})
+        self.state.add("portal_api", keys[:6], {keys[1]: "v1"})
+        self.state.close_over({}, {"portal_api": keys[:2]})
+        self.state.hold({"portal_api": {keys[1]: {"digest"}}}, {})
+        with mock.patch.object(self.state, "marks", wraps=self.state.marks) as scan, \
+                mock.patch.object(self.state, "marks_for", wraps=self.state.marks_for) as probe:
+            dense = self.state.restamp_marks("portal_api", wanted)
+            scan.assert_called_once_with("portal_api")
+            probe.assert_not_called()
+            self.state.add("portal_api", keys[6:])
+            sparse = self.state.restamp_marks("portal_api", wanted)
+            probe.assert_called_once_with("portal_api", wanted)
+            self.assertEqual(scan.call_count, 1)
+        expected = {keys[0]: None, keys[1]: "v1"}
+        for held in (dense, sparse):
+            self.assertEqual({k: held[k] for k in wanted if k in held}, expected)
+        self.assertEqual(self.state.marks_for("portal_api", wanted), expected)
+
+    def test_sparse_and_empty_marks_do_not_walk_history(self):
+        keys = [("r", str(i)) for i in range(2000)]
+        self.state.add("portal_api", keys)
+        steps = []
+
+        def count():
+            steps.append(None)
+            return 0
+
+        self.state.conn.set_progress_handler(count, 1)
+        try:
+            self.assertEqual(self.state.marks_for("portal_api", []), {})
+            self.assertEqual(self.state.restamp_marks("portal_api", []), {})
+            self.assertFalse(steps)
+            self.assertEqual(self.state.marks_for("portal_api", keys[:1]), {keys[0]: None})
+            self.assertEqual(self.state.restamp_marks("portal_api", keys[:1]), {keys[0]: None})
+            sparse = len(steps)
+            steps.clear()
+            self.state.marks("portal_api")
+            self.assertLess(sparse, len(steps) // 10)
+        finally:
+            self.state.conn.set_progress_handler(None, 0)
 
 
 class HeldQueueTests(unittest.TestCase):

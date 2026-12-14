@@ -6,9 +6,10 @@ records. Prints n of m and exits non-zero on any difference.
     python3 evals/genie_source_truth.py --dsn "host=/run/plx-standby-pg dbname=plx user=plx_api"
 
 Not covered: the door (a reader's access classes). The measures read the business views
-(``measure_sources``); the hand statements still read the raw ``biz.records``, an independent
-check that differs where a view keeps one row per thing (copies joined) or states a date the
-raw record does not.
+(``measure_sources``); the hand statements read the raw records (``biz.records``) and, for the
+ledger, Sage's own GL lines (``sage.gl_pjd``, the source table: its Rel* mirror rows in
+``records`` go, owner 12-14), an independent check that differs where a view keeps one row per
+thing (copies joined) or states a date the raw record does not.
 """
 from __future__ import annotations
 
@@ -37,6 +38,23 @@ def hand(conn, sql: str):
     return conn.execute(sql).fetchall()
 
 
+# Sage's posted GL lines as the source holds them now (a row marked missing or deleted is no
+# line, as in records), with their journal date (the line's declared date, YYYYMMDD) as a day
+GL = "sage.gl_pjd"
+GL_DAY = ("(substr(x.jrnldate, 1, 4) || '-' || substr(x.jrnldate, 5, 2) || '-' || "
+          "substr(x.jrnldate, 7, 2))")
+GL_FROM = (f"FROM {GL} x WHERE x._missing_from_source_since IS NULL "
+           "AND x._deleted_in_source IS NULL")
+
+
+def hand_gl(conn, sql: str):
+    """``hand`` over the GL source table, read whole (``raw_sources.service_read``)."""
+    from operating.pg import raw_sources
+    with conn.transaction():
+        raw_sources.service_read(conn, [GL], owner=True)
+        return conn.execute(sql).fetchall()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dsn", required=True)
@@ -58,29 +76,28 @@ def main(argv=None) -> int:
         c.execute("SET default_transaction_read_only = on")
         c.execute("SET search_path = biz, public")
         day = f"COALESCE(d.day, x.record_date)"
-        gl = (f"FROM biz.records x LEFT JOIN biz.record_dates d ON d.type = x.type AND d.rid = x.rid "
-              f"WHERE x.type = 'RelSageGlPjd' AND x.fields->>'srcetype' <> 'CL'")
-        amt = "(x.fields->>'transamt')::numeric"
+        gday = GL_DAY
+        gl = f"{GL_FROM} AND x.srcetype <> 'CL'"
+        amt = "(x.transamt)::numeric"
         # the headline: account 41900310001 this year
         got = run(c, "ledger_posted", by="account", period="year_to_date", filter={"account": "41900310001"})
-        want = hand(c, f"SELECT count(*), sum({amt}) {gl} AND btrim(x.fields->>'acctid') = '41900310001' "
-                       f"AND {day} >= '{y}-01-01' AND {day} <= '{today}'")[0]
+        want = hand_gl(c, f"SELECT count(*), sum({amt}) {gl} AND btrim(x.acctid) = '41900310001' "
+                          f"AND {gday} >= '{y}-01-01' AND {gday} <= '{today}'")[0]
         check("ledger 41900310001 year to date: rows", got[0]["row_count"], want[0])
         check("ledger 41900310001 year to date: sum", got[0]["value"], want[1])
         check("ledger 41900310001 reads 4,926,129", int(got[0]["value"]), 4926129)
         # closing entries counted in when asked
         with_cl = run(c, "ledger_posted", period="year_to_date", parameters={"closing_entries": True})
-        wcl = hand(c, f"SELECT sum({amt}) FROM biz.records x LEFT JOIN biz.record_dates d ON d.type = x.type AND d.rid = x.rid "
-                      f"WHERE x.type='RelSageGlPjd' AND {day} >= '{y}-01-01' AND {day} <= '{today}'")[0][0]
+        wcl = hand_gl(c, f"SELECT sum({amt}) {GL_FROM} AND {gday} >= '{y}-01-01' "
+                         f"AND {gday} <= '{today}'")[0][0]
         check("ledger year to date with closing entries", with_cl[0]["value"], wcl)
         # a. same period last year (to-date aligned): current and previous
         cmp_ = run(c, "ledger_posted", period="year_to_date", compare=True, against="same_period_last_year")
         gone = (today - dt.date(y, 1, 1)).days
         last = dt.date(y - 1, 1, 1)
-        prev = hand(c, f"SELECT sum({amt}) FROM biz.records x LEFT JOIN biz.record_dates d ON d.type = x.type AND d.rid = x.rid "
-                       f"WHERE x.type='RelSageGlPjd' AND x.fields->>'srcetype' <> 'CL' AND {day} >= '{last}' "
-                       f"AND {day} <= '{last + dt.timedelta(days=gone)}'")[0][0]
-        cur_ = hand(c, f"SELECT sum({amt}) {gl} AND {day} >= '{y}-01-01' AND {day} <= '{today}'")[0][0]
+        prev = hand_gl(c, f"SELECT sum({amt}) {gl} AND {gday} >= '{last}' "
+                          f"AND {gday} <= '{last + dt.timedelta(days=gone)}'")[0][0]
+        cur_ = hand_gl(c, f"SELECT sum({amt}) {gl} AND {gday} >= '{y}-01-01' AND {gday} <= '{today}'")[0][0]
         check("same period last year: current", cmp_[0]["current"], cur_)
         check("same period last year: previous (same days)", cmp_[0]["previous"], prev)
         # b. year over year by month: the months add up to the period

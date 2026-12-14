@@ -146,6 +146,13 @@ def _store():
             "phase": phase})   # the entered share is not the line's share
         s.link(f"{key}-f", f"{fl}.formula", line, own, "verified")
         s.link(f"{key}-m", f"{fl}.{link}", line, material, "verified")
+    # a formula FileMaker states Final whose Portal copy states DRAFT, named final by the
+    # bulk's FileMaker card (bulk_product.finalformula: Product.final_formula)
+    obj(s, f, "gen.public.app_formulation", "pq-f6", {
+        "formula_code": "F-26-1100", "status": "DRAFT", "external_id": "fm-form-3830"})
+    final = obj(s, fm, "gen.public.formula", "pq-fm3", {
+        "id": "3830", "formulacode": "F-26-1100", "status": "Final"})
+    s.link("pq-fm3-final", "Product.final_formula", bulk, final, "verified")
     closed = obj(s, fm, "gen.public.formula", "pq-fm2", {
         "id": "3821", "formulacode": "F-26-1204", "status": "R&D"}, markings='["finance"]')
     s.link("pq-fm2-p", f"{fm}.bulk_product", closed, semi, "verified")
@@ -204,8 +211,10 @@ class ProductionViews(unittest.TestCase):
                         "qc_appearance_24h, qc_solids_24h, formula_id FROM batches "
                         "WHERE batch_code = 'BC-26100A'")
         self.assertEqual(len(got), 1, got)
-        self.assertIn((got[0]["qc_ph_24h"], got[0]["qc_specific_gravity_24h"]),
-                      {("6.10", "1.02"), ("6.20", "1.05")})            # one copy, never mixed
+        # the two copies state different readings: none picked, both said as the copies
+        # state them (the schema holds these readings as text; value_copies lists each)
+        self.assertEqual((got[0]["qc_ph_24h"], got[0]["qc_specific_gravity_24h"]),
+                         ("6.10 / 6.20", "1.02 / 1.05"))
         self.assertEqual(got[0]["qc_appearance_24h"], "Conform")       # only one copy states it
         self.assertIsNone(got[0]["qc_solids_24h"])                    # 'NaN' is no value
         self.assertEqual(got[0]["formula_id"], "3783")
@@ -332,6 +341,30 @@ class ProductionViews(unittest.TestCase):
         for view in ("formulations", "formulation_ingredients", "rd_samples"):
             self.assertEqual(self.rows(f"SELECT * FROM {view}", NOBODY), [], view)
 
+    def test_a_formula_both_systems_hold_lists_what_each_states(self):
+        """No copy outranks another (owner 12-08): FileMaker's own record of a formula the
+        Portal copies is the row's other copy; their statuses differ, so the column shows
+        both (owner 12-09) and value_copies lists each; the bulk's FileMaker card names its
+        final formula."""
+        import json
+        got = {r["formula_code"]: r for r in self.rows(
+            "SELECT formula_code, status, value_copies::text AS copies FROM formulations "
+            "WHERE formula_code IN ('F-26-1100', 'F-26-1167')")}
+        for code, portal, filemaker in (("F-26-1100", "DRAFT", "Final"),
+                                        ("F-26-1167", "APPROVED", "Final")):
+            self.assertEqual(got[code]["status"], f"{portal} / {filemaker}")   # none picked
+            said = json.loads(got[code]["copies"])["status"]
+            self.assertEqual(sorted((c["binding"], c["value"]) for c in said),
+                             [("gen.public.app_formulation", portal),
+                              ("gen.public.formula", filemaker)], code)
+            self.assertTrue(all(c["handle"] and c["captured_at"] for c in said), said)
+        bulk = self.rows("SELECT current_formula_code, fm_final_formula_code FROM products "
+                         "WHERE item_code LIKE 'DVS-9001%'")
+        self.assertEqual(bulk, [{"current_formula_code": "F-26-1203",
+                                 "fm_final_formula_code": "F-26-1100"}])
+        # the door: a reader with no scope reads neither
+        self.assertEqual(self.rows("SELECT value_copies FROM formulations", NOBODY), [])
+
     def test_product_carries_its_formula_batches_and_specs(self):
         got = self.rows("SELECT item_code, current_formula_code, latest_formula_code, "
                         "formula_versions, batches_made, last_batch_code, ph_24h_min, "
@@ -342,7 +375,8 @@ class ProductionViews(unittest.TestCase):
         self.assertEqual((bulk["current_formula_code"], bulk["latest_formula_code"],
                           int(bulk["formula_versions"])), ("F-26-1203", "F-26-1203", 4))
         self.assertEqual((int(bulk["batches_made"]), bulk["last_batch_code"]), (1, "BC-26100A"))
-        self.assertEqual(Decimal(str(bulk["ph_24h_min"])), Decimal(str(bulk["ph_24h_max"])))
+        # its one made batch's copies state different 24 h pH: no reading to range over
+        self.assertEqual((bulk["ph_24h_min"], bulk["ph_24h_max"]), (None, None))
         gly = self.rows("SELECT spec_suppliers FROM products WHERE item_code = 'RM-GLY'")
         self.assertEqual([int(r["spec_suppliers"]) for r in gly], [1])
 

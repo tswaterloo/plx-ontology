@@ -17,8 +17,8 @@ measured instead, per record type x field:
   Sage invoice of one order are two readings, never added). A value read from an evidence
   record itself is not compared. Counts per source, on every record with evidence and on
   the *disputed* ones (copies holding different values), go to the measured table, a data
-  file re-measured on a schedule (``deploy/systemd/plx-precedence-measure.timer``) and
-  read through ``PLX_PRECEDENCE_TABLE`` (while that is missing, the committed
+  file measured by ``deploy/spark/precedence_measure.sh`` (its weekly unit, disabled and
+  never run, was retired 12-13: the file is re-measured by hand) and read through ``PLX_PRECEDENCE_TABLE`` (while that is missing, the committed
   ``ontology/schema/measured_precedence.json``).
 * **Decide** (``decide``, at read time, over whatever the store holds): for a disagreement
   on a measured type x field, the source with the highest agreement wins (the disputed

@@ -35,6 +35,9 @@ function optionalApi<K extends keyof typeof apiClient>(name: K): (typeof apiClie
   }
 }
 
+/** What a run the person stopped says: a plain notice, never an error (12-09 walk). */
+export const STOPPED_ERROR = "Stopped.";
+
 /** Pure: fold one stream event into a turn. */
 export function applyEvent(turn: Turn, ev: AskEvent): Turn {
   switch (ev.event) {
@@ -46,8 +49,7 @@ export function applyEvent(turn: Turn, ev: AskEvent): Turn {
       const steps = turn.steps ?? [];
       // a read after words streamed: those words were the work's own narration, and the
       // work is reading again (not writing) until the next words come
-      // (an answer being checked stays the answer: its checking reads are progress only)
-      const reading = turn.phase === "streaming" && !turn.checking && (ev.data?.step === "reading" || ev.data?.step === "searching");
+      const reading = turn.phase === "streaming" && (ev.data?.step === "reading" || ev.data?.step === "searching");
       return { ...turn, phase: reading ? "thinking" : turn.phase, status: said || turn.status, steps: said && steps[steps.length - 1] !== said ? [...steps, said].slice(-MAX_STEPS) : steps };
     }
     case "verdict":
@@ -61,9 +63,7 @@ export function applyEvent(turn: Turn, ev: AskEvent): Turn {
     case "token": {
       const text = typeof ev.data?.text === "string" ? ev.data.text : "";
       // whole: the answer so far in full, as the server's gate passed it (replaces what was shown)
-      // checking: the answer the session has, shown while it checks it (until the answer says how that ended)
-      const checking = typeof ev.data?.checking === "string" && ev.data.checking.trim() ? ev.data.checking : turn.checking;
-      return { ...turn, phase: "streaming", streamed: ev.data?.whole ? text : turn.streamed + text, simple: turn.simple || !!ev.data?.whole, checking };
+      return { ...turn, phase: "streaming", streamed: ev.data?.whole ? text : turn.streamed + text, simple: turn.simple || !!ev.data?.whole };
     }
     case "ask_person": {
       // a question the run waits on, then the same question answered: one entry per id
@@ -74,7 +74,7 @@ export function applyEvent(turn: Turn, ev: AskEvent): Turn {
       return { ...turn, asks: known ? asks.map((a) => (a.question_id === q.question_id ? q : a)) : [...asks, q] };
     }
     case "answer":
-      return { ...turn, phase: "done", answer: ev.data, status: undefined, checking: undefined };
+      return { ...turn, phase: "done", answer: ev.data, status: undefined };
     case "error":
       return { ...turn, phase: "error", error: plainError(ev.data), notice: noticeKind(ev.data) };
     default:
@@ -359,7 +359,7 @@ class ThreadStore {
     const last = rec.turns[rec.turns.length - 1];
     if (last && isTurnBusy(last)) {
       rec.turns = rec.turns.map((t) =>
-        t.id === last.id ? { ...t, phase: "error", error: "Stopped. Ask again whenever you're ready." } : t,
+        t.id === last.id ? { ...t, phase: "error", error: STOPPED_ERROR, stopped: true } : t,
       );
       this.emit();
     }
@@ -519,7 +519,7 @@ class ThreadStore {
     if (outcome !== "done") {
       if (c.signal.aborted) {
         this.updateTurn(cid, turnId, (t) =>
-          t.phase === "done" ? t : { ...t, phase: "error", error: "Stopped. Ask again whenever you're ready." },
+          t.phase === "done" ? t : { ...t, phase: "error", error: STOPPED_ERROR, stopped: true },
         );
       } else if (streamMissing404) {
         this.updateTurn(cid, turnId, (t) =>
@@ -727,7 +727,7 @@ class ThreadStore {
       const last = rec.turns[rec.turns.length - 1];
       if (last && isTurnBusy(last)) {
         rec.turns = rec.turns.map((t) =>
-          t.id === last.id ? { ...t, phase: "error", error: "Stopped for your follow-up." } : t,
+          t.id === last.id ? { ...t, phase: "error", error: "Stopped for your follow-up.", stopped: true } : t,
         );
       }
       this.emit();

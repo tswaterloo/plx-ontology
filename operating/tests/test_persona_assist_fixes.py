@@ -34,60 +34,6 @@ class RoleRoutingFixTests(unittest.TestCase):
             self.assertFalse(hasattr(roster, gone), gone)
 
 
-class AssistRoutesPrecisionTests(unittest.TestCase):
-    def test_filters_withheld_spam_and_planned_nothing_matters(self) -> None:
-        cases = [
-            {"summary": "Personal staff matter; details withheld.", "note": "", "body": ""},
-            {"summary": "Personal tax filing message from an outside party; details withheld as private", "note": "", "body": ""},
-            {"summary": "Unsolicited offer of two Cancun hotels for sale, requiring a 5% intermediary commission", "note": "", "body": ""},
-            {"summary": "Freight forwarder sends its current 40HQ ocean rate list valid to Nov 30", "note": "", "body": ""},
-            {"summary": "Highlight Motor Group asks to be added to the 2027 RFQ bid distribution list", "note": "", "body": ""},
-            {"summary": "Maria asks Vince to confirm BW price", "plan_status": "planned", "next_act": "nothing", "body": "", "ask": ""},
-        ]
-        for item in cases:
-            self.assertTrue(ar._is_automated_bot_or_noop_matter(item), item)
-
-    def test_keeps_real_operational_matters_untouched(self) -> None:
-        real_items = [
-            {"summary": "Brenntag gives KAO order status; pending deliveries stay on delivery block", "plan_status": "none", "next_act": "reply", "body": ""},
-            {"summary": "Maria asks Connie to link the invoice and PP for HIGH01", "plan_status": "planned", "next_act": "system_write", "body": ""},
-            {"summary": "Viktoria forwards signed Biophora micro-testing waiver forms", "plan_status": "none", "next_act": "reply", "body": ""},
-            {"summary": "Customer asks for 2027 quote on 500ml bottles", "plan_status": "planned", "next_act": "ask_person", "ask": "Confirm unit price?", "body": ""},
-        ]
-        for item in real_items:
-            self.assertFalse(ar._is_automated_bot_or_noop_matter(item), item)
-
-    def test_teams_already_replied_sql_uses_created_at_and_json_sender(self) -> None:
-        executed_sql: list[str] = []
-
-        class FakePg:
-            def execute(self, sql: str, params=()):
-                executed_sql.append(sql)
-                return self
-
-            def fetchone(self):
-                return (True,)
-
-            def fetchall(self):
-                if "biz.teams_messages" in executed_sql[-1]:
-                    return [("m_teams_1",)]
-                return []
-
-        items = [{
-            "item_id": "m_teams_1",
-            "kind_of_matter": "conversation",
-            "channel": "teams",
-            "basis_at": dt.datetime(2026, 11, 25, 10, 0, tzinfo=dt.timezone.utc),
-        }]
-        got = ar._already_replied_matter_ids(FakePg(), {"oid-1"}, {"user@petrasoap.com"}, items)
-        self.assertIn("m_teams_1", got)
-        teams_queries = [s for s in executed_sql if "biz.teams_messages" in s and "EXISTS" in s]
-        self.assertTrue(teams_queries)
-        self.assertIn("tm.created_at", teams_queries[0])
-        self.assertNotIn("tm.sent_at", teams_queries[0])
-        self.assertIn("tm.sender::jsonb", teams_queries[0])
-
-
 class AssistPlanResilienceTests(unittest.TestCase):
     def test_parse_normalizes_unambiguous_act_synonyms_and_reason_key(self) -> None:
         raw = json.dumps({

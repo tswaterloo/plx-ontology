@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -277,6 +278,22 @@ class TimerTest(unittest.TestCase):
         self.assertEqual(found["timer_unlisted:plx-new.timer"]["state"], "breach")
         with self.assertRaisesRegex(ValueError, "cut off"):
             timers.parse_snapshot("@scope system\n" + timer("a.timer", "a.service"))
+        # a timer that fires once (one dated OnCalendar, nothing monotonic) has no interval to
+        # list; a recurring calendar, a monotonic trigger or an older probe (no calendar read)
+        # still needs its row
+        once = "{ OnCalendar=2026-12-11 01:10:00 America/New_York ; next_elapse=Fri 2026-12-11 06:10:00 UTC }"
+        text = snapshot(
+            show(Id="plx-once.timer", LoadState="loaded", ActiveState="active", Unit="plx-once.service",
+                 TimersCalendar=once)
+            + show(Id="plx-every.timer", LoadState="loaded", ActiveState="active",
+                   Unit="plx-every.service",
+                   TimersCalendar="{ OnCalendar=*-*-* *:07/30:00 ; next_elapse=(null) }")
+            + show(Id="plx-boot.timer", LoadState="loaded", ActiveState="active", Unit="plx-boot.service",
+                   TimersCalendar=once, TimersMonotonic="{ OnBootUSec=15min ; next_elapse=0 }")
+            + timer("plx-old-probe.timer", "plx-old-probe.service"))
+        self.assertEqual(sorted(self.checks(text, T0)),
+                         ["timer_unlisted:plx-boot.timer", "timer_unlisted:plx-every.timer",
+                          "timer_unlisted:plx-old-probe.timer"])
         cut = timers.box_checks(lambda: "@scope system\n", TABLE, {}, T0)
         self.assertEqual([(c["name"], c["state"]) for c in cut], [("units_seen:box", "unknown")])
         # an incident of a host whose units were not read this pass does not recover
@@ -296,6 +313,34 @@ class TimerTest(unittest.TestCase):
     def test_the_repo_table_loads(self) -> None:
         table = timers.load_table({})
         self.assertIn("plx-suite.timer", table["timers"]["box"]["system"])
+
+    def test_comm_text_stamp_keeps_a_later_skip_and_still_alarms_on_a_real_stall(self):
+        unit = "plx-comm-text.service"
+        name = "plx-comm-text.timer"
+        table = timers.load_table({})
+        skipped = T0 + timedelta(minutes=3)
+        snap = snapshot(timer(name, unit) + show(
+            Id=unit, ActiveState="inactive", Result="exec-condition", ConditionResult="no",
+            ConditionTimestamp=at(skipped), InactiveEnterTimestamp=at(skipped),
+            ExecMainExitTimestamp="", ExecMainStatus="0"))
+
+        def poll(when):
+            return {c["name"].split(":", 1)[0]: c["state"]
+                    for c in timers.timer_checks("box", timers.parse_snapshot(snap),
+                                                 table, self.runs, when, unit_ok={unit: T0})
+                    if c["name"].endswith(":" + name)}
+
+        fresh = poll(T0 + timedelta(minutes=5))
+        self.assertEqual(fresh["timer_late"], "ok")
+        self.assertEqual(fresh["timer_skipped"], "ok")
+        seen = self.runs["box:system:" + name]
+        self.assertEqual(seen["ok_at"], timers._iso(T0))
+        self.assertEqual(seen["skip_since"], timers._iso(skipped))
+        policy = table["timers"]["box"]["system"][name]
+        self.assertEqual(poll(skipped + timedelta(hours=policy["skip_h"], minutes=1))
+                         ["timer_skipped"], "breach")
+        self.assertEqual(poll(skipped + timedelta(hours=policy["late_h"], minutes=1))
+                         ["timer_late"], "breach")
 
     def test_unit_ok_stamp_recovers_success_wiped_by_immediate_exec_condition_skip(self) -> None:
         # Simulate systemd 255 wiping Result=success and ExecMainExitTimestamp when
@@ -339,6 +384,116 @@ class TimerTest(unittest.TestCase):
                                 T0 + timedelta(minutes=2), unit_ok=timers.load_unit_ok(state))
             self.assertNotIn("ok_at", runs_fail["box:system:plx-views.timer"])
             self.assertIn("failed", runs_fail["box:system:plx-views.timer"]["failed"])
+
+
+class FindingsTimerTest(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.state = Path(home.name)
+        self.table = timers.load_table({})
+        self.ended = T0 - timedelta(minutes=1)
+        self.started = self.ended - timedelta(minutes=2)
+        self.service = dict(LoadState="loaded", ActiveState="inactive", Type="oneshot",
+                            Result="success", ConditionResult="yes", SuccessExitStatus="1",
+                            ExecMainCode="1", ExecMainStatus="1", ExecMainStartTimestamp=at(self.started),
+                            ExecMainExitTimestamp=at(self.ended), InactiveEnterTimestamp=at(self.ended))
+
+    def report(self, name, **changes):
+        doc = dict(schema=f"plx-{name}/v1", ok=True, checked_at=self.started.isoformat())
+        if name == "numbers-check":
+            doc.update(partial=False, total=2, match=0, mismatch=1, unreadable=1,
+                       results=[{"status": "mismatch", "id": "a"}, {"status": "unreadable", "id": "b"}])
+        else:
+            doc.update(types=[{"type": "item"}], summary={"types": 1},
+                       alarms=[{"kind": "new_unreachable", "type": "item"}])
+        path = self.state / name / "status.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(json.dumps({**doc, **changes}))
+        stamp = self.ended.timestamp() + 0.1
+        os.utime(path, (stamp, stamp))
+        return path
+
+    def poll(self, name, runs=None, **props):
+        runs = {} if runs is None else runs
+        service = f"plx-{name}.service"
+        key = f"plx-{name}.timer"
+        text = snapshot(timer(key, service) + show(Id=service, **{**self.service, **props}))
+        timers.box_checks(lambda: text, self.table, runs, T0, state=self.state)
+        return runs[f"box:system:{key}"]
+
+    def test_verified_exit_repairs_previous_skip_without_clearing_findings(self):
+        from operating import ops_alarms_coverage, ops_alarms_numbers
+        for name, check in (("numbers-check", ops_alarms_numbers.numbers_check),
+                            ("source-coverage", ops_alarms_coverage.coverage_check)):
+            runs = {}
+            self.assertEqual(self.poll(name, runs)["skips"], 1)
+            self.report(name)
+            seen = self.poll(name, runs)
+            self.assertEqual(seen["ok_at"], timers._iso(self.ended))
+            self.assertEqual(seen["skips"], 0)
+            self.assertEqual(check(self.state, T0, True)["state"], "breach")
+
+    def test_only_a_completed_run_with_a_verified_report_counts(self):
+        for name in ("numbers-check", "source-coverage"):
+            for change in ({"ok": False}, {"partial": True}, {"schema": "wrong"},
+                           {"failed": True}, {"skipped": True},
+                           {"checked_at": (self.started - timedelta(seconds=1)).isoformat()},
+                           {"checked_at": T0.isoformat()}, {"checked_at": "bad"}):
+                with self.subTest(name=name, change=change):
+                    self.report(name, **change)
+                    self.assertNotIn("ok_at", self.poll(name))
+            path = self.report(name)
+            os.utime(path, (T0.timestamp(), T0.timestamp()))
+            self.assertNotIn("ok_at", self.poll(name))
+            path.write_text("{")
+            self.assertNotIn("ok_at", self.poll(name))
+            self.report(name)
+            for props in (dict(SuccessExitStatus="11 75"), dict(ExecMainCode="2"),
+                          dict(ExecMainStatus="75"), dict(ConditionResult="no"),
+                          dict(Result="exec-condition"), dict(ActiveState="activating"),
+                          dict(ActiveState="failed", Result="exit-code"), dict(ExecMainStartTimestamp="")):
+                with self.subTest(name=name, props=props):
+                    self.assertNotIn("ok_at", self.poll(name, **props))
+
+    def test_empty_inconsistent_and_all_unreadable_results_do_not_count(self):
+        for change in (dict(total=0, results=[]), dict(total=1), dict(mismatch=True),
+                       dict(mismatch=0, unreadable=2, results=[{"status": "unreadable"}] * 2)):
+            self.report("numbers-check", **change)
+            self.assertNotIn("ok_at", self.poll("numbers-check"))
+        for change in (dict(alarms=[]), dict(types=[]), dict(summary={"types": 2})):
+            self.report("source-coverage", **change)
+            self.assertNotIn("ok_at", self.poll("source-coverage"))
+
+    def test_policy_must_be_explicit_and_match_the_service(self):
+        self.report("numbers-check")
+        runs = {}
+        self.poll("numbers-check", runs)
+        key = "box:system:plx-numbers-check.timer"
+        # The same report cannot satisfy the next invocation.
+        self.poll("numbers-check", runs, ExecMainStartTimestamp=at(self.ended),
+                  ExecMainExitTimestamp=at(T0), InactiveEnterTimestamp=at(T0))
+        self.assertEqual(runs[key]["ok_at"], timers._iso(self.ended))
+        self.assertEqual(runs[key]["skips"], 1)
+        row = self.table["timers"]["box"]["system"]["plx-numbers-check.timer"]
+        del row["findings_report"]
+        self.assertNotIn("ok_at", self.poll("numbers-check"))
+        row["findings_report"] = "source-coverage"
+        path = self.state / "intervals.json"
+        path.write_text(json.dumps(self.table))
+        with self.assertRaisesRegex(ValueError, "invalid findings_report"):
+            timers.load_table({timers.TABLE_ENV: str(path)})
+
+    def test_transient_hourly_timer_monitored_only_while_loaded(self):
+        name = "plx-supervisor-1211-hourly"
+        units = timers.parse_snapshot(snapshot(user=timer(name + ".timer", name + ".service")))
+        runs = {}
+        timers.timer_checks("box", units, self.table, runs, T0)
+        later = T0 + timedelta(hours=4)
+        checks = timers.timer_checks("box", units, self.table, runs, later)
+        self.assertEqual([c["name"] for c in checks if c["state"] == "breach"],
+                         [f"timer_late:box:user:{name}.timer"])
+        self.assertEqual(timers.timer_checks("box", {}, self.table, runs, later), [])
 
 
 class SparkTest(unittest.TestCase):

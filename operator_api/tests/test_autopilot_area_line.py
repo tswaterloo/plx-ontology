@@ -417,7 +417,10 @@ class ReplyFromLine(unittest.TestCase):
             "waiting",
         )
 
-        # Owner with AD department="IT" and 27 reports receives QC holds; non-owner Production (0 reports) does not
+        # QC holds reach a reader by the person, never by department or title (c7d3632b11,
+        # 12-08 "people, not boxes"): the owner reads every one; a colleague reads the hold
+        # prepared for them by name, never one prepared for someone else, whatever the
+        # department rows say
         q = ap.Queue(self.backend.autopilot_queue)
         qc_owner = queued("ap_qc_owner", OWNER[1])
         qc_owner.update(autopilot="qc_hold", title="QC hold: Lot L-1")
@@ -445,7 +448,20 @@ class ReplyFromLine(unittest.TestCase):
             owner_ids = {i["item_id"] for i in owner.get("/api/autopilot/drafts").json()["items"]}
             sam_ids = {i["item_id"] for i in self.client(COLLEAGUE).get("/api/autopilot/drafts").json()["items"]}
         self.assertIn("ap_qc_owner", owner_ids)
-        self.assertNotIn("ap_qc_sam", sam_ids)
+        self.assertIn("ap_qc_sam", sam_ids)
+        self.assertNotIn("ap_qc_owner", sam_ids)
+
+
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
 
 
 if __name__ == "__main__":

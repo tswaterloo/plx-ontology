@@ -28,7 +28,6 @@ import bisect
 import json
 import re
 import threading
-from collections import OrderedDict
 from typing import Any, Optional
 
 from operating.chunking.normalise import _CARD, _CARD_AFTER, _SEP, _issued, _luhn
@@ -198,7 +197,7 @@ def _people_shown(text: str, cold: Optional[set]) -> tuple[str, bool]:
 # the scan's.
 REMEMBER_LONGEST = 4096
 REMEMBER_MOST = 40000
-_REMEMBERED: "OrderedDict[str, str]" = OrderedDict()
+_REMEMBERED: dict[str, str] = {}
 _REMEMBERED_LOCK = threading.Lock()
 
 
@@ -210,18 +209,27 @@ def _mask_remembered(text: str, cold: Optional[set] = None) -> str:
         return _secrets(mask_card_numbers(text))
     if len(text) > REMEMBER_LONGEST:
         return _secrets(mask_card_numbers(_people_shown(text, cold)[0]))
-    with _REMEMBERED_LOCK:
-        got = _REMEMBERED.get(text)
-        if got is not None:
-            _REMEMBERED.move_to_end(text)
-            return got
-    shown, keep = _people_shown(text, cold)
-    got = _secrets(mask_card_numbers(shown))
+    # a string seen before: one dict read, no lock (dict reads are atomic; writes and
+    # evictions take the lock)
+    got = _REMEMBERED.get(text)
+    if got is not None:
+        return got
+    if not text or (
+        TOKEN_PREFIX not in text
+        and (len(text) < 13 or _FOUR.search(text) is None)
+        and _TRIGGER.search(text) is None
+    ):
+        # no vault token, no 4-digit run, no credential trigger: exactly the strings all
+        # three masks leave as they are
+        got, keep = text, True
+    else:
+        shown, keep = _people_shown(text, cold)
+        got = _secrets(mask_card_numbers(shown))
     if isinstance(got, str) and keep:
         with _REMEMBERED_LOCK:
             _REMEMBERED[text] = got
             while len(_REMEMBERED) > REMEMBER_MOST:
-                _REMEMBERED.popitem(last=False)
+                _REMEMBERED.pop(next(iter(_REMEMBERED)), None)
     return got
 
 

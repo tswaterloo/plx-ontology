@@ -1,22 +1,23 @@
-"""The re-capture of what the mail capture dropped for the two excluded people (owner
-decision 2026-11-21: their data is kept, the owner's alone). Counts only, never an id or
-address on output.
+"""The re-capture of what the mail capture dropped or held back for the people exclusion
+before 2026-12-14 (owner 2026-12-13, "don't keep any mail out"; the mail capture now keeps
+every message, ``people_capture.capture_guard``). Counts only, never an id or address on
+output.
 
   python3 -m scripts.partners_recapture plan  --state-dir STATE
   python3 -m scripts.partners_recapture apply --state-dir STATE --backup DIR [--dsn DSN]
   python3 -m scripts.partners_recapture undo  --state-dir STATE --backup DIR
 
-``plan``: what the capture still holds back: the remembered withheld messages
-(``people_withheld``: no mailbox stores a copy of one while it is remembered), the folders
-whose last re-list was explained by the exclusion (``folder_coverage`` ``people_excluded``
-copies), the attachments marked excluded, and the guards below.
+``plan``: what the capture dropped: the remembered withheld messages (``people_withheld``,
+a record only since 2026-12-14), the folders whose last re-list was explained by the
+exclusion (``folder_coverage`` ``people_excluded`` copies), the attachments marked excluded
+or withheld as carrying undecided mail, and the guards below. The excluded people's own
+mailboxes need no step: the directory enumeration lists them on the next run.
 
-``apply`` (only with the captures already including the people, ``people_capture.ENV`` =
-``include`` in the ingest environment, and the purge timer removed): in one transaction of
-the capture store, writes every row it changes to ``DIR`` first (0600), then forgets the
-withheld messages, sets those folders ``short`` with no re-list time (the capture re-lists
-them whole on its next runs, ``MailCapture._relist_short``, within its own per-folder
-bounds and Graph's per-mailbox limits) and returns the excluded attachments to deferred.
+``apply``: in one transaction of the capture store, writes every row it changes to ``DIR``
+first (0600), then forgets the withheld messages, sets those folders ``short`` with no
+re-list time (the capture re-lists them whole on its next runs, ``MailCapture._relist_short``,
+within its own per-folder bounds and Graph's per-mailbox limits) and returns those
+attachments to deferred (the deferred-attachments pass reads them).
 Refuses unless ``/data`` keeps ``MIN_FREE_GB`` free after ``NEED_GB`` (an estimate of what
 the copies re-read take, ``BLOB_KB`` per message) and the standby's replay lag is under
 ``MAX_LAG_GB`` (the WAL budget): the capture's own low-disk stop is the backstop.
@@ -38,8 +39,10 @@ from typing import Any, Sequence
 MIN_FREE_GB = 75
 BLOB_KB = 83            # stored bytes per captured message, measured 11-21 (275.8 GB / 3.30M)
 MAX_LAG_GB = 8
-from integrations.capture_mail import (ATTACHMENT_DEFERRED as DEFERRED,  # noqa: E402
+from integrations.capture_mail import (ATTACHMENT_CARRIED_UNDECIDED as CARRIED,  # noqa: E402
+                                      ATTACHMENT_DEFERRED as DEFERRED,
                                       ATTACHMENT_EXCLUDED as EXCLUDED)
+HELD = (EXCLUDED, CARRIED)   # the attachment statuses the exclusion left unread
 BACKUP = "partners-recapture-backup.json"
 
 
@@ -66,8 +69,10 @@ def counts(db: sqlite3.Connection) -> dict[str, Any]:
         if _has(db, "folder_coverage") else (0, 0)
     attachments = db.execute("SELECT count(*) FROM attachments WHERE content_status = ?",
                              (EXCLUDED,)).fetchone()[0]
+    carried = db.execute("SELECT count(*) FROM attachments WHERE content_status = ?",
+                         (CARRIED,)).fetchone()[0]
     return {"withheld_messages": withheld, "folders": folders, "copies": int(copies or 0),
-            "attachments_excluded": attachments}
+            "attachments_excluded": attachments, "attachments_carried_undecided": carried}
 
 
 def guards(state: Path, copies: int, dsn: str | None) -> dict[str, Any]:
@@ -75,8 +80,7 @@ def guards(state: Path, copies: int, dsn: str | None) -> dict[str, Any]:
     need = copies * BLOB_KB / 2**20
     out: dict[str, Any] = {"free_gb": round(free, 1), "need_gb": round(need, 1),
                            "min_free_gb": MIN_FREE_GB, "disk_ok": free - need >= MIN_FREE_GB,
-                           "lag_gb": None, "lag_ok": False,
-                           "include_on": os.environ.get("PLX_CAPTURE_PEOPLE") == "include"}
+                           "lag_gb": None, "lag_ok": False}
     try:
         import psycopg
         with psycopg.connect(dsn or "postgresql:///plx", connect_timeout=10) as pg:
@@ -95,7 +99,7 @@ def apply(state: Path, backup: Path, dsn: str | None) -> dict[str, Any]:
     try:
         found = counts(db)
         checks = guards(state, found["copies"], dsn)
-        refused = [k for k in ("include_on", "disk_ok", "lag_ok") if not checks[k]]
+        refused = [k for k in ("disk_ok", "lag_ok") if not checks[k]]
         if refused:
             return {"ok": False, "refused": refused, **found, **checks}
         backup.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -111,8 +115,9 @@ def apply(state: Path, backup: Path, dsn: str | None) -> dict[str, Any]:
                 "SELECT mailbox_id, folder_id, status, reason, last_relist_at FROM "
                 "folder_coverage WHERE json_extract(detail, '$.people_excluded') > 0"
             ).fetchall() if _has(db, "folder_coverage") else [],
-            "attachments": db.execute("SELECT message_handle, attachment_id FROM attachments "
-                                      "WHERE content_status = ?", (EXCLUDED,)).fetchall()}
+            "attachments": db.execute(
+                "SELECT message_handle, attachment_id, content_status FROM attachments "
+                f"WHERE content_status IN ({','.join('?' * len(HELD))})", HELD).fetchall()}
         fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, "w") as fh:
             json.dump(saved, fh)
@@ -126,7 +131,7 @@ def apply(state: Path, backup: Path, dsn: str | None) -> dict[str, Any]:
                            "folder_id = ?", [(r[0], r[1]) for r in saved["folder_coverage"]])
         db.executemany("UPDATE attachments SET content_status = ? WHERE message_handle = ? "
                        "AND attachment_id = ? AND content_status = ?",
-                       [(DEFERRED, h, a, EXCLUDED) for h, a in saved["attachments"]])
+                       [(DEFERRED, h, a, held) for h, a, held in saved["attachments"]])
         db.execute("COMMIT")
         return {"ok": True, **found, **checks, "backup": str(target)}
     except BaseException:
@@ -153,7 +158,7 @@ def undo(state: Path, backup: Path) -> dict[str, Any]:
                            [(r[2], r[3], r[4], r[0], r[1]) for r in saved["folder_coverage"]])
         db.executemany("UPDATE attachments SET content_status = ? WHERE message_handle = ? "
                        "AND attachment_id = ? AND content_status = ?",
-                       [(EXCLUDED, h, a, DEFERRED) for h, a in saved["attachments"]])
+                       [(held, h, a, DEFERRED) for h, a, held in saved["attachments"]])
         db.execute("COMMIT")
     finally:
         db.close()

@@ -1,8 +1,8 @@
-"""DOC-008 in search: a mail attachment that carries a mail the people exclusion does not
-clear now (an .eml or a zip stored before the capture-time drop, naming the excluded
-person) is never listed, cited or read through ``plx.documents`` / ``plx.read`` on the
-case host: its search hit goes through the host's item gate (``CaseRuntime`` over the
-mail capture), which resolves it for nobody. A clean .eml beside it is still found.
+"""Carried mail in search: a mail attachment that carries someone's mail (an .eml or a zip
+stored before the capture-time drop, naming the excluded person) is listed, cited and read
+through ``plx.documents`` / ``plx.read`` on the case host like any attachment of a mailbox
+the reader is served: whose mail it carries decides nothing (DOC-008's read withholding retired 2026-12-08). With no usable exclusion
+list nothing captured is served.
 
 The capture is filled over the capture tests' in-process FakeGraph, the projection built
 from it. All mailboxes, addresses and texts are synthetic.
@@ -33,6 +33,7 @@ from integrations.tests.test_capture_mail import (BOX_A, BOX_B, CAPTURE, ENV, RE
                                                    capture_audience, file_attachment,
                                                    reader_audience)
 from ontology import mentions
+from ontology.text_parallel import store_text_index
 from ontology import schema as schema_loader
 from ontology.project import MailCaptures, build_store
 from operating.case_mail_scope import MailScope
@@ -85,10 +86,9 @@ class CarriedMailSearchTests(unittest.TestCase):
         api, _ = graph_read.build_graph(EXCLUDING_B, sender=graph, retry=BoundedBackoff(
             sleep=lambda s: None, jitter=lambda: 0.0))
         # Stored before the capture-time drop (DOC-008): the bytes and text are held.
-        with mock.patch.object(MailCapture, "_carries_withheld_mail",
-                               lambda _self, _c, _r: (None, None)):
-            run = MailCapture(store, GraphMailReader(api, capture_audience()), CAPTURE,
-                              sleep=lambda s: None).run(SCOPE)
+        # stored whoever the carried mail names (the capture keeps it, 2026-12-14)
+        run = MailCapture(store, GraphMailReader(api, capture_audience()), CAPTURE,
+                          sleep=lambda s: None).run(SCOPE)
         assert run["mailboxes"][0]["complete"], run   # B, excluded, is never read
         cls.handles = dict(store.db.execute(
             "SELECT attachment_id, l1_handle FROM attachments").fetchall())
@@ -99,7 +99,11 @@ class CarriedMailSearchTests(unittest.TestCase):
         with MailCaptures(cls.state, internal_domains=SCOPE.internal_domains) as mail:
             build_store(cls.projection, schema_loader.load_schema(), {"graph_mail": mail},
                         clock=lambda: NOW,
-                        post_project={"mentions": mentions.store_mention_links})
+                        # the word index plx.documents searches a document's text by
+                        # (``ontology.text_index``, a build's post_project step): without
+                        # it an attachment is found only by its name
+                        post_project={"mentions": mentions.store_mention_links,
+                                      "text_index": store_text_index})
 
     @classmethod
     def tearDownClass(cls):
@@ -130,25 +134,21 @@ class CarriedMailSearchTests(unittest.TestCase):
             out[handle] = (full, rows)
         return out
 
-    def test_the_item_gate_withholds_attachments_carrying_mail_not_cleared(self):
+    def test_the_item_gate_serves_attachments_whatever_mail_they_carry(self):
         self.maxDiff = None
         h = self.handles
         secret_member = member_handle(h["ATT-ZIP"], "fwd.eml", sha256(SECRET).hexdigest())
         clean_member = member_handle(h["ATT-ZIP"], "quote.txt",
                                      sha256(b"42 boxes").hexdigest())
         host = self.host(guard())
-        self.assertEqual(self.decisions(host, h["ATT-EML"], h["ATT-ZIP"], secret_member,
-                                        h["ATT-OK"], clean_member, h["MESSAGE"]), {
-            h["ATT-EML"]: (False, False), h["ATT-ZIP"]: (False, False),
-            secret_member: (False, False),
-            # the cleared .eml, the zip's cleared sibling and the message still pass
-            h["ATT-OK"]: (True, True), clean_member: (True, True),
-            h["MESSAGE"]: (True, True)})
+        handles = (h["ATT-EML"], h["ATT-ZIP"], secret_member, h["ATT-OK"], clean_member,
+                   h["MESSAGE"])
+        self.assertEqual(self.decisions(host, *handles), dict.fromkeys(handles, (True, True)))
         # A list that cannot be read: nothing captured passes (the runtime refuses).
         host = self.host(PeopleExclusion(unavailable="excluded_people_file_unreadable"))
         self.assertEqual(set(self.decisions(host, *h.values()).values()), {(False, False)})
 
-    def test_a_search_never_lists_or_reads_the_withheld_mail(self):
+    def test_a_search_lists_and_reads_the_carried_mail(self):
         host = self.host(guard())
         server = MCPServer(case_runtime=host.runtime, actor=READER_A, ontology=host)
         self.addCleanup(server.close)
@@ -156,17 +156,11 @@ class CarriedMailSearchTests(unittest.TestCase):
             "protocolVersion": "2025-11-25", "capabilities": {},
             "clientInfo": {"name": "carried-mail-search-test", "version": "1"}}})
         server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        for tool, arguments in (("plx.documents", {"query": "PO100777"}),
-                                ("plx.find", {"query": "PO100777"})):
-            found = _client(server, tool, arguments)
-            documents = json.dumps(found["structuredContent"].get(
-                "documents", found["structuredContent"].get("candidates")))
-            self.assertNotIn("SECRETBODY", documents)
-            self.assertNotIn("ATT-EML", documents)
-            self.assertNotIn("ATT-ZIP", documents)
-        for att in ("ATT-EML", "ATT-ZIP"):
-            read = json.dumps(_client(server, "plx.read", {"citation": self.handles[att]}))
-            self.assertNotIn("SECRETBODY", read)
+        found = _client(server, "plx.documents", {"query": "PO100777"})
+        documents = json.dumps(found["structuredContent"].get("documents"))
+        self.assertIn("ATT-EML", documents)
+        read = json.dumps(_client(server, "plx.read", {"citation": self.handles["ATT-EML"]}))
+        self.assertIn("SECRETBODY", read)
 
 
 if __name__ == "__main__":

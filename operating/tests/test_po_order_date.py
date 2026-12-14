@@ -8,7 +8,6 @@ reads the same day. Checked on the view's own date rule over copies."""
 from __future__ import annotations
 
 import datetime as dt
-from decimal import Decimal
 import unittest
 
 from operating import po_status
@@ -75,15 +74,16 @@ class OrderDateTest(unittest.TestCase):
         both = copy("2026-01-05", "2025-12-20T15:00:00Z", "portal.fm_generated_purchase_order")
         self.assertEqual(date_of(both).values["order_date"], dt.date(2026, 1, 5))
 
-    def test_the_lead_time_due_date_counts_from_the_same_day(self):
-        """Served 12-01 (PO5508, Actera): created 10-01 with FileMaker's own 40-day lead time
-        and no order date: due 11-10, so the open order is judged late, never undated."""
-        props = {"order_date": [{"value": ""}],
-                 "fm_created_at": [{"value": "2026-10-01T15:59:13Z", "property": "fm_created_at"}],
-                 po_status.LEAD_TIME: [{"value": "40"}]}
-        start, days, _rows = po_status._lead_time(props)
-        self.assertEqual((start, days), (dt.date(2026, 10, 1), Decimal(40)))
-        self.assertIsNone(po_status._lead_time({**props, "fm_created_at": []}))
+    def test_no_due_date_is_worked_out_from_a_lead_time(self):
+        """12-08 owner: a date a system stated, or none. PO5508 (created 10-01, FileMaker's own
+        40-day lead time, no requested date) is undated, never "due 11-10"."""
+        self.assertFalse(hasattr(po_status, "_lead_time"))
+        self.assertEqual(po_status.BASES, ("requested", "vendor_eta"))
+        need = po_status._labelled_due(None, po_status.Promise(), ["PO:1"], None,
+                                       po_status.Need(), dt.date(2026, 12, 1))
+        self.assertIsNone(need.lo)
+        self.assertEqual(po_status.verdict(po_status.OPEN, need, None, dt.date(2026, 12, 1)),
+                         (po_status.UNKNOWN, "no_requested_date"))
 
 
 if __name__ == "__main__":

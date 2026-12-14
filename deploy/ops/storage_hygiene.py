@@ -26,6 +26,15 @@ intervention:
      ``lander-node_modules``, ``ms-playwright``, ``qbank``, ``test-cache``, symlinks,
      anything ``<14`` days old, or ``/tmp/claude-1000``.
 
+4. **Root-disk offload** (``/`` is 96 GB and the home folder's tool histories grew it
+   3-5 GB a day, 12-13): each closed entry of a growing folder (``OFFLOAD_RULES``: Claude
+   Code session transcripts and their subagent folders)
+   that nothing wrote for ``min_days`` and no process holds open is copied to
+   ``/data2/home-offload/<same path under home>``, every file's SHA-256 compared, and only
+   then replaced by a symlink to the copy, so the tools still find it at its old path. No
+   entry is deleted without a verified copy; a disk under its free-space floor, a missing
+   destination or a held file skips the entry and says why (``skipped``), never silently.
+
 CLI::
 
     python3 -m deploy.ops.storage_hygiene [--dry-run] [--usage-dir DIR]
@@ -34,6 +43,7 @@ CLI::
 from __future__ import annotations
 
 import argparse
+import hashlib
 from datetime import date, datetime, timedelta, timezone
 import json
 import os
@@ -62,6 +72,22 @@ DEFAULT_MIRROR_MAX_SECONDS = 300.0
 DEFAULT_SCRATCH_KEEP_DAYS = 14
 DEFAULT_ZSTD_LEVEL = 9
 STALE_TMP_AGE_SECONDS = 86_400
+
+# Root-disk offload (step 4). Each rule: a glob under the home folder whose matches are the
+# entries moved whole, and the days an entry must sit unwritten first. ``memory`` holds the
+# live auto-memory and is never an entry.
+DEFAULT_OFFLOAD_HOME = str(Path.home())
+DEFAULT_OFFLOAD_DEST = "/data2/home-offload"
+DEFAULT_OFFLOAD_FLOOR_GB = 50.0     # the destination keeps this much free after each copy
+DEFAULT_OFFLOAD_MAX_SECONDS = 1800.0
+OFFLOAD_RULES: tuple[tuple[str, float], ...] = (
+    (".claude/projects/*", 3.0),         # a whole project folder nobody used for 3 days
+    (".claude/projects/*/*", 3.0),       # <session>.jsonl and <session>/ (subagents, results)
+    (".codex/sessions/*/*/*", 14.0),     # YYYY/MM/DD day folders of rollout logs
+)
+OFFLOAD_NEVER: frozenset[str] = frozenset({"memory"})
+# A folder holding one of these is never moved whole (Claude Code's project folder keeps its
+# live auto-memory there beside the session files): only its closed child entries move.
 
 # Hardcoded top-level names under /data/scratch that hygiene must NEVER touch.
 PROTECTED_SCRATCH_NAMES: frozenset[str] = frozenset({
@@ -568,6 +594,189 @@ def hygiene_scratch(
     return report
 
 
+def _held_paths(proc_dir: str | Path = "/proc") -> set[str]:
+    """Every path a readable process holds: its open files and working directory (only
+    this user's processes are readable, and only they can hold a 0700 home's files)."""
+    held: set[str] = set()
+    for pid in os.listdir(proc_dir):
+        if not pid.isdigit():
+            continue
+        base = os.path.join(proc_dir, pid)
+        try:
+            held.add(os.readlink(os.path.join(base, "cwd")))
+        except OSError:
+            pass
+        try:
+            fds = os.listdir(os.path.join(base, "fd"))
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                held.add(os.readlink(os.path.join(base, "fd", fd)))
+            except OSError:
+                pass
+    return held
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _same_tree(src: Path, dst: Path) -> str | None:
+    """None when ``dst`` holds every file of ``src`` with the same bytes (SHA-256) and every
+    symlink with the same target; else the first difference."""
+    if src.is_symlink() or not src.is_dir():
+        if src.is_symlink():
+            return None if dst.is_symlink() and os.readlink(src) == os.readlink(dst) \
+                else f"symlink {src}"
+        return None if dst.is_file() and _sha256(src) == _sha256(dst) else f"bytes of {src}"
+    for root, dirs, files in os.walk(src, followlinks=False):
+        rel = Path(root).relative_to(src)
+        for name in dirs + files:
+            a, b = Path(root) / name, dst / rel / name
+            if a.is_symlink():
+                if not b.is_symlink() or os.readlink(a) != os.readlink(b):
+                    return f"symlink {a}"
+            elif a.is_dir():
+                if not b.is_dir() or b.is_symlink():
+                    return f"folder {a}"
+            elif not b.is_file() or b.is_symlink() or _sha256(a) != _sha256(b):
+                return f"bytes of {a}"
+    return None
+
+
+def _remove(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def hygiene_offload(
+    home: str | Path = DEFAULT_OFFLOAD_HOME,
+    dest_root: str | Path = DEFAULT_OFFLOAD_DEST,
+    *,
+    rules: Sequence[tuple[str, float]] = OFFLOAD_RULES,
+    floor_gb: float = DEFAULT_OFFLOAD_FLOOR_GB,
+    max_seconds: float | None = DEFAULT_OFFLOAD_MAX_SECONDS,
+    proc_dir: str | Path = "/proc",
+    require_other_disk: bool = True,
+    now: datetime | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Move cold, closed entries of the growing home folders to ``dest_root`` (same path
+    under it), each replaced by a symlink after a verified copy (module step 4).
+
+    An entry moves when it matches a rule's glob, is no symlink, nothing under it was
+    written for the rule's days, no process holds it or anything under it, and the
+    destination keeps ``floor_gb`` free after the copy. A destination on the home's own
+    disk (``/data2`` not mounted) is refused whole: copying there frees nothing. Entries
+    left by the time budget are counted in ``left``, never dropped silently.
+
+    Known limit of the "held" test: it is one snapshot of ``/proc`` (open files and working
+    directories of this user's processes) taken before the walk, so a process that opens an
+    entry after the snapshot is not seen by it. Two later checks narrow that window: an entry
+    must be unwritten for the rule's days (``mtime`` of every file and folder under it), and
+    after the copy the entry's newest ``mtime`` is read again, so a write during the copy
+    discards the copy and keeps the original. A process that only reads an entry while it is
+    swapped keeps reading its open file (unlinked, still whole); the next open follows the
+    symlink to the copy."""
+    import time as _time
+    home_p, dest_p = Path(os.path.realpath(home)), Path(dest_root)
+    moment = now or datetime.now(timezone.utc)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    report: dict[str, Any] = {"home": str(home_p), "dest": str(dest_p), "dry_run": bool(dry_run),
+                              "moved": [], "skipped": [], "errors": [], "left": 0,
+                              "bytes_moved": 0}
+    parent = dest_p if dest_p.exists() else dest_p.parent
+    if not parent.is_dir():
+        report["errors"].append({"step": "offload", "error": f"destination {parent} missing"})
+        return report
+    if require_other_disk and os.stat(parent).st_dev == os.stat(home_p).st_dev:
+        report["errors"].append({"step": "offload",
+                                 "error": f"destination {parent} is on the home's own disk"})
+        return report
+    held = [h for h in _held_paths(proc_dir) if h.startswith(str(home_p) + os.sep)]
+    started = _time.monotonic()
+    candidates: list[tuple[Path, float]] = []
+    for pattern, days in rules:
+        for entry in sorted(home_p.glob(pattern)):
+            candidates.append((entry, days))
+    moved_dirs: list[str] = []
+    for entry, days in candidates:
+        if entry.is_dir() and not entry.is_symlink() and \
+                any((entry / name).exists() for name in OFFLOAD_NEVER):
+            continue   # holds the live memory: its closed children move, never the whole
+        if entry.name in OFFLOAD_NEVER or entry.name.endswith(".offloading") or \
+                entry.is_symlink() or os.path.realpath(entry.parent) != str(entry.parent) or \
+                any(str(entry).startswith(d + os.sep) for d in moved_dirs):
+            continue   # (under a folder moved already, or in this dry run: the other disk)
+        cutoff = (moment - timedelta(days=days)).timestamp()
+        newest, size, _links, unreadable = _subtree_stats(entry)
+        if newest >= cutoff:
+            continue
+        if max_seconds is not None and _time.monotonic() - started > max_seconds:
+            report["left"] += 1     # due, but the run's time is spent: the next run takes it
+            continue
+        if unreadable:
+            report["skipped"].append({"entry": str(entry), "why": "unreadable"})
+            continue
+        prefix = str(entry)
+        if any(h == prefix or h.startswith(prefix + os.sep) for h in held):
+            report["skipped"].append({"entry": str(entry), "why": "held open by a process"})
+            continue
+        free = shutil.disk_usage(parent).free
+        if free - size < floor_gb * 1e9:
+            report["skipped"].append({"entry": str(entry), "why":
+                                      f"destination would drop under {floor_gb:g} GB free"})
+            continue
+        dst = dest_p / entry.relative_to(home_p)
+        if os.path.lexists(dst):
+            report["skipped"].append({"entry": str(entry), "why": f"{dst} already exists"})
+            continue
+        if dry_run:
+            report["moved"].append({"entry": str(entry), "bytes": size, "dest": str(dst)})
+            report["bytes_moved"] += size
+            moved_dirs.append(str(entry))
+            continue
+        tmp = dst.with_name(dst.name + f".copying.{os.getpid()}")
+        aside = entry.with_name(entry.name + ".offloading")
+        try:
+            dst.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if entry.is_dir():
+                shutil.copytree(entry, tmp, symlinks=True)
+            else:
+                shutil.copy2(entry, tmp)
+            diff = _same_tree(entry, tmp)
+            if diff is None and _subtree_stats(entry)[0] >= cutoff:
+                diff = "written during the copy"
+            if diff is not None:
+                _remove(tmp)
+                report["skipped"].append({"entry": str(entry), "why": f"copy differs: {diff}"})
+                continue
+            os.rename(tmp, dst)
+            os.rename(entry, aside)
+            try:
+                os.symlink(dst, entry)
+            except OSError:
+                os.rename(aside, entry)
+                raise
+            _remove(aside)
+            report["moved"].append({"entry": str(entry), "bytes": size, "dest": str(dst)})
+            report["bytes_moved"] += size
+        except OSError as exc:
+            if os.path.lexists(tmp):
+                _remove(tmp)
+            report["errors"].append({"step": "offload", "entry": str(entry),
+                                     "error": f"{type(exc).__name__}: {exc}"[:200]})
+    return report
+
+
 def hygiene_source_mirror(
     mirror_db: str | Path,
     *,
@@ -613,6 +822,8 @@ def run_all(
     mirror_cursor_path: str | Path | None = None,
     scratch_dir: str | Path | None = DEFAULT_SCRATCH_DIR,
     scratch_keep_days: float = DEFAULT_SCRATCH_KEEP_DAYS,
+    offload_home: str | Path | None = DEFAULT_OFFLOAD_HOME,
+    offload_dest: str | Path = DEFAULT_OFFLOAD_DEST,
     dry_run: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -662,6 +873,17 @@ def run_all(
             scratch_res = {"error": err["error"], "bytes_freed": 0}
             errors.append(err)
 
+    offload_res: dict[str, Any] | None = None
+    if offload_home is not None:
+        try:
+            offload_res = hygiene_offload(offload_home, offload_dest, now=started,
+                                          dry_run=dry_run)
+            errors.extend(offload_res.get("errors") or [])
+        except Exception as exc:  # noqa: BLE001
+            err = {"section": "offload", "error": f"{type(exc).__name__}: {exc}"[:200]}
+            offload_res = {"error": err["error"], "bytes_moved": 0}
+            errors.append(err)
+
     total_freed = (
         int((usage_res or {}).get("bytes_freed") or 0)
         + int((mirror_res or {}).get("bytes_reclaimed") or 0)
@@ -677,6 +899,7 @@ def run_all(
         "usage": usage_res,
         "source_mirror": mirror_res,
         "scratch": scratch_res,
+        "offload": offload_res,
         "errors": errors,
         "ok": len(errors) == 0,
     }
@@ -704,6 +927,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--scratch-dir", default=DEFAULT_SCRATCH_DIR)
     ap.add_argument("--scratch-keep-days", type=float, default=DEFAULT_SCRATCH_KEEP_DAYS)
     ap.add_argument("--skip-scratch", action="store_true")
+    ap.add_argument("--offload-home", default=DEFAULT_OFFLOAD_HOME)
+    ap.add_argument("--offload-dest", default=DEFAULT_OFFLOAD_DEST)
+    ap.add_argument("--skip-offload", action="store_true")
     args = ap.parse_args(argv)
 
     summary = run_all(
@@ -720,6 +946,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         mirror_max_seconds=args.mirror_max_seconds,
         scratch_dir=None if args.skip_scratch else args.scratch_dir,
         scratch_keep_days=args.scratch_keep_days,
+        offload_home=None if args.skip_offload else args.offload_home,
+        offload_dest=args.offload_dest,
         dry_run=args.dry_run,
     )
     print(json.dumps(summary, indent=1, sort_keys=True))

@@ -78,17 +78,14 @@ class Placed(unittest.TestCase):
                 self.assertEqual(len([n for n in z.namelist()
                                       if re.fullmatch(r"\w+/charts/chart\d+\.xml", n)]), 2)
 
-    def test_charts_past_the_most_a_file_holds_are_not_drawn_and_said(self):
+    def test_every_chart_asked_for_is_drawn(self):
+        # owner 12-08: no chart count of ours: nine charts are nine drawn
         many = [chart({"type": "bar", "x": "c", "y": ["t"]}, ["c", "t"], [["a", 1]],
-                      f"Chart {n}") for n in range(1, files.MAX_DOC_CHARTS + 2)]
+                      f"Chart {n}") for n in range(1, 10)]
         for kind in KINDS:
             got, _ = made(kind, many, content="# R\n- point")
-            self.assertEqual([c["drawn"] for c in got["charts"]],
-                             [True] * files.MAX_DOC_CHARTS + [False], kind)
-            self.assertEqual(got["mismatch"], [
-                f"chart {files.MAX_DOC_CHARTS + 1} (Chart {files.MAX_DOC_CHARTS + 1}) "
-                f"asked for, not drawn: a file holds at most {files.MAX_DOC_CHARTS} "
-                "charts"], kind)
+            self.assertEqual([c["drawn"] for c in got["charts"]], [True] * 9, kind)
+            self.assertEqual(got["mismatch"], [], kind)
 
     @unittest.skipUnless(PDF, "pypdf and reportlab are optional")
     def test_pdf_charts_are_placed_whatever_their_titles(self):

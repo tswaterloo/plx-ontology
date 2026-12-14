@@ -141,10 +141,13 @@ def _year(y: int) -> int:
     return y + 2000 if y < 100 else y
 
 
-def parse_date(raw: Any, order: str = "md", *, serial: bool = False) -> date | None:
+def parse_date(raw: Any, order: str | None = None, *, serial: bool = False) -> date | None:
     """A date as a sheet writes it: ISO, ``YYYYMMDD``, ``d-Mon-yy``, ``Mon d, yyyy``,
-    numeric ``a/b/y`` (``order``: ``md`` or ``dm``, the column's), or, with ``serial``, an
-    Excel day number. None when it is none of these or not a real day."""
+    numeric ``a/b/y`` (``order``: ``md`` or ``dm``, the column's as its own unambiguous
+    dates show it; None: undecided), or, with ``serial``, an Excel day number. None when
+    it is none of these or not a real day, and when a numeric ``a/b/y`` with no order
+    could be either day (``03/04/26``): no order is assumed (12-09), the cell stays as
+    written for the reader."""
     text = str(raw or "").strip()
     if not text:
         return None
@@ -162,6 +165,9 @@ def parse_date(raw: Any, order: str = "md", *, serial: bool = False) -> date | N
             return date(int(m[3]), _MONTHS[m[1].lower()], int(m[2]))
         if m := re.fullmatch(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})(?:\s.*)?", text):
             a, b, y = int(m[1]), int(m[2]), _year(int(m[3]))
+            order = order or _own_order(a, b)
+            if order is None:
+                return None
             month, day = (a, b) if order == "md" else (b, a)
             return date(y, month, day)
     except (ValueError, KeyError):
@@ -169,15 +175,24 @@ def parse_date(raw: Any, order: str = "md", *, serial: bool = False) -> date | N
     return None
 
 
-def date_order(values: Iterable[str]) -> str:
-    """``dm`` when a numeric date of the column can only be day first, else ``md``."""
+def _own_order(a: int, b: int) -> str | None:
+    """The order one numeric date's own parts fix (a part over 12 is the day; equal
+    parts read the same either way), else None."""
+    if a > 12 >= b:
+        return "dm"
+    if b > 12 >= a or a == b:
+        return "md"
+    return None
+
+
+def date_order(values: Iterable[str]) -> str | None:
+    """``dm`` or ``md`` as the column's first numeric date that can only be read one way
+    shows; None when none does (undecided: its ambiguous dates are not read as days)."""
     for text in values:
         m = re.fullmatch(r"\s*(\d{1,2})[/.-](\d{1,2})[/.-]\d{2,4}.*", str(text or ""))
-        if m and int(m[1]) > 12 >= int(m[2]):
-            return "dm"
-        if m and int(m[2]) > 12 >= int(m[1]):
-            return "md"
-    return "md"
+        if m and int(m[1]) != int(m[2]) and (got := _own_order(int(m[1]), int(m[2]))):
+            return got
+    return None
 
 
 def name_date(name: str) -> date | None:
@@ -192,7 +207,12 @@ def name_date(name: str) -> date | None:
             if rx.startswith("(20"):
                 return date(int(m[1]), int(m[2]), int(m[3]))
             if rx.startswith("(\\d"):
-                return date(int(m[3]), int(m[1]), int(m[2]))
+                order = _own_order(int(m[1]), int(m[2]))
+                if order is None:
+                    continue          # 03-04-2026: either day, none assumed
+                month, day = (int(m[1]), int(m[2])) if order == "md" else (
+                    int(m[2]), int(m[1]))
+                return date(int(m[3]), month, day)
             return date(int(m[3]), _MONTHS[m[1].lower()[:3]], int(m[2]))
         except (ValueError, KeyError):
             continue
@@ -368,7 +388,7 @@ SENSITIVE = re.compile(r"\b(bank|banking|account|acct|a c|iban|routing|aba|trans
                        r"sort code|bsb|institution|branch|card|credit card|cvv|pan)\b")
 
 
-def _fact_value(label: str, value: str, order: str) -> str | None:
+def _fact_value(label: str, value: str, order: str | None) -> str | None:
     """A labelled fact as it is kept: a date as written when it reads as one, a currency
     as its code, a document number when it holds a digit and no bank or card word; else
     nothing (a name or free text beside a label is never stored)."""
@@ -376,7 +396,11 @@ def _fact_value(label: str, value: str, order: str) -> str | None:
         code = CURRENCY.search(value)
         return code[1] if code else None
     if label.endswith(("date", "of", "at", "ending", "end")) or label == "date":
-        return value[:40] if parse_date(value, order, serial=True) is not None else None
+        # kept as written when it reads as a day in the column's order or in either one
+        # (an undecided ``03/04/26`` is still the sheet's stated date, unread)
+        readable = any(parse_date(value, o, serial=True) is not None
+                       for o in ((order,) if order else ("md", "dm")))
+        return value[:40] if readable else None
     if re.search(r"\d", value) and not SENSITIVE.search(norm_header(value)) \
             and len(value) <= 40:
         return value
@@ -415,7 +439,7 @@ def _kind(roles: Mapping[str, Any], words: str) -> str | None:
     return None
 
 
-def _facts(rows: Mapping[int, list], before: int, order: str) -> dict[str, Any]:
+def _facts(rows: Mapping[int, list], before: int, order: str | None) -> dict[str, Any]:
     """Labelled values and the first date above a header (``label: value`` cell pairs)."""
     out: dict[str, Any] = {}
     for r in sorted(k for k in rows if k < before):
@@ -503,14 +527,20 @@ def tables(sheet: Sheet, words: str) -> Iterator[dict[str, Any]]:
 
 
 def _row(kind: str, cells: Mapping[int, tuple[str, str]],
-         roles: Mapping[str, tuple[int, str, str]], order: str) -> dict[str, Any] | None:
+         roles: Mapping[str, tuple[int, str, str]], order: str | None) -> dict[str, Any] | None:
     def val(role: str) -> tuple[str, str] | None:
         return _value(cells, roles, role)
 
     def day(role: str) -> tuple[str, str] | None:
         got = val(role)
         d = parse_date(got[0], order, serial=True) if got else None
-        return (d.isoformat(), got[1]) if d else None
+        if d:
+            return (d.isoformat(), got[1])
+        # a day the column's order cannot settle (``03/04/26`` in a column with no
+        # unambiguous date): kept as written, read as no day (12-09: no order assumed)
+        if got and order is None and any(parse_date(got[0], o) for o in ("md", "dm")):
+            return (got[0][:40], got[1])
+        return None
 
     def money(role: str) -> tuple[str, str] | None:
         got = val(role)

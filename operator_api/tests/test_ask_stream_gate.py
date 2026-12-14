@@ -1,5 +1,6 @@
-"""The answer streams as written, never a figure no result holds, and ``ask_phases`` times
-the words that stay on screen."""
+"""The answer streams as written (no checker, owner 12-08: no figure is held back for a
+trace), a half-written figure waits for its next word, and ``ask_phases`` times the words
+that stay on screen."""
 from __future__ import annotations
 
 import json
@@ -26,11 +27,9 @@ def _lines(*messages):
 
 
 class StreamGateTest(unittest.TestCase):
-    def test_a_figure_the_repair_would_change_is_never_streamed(self):
-        # 12-03 replay: an answer streamed a typed figure no result held; the sentence
-        # patch after it changed that sentence 8.6 s later, so the person saw it taken back.
-        # The stream stops before the first such sentence (the repair's own sentences) and
-        # never shows a figure in it; the words before it come at once, as written.
+    def test_a_typed_figure_no_read_holds_streams_as_written(self):
+        # 12-03 the stream held back a sentence with a figure no result held, then patched
+        # it; with no checker the model's words stream as written, none held or taken back
         call, back, start, stop = CALL, BACK, START, STOP
         for flush_on_time in (0.0, 3600.0):   # every delta flushes / only sentence ends
             shown = []
@@ -43,12 +42,12 @@ class StreamGateTest(unittest.TestCase):
                     stream.line(line, message)
             texts = [t for k, t in shown if k == "text"]
             self.assertEqual(texts[0].strip(), "October was 703,058.44 CAD.")
-            self.assertTrue(texts[-1].startswith("October was 703,058.44 CAD."))
-            for text in texts:
-                self.assertNotIn("812", text)
-                self.assertNotIn("Sage", text)   # nothing past the held sentence either
+            self.assertEqual(texts[-1].strip(), "October was 703,058.44 CAD. USD was "
+                                                "812,000.00 in all. Both are from Sage.")
+            # the half-written figure "812," never showed on its own
+            self.assertFalse(any(t.rstrip().endswith("812,") for t in texts))
 
-    def test_a_reference_that_does_not_resolve_is_held_like_a_figure(self):
+    def test_a_reference_that_does_not_resolve_says_so_in_place(self):
         call, back, start, stop = CALL, BACK, START, STOP
         shown = []
         stream = sa.Streamed(lambda kind, data: shown.append(data["text"]), [])
@@ -56,8 +55,8 @@ class StreamGateTest(unittest.TestCase):
                 call, back, start, _delta("Totals by currency follow.\n"),
                 _delta("CAD was {{sql://nowhere#row=0.total}} CAD.\n")):
             stream.line(line, message)
-        self.assertTrue(shown)
-        self.assertEqual(shown[-1].strip(), "Totals by currency follow.")
+        self.assertEqual(shown[-1].strip(), "Totals by currency follow.\nCAD was "
+                                            + sa.ask_refs.UNRESOLVED + " CAD.")
 
     def test_a_number_ending_in_a_point_waits_for_the_next_word(self):
         # "was 1." may be "was 1.5 M": never shown as 1 and then changed
@@ -70,6 +69,29 @@ class StreamGateTest(unittest.TestCase):
         for text in shown:
             self.assertNotRegex(text, r"703,058\.?$")
         self.assertEqual(shown[-1].strip(), "CAD was 703,058.44 CAD in all")
+
+    def test_a_fenced_block_being_written_never_shows_raw(self):
+        # 12-09 owner walk: "```items {..." showed while the block was still streaming
+        call, back, start, stop = CALL, BACK, START, STOP
+        shown = []
+        stream = sa.Streamed(lambda kind, data: shown.append(data["text"]), [])
+        with mock.patch.object(sa, "FLUSH_SECONDS", 0.0):
+            for line, message in _lines(
+                    call, back, start, _delta("Two things need you.\n"),
+                    _delta("```items\n"), _delta('{"groups": [{"title": "Reply",\n'),
+                    _delta('"items": []}]}\n'), stop):
+                stream.line(line, message)
+        self.assertTrue(shown)
+        for text in shown:
+            self.assertNotIn("```", text)
+            self.assertNotIn('"groups"', text)
+        self.assertEqual(shown[-1].strip(), "Two things need you.")
+        from operator_api import ask_blocks
+        # a closed block is left for the final render; text with no fence is as written
+        closed = "A.\n```chart\n{}\n```\nB."
+        self.assertEqual(ask_blocks.unclosed_cut(closed), closed)
+        self.assertEqual(ask_blocks.unclosed_cut(closed + "\n```items\n{"), closed)
+
 
 
 class PhasesTest(unittest.TestCase):

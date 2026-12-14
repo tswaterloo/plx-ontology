@@ -518,3 +518,32 @@ class RememberedMasking(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RememberedStringsTests(unittest.TestCase):
+    """A kept page's strings are masked once per process: a repeat is one table read, never
+    another pattern scan (the per-request JSON walk masks every string of every body)."""
+
+    def test_a_repeated_plain_or_masked_string_is_not_scanned_again(self):
+        from unittest import mock
+        from operating import card_text as ct
+        samples = ["Late purchase orders this week", "card 4111 1111 1111 1111 exp 12/29",
+                   "password: hunter22hunter", "PO 1056"]
+        first = [ct.mask_served(s) for s in samples]
+        self.assertEqual(first[0], samples[0])
+        self.assertNotIn("4111 1111 1111", first[1])
+        self.assertNotIn("hunter22hunter", first[2])
+        calls = []
+
+        class Counting:
+            def __init__(self, pattern):
+                self.pattern = pattern
+
+            def search(self, *a, **k):
+                calls.append(self.pattern.pattern)
+                return self.pattern.search(*a, **k)
+        with mock.patch.object(ct, "_FOUR", Counting(ct._FOUR)), \
+                mock.patch.object(ct, "_TRIGGER", Counting(ct._TRIGGER)):
+            again = [ct.mask_served(s) for s in samples]
+        self.assertEqual(again, first)
+        self.assertEqual(calls, [])

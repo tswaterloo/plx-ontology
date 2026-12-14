@@ -358,7 +358,9 @@ def ask(backend: Any, session: Session, question: str) -> tuple[dict[str, Any] |
             return None, "error_not_found"
         except ValueError:
             return None, "error_invalid_request"
-        except Exception:  # noqa: BLE001 - one item's failure, never the run's
+        except Exception as error:  # noqa: BLE001 - one item's failure, never the run's
+            # said with its type (a stand-in with a stale signature hid as error_internal)
+            print(json.dumps({"eval_ask_failed": type(error).__name__}), file=sys.stderr)
             return None, "error_internal"
     return None, "retries_exhausted"
 

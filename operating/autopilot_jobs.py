@@ -604,7 +604,8 @@ def screen(event: Mapping[str, Any], people: Any, owner: str, prompt: str, text:
                                                 if isinstance(fields.get("attendees"), list)
                                                 else ())]
     try:
-        if not all(people.identity_clear(str(n)) for n in named if isinstance(n, str) and n):
+        if not (people.identity_clear(str(owner)) if owner else True) or not all(
+                people.participant_clear(str(n)) for n in named[1:] if isinstance(n, str) and n):
             return "not_cleared"
     except Exception:  # noqa: BLE001 - undecidable: never read
         return "not_cleared"
@@ -681,11 +682,11 @@ class Jobber:
         argv = [self.binary, "-p", "--setting-sources", "", "--tools", "",
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
                 "--model", model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = self.home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = self.home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
             done = self.call(argv, input=prompt, capture_output=True, text=True,
                              timeout=TRIAGE_SECONDS, env=env, start_new_session=True)
             reply = json.loads(done.stdout or "{}")

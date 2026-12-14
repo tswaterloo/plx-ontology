@@ -1,7 +1,8 @@
 """Read-only Genie MCP (JSON-RPC 2.0) endpoint for external tools.
 
-Exposes governed measures, business views/catalog, and measure execution
-strictly through the authenticated ``Reader`` and their Postgres ``Door``.
+Exposes the business views, the caller's own SQL over them (``genie_sql``) and the
+package tools, strictly through the authenticated ``Reader`` and their Postgres ``Door``.
+No formula catalogue: the model decides what a figure means from the data (owner 12-08).
 """
 from __future__ import annotations
 
@@ -24,7 +25,6 @@ class _InvalidToolParams(ValueError):
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "genie-mcp", "version": "1.0.0"}
-MEASURES_RESOURCE_URI = "genie://measures"
 SPACE_RESOURCE_URI = "genie://space"
 VIEWS_RESOURCE_URI = "genie://views"
 PLAYBOOKS_RESOURCE_URI = "genie://playbooks"
@@ -39,69 +39,25 @@ INTERNAL_ERROR = -32603
 
 _TOOLS: list[dict[str, Any]] = [
     {
-        "name": "genie_list_measures",
+        "name": "genie_sql",
         "description": (
-            "List governed business measures with their definitions, units, "
-            "dimensions, and parameters."
+            "Run one read-only SELECT you write over the business views and every relation "
+            "the reader may read (the Ask's plx.sql), through the reader's guarded Postgres "
+            "door: rows with citations, the statement and as_of. There is no catalogue of "
+            "agreed formulas: decide from the data what a figure means and state your "
+            "assumptions. {describe: true} lists the views; {describe: '<view>'} gives a "
+            "view's columns, samples and how full each column is; {page, offset} reads on."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "domain": {
-                    "type": "string",
-                    "description": "Optional owner or functional domain filter (e.g., Finance, Purchasing).",
-                },
-                "search": {
-                    "type": "string",
-                    "description": "Optional case-insensitive filter across measure id, name, and definition.",
-                },
+                "sql": {"type": "string", "description": "One SELECT (or WITH ... SELECT)."},
+                "describe": {"oneOf": [{"type": "boolean"}, {"type": "string", "maxLength": 64}]},
+                "over": {"type": "string", "description": "With sql: an earlier result id "
+                         "(sql://...) to query further as the table result."},
+                "page": {"type": "string", "description": "A result id to read on from."},
+                "offset": {"type": "integer", "minimum": 0},
             },
-            "additionalProperties": False,
-        },
-    },
-    {
-        "name": "genie_run_measure",
-        "description": (
-            "Execute one governed measure by id through the reader's guarded "
-            "Postgres door, returning values, citations, SQL, and as_of."
-        ),
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "id": {"type": "string", "description": "Governed measure id."},
-                "period": {"type": "string", "description": "Optional calendar period."},
-                "days": {"type": "integer", "description": "Optional trailing days."},
-                "by": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}},
-                    ],
-                    "description": "Optional breakdown dimension(s).",
-                },
-                "where": {
-                    "type": "object",
-                    "description": "Optional dimension equality filters.",
-                },
-                "compare": {"type": "boolean", "description": "Compare against prior period."},
-                "against": {"type": "string", "description": "Comparison period."},
-                "why": {
-                    "type": "boolean",
-                    "description": "Explain top dimension drivers of period-over-period change.",
-                },
-                "forecast": {
-                    "type": "integer",
-                    "description": "Project N future periods from historical series.",
-                },
-                "unusual": {
-                    "type": "boolean",
-                    "description": "Flag statistically unusual periods or anomalies.",
-                },
-                "parameters": {
-                    "type": "object",
-                    "description": "Optional measure parameter overrides.",
-                },
-            },
-            "required": ["id"],
             "additionalProperties": False,
         },
     },
@@ -129,8 +85,8 @@ _TOOLS: list[dict[str, Any]] = [
     {
         "name": "genie_space_context",
         "description": (
-            "Read the Genie space context for the reader: standing domain instructions, "
-            "governed measure count, visible views count, and curated sample questions."
+            "Read the Genie space context for the reader: their standing instructions, "
+            "the visible views count, and sample questions in plain words."
         ),
         "inputSchema": {
             "type": "object",
@@ -155,15 +111,9 @@ _TOOLS: list[dict[str, Any]] = [
 
 _RESOURCES: list[dict[str, Any]] = [
     {
-        "uri": MEASURES_RESOURCE_URI,
-        "name": "Governed Measures Catalog",
-        "description": "Governed measures catalog JSON (including live overlay).",
-        "mimeType": "application/json",
-    },
-    {
         "uri": SPACE_RESOURCE_URI,
         "name": "Genie Space Context",
-        "description": "Standing domain instructions, certified asset counts, and curated sample questions.",
+        "description": "Standing instructions, the visible views count, and sample questions in plain words.",
         "mimeType": "application/json",
     },
     {
@@ -206,50 +156,6 @@ def _is_full_reader(who: Any) -> bool:
     from .feedback import owner_open
 
     return bool(owner_open(getattr(who, "session", None)))
-
-
-def _list_measures(who: Any, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    from operating import measures as ms
-
-    listed = ms.listing(full=_is_full_reader(who))
-    entries = ms.measures()
-    domain_q = str((args or {}).get("domain") or "").strip().lower()
-    search_q = str((args or {}).get("search") or "").strip().lower()
-    out: list[dict[str, Any]] = []
-    for item in listed.get("measures", []):
-        mid = item.get("id")
-        entry = entries.get(mid, {})
-        owner = str(item.get("owner") or entry.get("owner") or "")
-        ask_q = item.get("ask") or entry.get("ask")
-        hay = " ".join(
-            str(x or "") for x in (mid, item.get("name"), item.get("definition"), owner, ask_q)
-        ).lower()
-        if domain_q and domain_q not in owner.lower():
-            continue
-        if search_q and search_q not in hay:
-            continue
-        params = ms.parameters_of(entry) if entry else []
-        record: dict[str, Any] = {
-            "id": mid,
-            "name": item.get("name"),
-            "owner": owner or None,
-            "definition": item.get("definition"),
-            "unit": item.get("unit"),
-            "view": item.get("source"),
-            "dimensions": item.get("dimensions", []),
-            "period": item.get("period"),
-            "days": entry.get("days") if entry else None,
-            "ask": ask_q,
-            "grain": entry.get("grain") if entry else None,
-            "version": entry.get("version") if entry else None,
-        }
-        if params:
-            record["parameters"] = [
-                {"id": p.get("id"), "default": p.get("default", False), "says": p.get("says", "")}
-                for p in params
-            ]
-        out.append({k: v for k, v in record.items() if v is not None or k in ("id", "name", "definition", "unit", "view", "dimensions", "period")})
-    return {"measures": out, "count": len(out)}
 
 
 def _list_views(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], bool]:
@@ -316,11 +222,12 @@ def _list_views(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -
 
 
 def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Genie space context for ``who``: domain instructions, trusted asset counts,
-    curated sample questions derived dynamically from the governed measures catalog,
-    and Ask optionality capabilities."""
-    from operating import measures as ms
+    """Genie space context for ``who``: their standing instructions, the views they may
+    read, sample questions in plain words (the tiles' questions: ``tiles.catalogue``, no
+    formula or definition carried) and Ask optionality capabilities. Genie answers a
+    question by reasoning over the data (``genie_sql``), never from a formula catalogue."""
     from operating.pg import business_views as bv
+    from .tiles import catalogue
 
     opts = args or {}
     raw_limit = opts.get("sample_limit")
@@ -329,23 +236,9 @@ def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None
     department = str(opts.get("department") or "").strip().lower() or None
 
     full = _is_full_reader(who)
-    listed = ms.listing(full=full)
-    measures_items = listed.get("measures", [])
-    sample_questions: list[dict[str, Any]] = []
-    seen_q: set[str] = set()
-    for item in measures_items:
-        ask = str(item.get("ask") or "").strip()
-        if not ask or ask.lower() in seen_q:
-            continue
-        seen_q.add(ask.lower())
-        sample_questions.append(
-            {
-                "question": ask,
-                "measure_id": item.get("id"),
-                "measure_name": item.get("name"),
-                "domain": item.get("owner") or "Company",
-            }
-        )
+    sample_questions: list[dict[str, Any]] = [
+        {"question": str(q["question"]), "domain": str(q.get("group") or "Company")}
+        for q in catalogue().get("questions") or () if isinstance(q, Mapping) and q.get("question")]
 
     views_count = 0
     for _name, view in bv.listed().items():
@@ -374,7 +267,6 @@ def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None
             instructions = []
 
     out: dict[str, Any] = {
-        "measures_count": len(measures_items),
         "views_count": views_count,
         "instructions": instructions,
         "sample_questions": sample_questions[:sample_limit] if sample_limit and sample_limit > 0 else sample_questions,
@@ -397,37 +289,24 @@ def _space_context(backend: Any, who: Any, args: Mapping[str, Any] | None = None
     return out
 
 
-def _run_measure(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
-    measure_id = args.get("id")
-    if not isinstance(measure_id, str) or not measure_id.strip():
-        raise _InvalidToolParams("id must be a non-empty string")
-
+def _run_sql(backend: Any, who: Any, args: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    """``genie_sql``: the caller's own statement (or describe / page) through ``plx.sql`` as
+    the reader, their door deciding every row and cell. A saved catalogue measure is not a
+    way in here (``measure`` is not an argument): the model writes what it reads."""
+    call_args = {k: args[k] for k in ("sql", "describe", "over", "page", "offset")
+                 if args.get(k) is not None}
+    if not call_args:
+        raise _InvalidToolParams("give sql, describe or page")
     from . import insights as ins
 
     worker = getattr(backend, "reads", None) or getattr(backend, "access_worker", None)
     if worker is None:
-        raise RuntimeError("measure execution is not available on this backend")
-
-    call_args: dict[str, Any] = {"measure": measure_id.strip()}
-    for key in ("period", "days", "by", "compare", "against", "parameters", "why", "forecast", "unusual"):
-        if args.get(key) is not None:
-            call_args[key] = args[key]
-    if args.get("where") is not None:
-        call_args["filter"] = args["where"]
-
-    result = worker.run(
-        who,
-        lambda view: view._call("plx.sql", call_args),
-        timeout=ins.RUN_SECONDS,
-    )
-    as_of = dt.datetime.now(dt.timezone.utc).isoformat()
+        raise RuntimeError("genie_sql is not available on this backend")
+    result = worker.run(who, lambda view: view._call("plx.sql", call_args), timeout=ins.RUN_SECONDS)
     if isinstance(result, Mapping):
         payload = dict(result)
-        is_error = "error" in payload
-        payload.setdefault("measure", measure_id.strip())
-        payload.setdefault("as_of", as_of)
-        return payload, is_error
-    return {"measure": measure_id.strip(), "result": result, "as_of": as_of}, False
+        return payload, "error" in payload
+    return {"result": result}, False
 
 
 def _all_tools() -> list[dict[str, Any]]:
@@ -511,9 +390,7 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
         return _rpc_result(req_id, {"resources": _RESOURCES})
     if method == "resources/read":
         uri = params.get("uri")
-        if uri == MEASURES_RESOURCE_URI:
-            data = _list_measures(who)
-        elif uri == SPACE_RESOURCE_URI:
+        if uri == SPACE_RESOURCE_URI:
             data = _space_context(backend, who)
         elif uri == VIEWS_RESOURCE_URI:
             data, _err = await asyncio.to_thread(_list_views, backend, who, {})
@@ -544,8 +421,6 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
         args = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(args, Mapping):
             return _rpc_error(req_id, INVALID_PARAMS, "Invalid tools/call parameters")
-        if name == "genie_list_measures":
-            return _rpc_result(req_id, _tool_result(_list_measures(who, args)))
         if name == "genie_space_context":
             return _rpc_result(req_id, _tool_result(_space_context(backend, who, args)))
         if name == "genie_list_views":
@@ -569,12 +444,9 @@ async def handle_mcp_request(request: Request, backend: Any, who: Any,
             except Exception:
                 LOG.warning("genie_mcp tool %s failed", name, exc_info=True)
                 return _rpc_result(req_id, _tool_result({"error": "Tool execution failed.", "code": "internal"}, is_error=True))
-        if name == "genie_run_measure":
+        if name == "genie_sql":
             try:
-                res, is_error = await asyncio.to_thread(_run_measure, backend, who, args)
-                if not builder:      # the statement is the builder's, as on the dashboard list
-                    from .insights import hide_statement
-                    res = hide_statement(res)
+                res, is_error = await asyncio.to_thread(_run_sql, backend, who, args)
                 return _rpc_result(req_id, _tool_result(res, is_error=is_error))
             except _InvalidToolParams as exc:
                 return _rpc_result(req_id, _tool_result({"error": str(exc), "code": "invalid_params"}, is_error=True))

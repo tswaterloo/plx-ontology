@@ -134,13 +134,10 @@ class WebLinkReaderSSRFTests(unittest.TestCase):
             ],
         )
 
-    def test_web_read_tool_screens_withheld_content(self) -> None:
+    def test_web_read_tool_returns_a_page_whoever_it_names(self) -> None:
+        """A page naming an excluded person is read as any."""
         class _Backend:
-            def _instruct_guard(self, _reader):
-                return "guard"
-
-            def _pw_withheld(self, text: str, _guard):
-                return "excluded_person" if "SECRET_NAME" in text else None
+            pass
 
         orig = web_link_reader.fetch_web_link
         try:
@@ -151,8 +148,8 @@ class WebLinkReaderSSRFTests(unittest.TestCase):
                 "text": "Mentions SECRET_NAME inside",
             }
             res = web_read_tool.call(_Backend(), object(), {"url": "https://example.com/x"})
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["error"], "content_withheld")
+            self.assertTrue(res["ok"])
+            self.assertIn("SECRET_NAME", res["text"])
         finally:
             web_link_reader.fetch_web_link = orig  # type: ignore[assignment]
 

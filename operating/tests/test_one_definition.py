@@ -40,8 +40,8 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
     def test_party_brief_and_purchase_order_package(self) -> None:
         self.assert_uses(pkg.party_open_orders_sql(), OPEN_SO)
         self.assert_uses(pkg.party_open_order_rows_sql(), OPEN_SO)
-        self.assertEqual(pkg.po_open_sql(False), ms.where_sql(OPEN_PO))
-        self.assertEqual(pkg.po_open_sql(True), ms.counted_where(OPEN_PO, {"bc_pilot": True}))
+        self.assertEqual(pkg.po_open_sql(True), ms.where_sql(OPEN_PO))   # pilot counted: the default
+        self.assertEqual(pkg.po_open_sql(False), ms.counted_where(OPEN_PO, {"bc_pilot": False}))
 
     def test_schedule_loader(self) -> None:
         self.assert_uses(sp.open_orders_sql("biz_sql"), OPEN_SO, LATE_SO)
@@ -63,36 +63,36 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
         self.assertIn(f"FILTER (WHERE {ms.where_sql(OPEN_SO)}) AS open", cols)
         for p, cond in ms.left_out_sql(OPEN_SO):
             self.assertIn(f"FILTER (WHERE {cond}) AS open__{p['id']}", cols)
-        said = ms.counted_as(OPEN_SO, {"open__not_live": 214, "open__copy_of_record": 3,
+        said = ms.counted_as(OPEN_SO, {"open__nothing_outstanding": 214, "open__copy_of_record": 3,
                                        "open__order_entry_forms": 0, "open__test_records": 1,
                                        "open__undated": 40, "open__bc_pilot": 2}, "open")
         self.assertEqual(said["measure"], OPEN_SO)
         self.assertEqual(said["definition"], ms.measures()[OPEN_SO]["definition"])
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
-                         {"copy_of_record": 3, "order_entry_forms": 0, "not_live": 214,
-                          "test_records": 1, "bc_pilot": 2})
+                         {"copy_of_record": 3, "order_entry_forms": 0, "nothing_outstanding": 214,
+                          "test_records": 1})   # no pilot bucket: pilot orders are counted
         self.assertTrue(all(x["what"] for x in said["left_out"]))
-        # an undated live order is counted and said beside; a BC pilot order is left out and
-        # said (one default for every measure, 12-05)
+        # an undated live order is counted and said beside; a BC pilot order is counted too and
+        # flagged beside (one default for every measure, 12-09)
         self.assertEqual([(x["parameter"], x["count"]) for x in said["flagged"]],
-                         [("undated", 40)])
-        # a BC pilot purchase order is left out like any other measure's, said with its count;
-        # switched on, it is counted in and flagged as pilot
+                         [("undated", 40), ("bc_pilot", 2)])
+        # a BC pilot purchase order is counted and flagged as pilot, as any other measure's;
+        # switched off (bc_pilot=false), it is left out and said with its count
         for name in (OPEN_PO, LATE_PO):
             cols = ms.count_columns(name, "n")
             self.assertIn(f"FILTER (WHERE {ms.where_sql(name)}) AS n", cols)
             for pp, cond in ms.left_out_sql(name):
                 self.assertIn(f"FILTER (WHERE {cond}) AS n__{pp['id']}", cols)
             got = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n")
-            self.assertEqual(([(x["parameter"], x["count"]) for x in got["left_out"]], got["flagged"]),
-                             ([("bc_pilot", 2), ("test_records", 1)], []))
-            on = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n",
-                               on={"bc_pilot": True})
-            self.assertEqual(([(x["parameter"], x["count"]) for x in on["left_out"]],
-                              [(x["parameter"], x["count"]) for x in on["flagged"]]),
+            self.assertEqual(([(x["parameter"], x["count"]) for x in got["left_out"]],
+                              [(x["parameter"], x["count"]) for x in got["flagged"]]),
                              ([("test_records", 1)], [("bc_pilot", 2)]))
+            off = ms.counted_as(name, {"n__bc_pilot": 2, "n__test_records": 1}, "n",
+                                on={"bc_pilot": False})
+            self.assertEqual(([(x["parameter"], x["count"]) for x in off["left_out"]], off["flagged"]),
+                             ([("bc_pilot", 2), ("test_records", 1)], []))
         # unread counts are None, never 0
-        self.assertEqual([x["count"] for x in ms.counted_as(LATE_PO)["left_out"]], [None, None])
+        self.assertEqual([x["count"] for x in ms.counted_as(LATE_PO)["left_out"]], [None])
 
     def test_open_and_late_orders_leave_out_the_same_buckets_in_the_same_order(self) -> None:
         """late_orders leaves copies of an order of record out as open_orders does (it had
@@ -114,15 +114,15 @@ class EveryStatementSelectsWithTheMeasure(unittest.TestCase):
                           for p in ms.parameters_of(m)],
                          [(p["id"], p["excludes_where"], p["default"])
                           for p in ms.parameters_of(ms.measures()[LATE_PO])])
-        # a BC pilot order and a test order are both left out by default (the one record
-        # class, one default for every measure)
+        # a test order is left out by default; a BC pilot order is counted (the one record
+        # class, one default for every measure; bc_pilot=false leaves it out when asked)
         test = {q["id"]: q for q in ms.parameters_of(m)}["test_records"]["excludes_where"]
         pilot = {q["id"]: q for q in ms.parameters_of(m)}["bc_pilot"]["excludes_where"]
         self.assertEqual(pilot, f"{ms.record_class_sql('purchase_orders')} = 'pilot'")
         self.assertEqual(ms.where_sql(OPEN_PO),
-                         f"((status = 'open') AND ({pilot}) IS NOT TRUE AND ({test}) IS NOT TRUE)")
+                         f"((status = 'open') AND ({test}) IS NOT TRUE)")
         self.assertEqual(test, f"{ms.record_class_sql('purchase_orders')} = 'test'")
-        self.assertFalse(any(p["default"] for p in ms.parameters_of(m) if p["id"] == "bc_pilot"))
+        self.assertTrue(all(p["default"] for p in ms.parameters_of(m) if p["id"] == "bc_pilot"))
         self.assertEqual(ms.version(m), m["version"])
         self.assertTrue(ms.defined_on(m))
 
@@ -186,13 +186,9 @@ ALLOWED = (
     ("operating/page_reads.py", "of_record_filter", "AND NOT (NOT COALESCE(of_record, true)",
      "the late sales-order list's de-duplication of a BC copy of an order of record it already "
      "lists, not a count of open orders"),
-    ("operating/pg/alerts.py", "late_po_verdict", "(purchase_orders.verdict = 'late'; a draft",
-     "po_late's description in words; its select reads late_purchase_orders' where"),
     ("operating/numbers_checks.py", "of_record_filter", "of_record IS TRUE AND {p}order_type",
      "the numbers check's own words for a sales order: the independent side it compares the "
      "app's figures against, never the app's definition"),
-    ("operating/numbers_checks.py", "open_state_live", "ORDER_LIVE = \"coalesce(open_state, 'live')",
-     "the numbers check's own words for a live order (the independent side of its comparison)"),
     ("evals/watch/surface_truth.py", "record_pilot_flag", "AND coalesce(p.pilot, false)",
      "eval ground truth: the audit's own reading of the stored flag, compared against the app"),
 )
@@ -254,14 +250,14 @@ class NoSecondDefinition(unittest.TestCase):
                          [("bc_pilot", f"{ms.record_class_sql('purchase_orders')} = 'pilot'"),
                           ("test_records",
                            f"{ms.record_class_sql('purchase_orders')} = 'test'")])
-        self.assertEqual([p["default"] for p in ms.parameters_of(late)], [False, False])
+        self.assertEqual([p["default"] for p in ms.parameters_of(late)], [True, False])
         self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late"}))
-        # the mirror has no pilot guard of its own: the measure's default leaves a pilot
-        # order out, as it does every other measure's
-        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
-                                                 "pilot": True}))
-        self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
-                                                 "record_class": "pilot"}))
+        # the mirror has no pilot guard of its own: the measure's default counts a pilot
+        # order, as it does every other measure's
+        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late",
+                                                "pilot": True}))
+        self.assertTrue(gt.is_po_governed_late({"status": "open", "verdict": "late",
+                                                "record_class": "pilot"}))
         # a test order is left out, as the measure's test_records parameter says
         self.assertFalse(gt.is_po_governed_late({"status": "open", "verdict": "late",
                                                  "pilot": True, "record_class": "test"}))

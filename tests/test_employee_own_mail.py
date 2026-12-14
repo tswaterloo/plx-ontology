@@ -251,9 +251,10 @@ class OwnMailTest(unittest.TestCase):
         runtime = self.runtime()
         for oid in (A, B, world.OID_F):
             self.assertEvery(self.served(runtime, "MSG-C1", oid), False, f"C's mail as {oid}")
-        # B excluded: B's message to A is withheld from A, A's other mail still served
+        # B excluded: B's message to A is A's,
+        # B's own mailbox is withheld
         runtime = self.runtime(excluded=(C, B))
-        self.assertEvery(self.served(runtime, "MSG-A2", A), False, "B to A, B excluded")
+        self.assertEvery(self.served(runtime, "MSG-A2", A), True, "B to A, B excluded")
         self.assertEvery(self.served(runtime, "MSG-A1", A), True, "A's own, B excluded")
         self.assertEvery(self.served(runtime, "MSG-B1", B), False, "excluded B's own")
 
@@ -322,7 +323,8 @@ class OwnMailTest(unittest.TestCase):
         self.assertEvery(self.served(runtime, "MSG-C1", A), False, "excluded C, a report")
         runtime = self.runtime(excluded=(C, B), full_readers=(A,))
         self.assertEvery(self.served(runtime, "MSG-B1", A), False, "excluded report B")
-        self.assertEvery(self.served(runtime, "MSG-A2", A), False, "B to A, B excluded")
+        # B's message to A sits in A's mailbox: A's (f2262700e6); B's own mailbox above stays withheld
+        self.assertEvery(self.served(runtime, "MSG-A2", A), True, "B to A, B excluded")
 
     def test_a_scoped_full_readers_policy_grants_only_their_mailboxes(self):
         from operating.ontology_host import _full_reader_policy
@@ -404,7 +406,10 @@ class OwnMailTest(unittest.TestCase):
             self.assertEvery(self.served(runtime, "MSG-B1", vince), True, "B's")
             self.assertEvery(self.served(runtime, "MSG-C1", vince), False, "C's")
             runtime = self.runtime(excluded=(C, B), full_readers=(vince,))
-            self.assertEvery(self.served(runtime, "MSG-A2", vince), False, "B to A, B excl.")
+            # in A's mailbox, so A's: read as A's other mail is (owner 2026-11-21/23);
+            # the excluded B's own mailbox is not
+            self.assertEvery(self.served(runtime, "MSG-A2", vince), True, "B to A, B excl.")
+            self.assertEvery(self.served(runtime, "MSG-B1", vince), False, "excluded B's")
         # unlisted, the same grant reads none of it (no own mailbox, no report)
         runtime = self.runtime(full_readers=(vince,))
         self.assertEvery(self.served(runtime, "MSG-A1", vince), False, "unlisted: A's")

@@ -1,6 +1,6 @@
 """The looks' computed change list (``operating.autopilot_changes``) on a throwaway Postgres
 with the tables it reads (``ontology`` events and Sage cells, ``biz`` rows, lineage, access
-classes): whose step it is from what people did before, listed once when the record reaches
+classes, Sage's AR entries as the source view ``sage.ar_ibh`` shows a full reader): whose step it is from what people did before, listed once when the record reaches
 the step, never when done by then, never a row the AI may not read; the cycle's wiring."""
 from __future__ import annotations
 
@@ -22,7 +22,9 @@ DOMAINS = ("petra.test",)
 UTC = timezone.utc
 
 SCHEMA = """
-CREATE SCHEMA ontology; CREATE SCHEMA biz;
+CREATE SCHEMA ontology; CREATE SCHEMA biz; CREATE SCHEMA sage;
+CREATE TABLE sage.ar_ibh (_key text, _missing_from_source_since text, _deleted_in_source text,
+  enteredby text, audtdate text, audttime text, ordrnbr text);
 CREATE TABLE ontology.events (event_id text primary key, event_type text, time text,
   superseded_at text);
 CREATE TABLE ontology.event_objects (event_id text, object_id text, qualifier text);
@@ -80,10 +82,14 @@ class Db:
         self.pg.execute("INSERT INTO biz.records VALUES (%s, %s, %s, %s)",
                         (rtype, json.dumps(fields), access, ai_ok))
 
-    def keyed(self, code: str, day: str, n: int, order: str = "", clock: str = "9000000") -> None:
+    def keyed(self, code: str, day: str, n: int, order: str = "", clock: str = "9000000",
+              missing: str | None = None) -> None:
+        """``n`` Sage AR entries (source rows of ``RelSageArIbh``); ``missing``: rows the
+        source no longer holds (never an entry)."""
         for i in range(n):
-            self.record("RelSageArIbh", {"enteredby": code + "   ", "audtdate": day,
-                                         "audttime": clock, "ordrnbr": order + "     "})
+            self.pg.execute("INSERT INTO sage.ar_ibh VALUES (%s, %s, NULL, %s, %s, %s, %s)",
+                            (f'{{"_sage_pk":"{self._id()}"}}', missing, code + "   ", day,
+                             clock, order + "     "))
 
 
 class ChangeList(unittest.TestCase):
@@ -99,7 +105,8 @@ class ChangeList(unittest.TestCase):
         pg_testdb.drop_db(cls.name)
 
     def setUp(self):
-        self.pg.execute("DROP SCHEMA IF EXISTS ontology CASCADE; DROP SCHEMA IF EXISTS biz CASCADE")
+        self.pg.execute("DROP SCHEMA IF EXISTS ontology CASCADE; DROP SCHEMA IF EXISTS biz CASCADE; "
+                        "DROP SCHEMA IF EXISTS sage CASCADE")
         self.pg.execute(SCHEMA)
         self.db = Db(self.pg)
 
@@ -147,6 +154,9 @@ class ChangeList(unittest.TestCase):
         db.keyed("OLEGO", "20260601", 1, "OR-1")     # an earlier shipment's invoice: not done
         db.keyed("OLEGO", "20260610", 1, "OR-3", clock="6595900")    # 6:59 AM: done
         db.keyed("OLEGO", "20260610", 1, "OR-4", clock="12245100")   # keyed after the look
+        db.keyed("OLEGO", "20260609", 1, "OR-1", missing="2026-06-09")  # gone from Sage: none
+        db.keyed("ROSS", "20260601", 2)                      # under the habit...
+        db.keyed("ROSS", "20260601", 5, missing="2026-06-02")    # ...gone rows are no habit
         got = self.changes()("p-oleg", DAY_START)
         self.assertEqual([r["record"] for r in got], ["OR-4", "OR-1"])
         self.assertEqual(got[0]["line"], f"Order OR-4: shipped {TESTED}, AR invoice not entered yet")
@@ -155,6 +165,7 @@ class ChangeList(unittest.TestCase):
             self.assertNotIn("1234", r["line"])
         self.assertEqual(self.changes()("p-maria", DAY_START), [])
         self.assertEqual(self.changes()("p-maria2", DAY_START), [])
+        self.assertEqual(self.changes()("p-ross", DAY_START), [])
 
     def test_a_made_batch_is_the_usual_testers_step_until_its_results_are_entered(self):
         db = self.db

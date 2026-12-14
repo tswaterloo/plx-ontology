@@ -234,7 +234,7 @@ class CaddyfileTransportConfigTests(unittest.TestCase):
         # Static file_server supports precompressed zstd/br/gzip sidecars
         precomp_servers = [fs for fs in file_servers if "precompressed" in fs]
         self.assertGreaterEqual(len(precomp_servers), 1)
-        self.assertEqual(precomp_servers[0]["precompressed_order"], ["zstd", "br", "gzip"])
+        self.assertEqual(precomp_servers[0]["precompressed_order"], ["br", "zstd", "gzip"])
 
 
 if __name__ == "__main__":

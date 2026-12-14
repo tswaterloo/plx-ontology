@@ -10,6 +10,8 @@ Design
 1. Envelope (``envelope``): AES-256-GCM (``cryptography``), fresh 96-bit nonce from os.urandom
    per value, AAD = header (version, class, DEK id, nonce) + table, column, row key, scope, so a
    value copied elsewhere or a changed key reference fails. 46 bytes overhead, bytea-friendly.
+   Version 2 also binds the row's access label (``AccessLabel``: access_class, handle), so a
+   row relabelled in the database does not open through the crypto service's door.
 2. Keys (``keys``): one KMS key (KEK) per data class (``classes``: comms, identity, search,
    backup); data keys (DEKs) per (class, owner scope, period), stored only KMS-wrapped in a key
    table, wrapped under an encryption context of (class, scope, period, DEK id). One active DEK
@@ -45,15 +47,15 @@ from __future__ import annotations
 
 from operating.crypto.blind_index import BlindIndexer, PhonePlan, normalise
 from operating.crypto.classes import DataClass
-from operating.crypto.envelope import Envelope, Field, Unreadable
+from operating.crypto.envelope import AccessLabel, Envelope, Field, Unreadable
 from operating.crypto.errors import (AccessDenied, AuditError, CryptoError, DecryptError,
-                                     FormatError, KeyNotFound, KeyStateError, NormalisationError,
-                                     ProviderDisabled, ProviderError)
+                                     FormatError, KeyNotFound, KeyStateError, LabelError,
+                                     NormalisationError, ProviderDisabled, ProviderError)
 from operating.crypto.keys import DekCache, KeyRing, MemoryKeyStore
 
 __all__ = [
-    "AccessDenied", "AuditError", "BlindIndexer", "CryptoError", "DataClass", "DecryptError",
+    "AccessDenied", "AccessLabel", "AuditError", "BlindIndexer", "CryptoError", "DataClass", "DecryptError",
     "DekCache", "Envelope", "Field", "FormatError", "KeyNotFound", "KeyRing", "KeyStateError",
-    "MemoryKeyStore", "NormalisationError", "PhonePlan", "ProviderDisabled", "ProviderError",
+    "LabelError", "MemoryKeyStore", "NormalisationError", "PhonePlan", "ProviderDisabled", "ProviderError",
     "Unreadable", "normalise",
 ]

@@ -7,14 +7,14 @@ import { Button } from "@/components/ui/button";
 import { LoadProblem } from "@/components/ui/notice";
 import { Sheet } from "@/components/ui/sheet";
 import { Pending } from "@/components/ui/skeleton";
-import { getInsight, getTeamPerson, peekFresh, prefetchRecordHref, teamPersonPath } from "@/lib/api";
+import { askPanel, getTeamPerson, peekFresh, prefetchRecordHref, teamPersonPath } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { HOVER_PREFETCH_MS, hoverPrefetchProps } from "@/lib/prefetch";
 import { onSessionReset } from "@/lib/session-cache";
 import { readAhead as keepAhead, useRead } from "@/lib/use-read";
 import { eastern, isBeforeToday } from "@/lib/format";
-import type { InsightResult, TeamItem, TeamPerson, TeamPersonDetail, TeamTrackerWeek, TeamView } from "@/lib/types";
+import type { PanelAnswer, TeamItem, TeamPerson, TeamPersonDetail, TeamTrackerWeek, TeamView } from "@/lib/types";
 
 type Channel = "mail_sent" | "mail_received" | "teams" | "meetings" | "mc_approvals" | "mc_questions" | "mc_tasks" | "planner" | "sharepoint" | "bc" | "portal" | "sage";
 
@@ -201,40 +201,83 @@ function Hours({ hours, tall }: { hours: number[] | undefined; tall?: boolean })
   );
 }
 
+/** Normalize legacy "among No role" prose so standing copy always matches the Unassigned badge. */
+function sanitizeStandingWhy(why: string): string {
+  return why.replace(/\bamong\s+no role\b/gi, "among unassigned staff");
+}
+
 /** Resolve a person's standing for the active window (7d vs 28d), falling back gracefully when
  *  a payload only carries the 28d standing object. */
 export function standingFor(p: TeamPerson, period: Period) {
-  if (period === 7) return p.standing_7 ?? p.standing ?? undefined;
-  return p.standing ?? undefined;
+  if (period === 7) {
+    if (p.standing_7) {
+      return { ...p.standing_7, why: sanitizeStandingWhy(p.standing_7.why), need_why: p.standing_7.need_why == null ? p.standing_7.need_why : sanitizeStandingWhy(p.standing_7.need_why) };
+    }
+    if (p.standing) {
+      return { ...p.standing, why: sanitizeStandingWhy(p.standing.why), need_why: p.standing.need_why == null ? p.standing.need_why : sanitizeStandingWhy(p.standing.need_why) };
+    }
+    return undefined;
+  }
+  return p.standing ? { ...p.standing, why: sanitizeStandingWhy(p.standing.why), need_why: p.standing.need_why == null ? p.standing.need_why : sanitizeStandingWhy(p.standing.need_why) } : undefined;
 }
 
-function hasSupportActivity(p: TeamPerson, period: Period = 28): boolean {
-  if (total(p, period) > 0 || total(p, 28) > 0) return true;
+/** A person's place in their role as the model listed it, as a share (0 first .. 1 last), for
+ *  ordering across roles; not placed in that list: last. */
+function standingShare(p: TeamPerson, which: "output" | "need", period: Period = 28): number {
   const s = standingFor(p, period);
-  return Boolean(s && (s.closed ?? 0) + (s.replies ?? 0) + (s.handled ?? 0) > 0);
+  const place = which === "output" ? s?.output_rank : s?.need_rank;
+  const of = which === "output" ? s?.of : s?.need_of;
+  if (place == null || of == null || of <= 1) return place == null ? 2 : 0;
+  return (place - 1) / (of - 1);
 }
 
-function supportWaitingCount(p: TeamPerson, period: Period = 28): number {
-  return Math.max(standingFor(p, period)?.waiting ?? 0, (p.awaiting_reply ?? 0) + (p.alerts ?? 0) + (p.tasks ?? 0));
+/** A model panel the reader has not got an answer from yet (said by its own line, so no empty-list
+ *  words stand under it). No panel in the payload: false. */
+function unanswered(panels: readonly PanelAnswer[] | null | undefined, id: string): boolean {
+  const p = (panels ?? []).find((x) => x.panel === id);
+  return !!p && p.status !== "ready";
 }
 
-/** "Most waiting on them": everyone with something waiting on them, most first (one stated
- *  figure, never a score or a role group); ties by name. */
+/** "Needs support": the people the model placed in that list when the reader asked
+ *  (operator_api/panel_answers.py), in its order within each role. */
 export function rankNeedsSupport(rows: readonly TeamPerson[], period: Period = 28): TeamPerson[] {
   return [...rows]
-    .filter((p) => standingFor(p, period) && (hasSupportActivity(p, period) || supportWaitingCount(p, period) > 0))
-    .filter((p) => supportWaitingCount(p, period) > 0)
-    .sort((a, b) => supportWaitingCount(b, period) - supportWaitingCount(a, period) || (a.name ?? "").localeCompare(b.name ?? ""));
+    .filter((p) => standingFor(p, period)?.need_rank != null)
+    .sort((a, b) => standingShare(a, "need", period) - standingShare(b, "need", period) || (a.name ?? "").localeCompare(b.name ?? ""));
 }
 
-/** Everyone, in the order given, each with their own figures in words (team_rank). */
+/** What a model panel says under its list: not asked (Ask), being worked out, or when its answer
+ *  was worked out (Ask again). Only the person's click asks. */
+function PanelLine({ answer, onAsked }: { answer: PanelAnswer | undefined; onAsked?: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!answer) return null;
+  const ask = async () => {
+    setBusy(true);
+    setFailed(null);
+    try { await askPanel(answer.panel); onAsked?.(); } catch (e) { setFailed(e instanceof Error ? e.message : "Could not ask just now."); } finally { setBusy(false); }
+  };
+  const said = answer.status === "ready" ? (answer.asked_at ? `Worked out ${new Date(answer.asked_at).toLocaleString("en-CA", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}` : null) : answer.note;
+  const left = answer.left_out?.length ? ` ${answer.left_out.length} named in the answer could not be placed on this page: ${answer.left_out.join(", ")}.` : "";
+  return (
+    <p className="text-[12px] text-faint" data-testid={`team-panel-${answer.panel}`} title={answer.question}>
+      {said}{left}{" "}
+      {answer.status !== "asking" && <button type="button" disabled={busy} onClick={() => void ask()} className="font-medium text-accent hover:underline disabled:opacity-60 cursor-pointer">{busy ? "Asking…" : answer.status === "not_asked" ? "Ask" : "Ask again"}</button>}
+      {failed && <span className="block text-risk">{failed}</span>}
+    </p>
+  );
+}
+
+/** Everyone, in the order given, each with their place in their role and why, in the model's words. */
 function StandingList({ people, which, period, onOpen, testId }: { people: TeamPerson[]; which: "output" | "need"; period: Period; onOpen: (key: string) => void; testId: string }) {
   if (people.length === 0) return <p className="py-4 text-[12.5px] text-muted">Nothing counted yet.</p>;
   return (
     <ul className="max-h-[420px] divide-y divide-border/60 overflow-y-auto" data-testid={testId}>
       {people.map((p) => {
         const s = standingFor(p, period)!;
-        const figure = which === "output" ? `${s.handled.toLocaleString("en-US")} handled` : `${supportWaitingCount(p, period).toLocaleString("en-US")} waiting`;
+        const place = which === "output" ? s.output_rank : s.need_rank;
+        const of = which === "output" ? s.of : s.need_of;
+        const why = which === "output" ? s.why : s.need_why ?? "";
         return (
           <li key={p.key}>
             <button
@@ -247,10 +290,12 @@ function StandingList({ people, which, period, onOpen, testId }: { people: TeamP
               <span className="flex items-baseline gap-2">
                 <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-fg group-hover:underline">{displayName(p.name)}</span>
                 <span className="num shrink-0 text-[11.5px] text-muted">
-                  {figure}
+                  {/^(?:no role|unassigned)$/i.test((s.compared_with ?? "").trim())
+                    ? `${place} of ${of} · Unassigned`
+                    : `${place} of ${of} in ${s.compared_with}`}
                 </span>
               </span>
-              <span className="mt-0.5 block text-[11.5px] leading-4 text-faint" data-testid="team-standing-why">{s.why}</span>
+              <span className="mt-0.5 block text-[11.5px] leading-4 text-faint" data-testid="team-standing-why">{why}</span>
             </button>
           </li>
         );
@@ -288,46 +333,6 @@ function displayName(name: string | null | undefined): string {
 }
 
 const FIRST: ReadonlySet<Channel> = new Set<Channel>(["mail_sent", "teams", "meetings"]);
-
-export const PLANNER_INSIGHT = "planner_open";
-
-export function plannerByKey(
-  result: InsightResult | null,
-): Map<string, { open: number; overdue: number; overdue90: number; totalOpen: number }> {
-  const out = new Map<string, { open: number; overdue: number; overdue90: number; totalOpen: number }>();
-  if (!result || !Array.isArray(result.columns) || !Array.isArray(result.rows)) return out;
-  const o = result.columns.indexOf("open_tasks");
-  const d = result.columns.indexOf("overdue");
-  const d90 = result.columns.indexOf("overdue_90_days");
-  const tot = result.columns.indexOf("total_open");
-  if (o < 0) return out;
-  const hasSeparatedActive = tot >= 0;
-  result.rows.forEach((r, i) => {
-    const key = result.people?.[i];
-    if (!key) return;
-    const rawOpen = Number(r[o]) || 0;
-    const rawOverdue = d < 0 ? 0 : Number(r[d]) || 0;
-    const overdue90 = d90 < 0 ? 0 : Number(r[d90]) || 0;
-    const activeOpen = hasSeparatedActive ? rawOpen : Math.max(0, rawOpen - overdue90);
-    const activeOverdue = hasSeparatedActive ? rawOverdue : Math.max(0, rawOverdue - overdue90);
-    const totalOpen = hasSeparatedActive ? (Number(r[tot]) || activeOpen + overdue90) : rawOpen;
-    const was = out.get(key) ?? { open: 0, overdue: 0, overdue90: 0, totalOpen: 0 };
-    out.set(key, {
-      open: was.open + activeOpen,
-      overdue: was.overdue + activeOverdue,
-      overdue90: was.overdue90 + overdue90,
-      totalOpen: was.totalOpen + totalOpen,
-    });
-  });
-  return out;
-}
-
-const PLANNER_PATH = `/api/insights/${PLANNER_INSIGHT}`;
-const plannerRead = (signal?: AbortSignal) => getInsight(PLANNER_INSIGHT, signal);
-
-export function readPlannerAhead(): void {
-  keepAhead(PLANNER_PATH, (s) => plannerRead(s));
-}
 
 const readAheadKeys = new Set<string>();
 let readAheadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -373,9 +378,17 @@ export function formatRoleList(roles: string[] | string | null | undefined, team
   return out;
 }
 
-export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: string }) {
-  const { data: plannerResult } = useRead<InsightResult>(PLANNER_PATH, plannerRead);
-  const planner = useMemo(() => (plannerResult ? plannerByKey(plannerResult) : null), [plannerResult]);
+export function TeamDashboard({ data, person = "", onAsked }: { data: TeamView; person?: string; onAsked?: () => void }) {
+  // Planner tasks per person were a fixed built-in (planner_open, its own "overdue 90 days" rule):
+  // no longer read (owner 12-09: no fixed engine behind a screen); each row keeps its own open tasks
+  // a standing being worked out by the model lands in the background: read again until it is in
+  const panelAsking = (data.panels ?? []).some((x) => x.status === "asking");
+  useEffect(() => {
+    if (!panelAsking || !onAsked) return;
+    const t = setTimeout(onAsked, 5000);
+    return () => clearTimeout(t);
+  }, [panelAsking, onAsked, data]);
+  const planner = null as Map<string, { open: number; overdue: number; overdue90: number; totalOpen: number }> | null;
   const tasksOf = (p: TeamPerson) => planner?.get(p.key)?.open ?? 0;
   const staleTasksOf = (p: TeamPerson) => planner?.get(p.key)?.overdue90 ?? 0;
   const people = useMemo(() => (data.people ?? []).filter((p) => !p.shared), [data.people]);
@@ -492,10 +505,11 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
 
   const topActive = useMemo(
     () =>
-      // records handled in the systems, most first (one stated figure; no role groups, no score)
+      // most output within their role (closed, replied, handled in the systems), synced with the active 7d/28d window
+      // the model's order within each role when the reader asked (Most output)
       [...rows]
-        .filter((p) => (standingFor(p, period)?.handled ?? 0) > 0)
-        .sort((a, b) => (standingFor(b, period)?.handled ?? 0) - (standingFor(a, period)?.handled ?? 0) || (a.name ?? "").localeCompare(b.name ?? "")),
+        .filter((p) => standingFor(p, period)?.output_rank != null)
+        .sort((a, b) => standingShare(a, "output", period) - standingShare(b, "output", period) || (a.name ?? "").localeCompare(b.name ?? "")),
     [rows, period],
   );
 
@@ -670,7 +684,8 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
           </dd>
           <dd className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[11.5px] text-muted">
             <span>Replies {totalAwaiting.toLocaleString("en-US")}</span>
-            <span>
+            {planner && (
+              <span>
               Planner{" "}
               <span data-testid="team-planner-total" className="font-medium text-fg">
                 {planner ? sum(tasksOf).toLocaleString("en-US") : "-"}
@@ -685,6 +700,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 </span>
               )}
             </span>
+            )}
           </dd>
         </div>
 
@@ -721,15 +737,16 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex flex-wrap items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Records handled in the systems
+                    Most output in their role
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Most first, last {period} days; each line says what they closed and replied to. A count, never a score or a role comparison
+                    Asks closed, replies and records handled in the systems, last {period} days; each compared with their own role, never by messages sent
                   </p>
+                  <PanelLine answer={data.panels?.find((x) => x.panel === "team_most_output")} onAsked={onAsked} />
                 </div>
               </div>
 
-              {topActive.length === 0 ? (
+              {topActive.length === 0 && unanswered(data.panels, "team_most_output") ? null : topActive.length === 0 ? (
                 <div className="flex flex-wrap items-center justify-between gap-3 border-t border-border/60 py-5 text-[12.5px] text-muted">
                   <span>No activity counted in the last {period} days yet. Counts refresh in the nightly snapshot.</span>
                   {period === 7 && (
@@ -754,11 +771,12 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
               <div className="flex items-baseline justify-between gap-2">
                 <div>
                   <h2 className="text-[14px] font-semibold tracking-[-0.01em] text-fg">
-                    Most waiting on them
+                    Needs support
                   </h2>
                   <p className="mt-0.5 text-[12px] text-faint">
-                    Replies owed, tasks and alerts waiting on each person now, most first; each line says their reply time ({period}-day window)
+                    Most waiting on them and slowest to reply ({period}-day window), each compared with their own role
                   </p>
+                  <PanelLine answer={data.panels?.find((x) => x.panel === "team_needs_support")} onAsked={onAsked} />
                 </div>
               </div>
 
@@ -783,7 +801,7 @@ export function TeamDashboard({ data, person = "" }: { data: TeamView; person?: 
                 </div>
               </dl>
 
-              {watchlist.length === 0 ? (
+              {watchlist.length === 0 && unanswered(data.panels, "team_needs_support") ? null : watchlist.length === 0 ? (
                 <div className="py-4 text-[12.5px] text-muted" data-testid="team-watchlist-empty">
                   {totalOutputs === 0
                     ? "Waiting for the nightly snapshot to populate open reply and alert queues."

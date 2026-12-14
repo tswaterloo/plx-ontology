@@ -3,15 +3,20 @@ the small ones), the small state stores, the configuration, with rotation, a dis
 off-site hook and a restore test.
 
     python3 deploy/backup/plx_backup.py backup        # one backup set, then rotate
-    python3 deploy/backup/plx_backup.py restore-test  # restore the newest set, check counts
+    python3 deploy/backup/plx_backup.py restore-test  # restore the newest set holding a whole dump, check counts
 
 A backup set is the files sharing one UTC stamp in ``<dir>/daily/`` (and, once a week, as
 hard links in ``<dir>/weekly/``):
 
-- ``plx-<stamp>.dump``: ``pg_dump -Fc`` of the database, taken on an exported snapshot: every
+- ``plx-<stamp>.dump``: ``pg_dump -Fc`` of the database, taken on an exported snapshot whose
+  relations are all locked and checked against it first (``_hold``: a table swapped in after
+  the snapshot would dump empty; the attempt is thrown away and tried again, ``_dump``), the
+  transient build tables (``TRANSIENT_TABLE_SUFFIXES``) left out: every
   schema's DDL (and the extensions), but no table data of the schemas named in
-  ``PLX_BACKUP_PG_SCHEMA_ONLY`` (default ``search,ontology``: ~100 GB, rebuilt from the
-  captures by the projection build and the search follower); set it empty for a full dump;
+  ``PLX_BACKUP_PG_SCHEMA_ONLY`` (default ``search,ontology,raw_store``: ~100 GB, rebuilt from
+  the captures by the projection build and the search follower; raw_store, the source
+  systems' copies, by ``operating.pg.raw_sources sync`` from the source mirror, itself re-read
+  from the Portal reporting API); set it empty for a full dump;
 - ``state-<stamp>.tar.gz``: online SQLite backups (``sqlite3`` backup API on a read-only
   connection, consistent while the stores are in use; never a copy of a live WAL file) of
   the small state stores, never the large capture stores;
@@ -46,8 +51,11 @@ Settings (environment): ``PLX_PG_DSN`` (default ``postgresql:///plx``), ``PLX_BA
 ``STATE_FILES``; ``OPTIONAL_STATE_FILES`` are kept when present), ``PLX_BACKUP_EXTRA_FILES``
 (comma-separated absolute paths kept when present, default ``EXTRA_FILES``),
 ``PLX_BACKUP_STATE_MAX_MB`` (a larger state file is refused: it is not a small store;
-default 512), ``PLX_BACKUP_LOCK_WAIT`` (pg_dump's lock wait, default ``300s``: a schema
-change in progress fails the dump, never hangs the night), ``PG_BIN`` (default
+default ``STATE_MAX_MB``, 2048), ``PLX_BACKUP_LOCK_WAIT`` (pg_dump's lock wait, default ``300s``: a schema
+change in progress fails the attempt, never hangs the night), ``PLX_BACKUP_RACE_WAIT_MIN`` (default
+45, under the unit's 2 h with a dump of about an hour: how long attempts thrown away by a schema change are tried again, each
+``PLX_BACKUP_RACE_POLL_S``, default 60, after the last; every race is in the manifest's
+``pg_races``), ``PG_BIN`` (default
 ``/usr/lib/postgresql/17/bin``).
 
 Exit codes: 0 ok; 1 failure; 3 a listed state store is missing or too large (the set is
@@ -79,6 +87,13 @@ from typing import Any
 
 import psycopg
 from psycopg import sql
+
+# The standalone offsite scripts also run without the release or psycopg.
+# Keep their file checks in the stdlib-only module used by both uploaders.
+if __name__ == "__main__" and not __package__:
+    from offbox_copy import pg_artifacts_valid
+else:
+    from deploy.backup.offbox_copy import pg_artifacts_valid
 
 STATE_FILES = (
     "console-journal.sqlite",                       # the console's actions journal
@@ -172,6 +187,7 @@ def _secret_text(data: bytes) -> bool:
 
 KEEP_DAILY, KEEP_WEEKLY = 4, 4   # daily 7 -> 4 (11-18: /data room; the newest daily also goes to a Spark)
 WEEK = dt.timedelta(days=7)
+STATE_MAX_MB = 2048   # measured: see backup(); a larger listed store is refused and said
 _STAMP = re.compile(r"^manifest-(\d{8}T\d{6}Z)\.json$")
 _PART = re.compile(r"^(?:plx|state|config|secrets)-(\d{8}T\d{6}Z)\.(?:dump|tar\.gz|tar\.gpg)$")
 
@@ -281,19 +297,51 @@ def _is_sqlite(path: Path) -> bool:
         return handle.read(16) == b"SQLite format 3\x00"
 
 
+# Tables a job builds beside a table and swaps in (``operating/pg/raw_sources.py``
+# ``NEXT_SUFFIX``, ``raw_store.<table>__next``; a test keeps the two equal): transient, held
+# under an ACCESS EXCLUSIVE lock while indexed and dropped or renamed within the hour, so
+# never backed up: neither dumped (``--exclude-table``) nor counted (``table_counts``), the
+# counted set is the dumped set. 12-14: pg_dump waited 300 s on one and failed, then listed
+# one that was dropped before its LOCK TABLE ("does not exist") on the next two attempts.
+TRANSIENT_TABLE_SUFFIXES = ("__next",)
+# The relations whose definitions a dump reads after its snapshot (tables, views,
+# materialized views): ``_hold`` locks and checks them all; only tables are counted.
+TABLE_KINDS = ("r", "p")
+HELD_KINDS = ("r", "p", "v", "m")
+
+
+def transient(name: str) -> bool:
+    return name.endswith(TRANSIENT_TABLE_SUFFIXES)
+
+
+def _exclude_transient() -> list[str]:
+    """pg_dump's arguments leaving out the transient tables (``*`` any characters; the
+    suffixes hold no pattern character, a test checks it)."""
+    return [f"--exclude-table=*.*{suffix}" for suffix in TRANSIENT_TABLE_SUFFIXES]
+
+
+def _relations(conn: psycopg.Connection, kinds: tuple[str, ...]
+               ) -> list[tuple[int, str, str, int]]:
+    """``(oid, schema, name, filenode)`` of every relation of ``kinds`` outside the system
+    schemas, without the transient tables, as the transaction's snapshot sees them
+    (``filenode``: the snapshot's ``relfilenode``, 0 for a relation without storage)."""
+    rows = conn.execute(
+        "SELECT c.oid, n.nspname, c.relname, c.relfilenode FROM pg_class c JOIN pg_namespace n "
+        "ON n.oid = c.relnamespace WHERE c.relkind = ANY(%s) AND n.nspname NOT IN "
+        "('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%%' "
+        "AND n.nspname NOT LIKE 'pg_temp%%' ORDER BY 2, 3", (list(kinds),)).fetchall()
+    return [(int(oid), schema, name, int(node)) for oid, schema, name, node in rows
+            if not transient(name)]
+
+
 def table_counts(conn: psycopg.Connection, *,
                  skip_schemas: list[str] | tuple[str, ...] = ()) -> dict[str, int | None]:
-    """Exact row count of every ordinary table outside the system schemas; None for a table
-    of ``skip_schemas`` (its data is not dumped: not counted)."""
-    tables = conn.execute(
-        "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n "
-        "ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN "
-        "('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%' "
-        "AND n.nspname NOT LIKE 'pg_temp%' ORDER BY 1, 2").fetchall()
+    """Exact row count of every ordinary table outside the system schemas and the transient
+    tables; None for a table of ``skip_schemas`` (its data is not dumped: not counted)."""
     return {f"{schema}.{name}": None if schema in skip_schemas else conn.execute(
         sql.SQL("SELECT count(*) FROM {}.{}").format(sql.Identifier(schema),
                                                      sql.Identifier(name))).fetchone()[0]
-        for schema, name in tables}
+        for _oid, schema, name, _node in _relations(conn, TABLE_KINDS)}
 
 
 # libpq connection keywords -> the environment variables libpq reads (the DSN is handed to
@@ -337,47 +385,174 @@ def _dump_env(dsn: str) -> dict[str, str]:
 
 
 def _schema_only() -> list[str]:
-    return [x.strip() for x in _env_keep("PLX_BACKUP_PG_SCHEMA_ONLY", "search,ontology")
+    return [x.strip() for x in _env_keep("PLX_BACKUP_PG_SCHEMA_ONLY", "search,ontology,raw_store")
             .split(",") if x.strip()]
 
 
-def _dump(dsn: str, target: Path, recipient: Any = None,
-          sealed: dict[str, Any] | None = None) -> dict[str, int | None]:
-    """pg_dump -Fc on a snapshot exported by a REPEATABLE READ transaction that also counts
-    every table whose data is dumped, so the counts describe exactly the dumped data. The
-    tables of the ``_schema_only`` schemas are dumped without data (count: None). With a
-    ``recipient`` the dump streams from pg_dump's stdout into the sealed file: no plaintext
-    copy on any disk."""
-    skip = _schema_only()
-    with psycopg.connect(dsn, application_name="plx-backup") as conn:
+class DumpRace(RuntimeError):
+    """A schema change met the dump between its snapshot and its locks: a relation it
+    lists was dropped or swapped, or its lock was not free within the lock wait. The
+    attempt is thrown away whole and tried again (``_dump``); never a dump of a table
+    whose rows its snapshot cannot see (a swapped-in table would dump empty)."""
+
+
+LOCK_BATCH = 500
+
+
+def _hold(conn: psycopg.Connection, lock_wait: str) -> int:
+    """Lock every relation the dump reads (ACCESS SHARE, ``HELD_KINDS``), in the snapshot's
+    transaction, then check each name still names the relation the snapshot lists. Held
+    until the dump ends, so no DDL lands on them after this; one that landed between the
+    snapshot and here is found (a changed or missing oid, or a new file node: a TRUNCATE or
+    rewrite) and raises ``DumpRace``. The
+    number of relations held."""
+    listed = _relations(conn, HELD_KINDS)
+    conn.execute(sql.SQL("SET LOCAL lock_timeout = {}").format(sql.Literal(lock_wait)))
+    try:
+        for at in range(0, len(listed), LOCK_BATCH):
+            conn.execute(sql.SQL("LOCK TABLE {} IN ACCESS SHARE MODE").format(sql.SQL(", ").join(
+                sql.Identifier(schema, name)
+                for _oid, schema, name, _node in listed[at:at + LOCK_BATCH])))
+    except psycopg.errors.LockNotAvailable as exc:
+        raise DumpRace(f"lock_not_free_within:{lock_wait}") from exc
+    except psycopg.errors.UndefinedTable as exc:
+        raise DumpRace("relation_dropped_after_snapshot") from exc
+    except psycopg.errors.DeadlockDetected as exc:   # a DDL job waiting on a held one
+        raise DumpRace("deadlock_with_ddl") from exc
+    conn.execute("SET LOCAL lock_timeout = 0")
+    # to_regclass and pg_relation_filenode read the catalog as it is now (not the snapshot):
+    # a swap shows as a new oid; a TRUNCATE (or any rewrite: VACUUM FULL, CLUSTER, ALTER
+    # TABLE ... TYPE), not MVCC-safe, keeps the oid but shows a new file node, and the
+    # snapshot would read that table empty
+    moved, first_moved, rewritten, first_rewritten = conn.execute(
+        "SELECT count(*) FILTER (WHERE m), min(s.q) FILTER (WHERE m), "
+        "count(*) FILTER (WHERE NOT m AND r), min(s.q) FILTER (WHERE NOT m AND r) "
+        "FROM unnest(%s::oid[], %s::text[], %s::oid[]) AS s(oid, q, node), "
+        "LATERAL (SELECT to_regclass(s.q) IS DISTINCT FROM s.oid AS m, "
+        "coalesce(pg_relation_filenode(s.oid), 0) IS DISTINCT FROM s.node AS r) x",
+        ([oid for oid, _s, _n, _f in listed],
+         [sql.Identifier(schema, name).as_string(conn) for _o, schema, name, _f in listed],
+         [node for _o, _s, _n, node in listed])
+    ).fetchone()
+    if moved:
+        raise DumpRace(f"relation_swapped_after_snapshot:{moved} (first {first_moved})")
+    if rewritten:
+        raise DumpRace(f"relation_rewritten_after_snapshot:{rewritten} "
+                       f"(first {first_rewritten})")
+    return len(listed)
+
+
+def _dump_once(dsn: str, target: Path, recipient: Any, sealed: dict[str, Any],
+               skip: list[str]) -> dict[str, int | None]:
+    """One attempt: the snapshot, its relations held (``_hold``), the counts, pg_dump."""
+    lock_wait = _env("PLX_BACKUP_LOCK_WAIT", "300s")
+    with psycopg.connect(dsn, application_name="plx-backup", autocommit=True) as conn:
         conn.execute("SET idle_in_transaction_session_timeout = 0")
         conn.execute("SET statement_timeout = 0")
         conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
-        counts = table_counts(conn, skip_schemas=skip)
-        argv = [_pg_bin("pg_dump"), "-Fc", "--snapshot", snapshot,
-                f"--lock-wait-timeout={_env('PLX_BACKUP_LOCK_WAIT', '300s')}",
-                *(f"--exclude-table-data={schema}.*" for schema in skip)]
-        if recipient is None:
-            subprocess.run([*argv, "-f", str(target)],
-                           check=True, stdin=subprocess.DEVNULL, env=_dump_env(dsn))
-        else:
-            proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    env=_dump_env(dsn))
-            try:
-                with _target(target, recipient, sealed if sealed is not None else {}) as out:
-                    for block in iter(lambda: proc.stdout.read(1 << 20), b""):
-                        out.write(block)
-                    code = proc.wait()
-                    if code != 0:   # a failed dump is never sealed as a whole one
-                        raise subprocess.CalledProcessError(code, [argv[0]])
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                proc.wait()
-                proc.stdout.close()
-        conn.rollback()
+        try:
+            snapshot = conn.execute("SELECT pg_export_snapshot()").fetchone()[0]
+            _hold(conn, lock_wait)
+            counts = table_counts(conn, skip_schemas=skip)
+            argv = [_pg_bin("pg_dump"), "-Fc", "--snapshot", snapshot,
+                    f"--lock-wait-timeout={lock_wait}", *_exclude_transient(),
+                    *(f"--exclude-table-data={schema}.*" for schema in skip)]
+            _run_pg_dump(argv, dsn, target, recipient, sealed)
+        finally:
+            if not conn.closed and not conn.broken:
+                conn.execute("ROLLBACK")
     return counts
+
+
+def _run_pg_dump(argv: list[str], dsn: str, target: Path, recipient: Any,
+                 sealed: dict[str, Any]) -> None:
+    """pg_dump to ``target`` (sealed for ``recipient``), its stderr passed through. Exit 0
+    or: ``DumpRace`` when it failed in its own LOCK TABLE (pg_dump says the query; a DDL
+    request queued between our locks and its own), else ``CalledProcessError``."""
+    tail: list[str] = []
+
+    def relay(stream: Any) -> None:
+        for raw in iter(stream.readline, b""):
+            line = raw.decode("utf-8", "replace")
+            sys.stderr.write(line)
+            tail.append(line)
+            del tail[:-40]
+        sys.stderr.flush()
+
+    proc = subprocess.Popen([*argv, *(["-f", str(target)] if recipient is None else [])],
+                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                            stdout=subprocess.PIPE if recipient is not None else None,
+                            env=_dump_env(dsn))
+    relayer = threading.Thread(target=relay, args=(proc.stderr,), daemon=True)
+    relayer.start()
+    try:
+        if recipient is None:
+            code = proc.wait()
+        else:
+            with _target(target, recipient, sealed) as out:
+                for block in iter(lambda: proc.stdout.read(1 << 20), b""):
+                    out.write(block)
+                code = proc.wait()
+                if code != 0:   # a failed dump is never sealed as a whole one
+                    raise subprocess.CalledProcessError(code, [argv[0]])
+        if code != 0:
+            raise subprocess.CalledProcessError(code, [argv[0]])
+    except subprocess.CalledProcessError as exc:
+        relayer.join()
+        if any("Query was: LOCK TABLE" in line for line in tail):
+            raise DumpRace(f"pg_dump_lock_not_free_within:{argv_lock_wait(argv)}") from exc
+        raise
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+        relayer.join()
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def argv_lock_wait(argv: list[str]) -> str:
+    return next((a.split("=", 1)[1] for a in argv if a.startswith("--lock-wait-timeout=")), "?")
+
+
+def _dump(dsn: str, target: Path, recipient: Any = None,
+          sealed: dict[str, Any] | None = None,
+          races: list[dict[str, str]] | None = None,
+          sleep: Any = time.sleep) -> dict[str, int | None]:
+    """pg_dump -Fc on a snapshot exported by a REPEATABLE READ transaction that also counts
+    every table whose data is dumped, so the counts describe exactly the dumped data. Every
+    relation the dump reads is locked and checked against the snapshot first (``_hold``).
+    The tables of the ``_schema_only`` schemas are dumped without data (count: None); the
+    transient tables (``TRANSIENT_TABLE_SUFFIXES``) not at all. With a ``recipient`` the
+    dump streams from pg_dump's stdout into the sealed file: no plaintext copy on any disk.
+
+    A schema change met (``DumpRace``) throws the attempt away and tries again after
+    ``PLX_BACKUP_RACE_POLL_S`` (default 60) while ``PLX_BACKUP_RACE_WAIT_MIN`` (default 45)
+    lasts from the first try: the DDL jobs yield to a running backup
+    (``ontology.window_lock.wait_while_running``), so the next attempt finds them stopped.
+    Every race goes into ``races`` (the manifest's ``pg_races``) and to stderr; past the
+    wait the last one is raised (the run fails, exit 6)."""
+    skip = _schema_only()
+    sealed = sealed if sealed is not None else {}
+    races = races if races is not None else []
+    poll = float(_env("PLX_BACKUP_RACE_POLL_S", "60"))
+    deadline = time.monotonic() + float(_env("PLX_BACKUP_RACE_WAIT_MIN", "45")) * 60
+    while True:
+        try:
+            return _dump_once(dsn, target, recipient, sealed, skip)
+        except DumpRace as race:
+            target.unlink(missing_ok=True)
+            sealed.pop(target.name, None)
+            races.append({"at": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                          "why": str(race)})
+            last = time.monotonic() + poll > deadline
+            print(json.dumps({"backup_pg_race": str(race), "attempt": len(races),
+                              "next": "fail" if last else f"retry in {poll:g} s"}),
+                  file=sys.stderr, flush=True)
+            if last:
+                raise DumpRace(f"{race} ({len(races)} attempts)") from race
+            sleep(poll)
 
 
 def _copy_one(source: Path, out: Path) -> str:
@@ -602,21 +777,40 @@ def _set_files(directory: Path, stamp: str) -> list[Path]:
             directory / f"manifest-{stamp}.json"]
 
 
-def _healthy(directory: Path, stamp: str) -> bool:
-    """Whether a set's manifest reads and records a whole backup: a database dump and
-    every state file taken (no ``pg_problem``, no ``state_problems``)."""
+def _config_problem(manifest: dict[str, Any]) -> str | None:
+    """Older sets lack this field. Report omissions without exposing file names."""
+    config = manifest.get("config", {})
+    if not isinstance(config, dict) or not isinstance(config.get("restore_files_missing", []), list):
+        return "restore_config_invalid"
+    return "restore_files_missing" if config.get("restore_files_missing") else None
+
+
+def _healthy(directory: Path, stamp: str, *, allow_partial_config: bool = False) -> bool:
+    """The manifest reports a whole dump, state and required configuration."""
+    path = directory / f"manifest-{stamp}.json"
     try:
-        manifest = json.loads((directory / f"manifest-{stamp}.json").read_text())
+        if path.is_symlink() or not path.is_file():
+            return False
+        manifest = json.loads(path.read_text())
     except (OSError, ValueError):
         return False
-    return isinstance(manifest, dict) and bool(manifest.get("files")) \
-        and not manifest.get("pg_problem") and not manifest.get("state_problems")
+    return (pg_artifacts_valid(manifest, stamp, directory,
+                               dump_and_state_only=allow_partial_config)
+            and not manifest.get("pg_problem") and not manifest.get("state_problems")
+            and (allow_partial_config or not _config_problem(manifest)))
 
 
-def _newest_healthy(directory: Path) -> str | None:
-    """The newest healthy set of ``directory``: never rotated or capped away, so a run of
-    failed backups never leaves only failed sets."""
-    return next((s for s in reversed(_sets(directory)) if _healthy(directory, s)), None)
+def _protected_sets(*directories: Path) -> set[str]:
+    """Protect the last intact dump and state as before, plus the newest whole set
+    if a newer backup lacked required configuration."""
+    candidates = sorted(((s, d) for d in directories for s in _sets(d)), reverse=True)
+    protected = set()
+    for allow_partial in (False, True):
+        for stamp, directory in candidates:
+            if _healthy(directory, stamp, allow_partial_config=allow_partial):
+                protected.add(stamp)
+                break
+    return protected
 
 
 def _stamp_time(stamp: str) -> dt.datetime:
@@ -637,10 +831,10 @@ def rotate(root: Path, stamp: str, *, keep_daily: int = KEEP_DAILY,
     removed = []
     for directory, keep in ((daily, keep_daily), (weekly, keep_weekly)):
         stamps = _sets(directory)
-        healthy = _newest_healthy(directory)
+        protected = _protected_sets(directory)
         for old in stamps[:max(0, len(stamps) - keep)]:
-            if old == healthy:
-                continue   # the last healthy set outlives the failed ones after it
+            if old in protected:
+                continue
             for path in _set_files(directory, old):
                 path.unlink(missing_ok=True)
             removed.append(f"{directory.name}/{old}")
@@ -671,10 +865,10 @@ def _sets_bytes(root: Path) -> int:
 
 def _cap(root: Path, keep: str, cap: int) -> list[str]:
     """Remove the oldest sets (from daily and weekly alike) while all exceed ``cap`` bytes;
-    the set ``keep`` (the newest) and the newest healthy set are never removed."""
+    preserve the newest set and the same recovery points as count-based rotation."""
     removed: list[str] = []
     dirs = (root / "daily", root / "weekly")
-    kept = {keep, max((s for s in map(_newest_healthy, dirs) if s), default=keep)}
+    kept = {keep} | _protected_sets(*dirs)
     while _sets_bytes(root) > cap:
         older = sorted({s for d in dirs for s in _sets(d) if s not in kept})
         if not older:
@@ -750,7 +944,12 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     extra = _listed("PLX_BACKUP_EXTRA_FILES", EXTRA_FILES)
     config_paths = _listed("PLX_BACKUP_CONFIG_PATHS", CONFIG_PATHS)
     passphrase = os.environ.get("PLX_BACKUP_SECRETS_PASSPHRASE_FILE") or None
-    max_bytes = int(_env("PLX_BACKUP_STATE_MAX_MB", "512")) * 1024 * 1024
+    # the largest listed store, measured 12-10: ai-watcher/watcher.sqlite 602 MB (509 MB on
+    # 12-09, +93 MB in a day while Teams chat capture caught up; 11-16..12-08 the store grew
+    # by ~3-30k rows a day at ~1 KB a row, ~5-30 MB). 512 refused it and the whole night
+    # failed. 2048 = 602 + ~15 days at the worst day seen (15 x 93 = 1395), months at the
+    # usual rate; a store past it is still refused and said (state_too_large), never cut.
+    max_bytes = int(_env("PLX_BACKUP_STATE_MAX_MB", str(STATE_MAX_MB))) * 1024 * 1024
     recipient = seal_recipient()   # a bad switch or recipient fails before anything is written
     sealed: dict[str, Any] = {}
     stamp = (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
@@ -764,15 +963,17 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     if manifest.exists():
         raise RuntimeError(f"backup_set_exists:{stamp}")
     pg_problem = None
+    races: list[dict[str, str]] = []
     try:
         try:
-            counts: dict[str, int | None] = _dump(dsn, dump, recipient, sealed)
-        except (psycopg.Error, subprocess.CalledProcessError) as exc:
+            counts: dict[str, int | None] = _dump(dsn, dump, recipient, sealed, races)
+        except (psycopg.Error, subprocess.CalledProcessError, DumpRace) as exc:
             # the state stores and the config matter most (the actions journal): the set
             # is written without the dump, and the run fails (exit 6)
             dump.unlink(missing_ok=True)
             counts = {}
             pg_problem = (type(exc).__name__ if isinstance(exc, psycopg.Error) else
+                          f"ddl_race: {exc}" if isinstance(exc, DumpRace) else
                           f"{Path(str(exc.cmd[0])).name} exited {exc.returncode}")
         included, problems = _state_tar(state_dir, files, state, max_bytes,
                                         optional=optional, extra=extra,
@@ -785,7 +986,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
         raise
     parts = [p for p in (dump, state, config, secrets) if p.exists()]
     body = {"format": "plx-backup/v2", "stamp": stamp, "table_counts": counts,
-            "pg_schema_only": _schema_only(), "pg_problem": pg_problem,
+            "pg_schema_only": _schema_only(), "pg_problem": pg_problem, "pg_races": races,
             "state_files": included, "state_problems": problems, "config": configured,
             "sealed": {name: info for name, info in sealed.items()
                        if (daily / name).exists()},
@@ -798,7 +999,7 @@ def backup(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
         os.chmod(path, 0o600)
     out: dict[str, Any] = {"stamp": stamp, "tables": len(counts),
                            "rows": sum(v for v in counts.values() if v is not None),
-                           "pg_problem": pg_problem,
+                           "pg_problem": pg_problem, "pg_races": races,
                            "state_files": len(included), "state_problems": problems,
                            "config_files": configured["plain_files"],
                            "config_secrets": configured["secrets"],
@@ -878,8 +1079,31 @@ def drop_stale_restores(admin: Any, proc: Path = Path("/proc")) -> list[str]:
     return dropped
 
 
+def _policy_roles(dump: Path, toc: str, reader: Any) -> list[str]:
+    """The roles the dump's row-security policies name (``spark_restore.policy_roles``),
+    read from just the POLICY entries of ``toc`` (pg_restore -L): created on the restore
+    cluster first, as any restore into another cluster must."""
+    try:
+        from deploy.backup import spark_restore as sr
+    except ImportError:
+        import spark_restore as sr
+    entries = [line for line in toc.splitlines() if " POLICY " in line and not line.startswith(";")]
+    if not entries:
+        return []
+    with tempfile.NamedTemporaryFile("w", suffix=".list", delete=False) as fh:
+        fh.write("\n".join(entries) + "\n")
+        listing = fh.name
+    try:
+        with reader(dump) as plain:
+            text = subprocess.run([_pg_bin("pg_restore"), "-f", "-", "-L", listing],
+                                  check=True, stdin=plain, capture_output=True, text=True).stdout
+    finally:
+        os.unlink(listing)
+    return sr.policy_roles(text)
+
+
 def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
-    """Restore the newest complete daily set: its dump into a throwaway database (every
+    """Restore the newest daily set that holds a whole dump: its dump into a throwaway database (every
     table the manifest names exists, with the counted row count where its data was dumped),
     every file digest, every state file's digest and each SQLite store's
     ``PRAGMA integrity_check`` on the restored copy, and the config archive readable; the
@@ -889,17 +1113,70 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     stamps = _sets(daily)
     if not stamps:
         return 1, {"error": "no_complete_backup_set"}
+    # 12-14: three failed attempts (pg_dump DDL race) left dump-less sets newer than the good
+    # one, and the test restored the newest of them (tables 0) instead of the good set. A set
+    # without a whole dump is skipped and listed with its reasons. The age bound below then
+    # applies to the set actually tested, so a run of failed nights fails the test
+    # (set_too_old). With no restorable set at all, the newest is tested and fails, saying why.
+    skipped: list[dict[str, Any]] = []
     stamp = stamps[-1]
+    for candidate in reversed(stamps):
+        why = _not_restorable(daily, candidate)
+        if not why:
+            stamp = candidate
+            break
+        skipped.append({"stamp": candidate, "why": why})
+    else:
+        skipped = []
+    out = _restore_set(daily, stamp, now)
+    out[1]["skipped_newer"] = skipped
+    return out
+
+
+def _not_restorable(daily: Path, stamp: str) -> list[str]:
+    """Why ``stamp`` holds no whole dump to restore (empty: it does). Read from the manifest
+    and the files; the restore itself still checks every digest and count."""
+    path = daily / f"manifest-{stamp}.json"
+    try:
+        manifest = json.loads(path.read_text()) \
+            if not path.is_symlink() and path.is_file() else None
+    except (ValueError, OSError):
+        manifest = None
+    if not pg_artifacts_valid(manifest, stamp, require_complete=False):
+        return ["invalid_backup_manifest"]
+    why = []
+    dump = f"plx-{stamp}.dump"
+    if manifest.get("pg_problem") or dump not in manifest["files"] \
+            or not (daily / dump).is_file() or (daily / dump).is_symlink():
+        why.append("no_dump" + (f": {manifest['pg_problem']}" if manifest.get("pg_problem")
+                                else ""))
+    if not pg_artifacts_valid(manifest, stamp):
+        why.append("missing_backup_components")
+    return why + [str(p) for p in manifest.get("state_problems") or ()] if why else []
+
+
+def _restore_set(daily: Path, stamp: str,
+                 now: dt.datetime | None) -> tuple[int, dict[str, Any]]:
     dump, state, config, _secrets, manifest_path = _set_files(daily, stamp)
-    manifest = json.loads(manifest_path.read_text())
+    try:
+        manifest = (json.loads(manifest_path.read_text())
+                    if not manifest_path.is_symlink() and manifest_path.is_file() else None)
+    except (ValueError, OSError):
+        manifest = None
+    if not pg_artifacts_valid(manifest, stamp, require_complete=False):
+        return 1, {"stamp": stamp, "problems": ["invalid_backup_manifest"]}
     problems: list[str] = []
+    if not pg_artifacts_valid(manifest, stamp):
+        problems.append("missing_backup_components")
+    if any((daily / name).is_symlink() for name in manifest["files"]):
+        return 1, {"stamp": stamp, "problems": ["invalid_backup_member"]}
     age = (now or dt.datetime.now(dt.timezone.utc)) - _stamp_time(stamp)
     max_age = float(_env("PLX_BACKUP_MAX_AGE_HOURS", "36"))
     if age > dt.timedelta(hours=max_age):
         problems.append(f"set_too_old:{int(age.total_seconds() // 3600)}h")
     for name, info in sorted(manifest["files"].items()):
         path = daily / name
-        if not path.is_file() or _sha256(path) != info["sha256"]:
+        if not path.is_file() or path.stat().st_size != info["bytes"] or _sha256(path) != info["sha256"]:
             problems.append(f"digest_mismatch:{name}")
     if manifest.get("pg_problem") or dump.name not in manifest["files"]:
         problems.append("no_dump")
@@ -947,11 +1224,14 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                 toc = subprocess.run([_pg_bin("pg_restore"), "-l"], check=True, stdin=plain,
                                      capture_output=True, text=True).stdout
             opened.pop(dump.name, None)   # the listing read only the head: not the whole check
+            roles = _policy_roles(dump, toc, reader)
+            opened.pop(dump.name, None)
             restored = sr.restore_on(remote, dump, manifest["table_counts"],
                                      f"{RESTORE_DB_PREFIX}{os.getpid()}", toc=toc,
-                                     opener=lambda: reader(dump))
+                                     opener=lambda: reader(dump), roles=roles)
         except (sr.SparkRestoreError, OSError, subprocess.SubprocessError) as exc:
-            problems.append(f"restore_failed:{type(exc).__name__}:{str(exc)[:80]}")
+            # the whole first line of the cause (12-11: cut at 80, it hid which role was missing)
+            problems.append(f"restore_failed:{type(exc).__name__}:{str(exc)[:300]}")
         else:
             for table, n in sorted(manifest["table_counts"].items()):
                 if n is not None and restored.get(table) != n:
@@ -1001,7 +1281,10 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                         problems.append(f"state_corrupt:{rel}")
                 finally:
                     conn.close()
-    problems += _check_root_secrets(daily, stamp, manifest)
+    if reason := _config_problem(manifest):
+        problems.append(reason)
+    if isinstance(manifest.get("config", {}), dict):
+        problems += _check_root_secrets(daily, stamp, manifest)
     config_files = 0
     if config.name in manifest["files"]:
         try:
@@ -1021,6 +1304,7 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
                                                      sealed[name].get("plain_bytes")):
             problems.append(f"sealed_plain_digest:{name}")
     return (1 if problems else 0), {"stamp": stamp, "tables": len(restored),
+                                    "restored_tables": sorted(restored),
                                     "sealed": sorted(sealed),
                                     "rows": sum(v or 0 for v in restored.values()),
                                     "state_files": len(manifest["state_files"]),
@@ -1069,7 +1353,12 @@ def record_restore_test(code: int, out: dict[str, Any],
     record = {"schema": "plx-restore-test/v1",
               "at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "ok": code == 0,
               "stamp": out.get("stamp"), "tables": out.get("tables"),
+              # the names (never contents): convert.finish needs its table and the key table
+              "restored_tables": out.get("restored_tables") or [],
               "problems": len(problems) if isinstance(problems, (list, dict)) else 0,
+              # newer sets the test passed over (no whole dump): stamps only
+              "skipped_newer": [s.get("stamp") for s in out.get("skipped_newer") or ()
+                                if isinstance(s, dict)],
               "error": out.get("error")}
     try:
         tmp = root / (RESTORE_RECORD + ".tmp")

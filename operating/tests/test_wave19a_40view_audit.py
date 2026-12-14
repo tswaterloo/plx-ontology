@@ -68,7 +68,8 @@ def _pg_mini_store(pg) -> None:
             src bigint PRIMARY KEY,
             ver bigint,
             lineage text,
-            superseded_at text
+            superseded_at text,
+            recorded_at text DEFAULT '2026-12-08T00:00:00Z'
         );
         CREATE TABLE ontology.value_fields (
             field bigint PRIMARY KEY,

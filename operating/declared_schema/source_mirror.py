@@ -102,6 +102,10 @@ CREATE TABLE IF NOT EXISTS relation_lineage (
   relation TEXT PRIMARY KEY, rules_digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS persisted_relation (
   relation TEXT PRIMARY KEY, freshness_json TEXT NOT NULL, attempted_at TEXT NOT NULL);
+-- The writer's own row-count checkpoints (row-count-v1, row-recount-v1). Bookkeeping no
+-- projection reads, so no change counter covers it: kept in mirror_meta they moved ''
+-- on every refresh and every build fingerprinted every relation again (12-13 suite).
+CREATE TABLE IF NOT EXISTS count_mark (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 _CHANGE_DDL = """

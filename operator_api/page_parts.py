@@ -1011,6 +1011,27 @@ def is_dev_script_doc(handle: Optional[str], title: Optional[str]) -> bool:
     return False
 
 
+def _status_cards(view: Any, oids: Sequence[str]) -> list[Any]:
+    """Each of ``oids``' card with its status (``plx.object``) as this reader reads it, in
+    ``oids``' order: side by side on the Ask pool's idle workers when the page's read is
+    spread (``PAGE_SPREAD``, each read as this reader), else one after another. Read one
+    after another, a cold customer's 50 timeline rows waited ~5.7 s on these reads alone
+    (live 12-10). A spread cut short raises: never a timeline labelled in part."""
+    from .backend_pages import PAGE_SPREAD
+
+    def card(call: Any, oid: str) -> Any:
+        return call("plx.object", {"object_id": oid, "properties": ["status"]})
+
+    spread = PAGE_SPREAD.get()
+    if spread is None or len(oids) < 2:
+        return [card(view._call, oid) for oid in oids]
+    tasks = [functools.partial(card, oid=oid) for oid in oids]
+    got = spread(view._call, tasks, lambda: False)
+    if len(got) != len(tasks):
+        raise TimeoutError("timeline_labels_cut")
+    return list(got)
+
+
 def label_timeline(view: Any, page: m.ObjectPage, labels: Mapping[str, str],
                    status: Mapping[str, str], events: Sequence[Mapping[str, Any]]) -> None:
     """Each timeline row names the record it is about (an order's number) and, when
@@ -1024,8 +1045,9 @@ def label_timeline(view: Any, page: m.ObjectPage, labels: Mapping[str, str],
         # it, never as its own last change
         row.own = not objects or page.object_id in objects
     labels, read_status = dict(labels), {}
-    for oid in list(dict.fromkeys(o for o in about_of if o and not labels.get(o))):
-        card = view._call("plx.object", {"object_id": oid, "properties": ["status"]}) or {}
+    unread = list(dict.fromkeys(o for o in about_of if o and not labels.get(o)))
+    for oid, card in zip(unread, _status_cards(view, unread)):
+        card = card or {}
         labels[oid] = plain((card.get("object") or {}).get("display"))
         read_status[oid] = next((plain(v.get("value")) for v in card.get("values") or ()
                                  if isinstance(v, Mapping) and v.get("property") == "status"),
@@ -2009,19 +2031,62 @@ def source_records(view: Any, handle: str) -> m.SourceRecords:
                            served=got.get("status") == "read")
 
 
+def _file_slice(handle: str, got: Mapping[str, Any], offset: int) -> tuple[str, int | None] | None:
+    """A gated capture's content envelope, separate from its short metadata fields."""
+    if not (handle.startswith("sharepoint://") or
+            (handle.startswith("graph-mail://") and "#attachment=" in handle)):
+        return None
+    content = got.get("content")
+    if (got.get("status") != "resolved" or not isinstance(content, Mapping)
+            or "withheld" in content):
+        return None
+    origin, text = content.get("origin"), content.get("untrusted_text")
+    if (not isinstance(origin, Mapping) or origin.get("citation") != handle
+            or origin.get("field_path") != "row.content_text" or not isinstance(text, str)):
+        return None
+    end = offset + len(text)
+    window = got.get("text_window")
+    if isinstance(window, Mapping):
+        # PagedRead marks even the last nonzero window truncated. Only the
+        # window can say whether there is more. Offsets count characters.
+        following = window.get("next_offset")
+        if (window.get("offset") != offset or window.get("chars") != len(text)
+                or "next_offset" not in window):
+            return None
+        if following is not None and (type(following) is not int or following != end or not text):
+            return None
+        return text, following
+    if offset or window is not None:
+        return None
+    # The initial plx.read includes metadata and has no text_window. Byte
+    # fitting can shorten its content further than the character bound.
+    return text, end if text and content.get("truncated") is True else None
+
+
 def source_payload(handle: str, got: Mapping[str, Any], text_offset: int) -> m.SourceView:
     """A read source (``view.source`` or the reader's host's ``plx.read``) as the
     contract's source view."""
-    text = None
-    for key in ("text", "body", "content"):
-        if got.get(key) is not None:
-            text = plain(got[key]) if not isinstance(got[key], str) else got[key]
-            break
-    row = got.get("row") or got.get("fields") or got.get("values")
-    fields = record_fields(row) if isinstance(row, Mapping) else None
     page = got.get("page") or {}
     following = page.get("next_text_offset") if isinstance(page, Mapping) else \
         got.get("next_text_offset")
+    text = None
+    for key in ("text", "body", "content"):
+        value = got.get(key)
+        if value is None:
+            continue
+        captured = _file_slice(handle, got, text_offset) if key == "content" else None
+        if captured is not None:
+            text, following = captured
+        else:
+            text = value if isinstance(value, str) else plain(value)
+        break
+    if (handle.startswith("original://") and isinstance(got.get("text"), str)
+            and isinstance(page, Mapping) and "next_text_offset" not in page):
+        cursor = got.get("next_text_offset")
+        if type(cursor) is int and cursor > text_offset and cursor == text_offset + len(got["text"]):
+            following = cursor
+    row = got.get("row") or got.get("fields") or got.get("values")
+    fields = record_fields(row) if isinstance(row, Mapping) else None
     title = clean_subject(plain(got.get("title")), max_len=200) if got.get("title") else None
     if title is None:
         # a message or file titled by its own subject or name (an email's subject line)

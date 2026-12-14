@@ -3,12 +3,16 @@
   "version": "0.1.0",
   "private": true,
   "description": "PLX Workbench web app: ask questions across BC, Portal, mail, Teams and files, with sources.",
+  "sideEffects": [
+    "*.css"
+  ],
   "engines": {
     "node": "^22.22.2 || ^24.15.0 || >=26"
   },
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build",
+    "precompress": "node scripts/precompress-static.mjs",
     "start": "next start -p 3000",
     "mock": "cd .. && python3 -m operator_api serve --mock --port 8780",
     "gen:api": "node scripts/gen-api.mjs",

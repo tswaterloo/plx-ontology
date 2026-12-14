@@ -27,7 +27,6 @@ from urllib.parse import quote
 
 from operating import doc_fill as df
 
-from . import feedback as fb
 from . import models as m
 from . import templates as tp
 from .auth import Reader
@@ -190,15 +189,8 @@ class TemplatesMixin:
         got = tp.fill(row["body"], facts, terms, lines=lines,
                       today=today or dt.datetime.now().date())
         store.used(reader, row["id"], roles=member)
-        guard = self._instruct_guard()  # type: ignore[attr-defined]
         fields = []
         for f in got["fields"]:
-            # a value naming a person the exclusion keeps out never enters the text
-            if f["status"] == "filled" and (guard is None or fb.WITHHELD in (
-                    fb.clean(f["value"], guard, len(f["value"]) + 1) or "")):
-                got["text"] = got["text"].replace(f["value"], tp._check(f["label"]))
-                f.update(status="check", value="", citation=None, also=[],
-                         reason="withheld")
             fields.append(m.TemplateFillField(
                 name=f["name"], label=f["label"], type=f["type"], status=f["status"],
                 value=f["value"], reason=f["reason"],

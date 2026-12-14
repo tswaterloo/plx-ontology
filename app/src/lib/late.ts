@@ -1,4 +1,4 @@
-import type { LatePo, ObjectRef, ProactiveSuggestion, SourceSystem } from "@/lib/types";
+import type { LatePo, ObjectRef, PanelAnswer, ProactiveSuggestion, SourceSystem } from "@/lib/types";
 
 /** Days-late bands of the late list's filter. */
 export const DAY_BANDS = [
@@ -20,7 +20,7 @@ export const VALUE_BANDS = [
 
 export type DayBand = (typeof DAY_BANDS)[number]["id"];
 export type ValueBand = (typeof VALUE_BANDS)[number]["id"];
-export type SortKey = "days" | "value" | "supplier" | "due" | "po";
+export type SortKey = "answer" | "days" | "value" | "supplier" | "due" | "po";
 /** What blocks a late order, by its supplier date state (the buyer's filter). */
 export const STATE_BANDS = [
   { id: "all", label: "Any state" },
@@ -87,6 +87,8 @@ export function sortLate(items: LatePo[], key: SortKey, desc = false): LatePo[] 
   const last = <T,>(a: T | null | undefined, b: T | null | undefined, cmp: (x: T, y: T) => number) =>
     a == null && b == null ? 0 : a == null ? 1 : b == null ? -1 : flip * cmp(a, b);
   const cmp: Record<SortKey, (a: LatePo, b: LatePo) => number> = {
+    // the model's own order (most urgent first, as its answer lists them): kept as given
+    answer: () => 0,
     days: (a, b) => last(a.days_late, b.days_late, (x, y) => y - x),
     value: (a, b) => {
       const va = valueOf(a), vb = valueOf(b);
@@ -115,6 +117,8 @@ export interface LatePage {
   stale_total?: number | null;
   dating?: PoDating | null;
   buckets?: LateBucket[] | null;
+  /** The model's answer this list is (operator_api/panel_answers.py): asked only by the person. */
+  answer?: PanelAnswer | null;
 }
 
 /** One group of the late orders as `/api/late` states it, read with the total: the `listed` ones
@@ -156,7 +160,7 @@ export async function readAllLate<P extends LatePage>(
   get: (offset: number, size: number) => Promise<P>,
   size: number,
   most: number,
-): Promise<{ items: LatePo[]; total: number; asOf: string | null; staleSince: string | null; staleTotal: number | null; dating: PoDating | null; buckets: LateBucket[] }> {
+): Promise<{ items: LatePo[]; total: number; asOf: string | null; staleSince: string | null; staleTotal: number | null; dating: PoDating | null; buckets: LateBucket[]; answer: PanelAnswer | null }> {
   const first = await get(0, size);
   const pages: P[] = [first];
   const step = first.next_offset ?? (first.items ?? []).length;
@@ -171,7 +175,7 @@ export async function readAllLate<P extends LatePage>(
     for (const p of page.items ?? []) if (!seen.has(p.object_id)) (seen.add(p.object_id), items.push(p));
   const last = pages[pages.length - 1];
   const staleSince = pages.map((p) => p.stale_since).filter((t): t is string => !!t).sort()[0] ?? null;
-  return { items, total: last.total, asOf: last.as_of ?? null, staleSince, staleTotal: first.stale_total ?? null, dating: first.dating ?? null, buckets: last.buckets ?? first.buckets ?? [] };
+  return { items, total: last.total, asOf: last.as_of ?? null, staleSince, staleTotal: first.stale_total ?? null, dating: first.dating ?? null, buckets: last.buckets ?? first.buckets ?? [], answer: first.answer ?? null };
 }
 
 export const DEC = /^-?\d+(\.\d+)?$/;

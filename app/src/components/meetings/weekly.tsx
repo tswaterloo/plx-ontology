@@ -140,6 +140,7 @@ export function WeeklyReview() {
           {next && <NextReview m={next} onOpen={setOpen} />}
           {brief && !brief.reading && (
             <Link
+              prefetch={false}
               href="/ask?port=1"
               onClick={() => portToAsk(briefPortPayload(brief, { kind: "weekly", backHref: "/meetings?view=weekly", backLabel: "Weekly review" }))}
               data-testid="weekly-open-in-ask"
@@ -151,6 +152,7 @@ export function WeeklyReview() {
           )}
           {brief?.summary_question && (
             <Link
+              prefetch={false}
               href={`/ask?q=${encodeURIComponent(brief.summary_question)}`}
               onClick={() =>
                 portToAsk(
@@ -426,7 +428,7 @@ function Sections({ shown }: { shown: BriefSection[] }) {
                       >
                         <span className="min-w-0">
                           {href ? (
-                            <Link href={href} className="font-medium text-fg hover:text-accent hover:underline">
+                            <Link prefetch={false} href={href} className="font-medium text-fg hover:text-accent hover:underline">
                               {readable(r.label)}
                             </Link>
                           ) : (

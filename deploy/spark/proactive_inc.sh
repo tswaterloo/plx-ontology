@@ -47,11 +47,19 @@ extra=()
 # live captures (recorded in $ship/context.json by prepare), capture-dependent detectors
 # are withheld and watermarks are NOT advanced past unseen data.
 max_capture_lag=${INC_MAX_CAPTURE_LAG_S:-3600}
+# Keep admission based on the old soft limit, including on smaller hosts.
+# The extra headroom is for work already running, never extra concurrency.
+scope=() gate=()
+if [[ $host == s7d3d && ${SPARK_MEM_CAP_GB:-10} == 10 &&
+      ${SPARK_MEM_RESERVE_GB:-20} == 20 && -z ${PLX_PROACTIVE_MEMORY_SHARE+x} ]]; then
+  scope=(--mem-high-percent 90)
+  gate=(PLX_PROACTIVE_GATE_BYTES=$(( ${SPARK_MEM_CAP_GB:-10} * 85 / 100 * 1024**3 )))
+fi
 SPARK_SKIP_LOGIN_CHECK=1 SPARK_MEM_CAP_GB=${SPARK_MEM_CAP_GB:-10} SPARK_CPU_WEIGHT=${SPARK_CPU_WEIGHT:-60} \
-  "$spark_run" --cleanup-ship --host "$host" --sha "$sha" \
+  "$spark_run" "${scope[@]}" --cleanup-ship --host "$host" --sha "$sha" \
   --state copy --pg standby --name plx-proactive-inc --ship "$ship" --out "$back" -- \
   env PLX_ONTOLOGY_PG=only PLX_PROACTIVE_INC_MAX_CAPTURE_LAG_S="$max_capture_lag" \
-  /data/venv/bin/python3 -m operating.proactive_incremental \
+  "${gate[@]}" /data/venv/bin/python3 -m operating.proactive_incremental \
   --state-dir "$state" --context-dir "$ship" --export-dir "$back" "${extra[@]}"
 spark_rc=$?
 if [ "$spark_rc" != 0 ]; then

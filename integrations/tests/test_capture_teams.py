@@ -333,7 +333,7 @@ class CaptureCase(unittest.TestCase):
         self.graph.post_chat("3002", "second")
         self.audience = audience()
         self.store = open_store(self.tmp.name, self.audience)
-        api, self.transport = graph_read.build_graph(ENV, sender=self.graph)
+        api, self.transport = graph_read.build_graph(ENV, sender=self.graph, capture=True)
         self.capture = TeamsCapture(self.store, api, self.audience, CAPTURE)
 
     def tearDown(self) -> None:
@@ -976,7 +976,7 @@ class AudienceTests(CaptureCase):
         in another tenant, though the app holds Chat.Read.All. Such a chat is settled as
         ``not_readable:other_tenant`` (nothing claimed captured, no blocked part); a 403
         on a chat of this tenant, or with the home tenant unknown, stays blocked."""
-        api, _transport = graph_read.build_graph(ENV, sender=self.graph)
+        api, _transport = graph_read.build_graph(ENV, sender=self.graph, capture=True)
         home = TeamsCapture(self.store, api, self.audience, CAPTURE,
                             home_tenant=ENV["MICROSOFT_GRAPH_TENANT_ID"].upper())
         self.graph.forbidden = [rf"/chats/{re.escape(CHAT)}/messages$"]
@@ -1294,6 +1294,53 @@ class SteadyVersionTests(CaptureCase):
         self.capture.run(scope())
         self.assertEqual((self.versions(message="3003"), self.stored_card()), (3, "2" * 32))
 
+    def test_a_card_its_reactions_and_every_other_field_are_kept(self):
+        # Queue 1209 #4: an approval card's words are the message (its body is only the
+        # placeholder), so they are kept whole and read into body_text; a reaction and a
+        # field this capture has no shape for (eventDetail, summary) are kept as received.
+        card = {"type": "AdaptiveCard", "version": "1.4", "body": [
+            {"type": "TextBlock", "text": "PO 4500077123 approval", "size": "Large"},
+            {"type": "FactSet", "facts": [{"title": "Supplier", "value": "Croda"},
+                                          {"title": "Total", "value": "12,400.00 CAD"}]},
+            {"type": "Image", "url": "https://x.invalid/logo.png", "altText": "Croda logo"}],
+            "actions": [{"type": "Action.Submit", "title": "Approve", "id": "a1"}]}
+        message = self.graph.message("3003", "")
+        message.update({
+            "body": {"contentType": "html", "content": f'<attachment id="{self.CARD}"></attachment>'},
+            "attachments": [{"id": self.CARD, "contentType":
+                             "application/vnd.microsoft.card.adaptive", "contentUrl": None,
+                             "content": json.dumps(card), "name": None,
+                             "teamsAppId": "app-approvals"}],
+            "reactions": [{"reactionType": "like", "displayName": "Like",
+                           "createdDateTime": "2026-12-09T15:00:00Z",
+                           "user": {"user": {"id": U_VINCE, "displayName": "Vince"}}}],
+            "eventDetail": {"@odata.type": "#microsoft.graph.callEndedEventMessageDetail",
+                            "callDuration": "PT1M"},
+            "summary": "PO approval", "@odata.context": "annotation, not data"})
+        self.graph.chat["3003"] = message
+        self.capture.run(scope())
+        row = next(r for r in self.visible(COS_ONLY, CHAT) if r["key"]["id"] == "3003")["row"]
+        held = row["attachments"][0]
+        self.assertEqual((held["captured"], json.loads(held["content"])), ("content", card))
+        self.assertEqual(held["teams_app_id"], "app-approvals")
+        for words in ("PO 4500077123 approval", "Supplier", "Croda", "12,400.00 CAD",
+                      "Croda logo", "Approve"):
+            self.assertIn(words, row["body_text"])
+        for layout in ("Large", "TextBlock", "https://x.invalid/logo.png", "a1"):
+            self.assertNotIn(layout, row["body_text"])
+        self.assertTrue(row["card_text_in_body"])
+        self.assertEqual(row["reactions"], [{
+            "reaction_type": "like", "display_name": "Like",
+            "created_at": "2026-12-09T15:00:00Z",
+            "by": {"kind": "user", "id": U_VINCE, "display_name": "Vince"}}])
+        self.assertEqual(row["source_fields"]["eventDetail"]["callDuration"], "PT1M")
+        self.assertEqual(row["source_fields"]["summary"], "PO approval")
+        self.assertNotIn("@odata.context", row["source_fields"])
+        # read again unchanged: no new version (the card's content is stable)
+        held_versions = self.versions()
+        self.capture.run(scope())
+        self.assertEqual(self.versions(), held_versions)
+
     def test_a_failed_read_of_held_cards_saves_the_message_as_read(self):
         self.card(self.CARD)
         self.capture.run(scope())
@@ -1313,7 +1360,7 @@ class SteadyVersionTests(CaptureCase):
         odd = Path(self.tmp.name) / "a?b#c%41d"
         odd.mkdir()
         self.store = open_store(odd, self.audience)
-        api, _ = graph_read.build_graph(ENV, sender=self.graph)
+        api, _ = graph_read.build_graph(ENV, sender=self.graph, capture=True)
         self.capture = TeamsCapture(self.store, api, self.audience, CAPTURE)
         self.card(self.CARD)
         self.capture.run(scope())
@@ -1351,7 +1398,7 @@ class TransientMembersReadTests(CaptureCase):
             conn.close()
 
     def capture_with(self, sender, **kwargs) -> TeamsCapture:
-        api, _transport = graph_read.build_graph(ENV, sender=sender, **kwargs)
+        api, _transport = graph_read.build_graph(ENV, sender=sender, capture=True, **kwargs)
         return TeamsCapture(self.store, api, self.audience, CAPTURE)
 
     def assert_kept(self, chat: dict, before: tuple, handles: list[str]) -> None:

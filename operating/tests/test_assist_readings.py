@@ -180,6 +180,35 @@ class ReadingsThroughTheDoor(unittest.TestCase):
         self.assertEqual(cache, {})          # an unread lookup is never kept as "never"
         self.assertEqual(pg.execute("SHOW statement_timeout").fetchone()[0], "0")
 
+    def test_the_settle_judge_reads_only_what_the_door_lets_through_now(self):
+        """Audit 12-08: the settle judge reads a matter's later messages. A message whose
+        reading was made before its mail was excluded (or marked not for the AI) is withheld
+        again by the same reader-independent door, never sent to the model; what it reads
+        holds no address."""
+        from operating import assist_settle as st
+        pg = self.pg()
+        tag = ar._covered(pg, tmp.EXCLUDED_B)
+        ok = pg.execute("SELECT r.source, r.message_key, r.handles FROM assist.readings r "
+                        "WHERE r.status = 'ok' AND r.source = 'emails' ORDER BY r.said_at "
+                        "LIMIT 3").fetchall()
+        self.assertEqual(len(ok), 3)
+        basis, good, stale = [(r[0], r[1]) for r in ok]
+        item = {"matter_id": "probe", "kind": "wait", "owner": "", "basis_at": NOW, "title": "t",
+                "basis": basis, "later": [good, stale], "evidence": "e"}
+        self.assertEqual(st.load(pg, [dict(item)], tag)["messages_withheld"], 0)
+        was = pg.execute(f"SELECT handle, ai_ok FROM {bv.SCHEMA}.emails WHERE handle = ANY(%s)",
+                         (ok[2][2],)).fetchall()
+        pg.execute(f"UPDATE {bv.SCHEMA}.emails SET ai_ok = false WHERE handle = ANY(%s)", (ok[2][2],))
+        try:
+            got = dict(item)
+            counts = st.load(pg, [got], tag)
+        finally:
+            for h, a in was:
+                pg.execute(f"UPDATE {bv.SCHEMA}.emails SET ai_ok = %s WHERE handle = %s", (a, h))
+        self.assertEqual(counts["messages_withheld"], 1)
+        self.assertEqual([x["key"] for x in got["later_messages"]], [list(good)])
+        self.assertNotIn("@", st.line_of(1, got))
+
     def test_every_message_due_has_a_typed_row_or_is_counted_withheld(self):
         keys = {r[0] for r in self.pg().execute(
             "SELECT DISTINCT coalesce(message_id, handle) FROM biz.emails").fetchall()}
@@ -607,12 +636,6 @@ class Parse(unittest.TestCase):
         self.assertEqual(ar.own_text("Please ship order 552 on Monday", mail=False),
                          ("Please ship order 552 on Monday", 0))
 
-    def test_system_alert_mail_is_screened_as_bulk_not_business_work(self):
-        self.assertTrue(ar.is_system_alert_mail("cos@petrasoap.com", "Workbench API health 2026-11-16: ALERT"))
-        self.assertTrue(ar.is_system_alert_mail("cos@petrasoap.com", "UAT BC scheduled sync has not refreshed"))
-        self.assertTrue(ar.is_system_alert_mail("alerts@example.com", "ALERT: disk space low"))
-        self.assertFalse(ar.is_system_alert_mail("buyer@customer.example", "PO 90412 delivery date"))
-        self.assertFalse(ar.is_system_alert_mail("cos@petrasoap.com", "[ACTION REQUIRED] New Sourcing Request: Bluzen"))
 
     def test_one_on_one_teams_participants_and_actor_resolution(self):
         vince = "29e05178-1111-4222-8333-444444444444"

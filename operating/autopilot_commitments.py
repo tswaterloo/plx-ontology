@@ -119,9 +119,9 @@ def model_commitments(text: str, *, call: Callable[..., Any] | None = None,
     home = os.environ.get(cm.HOME_ENV) or cm.CLAUDE_HOME
     if call is None and not cm.credential_path_safe(exe, home):
         return ["commits:unchecked"]
-    env = dict(agent_environment(os.environ))
-    env.update(HOME=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
     try:
+        env = dict(agent_environment(os.environ))
+        env.update(HOME=home, CLAUDE_CONFIG_DIR=os.path.join(home, ".claude"))
         done = run([exe, "-p", "--setting-sources", "", "--tools", "",
                     "--no-session-persistence", "--max-turns", "1", "--output-format",
                     "json", "--model", model], input=mask_served(COMMITS_PROMPT % text),

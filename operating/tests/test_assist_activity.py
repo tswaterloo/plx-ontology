@@ -48,46 +48,34 @@ class Activity(unittest.TestCase):
         self.pg.execute("UPDATE assist.readings SET sender_person = %s WHERE message_key = %s",
                         (sender_person, h))
 
-    def plan_run(self, call=None, **kw):
+    def plan_run(self, call=None, *, now=NOW, **kw):
         calls = []
 
         def default(prompt):
             calls.append(prompt)
             return ANSWER
         out = plan.run_plans(self.pg, call or default, lambda m: m["title"], nearest,
-                             model="stand-in", **kw)
+                             model="stand-in", now=now, **kw)
         return out, calls
 
     # -------------------------------------------------- the owner's act moves the matter
 
-    def test_the_owners_message_in_another_mailbox_copy_closes_the_matter(self):
-        at = self.ask("t1")
-        self.cycle()
-        self.assertEqual(self.matters("conversation")[0][3], "open")
-        self.later("t1", ANN, at + dt.timedelta(hours=1))      # stored only in Bob's mailbox
-        out = self.cycle()
-        self.assertEqual([(r[3], r[4]) for r in self.matters("conversation")], [("done", "owner_acted")])
-        self.assertEqual(self.log("closed"), 1)
-
-    def test_a_logged_act_of_the_owner_on_the_thread_closes_it_and_another_persons_does_not(self):
+    def test_the_owners_later_message_or_logged_act_alone_closes_nothing(self):
+        """Audit 12-08 F3: the owner's later message (any mailbox copy) or a logged act on the
+        thread closed the matter by rule; now only the settle judge closes it, reading the
+        message (``operating.assist_settle``; test_assist_matters holds those cases)."""
         at = self.ask("t1")
         self.ask("t2", owner=BOB)
         self.cycle()
+        self.later("t1", ANN, at + dt.timedelta(hours=1))      # stored only in Bob's mailbox
         act = ("INSERT INTO assist.actions (action_key, person, at, system, kind, thread_key, "
                "attributed_by) VALUES (%s, %s, %s, 'mail', 'mail_sent', %s, 'sender')")
-        self.pg.execute(act, ("a1", BOB, at + dt.timedelta(hours=1), "t1"))     # not the owner
-        self.pg.execute(act, ("a2", ANN, at - dt.timedelta(hours=1), "t1"))     # before the basis
-        self.pg.execute(act, ("a3", BOB, at + dt.timedelta(hours=1), "t2"))     # Bob, on his own
+        self.pg.execute(act, ("a2", ANN, at + dt.timedelta(hours=2), "t1"))
+        self.pg.execute(act, ("a3", BOB, at + dt.timedelta(hours=1), "t2"))
         self.cycle()
-        by = {r[2]: r[3] for r in self.matters("conversation")}
-        self.assertEqual(by, {"t1": "open", "t2": "done"})
-        self.pg.execute(act, ("a4", ANN, at + dt.timedelta(hours=2), "t1"))
-        self.pg.execute("UPDATE assist.actions SET not_human = 'bulk' WHERE action_key = 'a4'")
-        self.cycle()
-        self.assertEqual({r[2]: r[3] for r in self.matters("conversation")}["t1"], "open")  # not a person's act
-        self.pg.execute("UPDATE assist.actions SET not_human = '' WHERE action_key = 'a4'")
-        self.cycle()
-        self.assertEqual({r[2]: r[3] for r in self.matters("conversation")}["t1"], "done")
+        self.assertEqual({r[2]: (r[3], r[4]) for r in self.matters("conversation")},
+                         {"t1": ("open", None), "t2": ("open", None)})
+        self.assertEqual(self.log("closed"), 0)
 
     # -------------------------------------------------- replan only when activity moves
 
@@ -143,7 +131,6 @@ class Activity(unittest.TestCase):
             self.pg.execute("INSERT INTO ontology.object_versions VALUES (1, %s, '2026-11-01T00:00:00Z')", (oid,))
         self.ask("t1", at=NOW - dt.timedelta(days=30))
         with mock.patch.dict(os.environ, {am.INGEST_RECENCY_ENV: "365",
-                                          am.STALE_AGED_OUT_ENV: "365",
                                           plan.RECENCY_DAYS_ENV: "365",
                                           plan.DUE_RECENCY_DAYS_ENV: "365"}):
             self.cycle()
@@ -165,8 +152,7 @@ class Activity(unittest.TestCase):
                  created_at="2026-05-01T10:00:00Z", due_at="2026-05-10T10:00:00Z")
         self.obj("PT2", "PlannerTask", "plan:P", title="Due later", assignees=json.dumps([ANN]),
                  created_at="2026-11-20T10:00:00Z", due_at="2026-12-10T10:00:00Z")
-        with mock.patch.dict(os.environ, {am.INGEST_RECENCY_ENV: "365",
-                                          am.STALE_AGED_OUT_ENV: "365"}):
+        with mock.patch.dict(os.environ, {am.INGEST_RECENCY_ENV: "365"}):
             self.cycle()
         got = am.as_items(self.pg, [ANN], shown=True, door=base.Matters.everything, now=NOW, all_ages=True)
         by = {i["summary"]: i for i in got["items"]}
@@ -208,7 +194,7 @@ class Activity(unittest.TestCase):
                 self.ask(f"s{n}-{i}", at=NOW - dt.timedelta(minutes=i + 1))
             self.cycle()
             counting = base.Counting(self.pg)
-            out = plan.run_plans(counting, lambda p: ANSWER, lambda m: m["title"], nearest, model="x")
+            out = plan.run_plans(counting, lambda p: ANSWER, lambda m: m["title"], nearest, model="x", now=NOW)
             self.assertEqual(out["planned"], n)
             counts[n] = counting.n - n               # one statement per plan written, the rest are reads
         self.assertEqual(len(set(counts.values())), 1, counts)

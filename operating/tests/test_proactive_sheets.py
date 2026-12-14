@@ -257,7 +257,10 @@ class SheetAlerts(Engine):
                        "Synthetic Person", "4111111111111111", "SYN-BANK-REF-9",
                        "Synthetic Bank", "Account Holder"):
             self.assertNotIn(secret, stored)
-        self.assertEqual(set(table["facts"]), {"payment date", "_first_date", "currency"})
+        # the payment date (10/07: either day) is kept as written; no first date is
+        # read from it (no order assumed)
+        self.assertEqual(set(table["facts"]), {"payment date", "currency"})
+        self.assertEqual(table["facts"]["payment date"][0], day(12, "%m/%d/%Y"))
         self.assertEqual(table["facts"]["currency"][0], "CAD")
         self.assertNotIn("Bank Ref", table["roles"].values())
 
@@ -323,10 +326,15 @@ class SheetAlerts(Engine):
                    participants=(EXCLUDED,))
         sheets.read()
         summary = self.run_rules(w, ps.CASH_RULE, pb.STOCK_OUT, on_hand_sources=())
-        self.assertEqual(self.kinds(ps.UNAPPLIED), [])
-        self.assertEqual(self.kinds(pb.STOCK_OUT), [])
+        # a partner taking part decides nothing when serving (owner 2026-11-21/23,
+        # ccf523b514): remit a and the inventory sheet are read; an address that cannot be
+        # decided (remit b) and a partner's own mailbox (remit d) still are not
+        (paid,) = self.kinds(ps.UNAPPLIED)
+        self.assertIn("500.00 CAD open in our books", paid["summary"])
+        (short,) = self.kinds(pb.STOCK_OUT)
+        self.assertIn("on hand 20 kg", short["summary"])
         self.assertEqual(summary["not_evaluated"][ps.CASH_RULE],
-                         {"people_not_cleared": 3, "source_not_in_store": 1})
+                         {"people_not_cleared": 2, "source_not_in_store": 1})
         self.setUp()
         sheets.read()
         blocked = self.run_rules(w, *ps.RULES, pb.STOCK_OUT, on_hand_sources=(),
@@ -387,6 +395,36 @@ class SheetAlerts(Engine):
                                       "workbook", "a.xlsx"), [])
         self.assertEqual(sr.read_text("Dear customer, please find attached.", "text",
                                       "statement.pdf"), [])
+
+    def test_an_ambiguous_numeric_date_is_never_read_month_first(self):
+        # 12-09: no order is assumed. A column whose own dates fix no order reads none of
+        # them as a day; the labelled date above the table is kept as written; one
+        # unambiguous date in the column fixes its order for the rest.
+        def count(exp_a: str, exp_b: str) -> dict:
+            (table,) = sr.read_text(workbook(
+                [["Inventory count"], ["Count Date:", "03/04/2026"],
+                 ["Item #", "Qty On Hand", "Exp Date"],
+                 ["SYN-1", "10", exp_a], ["SYN-2", "20", exp_b]], top=3),
+                "workbook", "count 03-04-2026.xlsx")
+            return table
+        undecided = count("05/06/2027", "07/08/2027")
+        self.assertIsNone(undecided["order"])
+        # kept as written with its cell, never turned into a day
+        self.assertEqual([tuple(r["expiry"]) for r in undecided["rows"]],
+                         [("05/06/2027", "C6"), ("07/08/2027", "C7")])
+        self.assertIsNone(ps._day(undecided["rows"][0]["expiry"][0]))
+        self.assertEqual(undecided["facts"]["count date"][0], "03/04/2026")
+        self.assertNotIn("_first_date", undecided["facts"])
+        decided = count("05/06/2027", "25/08/2027")
+        self.assertEqual(decided["order"], "dm")
+        self.assertEqual([r["expiry"][0] for r in decided["rows"]],
+                         ["2027-06-05", "2027-08-25"])
+        self.assertIsNone(sr.parse_date("03/04/2026"))
+        self.assertEqual(sr.parse_date("13/04/2026").isoformat(), "2026-04-13")
+        from integrations import sheet_grid
+        self.assertIsNone(sheet_grid.name_date("count 03-04-2026.xlsx"))
+        self.assertEqual(sheet_grid.name_date("count 03-14-2026.xlsx").isoformat(),
+                         "2026-03-14")
 
     def test_the_step_reads_each_version_once_and_picks_up_new_ones(self):
         w = World()
@@ -496,7 +534,7 @@ class ExpiringLotsFromSheets(SheetAlerts):
         self.assertEqual(self.read(kinds=[ops.LOT_EXPIRING],
                                    may_read=lambda a: a != BOX)["gaps"], [])
 
-    def test_a_stale_reading_or_an_excluded_person_leaves_the_lot_unraised(self):
+    def test_a_stale_reading_leaves_the_lot_unraised_a_partner_taking_part_does_not(self):
         w = World()
         item(w, ())
         self.lots_sheet(w, [["SYNTH-ITEM", "L-77", "30", "kg", day(-20)]],
@@ -510,7 +548,8 @@ class ExpiringLotsFromSheets(SheetAlerts):
         self.lots_sheet(w, [["SYNTH-ITEM", "L-77", "30", "kg", day(-20)]],
                         participants=(OUTSIDE, EXCLUDED))
         self.run_lots(w)
-        self.assertEqual(self.read(kinds=[ops.LOT_EXPIRING])["gaps"], [])
+        # a partner on the sheet's message decides nothing when serving (owner 11-21/23)
+        self.assertEqual(len(self.read(kinds=[ops.LOT_EXPIRING])["gaps"]), 1)
         self.setUp()
         w = World()
         item(w, ())
@@ -576,9 +615,10 @@ class ItemOnHandSheets(SheetAlerts):
         self.assertEqual(hidden["rows"], [])
         self.assertEqual(hidden["withheld_counts"], {"withheld_not_readable": 1})
 
-    def test_people_first_an_excluded_person_or_an_unloaded_exclusion_shows_nothing(self):
+    def test_a_partner_taking_part_shows_the_row_and_an_unloaded_exclusion_shows_nothing(self):
+        # owner 2026-11-21/23 (ccf523b514): who took part decides nothing when serving
         conn, p, _a = self.world(participants=(OUTSIDE, EXCLUDED))
-        self.assertEqual(self.ask(conn, p)["rows"], [])
+        self.assertEqual(len(self.ask(conn, p)["rows"]), 1)
         self.setUp()
         conn, p, _a = self.world()
         blocked = self.ask(conn, p, guard=people(unavailable=True))

@@ -19,4 +19,11 @@ CREATE TABLE IF NOT EXISTS door_parts (
 """
 
 STORE = "ask_queries"
-STEPS = ((1, "initial", (_DDL,)), (2, "door_parts", (_DOOR_PARTS,)))
+# how each result gets its figures in the Ask session's own words (``plx.sql``'s ``about``,
+# owner 12-09: people read these, never the statement); one row per result that has them
+_DESCRIBED = """
+CREATE TABLE IF NOT EXISTS described (rid TEXT PRIMARY KEY, words TEXT NOT NULL);
+"""
+
+STEPS = ((1, "initial", (_DDL,)), (2, "door_parts", (_DOOR_PARTS,)),
+         (3, "described", (_DESCRIBED,)))

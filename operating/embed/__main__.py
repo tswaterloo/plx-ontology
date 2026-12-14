@@ -286,6 +286,15 @@ def embed(conn: Any, values: dict[str, str], *, kinds: Sequence[str] | None,
     because ``reuse_embeddings`` is one unbounded UPDATE, reuse is deferred whenever a write
     budget is active (the hash is encoded again and one bounded batch still writes every row
     of it)."""
+    from operating.pg import chunk_vectors
+    with chunk_vectors.loading(conn):
+        return _embed(conn, values, kinds=kinds, limit=limit, embedder=embedder, order=order,
+                      workers=workers, bulk=bulk, budget_seconds=budget_seconds,
+                      batch_size=batch_size, row_cap=row_cap, write_budget=write_budget, reuse=reuse)
+
+
+def _embed(conn, values, *, kinds, limit, embedder, order, workers, bulk, budget_seconds,
+           batch_size, row_cap, write_budget, reuse):
     from concurrent.futures import ProcessPoolExecutor
     import multiprocessing as mp
     if row_cap is not None and int(row_cap) < 1:
@@ -313,7 +322,9 @@ def embed(conn: Any, values: dict[str, str], *, kinds: Sequence[str] | None,
     reused = st.reuse_embeddings(conn, name) if reuse else 0
     todo = st.pending(conn, name, kinds, limit, order)
     bulk = len(todo) > BULK_MIN if bulk is None else bulk
-    from operating.pg import bulk as pgbulk
+    from operating.pg import bulk as pgbulk, chunk_vectors
+    if bulk and todo and chunk_vectors.narrow(conn):
+        bulk = False
     conn.commit()     # pending() left a transaction open: never hold it across the load
     meter = None
     if write_budget is not None:
@@ -469,8 +480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "reindex":
             from operating.pg import bulk as pgbulk
             conn = st.connect(config.settings().get("PLX_PG_DSN") or config.DEFAULT_DSN)
-            pgbulk.rebuild_vector_index(conn)
-            report = {"reindexed": pgbulk.vector_index_present(conn)}
+            report = pgbulk.rebuild_vector_index(conn)
         elif args.command == "run":
             report = run(args)
         elif args.command == "entities":

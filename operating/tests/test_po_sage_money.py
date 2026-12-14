@@ -3,8 +3,9 @@
 Sage's PO line serves no unit cost and its ``extended`` is the cost still outstanding (0 once
 the line is complete); the header states the outstanding sum and the cost received. So a
 completed Sage order and its lines state no price: its lines are ``not_stated`` (never
-``stated`` with a NULL price) and its total stays NULL, while ``received_value`` says what it
-received and ``outstanding`` what is still to come, each NULL (never 0) where a system states
+``stated`` with a NULL price) and its total is Sage's own document total as stated (0 once
+complete: never blanked, never replaced; ``sage_total`` names it Sage's), while
+``received_value`` says what it received and ``outstanding`` what is still to come, each NULL (never 0) where a system states
 none. The nightly invariants reconcile an order's outstanding with its lines' (row by row,
 ``numbers_invariants.po_outstanding``).
 Evidence label: isolated-fixture."""
@@ -84,8 +85,11 @@ class SageMoney(unittest.TestCase):
                          (NOT_STATED, None, None))
         self.assertEqual((line["outstanding"], line["outstanding_currency"]),
                          (Decimal("0.00"), "CAD"))
-        self.assertEqual((order["total"], order["total_basis"], order["lines_total"],
-                          order["lines_basis"]), (None, None, None, None))
+        # Sage's stated document total of 0 stays 0, said as Sage's own (owner 12-10: a
+        # view never blanks or replaces a stated value); what it received is beside it
+        self.assertEqual((order["total"], order["sage_total"], order["sage_total_currency"],
+                          order["lines_total"], order["lines_basis"]),
+                         (Decimal("0.00"), Decimal("0.00"), "CAD", None, None))
         self.assertEqual((order["received_value"], order["received_value_currency"]),
                          (Decimal("120.00"), "CAD"))
         self.assertEqual(order["outstanding"], Decimal("0.00"))
@@ -97,7 +101,8 @@ class SageMoney(unittest.TestCase):
         self.assertEqual((line["outstanding"], line["outstanding_currency"]),
                          (Decimal("50.00"), "CAD"))
         self.assertEqual(line["amount_basis"], NOT_STATED)
-        self.assertEqual((order["total"], order["total_basis"]), (Decimal("56.50"), "header"))
+        self.assertEqual((order["total"], order["sage_total"], order["portal_total"]),
+                         (Decimal("56.50"), Decimal("56.50"), None))
 
     def test_a_system_stating_no_outstanding_figure_is_null_never_zero(self):
         rd = _sage_order(complete=False)
@@ -111,7 +116,7 @@ class SageMoney(unittest.TestCase):
                           order["received_value"], row["outstanding"]), (None, None, None, None))
 
     def test_the_versions_moved_with_the_output(self):
-        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 16)
+        self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 24)
         self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 15)
 
 

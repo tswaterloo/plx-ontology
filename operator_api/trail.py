@@ -27,6 +27,11 @@ from operating import evidence_trail as et
 from . import models as m
 from .presentation import day_words
 
+# the due-date bases of trails stored before 12-08, when a date was worked out from a lead
+# time: shown as stored, labelled (no system stated them)
+OLD_LEAD_BASES = ("lead_time", "supplier_lead_time")
+OLD_METHOD = "worked out from lead time (old method)"
+
 MAX_PO_SUBJECTS = 2
 PO_SECONDS = 20.0          # one PO trail's budget inside an answer
 MATERIALS_SECONDS = 35.0
@@ -254,7 +259,10 @@ class Mapper:
             number.get("handle"), str) else None
         self.hidden += hidden
         return m.PoTrail(
-            due=m.DueDate(date=str(due["date"]), basis=due["basis"], source=due_source)
+            # a trail stored before 12-08 may hold a date worked out from a lead time: shown,
+            # never hidden, and labelled as the old method (no system stated it)
+            due=m.DueDate(date=str(due["date"]), basis=due["basis"], source=due_source,
+                          note=OLD_METHOD if due.get("basis") in OLD_LEAD_BASES else None)
             if due_source is not None else None,
             vendor_number=m.CitedText(value=str(number["value"])[:60], source=number_source)
             if number_source is not None else None,

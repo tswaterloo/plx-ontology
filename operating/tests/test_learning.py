@@ -22,6 +22,7 @@ from operating import autopilot_reading
 from operating import briefing as bf
 from operating import learning as L
 from operating import learning_signals as ls
+from operating.tests.autopilot_rules_model import RulesModel
 from operating.tests.test_autopilot import NOW, OURS_OID, Fixture
 
 ANA = "11111111-1111-4111-8111-111111111111"
@@ -527,6 +528,8 @@ class AssistLearnsAndRemembers(unittest.TestCase):
             with mock.patch("operating.autopilot_records._read",
                             lambda st, ids, props: {i: rows[i] for i in ids if i in rows}), \
                     mock.patch("operating.autopilot_records._v", lambda r, p: r.get(p)), \
+                    mock.patch.object(ls, "thread_participants", lambda st, people, convs: {
+                        "c1": ("partner@s.example",)}), \
                     mock.patch.object(ls, "replies_in_threads", lambda st, wants: {
                         w: (("Email:r1", "2026-10-09T12:00:00Z",
                              "Sam,\n\nOrder SO-1 shipped Fri 16 Oct.\n\nV") if w[0] == "c1"
@@ -534,7 +537,8 @@ class AssistLearnsAndRemembers(unittest.TestCase):
                 got = ls.from_reply_drafts(kept.path, None, people)
         self.assertEqual([(s.kind, s.person, s.data["reply"], s.data["message"]) for s in got],
                          [("draft_sent", ANA, "Email:r1", "Email:m1")])
-        self.assertEqual(got[0].people, ("sam@s.example",))
+        self.assertIn("partner@s.example", got[0].people)   # everyone on the thread is a counterpart
+        self.assertEqual(got[0].people, ("sam@s.example", "partner@s.example"))
         self.assertNotIn("SO-1", json.dumps(got[0].data))           # features only
         self.assertEqual(got[0].data["greeting"], "name_only")
 
@@ -579,6 +583,7 @@ class AutopilotUsesLessons(Fixture):
         q = ap.Queue(self.dir / "autopilot" / ap.QUEUE_FILE)
         try:
             return ap.run_cycle(st, q, ids, people=people(), environ=self.env, now=NOW,
+                                proposer=RulesModel(),
                                 landed_at=ap._iso(NOW - timedelta(minutes=2)), **kw)
         finally:
             st.close()
@@ -593,7 +598,7 @@ class AutopilotUsesLessons(Fixture):
         msg = self._po()
         left = self._ledger([ignored(i, OURS_OID) for i in range(8)])
         with mock.patch.dict(os.environ, {L.DIR_ENV: str(left)}):
-            out = Fixture.cycle(self, [msg])           # the queue under "q/": a replay's
+            out = Fixture.cycle(self, [msg], proposer=RulesModel())           # the queue under "q/": a replay's
         self.assertEqual(out["prepared"], {"customer_po": 1})
 
     def test_lessons_are_not_applied_once_the_exclusion_is_unavailable_or_covers_them(self):
@@ -666,9 +671,11 @@ class AutopilotUsesLessons(Fixture):
             self.cycle([second])
         (item,) = self.queue().items()
         draft = item["body"]["prepared"]["draft"]
-        self.assertEqual([c["address"] for c in draft.get("cc") or ()], [APPROVER])
+        # the excluded person is an ordinary recipient of a stated cc (who is named decides
+        # nothing); the owner's own address never is
+        self.assertEqual([c["address"] for c in draft.get("cc") or ()], [APPROVER, BOSS])
         self.assertEqual(draft["recipients"]["why"][APPROVER], "stated_cc")
-        self.assertEqual(draft["recipients"]["withheld"], 1)          # the excluded one
+        self.assertNotIn("withheld", draft["recipients"])
 
     def test_a_failing_lesson_never_stops_the_cycle(self):
         msg = self._po()

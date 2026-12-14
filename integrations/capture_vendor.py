@@ -14,9 +14,9 @@ own citation after ``<scheme>://`` (``ticket/42/comment/7``, ``order/450789469/l
   recipient, one of ``zendesk_scope.json`` ``order_recipients``); resource
   ``mail:<mailbox>``: whoever may read the order mailbox reads its queue, nobody else.
 * ``granola_note`` (``granola``): unit ``granola:<owner address>``; resource
-  ``mail:<owner address>``, as a meeting transcript is its organizer's. A note is saved only
-  after ``meeting_transcripts.admit`` clears every person in it against the people
-  exclusion; with no exclusion guard nothing is saved (``people_exclusion_unavailable``).
+  ``mail:<owner address>``, as a meeting transcript is its organizer's. A note is saved
+  through ``meeting_transcripts.admit`` whoever took part in it (owner 2026-12-13); with no
+  usable exclusion guard nothing is saved (``people_exclusion_unavailable``).
 * ``shopify_record`` (``shopify``): unit ``shopify:<shop label>``; resource the same.
 * ``edi_record`` (``edi``): unit ``edi:<drop>`` (one per configured drop folder or SFTP
   inbox, ``drop`` today); resource the same.

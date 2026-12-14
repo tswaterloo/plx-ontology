@@ -158,15 +158,26 @@ class Rule(Engine):
                 self.run_rules(w)
                 self.assertEqual(len(self.lines()), want)
 
-    def test_excluded_person_thread_is_not_judged_and_guard_down_blocks(self):
-        w = World()
-        self.thread(w, 1, last=12)
-        mail(w, day(11), sender=OUTSIDE, to=(OURS,), cc=(BOSS,), subject="Sample 2",
-             body="Please send a sample.", conversation="rd-2", n=62_000)
-        mail(w, day(10), sender=OURS, to=(OUTSIDE,), subject="Sample 2", body="On its way.",
-             conversation="rd-2", n=62_001)
+    def test_excluded_person_thread_is_served_skipped_for_tuning_and_guard_down_blocks(self):
+        # business rule 2026-11-21 (ccf523b514): who took part decides nothing when serving; the
+        # same rule run for tuning, eval or learning skips a thread an excluded person is on
+        def world():
+            w = World()
+            self.thread(w, 1, last=12)
+            made = [mail(w, day(11), sender=OUTSIDE, to=(OURS,), cc=(BOSS,), subject="Sample 2",
+                         body="Please send a sample.", conversation="rd-2", n=62_000),
+                    mail(w, day(10), sender=OURS, to=(OUTSIDE,), subject="Sample 2",
+                         body="On its way.", conversation="rd-2", n=62_001)]
+            for m_ in made:   # another customer's project, so it is a line of its own
+                w.link("Email.sent_by_customer", m_, self.customer(w, "b"))
+            return w
+        w = world()
         summary = self.run_rules(w)
-        self.assertEqual(summary["not_evaluated"][rd.RULE].get("participants_not_cleared"), 1)
+        self.assertIsNone(summary["not_evaluated"].get(rd.RULE, {}).get(
+            "participants_not_cleared"))
+        self.assertEqual(len(self.lines()), 2)
+        tuned = self.run_rules(world(), people=people().for_tuning())
+        self.assertEqual(tuned["not_evaluated"][rd.RULE].get("participants_not_cleared"), 1)
         self.assertEqual(len(self.lines()), 1)
         down = self.run_rules(w, people=people(unavailable=True))
         self.assertNotEqual(down["detectors"][rd.RULE], "complete")

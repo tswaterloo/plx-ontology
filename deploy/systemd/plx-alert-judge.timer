@@ -1,10 +1,11 @@
 [Unit]
-Description=PLX alerts by the model's judgement, every 3 hours
+Description=PLX alerts by the model's judgement, every 15 minutes (no model call when nothing changed)
 
 [Timer]
-OnCalendar=*-*-* 00/3:25:00
+OnBootSec=12min
+OnCalendar=*:7/15
 Persistent=true
-RandomizedDelaySec=120
+RandomizedDelaySec=60
 
 [Install]
 WantedBy=timers.target

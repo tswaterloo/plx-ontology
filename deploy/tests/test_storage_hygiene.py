@@ -295,6 +295,7 @@ class CliAndDeploymentWiringTests(unittest.TestCase):
                     "--no-usage-archive",
                     "--mirror-db", str(db_path),
                     "--scratch-dir", str(scratch),
+                    "--skip-offload",
                 ])
             self.assertEqual(rc, 0)
             out = json.loads(buf.getvalue())
@@ -323,8 +324,115 @@ class CliAndDeploymentWiringTests(unittest.TestCase):
         self.assertEqual(box_sys["plx-storage-hygiene.timer"]["late_h"], 28)
 
         auto_deploy = (ROOT / "deploy/ops/lander/auto_deploy.sh").read_text()
-        self.assertIn("prune --keep 4", auto_deploy)
+        self.assertIn("prune --keep 2", auto_deploy)
         self.assertNotIn("prune --keep 8", auto_deploy)
+
+
+class OffloadTests(unittest.TestCase):
+    """Step 4: cold closed entries of the growing home folders move to the other disk."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        root = Path(self._tmp.name)
+        self.home, self.dest, self.proc = root / "home", root / "d2" / "off", root / "proc"
+        (root / "d2").mkdir()
+        self.proj = self.home / ".claude/projects/-data-X"
+        self.proj.mkdir(parents=True)
+        self.proc.mkdir()
+
+    def _entry(self, name: str, days_ago: float, *, folder: bool) -> Path:
+        path = self.proj / name
+        if folder:
+            (path / "subagents").mkdir(parents=True)
+            (path / "subagents" / "a.jsonl").write_bytes(os.urandom(4096))
+            os.symlink("subagents/a.jsonl", path / "link")
+            for p in (path / "subagents" / "a.jsonl", path / "subagents", path):
+                _set_age(p, days_ago)
+        else:
+            path.write_bytes(os.urandom(2048))
+            _set_age(path, days_ago)
+        return path
+
+    def _hold(self, path: Path) -> None:
+        fd = self.proc / "4242" / "fd"
+        fd.mkdir(parents=True)
+        os.symlink(str(path), fd / "3")
+
+    def _run(self, **kw: object) -> dict:
+        kw.setdefault("require_other_disk", False)
+        return sh.hygiene_offload(self.home, self.dest, proc_dir=self.proc, floor_gb=0,
+                                  now=NOW, **kw)
+
+    def test_moves_only_cold_closed_entries_behind_a_symlink(self) -> None:
+        old_dir = self._entry("s1", 5, folder=True)
+        before = (old_dir / "subagents" / "a.jsonl").read_bytes()
+        old_file = self._entry("s1.jsonl", 5, folder=False)
+        fresh = self._entry("s2.jsonl", 1, folder=False)
+        held = self._entry("s3", 9, folder=True)
+        self._hold(held / "subagents" / "a.jsonl")
+        memory = self._entry("memory", 30, folder=True)
+        old_project = self.home / ".claude/projects/-tmp-old"
+        old_project.mkdir()
+        (old_project / "x.jsonl").write_text("{}")
+        for p in (old_project / "x.jsonl", old_project):
+            _set_age(p, 10)
+
+        out = self._run()
+
+        self.assertEqual(out["errors"], [])
+        self.assertEqual({Path(m["entry"]).name for m in out["moved"]},
+                         {"s1", "s1.jsonl", "-tmp-old"})   # the cold project moves whole
+        for path in (old_dir, old_file):
+            self.assertTrue(path.is_symlink())
+            target = self.dest / path.relative_to(self.home)
+            self.assertEqual(Path(os.readlink(path)), target)
+            self.assertFalse(target.is_symlink())
+        self.assertEqual((old_dir / "subagents" / "a.jsonl").read_bytes(), before)
+        self.assertTrue((old_dir / "link").is_symlink())       # inner symlink kept as one
+        self.assertFalse(list(self.proj.glob("*.offloading")))
+        for path in (fresh, held, memory):
+            self.assertFalse(path.is_symlink(), path)
+        self.assertIn({"entry": str(held), "why": "held open by a process"}, out["skipped"])
+        # a second run finds nothing new and moves nothing twice
+        again = self._run()
+        self.assertEqual(again["moved"], [])
+        self.assertEqual(again["errors"], [])
+
+    def test_a_project_folder_holding_memory_never_moves_whole(self) -> None:
+        # every file in the project is old, yet the folder holds the live auto-memory:
+        # only its closed sessions move; memory/ and the folder itself stay on this disk
+        session = self._entry("old-session.jsonl", 10, folder=False)
+        memory = self._entry("memory", 10, folder=True)
+        _set_age(self.proj, 10)
+
+        out = self._run()
+
+        self.assertEqual(out["errors"], [])
+        self.assertEqual([Path(m["entry"]).name for m in out["moved"]], ["old-session.jsonl"])
+        self.assertFalse(self.proj.is_symlink())
+        self.assertFalse(memory.is_symlink())
+        self.assertTrue(session.is_symlink())
+
+    def test_refusals_are_reported_never_silent(self) -> None:
+        cold = self._entry("s1.jsonl", 5, folder=False)
+        same_disk = self._run(require_other_disk=True)
+        self.assertEqual(same_disk["moved"], [])
+        self.assertIn("own disk", same_disk["errors"][0]["error"])
+
+        floor = sh.hygiene_offload(self.home, self.dest, proc_dir=self.proc, now=NOW,
+                                   floor_gb=10 ** 9, require_other_disk=False)
+        self.assertEqual(floor["moved"], [])
+        self.assertIn("GB free", floor["skipped"][0]["why"])
+
+        budget = self._run(max_seconds=-1)
+        self.assertEqual(budget["moved"], [])
+        self.assertEqual(budget["left"], 1)
+
+        missing = sh.hygiene_offload(self.home, Path(self._tmp.name) / "nope" / "off",
+                                     proc_dir=self.proc, now=NOW, require_other_disk=False)
+        self.assertIn("missing", missing["errors"][0]["error"])
+        self.assertFalse(cold.is_symlink())
 
 
 if __name__ == "__main__":

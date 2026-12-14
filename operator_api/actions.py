@@ -60,10 +60,40 @@ class ActionsMixin:
                           sender_oid=reader.session.subject_oid,
                           exclusion=ca.exclusion_for(env, getattr(self, "state_dir", None)),
                           today=self._today(), environ=env,
+                          history_domains=self._history_domains(),
                           thread=self.action_thread or self._read_thread,
                           chat_members=self.action_chat_members or self._read_chat_members,
                           attachment=lambda upload_id: self._action_attachment(reader,
                                                                                upload_id))
+
+    def _known_cache(self):
+        cache = getattr(self, "_known_domains_cache", None)
+        if cache is None:
+            pg = getattr(self, "pg", None)
+            if not callable(pg):
+                return None
+            from operating.known_domains import Cache
+            from operating import card_actions as _ca
+            env = self._actions_env()
+
+            def internal():
+                ctx = _ca.Context(actor_name="", sender=None, sender_oid=None,
+                                  exclusion=_ca.exclusion_for(env, getattr(self, "state_dir", None)),
+                                  today=self._today(), environ=env)
+                return ctx.internal_domains
+            cache = self._known_domains_cache = Cache(lambda: self.pg().connection(), internal)
+        return cache
+
+    def warm_known_domains(self) -> None:
+        """Start the background read of the known-domain set (API start)."""
+        cache = self._known_cache()
+        if cache is not None:
+            cache.refresh_async()
+
+    def _history_domains(self):
+        """The known-domain history reader (one expiring set), None without a database."""
+        cache = self._known_cache()
+        return cache.get if cache is not None else None
 
     def _action_attachment(self, reader: Reader, upload_id: str) -> Optional[dict[str, Any]]:
         """A file a card attaches: this reader's own kept upload and its bytes (None: not

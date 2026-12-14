@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 from operator_api import page_sql as ps
+from operator_api import late_po_rows as lpr
 from operator_api import work_log
 
 
@@ -79,7 +80,7 @@ class RecordParityTests(unittest.TestCase):
                      "handle": "api://b/1", "withheld": []}
         ids = {"api://b/1": {"object_type": "Batch", "object_id": "Batch:demo:1"}}
         with mock.patch.object(ps, "read", return_value=({"product": [prod], "product_stock": [],
-                                                          "product_batches": [batch_row],
+                                                          "product_batches": [batch_row], "product_expired_lots": [],
                                                           "views_as_of": []}, ids)):
             page = ps.item(object(), object(), "api://p/1")
         row_cells = page.sections[0].rows[0]
@@ -125,22 +126,77 @@ class RecordParityTests(unittest.TestCase):
         return {f.label: f.value for f in page.facts if "otal" in f.label}
 
     def test_a_po_whose_lines_disagree_shows_both_and_a_null_total_says_no_price(self):
-        facts = self._po_page(total=Decimal("343"), lines_total=Decimal("93100"), header_lines_differ=True,
-                              total_basis="header")
+        # the order's total and its lines' sum are two statements: both said, neither chosen
+        facts = self._po_page(total=Decimal("343"), lines_total=Decimal("93100"))
         self.assertEqual(facts["Total"].money.amount, "343")
-        self.assertEqual(facts["Lines total"].money.amount, "93100")
-        agree = self._po_page(total=Decimal("100"), lines_total=Decimal("105"), header_lines_differ=False,
-                              total_basis="header")
-        self.assertNotIn("Lines total", agree)
-        unpriced = self._po_page(total=None, lines_total=None, header_lines_differ=None)
+        self.assertEqual(facts["Lines total (before tax)"].money.amount, "93100")
+        agree = self._po_page(total=Decimal("100"), lines_total=Decimal("105"))
+        self.assertEqual(agree["Lines total (before tax)"].money.amount, "105")
+        unpriced = self._po_page(total=None, lines_total=None)
         self.assertEqual(unpriced["Total"].text, "No price on record")
+
+    def test_a_po_page_leads_with_its_total_then_the_lines_then_before_tax_and_tax(self):
+        # owner-approved screens 12-10: the page's headline is the order's total (Sage's is
+        # what is still outstanding with tax) with the lines' sum and Sage's received value
+        # under it; the amounts before tax and the tax (12-14) follow, never ahead of it
+        import re
+        money = re.compile(r"^(Total|Before tax|Tax|Outstanding with tax|Lines total|Received)\b")
+
+        def labels(**header):
+            row = {"po_number": "PO-1", "supplier": "Azelis", "supplier_handle": "s1",
+                   "status": "closed", "requested_date": None, "promised_date": None,
+                   "handle": "po-h1", **header}
+            with mock.patch.object(ps, "read", return_value=(
+                    {"purchase_order": [row], "purchase_order_lines": [],
+                     "views_as_of": []}, {})):
+                page = ps.order(object(), object(), "purchase_order", "po-h1")
+            return [f.label for f in page.facts if money.match(f.label)]
+        both = {f"{s}_{fig}": v for s in ("portal", "filemaker")
+                for fig, v in (("subtotal", Decimal("3510.72")), ("tax", Decimal("0")),
+                               ("total", Decimal("3510.72")))}
+        both.update({f"{k}_currency": "USD" for k in list(both)})
+        self.assertEqual(labels(source_systems="filemaker,portal", lines_total=Decimal("3510.72"),
+                                lines_total_currency="USD", lines_basis="unverified", **both),
+                         ["Total (Portal, FileMaker)",
+                          "Lines total (before tax), " + lpr.UNVERIFIED_LINES,
+                          "Before tax (Portal, FileMaker)", "Tax (Portal, FileMaker)"])
+        self.assertEqual(labels(source_systems="sage", sage_total=Decimal("0"),
+                                sage_total_currency="USD", sage_tax=Decimal("0"),
+                                sage_tax_currency="USD", received_value=Decimal("191178"),
+                                received_value_currency="USD"),
+                         ["Outstanding with tax (Sage)", "Received (Sage, before tax)",
+                          "Tax (Sage)"])
+        # systems that differ: each total, still ahead of every amount before tax
+        self.assertEqual(labels(source_systems="bc,portal", portal_total=Decimal("10"),
+                                portal_total_currency="USD", bc_total=Decimal("12"),
+                                bc_total_currency="USD", bc_subtotal=Decimal("11"),
+                                bc_subtotal_currency="USD"),
+                         ["Total (Portal)", "Total (BC)", "Before tax (BC)"])
+        with self.assertRaises(ValueError):   # an unknown entry fails, never dropped
+            with mock.patch.object(ps, "_PO_MONEY", (("guess", "X", "x"),)):
+                ps.po_money_facts({})
+
+    def test_a_cancelled_filemaker_order_says_cancel_beside_the_rules_status(self):
+        # owner 12-10: FileMaker's own word is shown as written, never only mapped to closed
+        row = {"po_number": "PO-1", "supplier": "Azelis", "supplier_handle": "s1",
+               "status": "closed", "status_reason": "cancelled", "requested_date": None,
+               "promised_date": None, "source_systems": "filemaker,portal", "handle": "po-h1",
+               "filemaker_status": "Cancel", "portal_status": "Cancel"}
+        with mock.patch.object(ps, "read", return_value=(
+                {"purchase_order": [row], "purchase_order_lines": [], "views_as_of": []}, {})):
+            page = ps.order(object(), object(), "purchase_order", "po-h1")
+        facts = {f.label: f.value for f in page.facts}
+        self.assertEqual((facts["FileMaker says"].text, facts["Portal says"].text),
+                         ("Cancel", "Cancel"))
+        self.assertIn("Status", facts)
+        self.assertNotIn("Sage complete", facts)
 
     def test_a_po_total_no_trusted_line_backs_says_so_and_the_lines_say_how_many_are_unpriced(self):
         header = {"po_number": "PO-1", "supplier": "Azelis", "supplier_handle": "s1",
                   "status": "open", "requested_date": None, "promised_date": None,
                   "source_systems": "portal", "handle": "po-h1", "total": None,
-                  "total_basis": "lines_unverified", "total_currency": "USD",
-                  "lines_total": None, "lines_total_currency": None, "line_count": 3}
+                  "total_currency": "USD", "lines_total": Decimal("500"),
+                  "lines_total_currency": "USD", "lines_basis": "unverified", "line_count": 3}
         line = {"item_code": "A", "description": "x", "ordered_quantity": Decimal("2"),
                 "unit_price": None, "line_total": None, "withheld": []}
         priced = {**line, "unit_price": Decimal("3"), "line_total": Decimal("6")}
@@ -150,7 +206,11 @@ class RecordParityTests(unittest.TestCase):
                  "views_as_of": []}, {})):
             page = ps.order(object(), object(), "purchase_order", "po-h1")
         facts = {f.label: f.value for f in page.facts}
-        self.assertIn("No verified price", facts["Total"].text)
+        # the lines' sum as stated, said unverified (its figure may be an extended amount)
+        unverified = [label for label in facts if label.startswith("Lines total")]
+        self.assertEqual(len(unverified), 1)
+        self.assertIn("unverified", unverified[0])
+        self.assertEqual(facts[unverified[0]].money.amount, "500")
         # two lines carry no price; the one the reader may not see is not counted as unpriced
         self.assertIn("2 of 4 lines have no verified price and are counted in no sum",
                       page.sections[0].note)

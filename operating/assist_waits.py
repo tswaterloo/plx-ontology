@@ -12,9 +12,9 @@ There is no fixed default: when the message states no date, the matter is due af
 OWN measured lag (the 75th percentile, over the answered waits or kept promises in their mail), and
 a person with no such history gets the matter shown at once asking when to look for it
 (``next_act = 'ask_person'``, due NULL). A wait stays out of the list until it is due
-(``assist_matters.as_items``). A wait closes when someone else writes in the thread after it; a
-promise when the person writes in the thread after it (``reverify``). Automated IT/system monitoring
-readings are never turned into wait or promise matters. One statement per bulk step; no per-matter
+(``assist_matters.as_items``). A wait or a promise closes only when the settle judge reads a
+later message as answering the wait or keeping the promise (``assist_settle``, the reason kept and
+shown); never by any later message, by age or by a shared title (audit 12-08 F2, F3, F5). One statement per bulk step; no per-matter
 loop.
 Evidence: isolated-fixture (``operating/tests/test_assist_waits.py``); live-unverified."""
 from __future__ import annotations
@@ -27,9 +27,6 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from operating.crypto import app_seal
 SCHEMA = "assist"
-SAME_EVENT_WINDOW_SECONDS = 120.0
-STALE_WAIT_PROMISE_DAYS = 30
-DUPLICATE_WINDOW_DAYS = 14
 
 _WAIT_LEAD_RE = re.compile(
     r"^(?:(?:still\s+)?waiting\s+(?:for|on)\s+|awaiting\s+|no\s+answer\s+yet\s+from\s+[^:]+:\s*)",
@@ -63,11 +60,10 @@ _WAIT_FROM_SELF_RE = re.compile(  # guard-ok: English first-person pronouns in w
 _PROMISE_LEAD_RE = re.compile(r"^you\s+said\s*:\s*", re.IGNORECASE)
 _POSSESSIVE_RE = re.compile(r"(?:'s|\u2019s)\b", re.IGNORECASE)
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
-_CODE_TOKEN_RE = re.compile(r"^[a-z]*\d+[a-z0-9]*$")
 _GENERIC_COUNTERPARTS = frozenset({
     "them", "the", "a", "an", "someone", "whoever", "source", "unknown", "none", "n/a",
 })
-# guard-ok: English grammatical stopwords stripped only when checking same-moment promise/conversation topic overlap.
+# guard-ok: English grammatical stopwords stripped from names before comparing a counterpart's name words.
 _TOPIC_STOPWORDS = frozenset({
     "the", "a", "an", "to", "for", "of", "on", "in", "is", "are", "was", "were",
     "and", "or", "with", "from", "by", "at", "it", "this", "that", "be", "has", "have",
@@ -350,47 +346,6 @@ def build_wait_title(said: Any, counterpart: Any) -> str:
     return title
 
 
-def _normalize_token(tok: str) -> str:
-    if len(tok) >= 5 and tok.endswith("s") and not tok.endswith(("ss", "us", "is")):
-        return tok[:-1]
-    return tok
-
-
-def _topic_tokens(text: Any) -> set[str]:
-    cleaned = _PROMISE_LEAD_RE.sub("", _clean_text(text))
-    cleaned = _POSSESSIVE_RE.sub("", cleaned).lower()
-    out: set[str] = set()
-    for raw in _TOKEN_RE.findall(cleaned):
-        if len(raw) < 2:
-            continue
-        tok = _normalize_token(raw)
-        if tok in _TOPIC_STOPWORDS or raw in _TOPIC_STOPWORDS:
-            continue
-        out.add(tok)
-    return out
-
-
-def topic_tokens_overlap(left: Any, right: Any) -> bool:
-    """Whether two short work descriptions refer to the same topic (used only to merge a
-    promise with a same-owner conversation matter within ``SAME_EVENT_WINDOW_SECONDS``)."""
-    ta = _topic_tokens(left)
-    tb = _topic_tokens(right)
-    if not ta or not tb:
-        return False
-    shared = ta & tb
-    if not shared:
-        return False
-    small = min(len(ta), len(tb))
-    if len(shared) >= 2 and (len(shared) / small) >= 0.5:
-        return True
-    if len(shared) >= 3 and (len(shared) / small) >= 0.4:
-        return True
-    has_code = any(_CODE_TOKEN_RE.match(t) for t in shared)
-    if has_code and len(shared) >= 2:
-        return True
-    return False
-
-
 def _reading_pairs(sources: Any) -> set[tuple[str, str]]:
     if not isinstance(sources, Mapping):
         return set()
@@ -402,12 +357,6 @@ def _reading_pairs(sources: Any) -> set[tuple[str, str]]:
     if isinstance(pr, (list, tuple)) and len(pr) >= 2:
         out.add((str(pr[0]), str(pr[1])))
     return out
-
-
-def _within_window(a: Any, b: Any, window_s: float = SAME_EVENT_WINDOW_SECONDS) -> bool:
-    if not isinstance(a, dt.datetime) or not isinstance(b, dt.datetime):
-        return False
-    return abs((a - b).total_seconds()) <= window_s
 
 
 def _matches_conversation(
@@ -424,13 +373,11 @@ def _matches_conversation(
     if subject_key and conv.get("subject_key") == subject_key:
         return True
     conv_readings = _reading_pairs(conv.get("sources"))
-    if readings and conv_readings and (readings & conv_readings):
-        return True
-    if _within_window(basis_at, conv.get("basis_at")):
-        conv_text = f"{conv.get('title') or ''} {conv.get('detail') or ''}"
-        if topic_tokens_overlap(topic_text, conv_text):
-            return True
-    return False
+    # one by keys only (the same thread, the same message's reading); a promise and a
+    # conversation written near the same moment with shared words are two items (audit
+    # 12-08 F5: shared words merged different asks)
+    del basis_at, topic_text
+    return bool(readings and conv_readings and (readings & conv_readings))
 
 
 def _build_conv_enrichment(
@@ -686,41 +633,6 @@ logged AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
            WHERE u.fresh OR u.basis_at > o.basis_at RETURNING what)
 SELECT (SELECT count(*) FROM up), (SELECT count(*) FROM logged WHERE what = 'opened')"""
 
-_CLOSE = f"""
-WITH m AS (
-  SELECT m.matter_id, m.kind, m.owner_person, m.subject_key, m.basis_at,
-         m.sources->'readings'->-1->>0 AS src,
-         coalesce((SELECT o.addrs FROM biz.mailbox_owners o WHERE o.mailbox = m.owner_person),
-                  '{{}}') AS mine
-  FROM {SCHEMA}.matters m WHERE m.kind IN ('wait', 'promise') AND m.state = 'open'),
-v AS (
-  SELECT m.matter_id, CASE
-    WHEN m.src = 'emails' AND m.kind = 'wait' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
-         WHERE e.thread = m.subject_key AND e.received_at > m.basis_at
-           AND NOT lower(e.sender) = ANY (SELECT lower(a) FROM unnest(m.mine) a)) THEN 'answered'
-    WHEN m.src = 'emails' AND m.kind = 'promise' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
-         WHERE e.thread = m.subject_key AND e.received_at > m.basis_at
-           AND lower(e.sender) = ANY (SELECT lower(a) FROM unnest(m.mine) a)) THEN 'kept'
-    WHEN m.src = 'teams_messages' AND m.kind = 'wait' AND EXISTS (SELECT 1
-         FROM {_comms_rel('teams_messages')} t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
-           AND t.sender LIKE '{{%%' AND t.sender::jsonb->>'id' <> m.owner_person) THEN 'answered'
-    WHEN m.src = 'teams_messages' AND m.kind = 'promise' AND EXISTS (SELECT 1
-         FROM {_comms_rel('teams_messages')} t WHERE t.chat = m.subject_key AND t.created_at > m.basis_at
-           AND t.sender LIKE '{{%%' AND t.sender::jsonb->>'id' = m.owner_person) THEN 'kept'
-    -- a later message of the thread from the other side read as settling what was asked or
-    -- promised (assist_readings.answers_earlier; 12-02: Crown thanked for the fill update)
-    WHEN m.kind = 'promise' AND EXISTS (SELECT 1 FROM {SCHEMA}.readings o WHERE o.source = m.src
-         AND o.thread_key = m.subject_key AND o.said_at > m.basis_at AND o.status = 'ok'
-         AND o.answers_earlier AND NOT coalesce(o.needs_act, true)
-         AND o.sender_person IS DISTINCT FROM m.owner_person) THEN 'settled_later'
-    END AS why FROM m),
-upd AS (UPDATE {SCHEMA}.matters mm SET state = 'done', done_reason = v.why, done_at = now()
-        FROM v WHERE mm.matter_id = v.matter_id AND v.why IS NOT NULL RETURNING mm.matter_id, v.why),
-lg AS (INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
-       SELECT matter_id, 'closed', jsonb_build_object('reason', why) FROM upd RETURNING 1)
-SELECT count(*) FROM upd"""
-
-
 _CLOSE_INVERTED = f"""
 WITH x AS (SELECT * FROM jsonb_to_recordset(%(rows)s::jsonb) AS x(owner_person text, subject_key text)),
 upd AS (UPDATE {SCHEMA}.matters m SET state = 'done', done_reason = 'inverted_direction', done_at = now()
@@ -745,16 +657,14 @@ def _load_open_conversations(pg: Any) -> dict[str, list[dict[str, Any]]]:
 def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
     """Promise and wait matters from the readings of messages the person sent.
 
-    - Skips automated IT/system monitoring noise readings.
+    - Skips the Workbench agent's own notifications (``is_agent_notification``).
     - When a promise matches an open conversation matter for the same owner (same
-      thread, overlapping source reading, or basis within 120s with overlapping topic
-      tokens), enriches that conversation matter instead of opening a duplicate
+      thread or overlapping source reading: keys only), enriches that conversation matter instead of opening a duplicate
       ``promise`` row.
     - Builds plain-English ``wait`` titles naming what is waited for and populates
       ``counterpart`` cleanly at creation time.
     """
     from operating import assist_matters as am
-    from operating.assist_readings import is_automated_system_alert
 
     rows = pg.execute(_candidates_sql(), {"tz": tz}).fetchall()
     if not rows:
@@ -775,15 +685,8 @@ def open_from_readings(pg: Any, tz: str) -> dict[str, int]:
          counterpart, counterpart_party, summary, act, quote, audiences, markings,
          e_sender, e_subject, to_addrs, t_sender, t_subject, mine_addrs,
          needs_act, actor_person, reading_promise, from_side) in rows:
-        msg_sender = e_sender if source == "emails" else t_sender
         msg_subject = e_subject if source == "emails" else t_subject
-        if is_automated_system_alert(
-            sender=msg_sender,
-            subject=msg_subject,
-            summary=summary or said,
-            note=act,
-            message=quote,
-        ) or is_agent_notification(summary, said, quote, msg_subject):
+        if is_agent_notification(summary, said, quote, msg_subject):
             noise_skipped += 1
             continue
 
@@ -959,126 +862,9 @@ def reconcile_duplicate_promises(pg: Any) -> dict[str, int]:
     return {"merged": len(verdicts)}
 
 
-_AGE_STALE_SQL = f"""
-WITH upd AS (
-  UPDATE {SCHEMA}.matters m
-  SET state = 'done', done_reason = 'stale_aged_out', done_at = now()
-  WHERE m.kind IN ('wait', 'promise')
-    AND m.state = 'open'
-    AND coalesce(m.touched_at, m.basis_at) < %(cutoff)s
-    AND (m.due_at IS NULL OR m.due_at < %(cutoff)s)
-    AND NOT EXISTS (
-      SELECT 1 FROM {SCHEMA}.matter_log l
-      WHERE l.matter_id = m.matter_id AND l.what = 'requested' AND l.at >= %(cutoff)s
-    )
-  RETURNING m.matter_id
-),
-lg AS (
-  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
-  SELECT matter_id, 'closed', jsonb_build_object('reason', 'stale_aged_out')
-  FROM upd RETURNING 1
-)
-SELECT count(*) FROM upd"""
-
-
-def _open_waits_and_promises_sql() -> str:
-    return f"""
-SELECT matter_id, owner_person, kind, subject_key, sources, basis_at,
-       title, detail, counterpart, plan_status
-FROM {app_seal.relation(_MT, named=True)}
-WHERE kind IN ('wait', 'promise') AND state = 'open'"""
-
-
-def reconcile_duplicate_waits(
-    pg: Any,
-    *,
-    window_days: int = DUPLICATE_WINDOW_DAYS,
-) -> dict[str, int]:
-    """Conservatively close older exact-duplicate open ``promise`` / ``wait`` matters for the
-    same owner within ``window_days``, keeping the newest (or drafted) item and never merging
-    items referencing different order/PO/lot codes."""
-    from operating import assist_matters as am
-    from operating import assist_plan_hygiene as aph
-
-    cols = ("matter_id", "owner_person", "kind", "subject_key", "sources", "basis_at",
-            "title", "detail", "counterpart", "plan_status")
-    rows = [dict(zip(cols, r)) for r in pg.execute(_open_waits_and_promises_sql()).fetchall()]
-    if len(rows) < 2:
-        return {"closed": 0}
-
-    groups: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-    for row in rows:
-        title_key = aph.canonical_title_key(row.get("title") or "")
-        if len(title_key) < 8:
-            continue
-        owner = str(row.get("owner_person") or "").strip().lower()
-        kind = str(row.get("kind") or "").strip().lower()
-        cp = re.sub(r"\s+", " ", str(row.get("counterpart") or "").strip().lower())
-        groups.setdefault((owner, kind, title_key, cp), []).append(row)
-
-    window_sec = max(0, int(window_days)) * 86400
-    verdicts: list[dict[str, str]] = []
-    min_dt = dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-
-    for members in groups.values():
-        if len(members) < 2:
-            continue
-        members.sort(
-            key=lambda r: (
-                r.get("plan_status") in ("drafted", "needs_you"),
-                r.get("basis_at") or min_dt,
-                str(r.get("matter_id") or ""),
-            ),
-            reverse=True,
-        )
-        kept: list[tuple[Optional[dt.datetime], frozenset[str], frozenset[str]]] = []
-        for item in members:
-            basis = item.get("basis_at")
-            codes = aph.distinct_codes(f"{item.get('title') or ''} {item.get('detail') or ''}")
-            srcs = item.get("sources") if isinstance(item.get("sources"), Mapping) else {}
-            recs = frozenset(str(x).strip().lower() for x in (srcs.get("records") or ()) if x)
-            is_dup = False
-            for prev_basis, prev_codes, prev_recs in kept:
-                if prev_codes != codes or prev_recs != recs:
-                    continue
-                if isinstance(basis, dt.datetime) and isinstance(prev_basis, dt.datetime):
-                    if abs((prev_basis - basis).total_seconds()) > window_sec:
-                        continue
-                is_dup = True
-                break
-            if is_dup:
-                verdicts.append({
-                    "matter": str(item["matter_id"]),
-                    "state": "done",
-                    "reason": "duplicate_superseded",
-                })
-            else:
-                kept.append((basis, codes, recs))
-
-    if verdicts:
-        am.set_states(pg, verdicts)
-    return {"closed": len(verdicts)}
-
-
-def age_stale_waits(
-    pg: Any,
-    *,
-    now: Optional[dt.datetime] = None,
-    days: int = STALE_WAIT_PROMISE_DAYS,
-) -> dict[str, int]:
-    """Age out unacted ``promise`` and ``wait`` matters older than ``days`` past their last
-    activity and due date (preserving any item with a recent draft request, and never touching
-    ``conversation`` / ``task`` / ``approval`` / ``record`` matters)."""
-    stamp = now or dt.datetime.now(dt.timezone.utc)
-    cutoff = stamp - dt.timedelta(days=max(1, int(days)))
-    aged = int(pg.execute(_AGE_STALE_SQL, {"cutoff": cutoff}).fetchone()[0])
-    return {"aged_out": aged}
-
-
 def reverify(pg: Any, *, now: Optional[dt.datetime] = None) -> dict[str, int]:
-    """Close a wait someone answered and a promise the person kept, then deduplicate exact
-    within-14d duplicates and age out stale >30d unacted promises/waits."""
-    closed = int(pg.execute(_CLOSE).fetchone()[0])
-    dup = reconcile_duplicate_waits(pg)["closed"]
-    aged = age_stale_waits(pg, now=now)["aged_out"]
-    return {"closed": closed, "duplicates_closed": dup, "stale_aged_out": aged}
+    """Nothing is closed here any more (audit 12-08): a wait is answered and a promise kept
+    only when the settle judge reads a later message as settling it (``assist_settle``),
+    never by any later message, by age or by a shared title. Kept for the cycle's shape."""
+    del pg, now
+    return {"closed": 0}

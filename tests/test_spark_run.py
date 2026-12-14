@@ -498,7 +498,7 @@ class LoginPreflight(unittest.TestCase):
     """A Spark whose Claude login is missing or expired stops the run at its start (exit 95)
     with the reason, instead of every Claude call answering "Not logged in"."""
 
-    def run_with(self, expires_in, skip=False):
+    def run_with(self, expires_in, skip=False, *, profile=None, missing=None):
         import json
         import time
         home = Path(tempfile.mkdtemp())
@@ -506,7 +506,7 @@ class LoginPreflight(unittest.TestCase):
         for d in ("plx-workbench", "autopilot"):
             cred = home / "plx-ai/home" / d / ".claude/.credentials.json"
             cred.parent.mkdir(parents=True)
-            if expires_in is not None:
+            if expires_in is not None and d != missing:
                 cred.write_text(json.dumps({"claudeAiOauth": {
                     "accessToken": "x", "expiresAt": (time.time() + expires_in) * 1000}}))
         # a stand-in ssh that runs the remote python here (HOME = the fake Spark home) and
@@ -514,15 +514,32 @@ class LoginPreflight(unittest.TestCase):
         bin_ = home / "bin"
         bin_.mkdir()
         (bin_ / "ssh").write_text(
-            '#!/bin/sh\nfor a in "$@"; do case "$a" in true) exit 0;; python3) exec python3 -;; esac; '
+            '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in true) exit 0;; python3) exec "$@";; esac; shift; '
             'done\nexit 1\n')
         (bin_ / "ssh").chmod(0o755)
         env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
         env.update(PATH=f"{bin_}:{env['PATH']}", HOME=str(home), PLX_SPARK_SSH_CONFIG="/dev/null")
+        env.pop("SPARK_LOGIN_PROFILE", None)
+        env.pop("SPARK_SKIP_LOGIN_CHECK", None)
+        if profile:
+            env["SPARK_LOGIN_PROFILE"] = profile
         if skip:
             env["SPARK_SKIP_LOGIN_CHECK"] = "1"
         return subprocess.run(["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--", "true"],
                               cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+
+    def test_single_profile_preflight_ignores_only_the_unused_profile(self):
+        from operating import chat_ask_model as cam
+        for profile, unused, home in (
+                ("autopilot", "plx-workbench", "/var/lib/plx-autopilot/claude-home"),
+                ("plx-workbench", "autopilot", "/var/lib/plx-workbench")):
+            # The Spark receives the same effective home as the wrapper selects.
+            override = {} if profile == "autopilot" else {cam.HOME_ENV: home}
+            self.assertEqual(spec.passed_env(override, []).get(cam.HOME_ENV, cam.CLAUDE_HOME), home)
+            self.assertEqual(self.run_with(3600, profile=profile, missing=unused).returncode, 97)
+            self.assertEqual(self.run_with(3600, profile=profile, missing=profile).returncode, 95)
+            self.assertEqual(self.run_with(3600, missing=unused).returncode, 95)
+        self.assertEqual(self.run_with(3600, profile="unmapped").returncode, 2)
 
     def test_missing_or_expired_login_stops_the_run_a_valid_one_goes_on(self):
         for left in (None, -50, 30):

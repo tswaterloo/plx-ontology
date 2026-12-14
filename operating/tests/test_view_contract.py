@@ -168,14 +168,86 @@ def native(s, otype: str, binding: str, key: str, values: dict) -> str:
     return oid
 
 
+class EveryCopyIsShown(unittest.TestCase):
+    """Owner 12-08: no copy outranks another. A column holds a value only when every copy
+    stating it states the same; where they differ it is empty (none picked) and the row lists
+    every copy's statement with its origin and capture time, a marked copy apart."""
+
+    @staticmethod
+    def copy(binding: str, key: str, values: dict, marks: str = "[]",
+             lineage: str = "fm_bronze") -> bv.Rec:
+        oid = f"AssemblyOrder:{binding}:{key}"
+        r = rec(binding, oid, "AssemblyOrder")
+        handle = next(iter(r.handles))
+        r.lineages.add(lineage)
+        for prop, value in values.items():
+            r.cells[prop] = [bv.Cell(value, None, None, f"row.{prop}", "2026-12-08T10:00:00Z",
+                                     marks if prop == "line" else "[]", handle, lineage=lineage)]
+        return r
+
+    def test_every_record_view_carries_every_copys_statements(self):
+        for name, v in _all_views().items():
+            if v.classed:
+                self.assertIsNotNone(v.col(bv.COPIES_COL), name)
+                self.assertIsNotNone(v.col(bv.MARKED_COPIES_COL), name)
+
+    def test_copies_that_differ_leave_the_column_empty_and_are_all_listed(self):
+        portal = self.copy("portal.app_manufacturing_order", "x",
+                           {"line": "1", "code": "AO-1", "status": "Realized"})
+        fm = self.copy("portal.fm_assembly_order", "1",
+                       {"line": "10", "code": "AO-1", "status": " realized ", "mo": "MO-9"},
+                       marks='["finance"]')
+        staged = self.copy("portal.app_manufacturing_order", "a", {"code": "AO-1-9", "lot": "L1"},
+                           lineage="gold_native_staging")
+        thing = bv.Thing(sorted([fm, staged, portal], key=bv.listing_key))
+        self.assertEqual(thing.members, [portal, fm, staged])   # a staging copy last
+        row = bv.Row(thing)
+        # 1 and 10: none picked, and no other property fills the column instead
+        self.assertIsNone(bv.fill(row, thing, "production_line", "line"))
+        self.assertIsNone(bv.fill(row, thing, "production_line", "mo"))
+        self.assertIsNone(row.values["production_line"])
+        # the same value (case and spacing aside): shown; a staging copy's other code is
+        # plumbing, never a disagreement; it speaks only where no other copy states a value
+        self.assertEqual(bv.fill(row, thing, "order_number", "code"), "AO-1")
+        self.assertEqual(bv.fill(row, thing, "status", "status"), "Realized")
+        self.assertEqual(bv.fill(row, thing, "lot", "lot"), "L1")
+        self.assertEqual(bv.pick(thing, "line"), (None, None))
+        plain, marked = (json.loads(x) for x in bv.row_copies(row))
+        self.assertEqual([(c["system"], c["value"], c["captured_at"], c["lineage"])
+                          for c in plain["code"]],
+                         [("portal", "AO-1", "2026-12-08T10:00:00Z", "fm_bronze"),
+                          ("filemaker", "AO-1", "2026-12-08T10:00:00Z", "fm_bronze"),
+                          ("portal", "AO-1-9", "2026-12-08T10:00:00Z", "gold_native_staging")])
+        # the finance-marked copy is listed apart: a reader without finance keeps the rest
+        self.assertEqual([c["value"] for c in plain["line"]], ["1"])
+        self.assertEqual([c["value"] for c in marked["line"]], ["10"])
+        self.assertNotIn(bv.COPIES_COL, row.col_marks)
+        self.assertEqual(json.loads(row.col_marks[bv.MARKED_COPIES_COL]), ["finance"])
+        self.assertEqual(set(row.col_reads[bv.MARKED_COPIES_COL]), {fm.object_id})
+        # a plain count per property: listed, and those whose copies state more than one value
+        self.assertEqual(row.copies_listed, ("code", "line", "status"))
+        self.assertEqual(row.copies_differ, ("code", "line"))
+
+    def test_one_statement_or_a_joined_records_copies_list_nothing(self):
+        portal = self.copy("portal.app_manufacturing_order", "x", {"line": "1"})
+        fm = self.copy("portal.fm_assembly_order", "1", {"code": "AO-1"})
+        thing = bv.Thing([portal, fm])
+        row = bv.Row(thing)
+        other = bv.Thing([self.copy("portal.fm_assembly_order", "2", {"code": "AO-2"}),
+                          self.copy("portal.app_manufacturing_order", "y", {"code": "AO-3"})])
+        row.add_thing(other)   # a joined record's copies are on its own row
+        self.assertEqual(bv.row_copies(row), (None, None))
+        self.assertEqual(bv.row_copies(bv.Row(bv.Thing([portal]))), (None, None))
+
+
 class UnknownIsNull(unittest.TestCase):
     @staticmethod
     def num(value: str, path: str) -> bv.Cell:
         return bv.Cell(value, bv.Decimal(value), "CAD", path, 0, "[]", "api://x/1@1")
 
-    def test_every_blank_is_declared_per_source_and_field_kind_with_its_signal(self):
+    def test_every_unset_reading_is_declared_per_source_and_field_kind_with_its_signal(self):
         seen = set()
-        for b in bv.BLANKS:
+        for b in (*contract.UNSET_READINGS, *bv.BLANKS):
             self.assertIn(b.kind, contract.FIELD_KINDS, b)
             self.assertGreater(len(b.signal), 60, b)
             self.assertNotIn((b.binding, b.kind), seen, b)
@@ -183,37 +255,20 @@ class UnknownIsNull(unittest.TestCase):
             self.assertTrue(b.fields or b.kind == contract.DATE, b)
             self.assertTrue(b.values, b)
 
-    def test_a_sources_default_is_no_value_and_a_real_zero_stays_zero(self):
-        for binding, path in (("bc.customers", "row.creditLimit"), ("bc.items", "row.unitPrice"),
-                              ("portal.sage_oe_invoice_detail", "row.cosuntcst")):
-            self.assertIsNotNone(bv.declared_blank(binding, self.num("0", path)), binding)
-            self.assertIsNotNone(bv.declared_blank(binding, self.num("0.00", path)), binding)
-            self.assertIsNone(bv.declared_blank(binding, self.num("12.50", path)), binding)
-        # a 0 no rule declares stays a value: another source, another field of the source
-        for binding, path in (("portal.app_sales_order_line", "row.unit_price"),
-                              ("portal.sage_oe_invoice_detail", "row.unitprice"),
-                              ("bc.sales_invoice_lines", "row.unitPrice"),
-                              ("bc.purchase_receipt_lines", "row.unitCost")):
-            self.assertIsNone(bv.declared_blank(binding, self.num("0", path)), binding)
-
-    def test_pick_reads_the_next_copy_and_money_leaves_a_default_out(self):
+    def test_a_stated_zero_is_kept_by_pick_and_money_whoever_its_source(self):
         def card(oid: str, price: str) -> bv.Rec:
             r = rec("bc.items", oid)
             r.cells["bc_unit_price"] = [self.num(price, "row.unitPrice")]
             return r
-        got, by = bv.pick(bv.Thing([card("i1", "0"), card("i2", "12.50")]), "bc_unit_price")
-        self.assertEqual((got.value, by.object_id), ("12.50", "i2"))
-        self.assertEqual(bv.pick(bv.Thing([card("i3", "0")]), "bc_unit_price"), (None, None))
+        # a source's likely unset default (its evidence is in UNSET_READINGS) is read as stated
+        got, _by = bv.pick(bv.Thing([card("i3", "0")]), "bc_unit_price")
+        self.assertEqual(got.value, "0")
         row = bv.Row()
         bv.money(row, "credit_limit", self.num("0", "row.creditLimit"),
                  rec("bc.customers", "c1"))
         self.assertEqual((row.values["credit_limit"], row.values["credit_limit_currency"]),
-                         (None, None))
-        self.assertNotIn("credit_limit", row.cites)
-        bv.money(row, "unit_price", self.num("0", "row.unit_price"),
-                 rec("portal.app_sales_order_line", "l1"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
                          (bv.Decimal("0"), "CAD"))
+        self.assertIn("credit_limit", row.cites)
 
     def test_a_date_a_source_writes_as_0_is_no_date(self):
         self.assertIsNone(bv.to_date("0"))
@@ -265,7 +320,7 @@ class ItemsAndStock(unittest.TestCase):
     def stock_cell(value: str, path: str) -> bv.Cell:
         return bv.Cell(value, bv.Decimal(value), None, path, 0, "[]", "api://x/1@1")
 
-    def test_a_sage_item_locations_costs_are_in_its_stated_currency_and_a_zero_standard_is_none(self):
+    def test_a_sage_item_locations_costs_are_in_its_stated_currency_and_a_zero_standard_stays(self):
         location = rec("gen.sage.ic_item_location", "l1")
         row = bv.Row()
         for column, path, value in (("standard_unit_cost", "row.stdcost", "0"),
@@ -275,9 +330,9 @@ class ItemsAndStock(unittest.TestCase):
             cost = self.stock_cell(value, path)
             got, _by = bv.pick(bv.Thing([_with(location, "x", cost)]), "x")
             bv.money(row, column, got, location)
-        # the standard 0 is no standard cost; a recent, last or total 0 no rule declares stays
+        # every stated 0 stays, the standard cost's included
         self.assertEqual((row.values["standard_unit_cost"], row.values["standard_unit_cost_currency"]),
-                         (None, None))
+                         (bv.Decimal("0"), "CAD"))
         self.assertEqual((row.values["recent_unit_cost"], row.values["recent_unit_cost_currency"]),
                          (bv.Decimal("3.50"), "CAD"))
         self.assertEqual((row.values["last_unit_cost"], row.values["last_unit_cost_currency"]),
@@ -305,15 +360,6 @@ class ItemsAndStock(unittest.TestCase):
                  rec("portal.app_product", "p1"))
         self.assertEqual((row.values["unit_cost"], row.values["unit_cost_currency"]), (None, None))
 
-    def test_a_committed_zero_sage_never_fills_is_no_quantity(self):
-        for value in ("0", "0.000"):
-            self.assertIsNotNone(bv.declared_blank("gen.sage.ic_item_location",
-                                                   self.stock_cell(value, "row.qtycommit")))
-        self.assertIsNone(bv.declared_blank("gen.sage.ic_item_location",
-                                            self.stock_cell("2", "row.qtycommit")))
-        self.assertIsNone(bv.declared_blank("gen.sage.ic_item_location",
-                                            self.stock_cell("0", "row.qtyonhand")))
-
 
 def _with(base: bv.Rec, prop: str, cell_: bv.Cell) -> bv.Rec:
     held = bv.Rec(object_id=base.object_id, object_type=base.object_type, binding=base.binding,
@@ -324,7 +370,7 @@ def _with(base: bv.Rec, prop: str, cell_: bv.Cell) -> bv.Rec:
 
 def marked_po(s) -> None:
     """A purchase order whose two priced lines carry different markings (purchasing prices,
-    finance): its lines_total and its total from lines carry both."""
+    finance): its lines_total carries both."""
     sup = native(s, "Supplier", "portal.app_supplier", "mk-sup",
                  {"name": "Marked Supply", "code": "MKS"})
     po = native(s, "PurchaseOrder", "portal.app_purchase_order", "mk", {
@@ -544,13 +590,14 @@ class ContractOnTheFixture(unittest.TestCase):
 
     def test_lines_total_and_the_total_from_lines_carry_every_lines_marking(self):
         c = self.connect()
-        total, lines_total, basis, marks = c.execute(
-            "SELECT t.total, t.lines_total, t.total_basis, k.marks FROM biz.purchase_orders t "
+        total, lines_total, marks = c.execute(
+            "SELECT t.total, t.lines_total, k.marks FROM biz.purchase_orders t "
             "JOIN biz.col_classes k ON k.id = t.col_class WHERE t.po_number = 'PO-MK'"
         ).fetchone()
-        self.assertEqual((lines_total, total, basis), (bv.Decimal("20.00"),
-                                                       bv.Decimal("20.00"), "lines"))
-        for col in ("lines_total", "lines_total_currency", "total", "total_currency"):
+        # the header states no total: none is made from the lines (owner 12-10), whose sum
+        # is its own column carrying every line's marking
+        self.assertEqual((lines_total, total), (bv.Decimal("20.00"), None))
+        for col in ("lines_total", "lines_total_currency"):
             self.assertEqual(marks.get(col), '["finance","purchasing_prices"]', col)
 
     def test_a_bc_only_master_record_is_pilot_only_when_nothing_uses_it(self):
@@ -583,14 +630,14 @@ class ContractOnTheFixture(unittest.TestCase):
                                 f"({nulls})", (contract.STATED,)).fetchone()[0]
                 self.assertEqual(got, 0, (name, basis))
 
-    def test_a_bc_default_reads_as_no_value(self):
+    def test_a_bc_zero_default_is_served_as_stated(self):
         c = self.connect()
-        self.assertEqual(c.execute("SELECT credit_limit, credit_limit_currency FROM "
+        self.assertEqual(c.execute("SELECT credit_limit FROM "
                                    "biz.customers WHERE name = 'Zero Limit Co'").fetchall(),
-                         [(None, None)])
+                         [(bv.Decimal("0"),)])
         self.assertEqual(sorted(c.execute("SELECT item_code, unit_price FROM biz.products "
                                           "WHERE item_code IN ('ZERO-PRICE', 'PRICED')")),
-                         [("PRICED", bv.Decimal("12.50")), ("ZERO-PRICE", None)])
+                         [("PRICED", bv.Decimal("12.50")), ("ZERO-PRICE", bv.Decimal("0"))])
 
     def test_every_money_column_is_marked_wherever_its_input_is(self):
         """Every view, every money column holding a value: the markings of the cell it cites
@@ -678,7 +725,9 @@ class ContractOnTheFixture(unittest.TestCase):
                 got = ch.measure(c, "biz", ["suppliers"], [], grains={"suppliers": ("gone",)})
             rows = ch.read(c, "biz", "suppliers")
         self.assertGreater(got["suppliers"], 0)
-        self.assertEqual(len(rows), got["suppliers"])
+        # one row per column; the readings beside them (e.g. "(copies) name") are named apart
+        self.assertEqual(len([r for r in rows if not r["column"].startswith("(")]),
+                         got["suppliers"])
         self.assertFalse([r for r in rows if r["kind"] == "grain"])
 
 

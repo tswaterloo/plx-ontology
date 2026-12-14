@@ -303,6 +303,19 @@ def _kept_good_model(value: Any) -> Any:
 SPREAD_SECTIONS = ("margin",)   # read beside the Ask pool rather than on a section slot
 
 
+def on_slots(section: str, ask_workers: Any) -> bool:
+    """Whether ``section`` is read on its slot of the section pool: not a section of
+    ``SPREAD_SECTIONS`` while the Ask pool has two workers or more. The margin reads each
+    order on its own plan run, waiting on the store: spread (``WorkspaceBackend._spread``)
+    its orders are read side by side, on a slot one by one. The one rule for the app's
+    section request (``_run_section``), the full page's read (``_sections_on_pool``) and
+    the sections started after a quick read (``_sections_ahead``): the last two sent the
+    margin to a slot anyway, beside the app's own spread read of it, where a large
+    customer's ran past the slot's limit (``section_pool.SECTION_SECONDS``), which stops
+    the slot for the process's life (live 12-10: a customer's full page took 543 s)."""
+    return not (section in SPREAD_SECTIONS and len(ask_workers or ()) >= 2)
+
+
 PAGE_SPREAD_PRIORITY = 2   # after a question waiting on the Ask pool (priority 1)
 
 

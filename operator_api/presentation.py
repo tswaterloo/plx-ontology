@@ -20,7 +20,7 @@ Deterministic; reads nothing.
 from __future__ import annotations
 
 import re
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlsplit
 
 from operating.time_window import day_words  # noqa: F401 - the one wording of a day (late lists, trail)
@@ -512,6 +512,25 @@ def without_float_noise(text: str) -> str:
     return FLOAT_NOISE.sub(tidy, text)
 
 
+# Inline code, URI targets, paths and filenames are data even when the author
+# types them directly. Keep them out of all prose formatting, including dates.
+_LITERAL = re.compile(
+    r"(`+[^`\n]*(?:`+|$)|\b[a-zA-Z][\w+.-]*://[^\s<>]+|"
+    r"(?<!\w)[\w.-]+(?:[/\\][\w.-]+)+|\b[\w-]+(?:\.[a-zA-Z]\w*)+\b)")
+
+
+def authored_words(text: str, *, normalize: Optional[Callable[[str], str]] = None) -> str:
+    """Format Ask prose without translating labels, deleting clauses or inferring a source."""
+    if not isinstance(text, str) or not text:
+        return text
+    parts = _LITERAL.split(text)
+    for i in range(0, len(parts), 2):
+        words = normalize(parts[i]) if normalize else parts[i]
+        out = without_float_noise(XML_ESCAPE.sub(_unescaped, words))
+        parts[i] = SPACED_PERCENT.sub(r"\1%", counted_words(out))
+    return "".join(parts)
+
+
 def shown_words(text: str) -> str:
     """A shown sentence without codes or escapes: ``_x0020_`` is a space, a code labelling
     its own words goes, any other code reads as words (``CODE_WORDS``)."""
@@ -546,8 +565,8 @@ def _counted(found: re.Match) -> str:
     return f"{number or ''}{between}{plural}"
 
 
-def polished(model: Any) -> Any:
-    """A response model with every reader-facing sentence through ``shown_words``
+def polished(model: Any, *, format_words: Callable[[str], str] = shown_words) -> Any:
+    """A response model with every reader-facing sentence through ``format_words``
     (``KEEP_KEYS`` untouched; structured model ``rows`` such as ``DocList.rows`` are
     walked while raw SQL list-of-lists ``rows`` stay untouched)."""
     def walk(value: Any, key: str = "") -> Any:
@@ -556,7 +575,7 @@ def polished(model: Any) -> Any:
         if key in KEEP_KEYS:
             return value
         if isinstance(value, str):
-            return shown_words(value)
+            return format_words(value)
         if isinstance(value, list):
             return [walk(v, key) for v in value]
         if isinstance(value, dict):

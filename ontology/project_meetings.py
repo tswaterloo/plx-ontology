@@ -26,7 +26,7 @@ and the people exclusion re-checked on the organizer, attendees and task people)
 Completeness per relation as for MC: ``source_not_captured`` when no unit of its kind was
 captured, ``source_capture_incomplete`` while some unit's latest run did not finish.
 
-:meth:`documents` gives each event's subject and body preview (``calendar_event``), each
+:meth:`documents` gives each event's subject, body preview and whole body (``calendar_event``), each
 task's title, description and checklist (``planner_task``) and each transcript's text
 (``meeting_transcript``: one ``[hh:mm:ss] speaker: text`` line per cue, cited by the
 version's handle) as ``ontology.mentions.Document`` values, so the text index and the
@@ -57,7 +57,10 @@ CALENDAR_EVENTS, MEETINGS = "calendarEvents", "meetings"
 PLANNER_TASKS, TRANSCRIPTS = "plannerTasks", "meetingTranscripts"
 RELATIONS = (CALENDAR_EVENTS, MEETINGS, PLANNER_TASKS, TRANSCRIPTS)
 # Text a mention is read from, per relation: (document kind, row fields).
-_DOCUMENT_FIELDS = {CALENDAR_EVENTS: ("calendar_event", ("subject", "body_preview")),
+# An event's whole body (``body_text``, captured since 2026-12-09) is read beside its preview:
+# an event read before has the preview only.
+_DOCUMENT_FIELDS = {CALENDAR_EVENTS: ("calendar_event", ("subject", "body_preview",
+                                                         "body_text")),
                     PLANNER_TASKS: ("planner_task", ("title", "description")),
                     TRANSCRIPTS: ("meeting_transcript", ("content_text",))}
 

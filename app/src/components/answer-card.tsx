@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, Loader2, RotateCw } from "@/lib/icons";
+import { ArrowRight, ArrowUpRight, Bookmark, Check, ChevronRight, CornerDownRight, Loader2, RotateCw, Square } from "@/lib/icons";
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/cn";
@@ -15,7 +15,7 @@ import type { Answer, AskPersonEvent, Fact, ObjectRef, Source, Understanding } f
 import { AskedPerson } from "./ask-person-card";
 import { CheckedList, ConflictCard, conflictField, Disclosure, FactList, FreshnessLabel, HiddenNotice, isRealConflict, missingText, NotFoundSection, unconfirmed } from "./answer-parts";
 import { EvidenceTrailCard, trailNextAction, trailStepCount } from "./evidence-trail";
-import { deduplicateEvidence, EvidenceList } from "./evidence-list";
+import { EvidenceList } from "./evidence-list";
 import { orderSources } from "./answer-sources";
 import { Feedback } from "./feedback";
 import { AskDrafts, AttachmentNotes } from "./ask-drafts";
@@ -30,38 +30,23 @@ import { ErrorNotice } from "./ui/notice";
 import { SimpleAnswer, type CanvasArtifact } from "./simple-answer";
 import { isSimple } from "./ask-answer-helpers";
 export { isSimple };
+import { fastLazy } from "@/lib/fast-lazy";
 import { ShowAll } from "@/components/show-all";
 import { colLabel } from "@/components/answer-format";
 
-const Related = dynamic(() => import("@/components/related").then((m) => m.Related));
-const ProfitabilityView = dynamic(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
-const EmailDraftButton = dynamic(() => import("./email-draft-button").then((m) => m.EmailDraftButton));
-const ExcelExportButton = dynamic(() => import("./excel-export-button").then((m) => m.ExcelExportButton));
-const ProposalCards = dynamic(() => import("./proposal-cards").then((m) => m.ProposalCards));
-const InstructionPart = dynamic(() => import("./instruction-part").then((m) => m.InstructionPart));
-const AskOrganizer = dynamic(() => import("./ask-organize").then((m) => m.AskOrganizer));
-const AskSchedulePopover = dynamic(() => import("./ask-schedule-popover").then((m) => m.AskSchedulePopover));
+const Related = fastLazy(() => import("@/components/related").then((m) => m.Related));
+const ProfitabilityView = fastLazy(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
+const EmailDraftButton = fastLazy(() => import("./email-draft-button").then((m) => m.EmailDraftButton));
+const ExcelExportButton = fastLazy(() => import("./excel-export-button").then((m) => m.ExcelExportButton));
+const ProposalCards = fastLazy(() => import("./proposal-cards").then((m) => m.ProposalCards));
+const InstructionPart = fastLazy(() => import("./instruction-part").then((m) => m.InstructionPart));
+const AskOrganizer = fastLazy(() => import("./ask-organize").then((m) => m.AskOrganizer));
+const AskSchedulePopover = fastLazy(() => import("./ask-schedule-popover").then((m) => m.AskSchedulePopover));
 
 /** Server prose as a reader reads it: codes and dates in words, amounts with their currency. */
-/** Answer prose as the app writes it: money as money, every PO/SO number spaced one way
- * ("PO100095" -> "PO 100095"), and the late-order sentence said once, short. */
+/** Format dates, currency and record spacing without rewriting the answer's claims. */
 export const prose = (s: string) =>
-  proseMoney(readable(s))
-    .replace(/\b(PO|SO)(?=\d{3,}\b)/g, "$1 ")
-    .replace(/(\d+ days? late)\. An open purchase order needed by (.+?) has no supplier confirmation/g, "$1, needed by $2; no supplier confirmation")
-    // a run-on where the server joined two sentences without a stop ("…on its header Still to confirm: …")
-    .replace(/([a-z0-9)])\s+(Still to confirm:)/g, "$1. $2")
-    .replace(/\b(Longest late|Oldest):\s+(?=\d{5,}\b)/g, "$1: PO ")
-    // the server's first-person stock lines, said as the software states a fact
-    .replace(/\bI stopped researching at the time limit; the parts not yet checked are listed as open\./g, "Stopped at the time limit. Parts not checked are listed under Not found.")
-    .replace(/\bI stopped researching at the time limit\b/g, "Stopped at the time limit")
-    .replace(/\bI couldn't find records you can see that answer this\./g, "No records you can see answer this.")
-    .replace(/\bI found related records but could not confirm an answer from what you can see\./g, "Related records found, but none you can see confirms an answer.")
-    .replace(/\bI can't find that purchase order: /g, "")
-    .replace(/\bI found no message (from the vendor )?naming /g, (_m, v: string | undefined) => `No message ${v ?? ""}names `)
-    .replace(/, so I can't list late purchase orders yet/g, ", so late purchase orders can't be listed yet")
-    .replace(/\bI couldn't confirm\b/g, "Couldn't confirm")
-    .replace(/\s*\(it is on the late list on your home page\)/g, "");
+  proseMoney(readable(s)).replace(/\b(PO|SO)(?=\d{3,}\b)/g, "$1 ");
 
 /**
  * Server text that leaks an internal name ("purchaseOrder.renumbered to@portal.app", a bare
@@ -93,12 +78,13 @@ export interface Turn {
   error?: string;
   /** Set when the error is a server state (busy, ask switched off): shown as a banner. */
   notice?: NoticeKind;
+  /** The person stopped this run (Stop, or a follow-up sent over it): a plain notice, the
+   * steps done so far kept in view, never an error. */
+  stopped?: boolean;
   /** Optional custom label for the inline retry/resend action button on an errored turn. */
   retryLabel?: string;
   /** A reopened answer whose query results were read again under the reader's access now: the quiet note. */
   rechecked?: string;
-  /** What the session is checking the answer shown against, while it checks (the answer's ``checked`` says how it ended). */
-  checking?: string;
   /** The request this turn was sent with, so Retry resends it whole. */
   request?: TurnRequest;
   /** The answer streams whole (the simple Ask): shown as the answer and its Sources line alone. */
@@ -253,7 +239,9 @@ function Progress({ turn }: { turn: Turn }) {
   ];
   const current = steps[steps.length - 1];
   const priorSteps = steps.slice(0, -1);
-  const thinkingPreview = turn.phase === "thinking" ? (turn.streamed || "").trim() : "";
+  // a simple Ask turn keeps its words in the answer's place as a draft (``SimpleAnswer``):
+  // they are not moved into the steps here
+  const thinkingPreview = turn.phase === "thinking" && !isSimple(turn) ? (turn.streamed || "").trim() : "";
   const hasDetails = priorSteps.length > 0 || Boolean(thinkingPreview);
 
   if (!hasDetails) {
@@ -353,7 +341,9 @@ function Progress({ turn }: { turn: Turn }) {
 /** Quiet collapsible thinking disclosure shown above a completed answer: calm muted summary line (e.g. "Checked 6 sources · 18s"), expandable for full steps, tables, measures, and SQL. */
 function ThoughtProcess({ turn }: { turn: Turn }) {
   const a = turn.answer;
-  if (!a || a.clarify || a.assistant_unavailable) return null;
+  // a run the person stopped keeps the steps it had done in view (12-09 walk: they vanished)
+  const stopped = !a && turn.phase === "error" && !!turn.stopped;
+  if (!stopped && (!a || a.clarify || a.assistant_unavailable)) return null;
 
   const rawSteps = (turn.steps ?? [])
     .filter((t) => t !== "Reading your question" && t !== "Writing the answer")
@@ -361,9 +351,7 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
 
   const tableSet = new Set<string>();
   const derivedSteps: string[] = [];
-  const sqlList: { label: string; sql: string }[] = [];
-  const seenSql = new Set<string>();
-  for (const t of a.cited ?? []) {
+  for (const t of a?.cited ?? []) {
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
     if (views.length > 0) {
       for (const v of views) tableSet.add(colLabel(v));
@@ -373,38 +361,36 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
     if (rawSteps.length === 0 && t.about) {
       derivedSteps.push(t.records > 0 ? `Read ${t.about} (${plural(t.records, "row")})` : `Read ${t.about}`);
     }
-    if (t.query && !seenSql.has(t.query)) {
-      seenSql.add(t.query);
-      sqlList.push({ label: t.about || "Query", sql: t.query });
-    }
   }
   const objectLabels = [
     ...new Set(
-      (a.subjects ?? []).map((s) => recordLabel(s.type, s.label)),
+      (a?.subjects ?? []).map((s) => recordLabel(s.type, s.label)),
     ),
   ];
-  const measures = a.definitions ?? [];
+  const measures = a?.definitions ?? [];
   const stepLines = rawSteps.length > 0 ? rawSteps : derivedSteps;
   const tables = [...tableSet];
   // the sources as the answer's source list counts them (one per thread, one per set of like records)
-  const evidenceCount = orderSources(deduplicateEvidence(a.evidence ?? [])).length;
+  const evidenceCount = orderSources(a?.evidence ?? []).length;
 
   if (stepLines.length === 0 && tables.length === 0 && objectLabels.length === 0 && measures.length === 0 && evidenceCount === 0) {
     return null;
   }
 
   const sourceTotal = evidenceCount > 0 ? evidenceCount : tables.length + objectLabels.length;
-  const leadText =
-    sourceTotal > 0
+  const leadText = stopped
+    ? `${plural(stepLines.length, "step")} before you stopped`
+    : sourceTotal > 0
       ? `Checked ${plural(sourceTotal, "source")}`
       : stepLines.length > 0
         ? `Reviewed ${plural(stepLines.length, "step")}`
         : `Used ${plural(measures.length, "measure")}`;
-  const seconds = a.latency_ms && a.latency_ms >= 1000 ? `${Math.round(a.latency_ms / 1000)}s` : null;
+  const seconds = a?.latency_ms && a.latency_ms >= 1000 ? `${Math.round(a.latency_ms / 1000)}s` : null;
   const summaryLine = [leadText, seconds].filter(Boolean).join(" · ");
 
   return (
     <details
+      open={stopped || undefined}
       className="group rounded-xl border border-transparent transition-colors open:border-border/70 open:bg-surface/35 open:px-3.5 open:pt-1.5 open:pb-3.5"
       data-testid="thought-process"
     >
@@ -424,7 +410,12 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
           <ol className="space-y-1.5 border-l border-border pl-3 leading-5" data-testid="thought-process-steps">
             {stepLines.map((line, i) => (
               <li key={i} className="flex items-start gap-2 text-muted">
-                <Check className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+                {/* the step a stopped run was on when it was stopped did not finish: never ticked */}
+                {stopped && i === stepLines.length - 1 ? (
+                  <Square className="mt-0.5 size-3.5 shrink-0 text-faint" strokeWidth={2.2} role="img" aria-label="Stopped here" />
+                ) : (
+                  <Check className="mt-0.5 size-3.5 shrink-0 text-ok" strokeWidth={2.2} aria-hidden />
+                )}
                 <span className="min-w-0 text-fg">{line}</span>
               </li>
             ))}
@@ -466,23 +457,6 @@ function ThoughtProcess({ turn }: { turn: Turn }) {
               ))}
             </ul>
           </div>
-        )}
-        {sqlList.length > 0 && (
-          <details className="text-[12px]" data-testid="thought-process-sql">
-            <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-              SQL ({sqlList.length})
-            </summary>
-            <div className="mt-1.5 space-y-2">
-              {sqlList.map((item, idx) => (
-                <div key={idx} className="space-y-0.5">
-                  {sqlList.length > 1 && <p className="text-[11px] text-muted">{item.label}</p>}
-                  <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border/70 bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
-                    {item.sql}
-                  </pre>
-                </div>
-              ))}
-            </div>
-          </details>
         )}
       </div>
     </details>
@@ -945,22 +919,22 @@ export function AnswerCard(props: CardProps) {
         busy={busy}
         thinking={turn.phase === "thinking"}
         status={turn.status}
-        checking={busy ? turn.checking : undefined}
-        progress={busy ? <Progress turn={turn} /> : turn.phase === "done" ? <ThoughtProcess turn={turn} /> : undefined}
+        // the answer follows the question with nothing between (owner 12-09); a run the person
+        // stopped keeps the steps it had done in view
+        progress={busy ? <Progress turn={turn} /> : turn.stopped && !turn.answer ? <ThoughtProcess turn={turn} /> : undefined}
         onAsk={props.onAsk}
         onDeeper={canDeeper ? onDeeper : undefined}
         onRetry={turn.notice === "off" ? undefined : onRetry}
+        onAskAgain={turn.phase === "done" && props.onAsk && onRetry && turn.notice !== "off" ? onRetry : undefined}
         onOpenArtifact={onOpenArtifact}
         activeArtifactId={activeArtifactId}
         noteRecord={noteRecord}
         showNote={showNote && turn.phase === "done"}
-        displayFormat={turn.request?.extra?.display_format ?? undefined}
-        turnSteps={turn.steps}
         priorEvidence={props.priorEvidence}
         priorRecords={props.priorRecords}
       />
       {!hideClarify && turn.phase === "done" && turn.answer?.clarify && <div className="mt-3 space-y-2"><p className="text-[15px] font-medium">{turn.answer.clarify.question}</p><ClarifyPart a={turn.answer} onReply={props.onClarify} /></div>}
-      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)} />}
+      {turn.phase === "error" && <ErrorNotice message={turn.error ?? "This answer didn't finish. Try again."} tone={turn.stopped ? "info" : turn.notice ? "notice" : "error"} onRetry={turn.notice === "off" ? undefined : onRetry} retryLabel={turn.retryLabel ?? (turn.notice === "withheld" || turn.stopped ? ASK_AGAIN : undefined)} />}
     </>
   );
 }
@@ -1081,21 +1055,22 @@ function FullAnswerCard({ turn, onPick, onRetry, onAsk, onInstruct, onClarify, h
             </div>
           ) : null}
 
-          {busy ? <Progress turn={turn} /> : turn.phase === "done" ? <ThoughtProcess turn={turn} /> : null}
+          {busy ? <Progress turn={turn} /> : turn.phase === "done" || turn.stopped ? <ThoughtProcess turn={turn} /> : null}
         </div>
 
         {turn.phase === "error" && (
           <ErrorNotice
             message={
               turn.notice ||
-              /^Stopped\.|^This answer was interrupted\b/i.test(turn.error ?? "") ||
+              turn.stopped ||
+              /^This answer was interrupted\b/i.test(turn.error ?? "") ||
               FINAL_ERRORS.has(turn.error ?? "")
                 ? (turn.error ?? "")
                 : `This answer didn't finish. ${(turn.error ?? "Try again.").replace(/^Server error\.\s*/, "")}`
             }
-            tone={turn.notice || FINAL_ERRORS.has(turn.error ?? "") ? "notice" : "error"}
+            tone={turn.stopped ? "info" : turn.notice || FINAL_ERRORS.has(turn.error ?? "") ? "notice" : "error"}
             onRetry={turn.notice === "off" || FINAL_ERRORS.has(turn.error ?? "") ? undefined : onRetry}
-            retryLabel={turn.retryLabel ?? (turn.notice === "withheld" ? ASK_AGAIN : undefined)}
+            retryLabel={turn.retryLabel ?? (turn.notice === "withheld" || turn.stopped ? ASK_AGAIN : undefined)}
           />
         )}
   

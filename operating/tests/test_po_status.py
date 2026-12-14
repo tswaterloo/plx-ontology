@@ -687,37 +687,26 @@ class LineNeedDateTest(unittest.TestCase):
         self.assertEqual((po.need.lo, po.need.governing, po.need.others),
                          (date(2026, 10, 1), ("line-a",), ("line-b",)))
 
-    def test_an_open_line_is_judged_against_its_own_date_not_the_headers(self):
-        """Judged per unreceived line (M6): a line past its own date makes the order late
-        whatever the header says; days late come from that line's date."""
-        po = self.read(header=[(0, date(2026, 12, 1), "hdr")],
-                       line_dates=[(date(2026, 10, 1), "line-a")])
-        self.assertEqual(po.verdict, (ps.LATE, None))
-        self.assertEqual((po.need.hi, po.need.source, po.need.header_hi),
-                         (date(2026, 10, 1), "line", date(2026, 12, 1)))
-        self.assertEqual(po.need.governing[0], "line-a")
-
-    def test_a_line_dated_after_a_passed_header_date_is_not_late_until_its_own_date(self):
-        po = self.read(header=[(0, date(2026, 10, 1), "hdr")],
-                       line_dates=[(date(2026, 12, 1), "line-a")])
-        self.assertEqual(po.verdict, (ps.NEITHER, None))
-        self.assertEqual((po.need.source, po.need.header_hi), ("line", date(2026, 10, 1)))
-
-    def test_an_undated_open_line_takes_the_headers_date_beside_dated_lines(self):
-        late = self.read(header=[(0, date(2026, 10, 1), "hdr")],
-                         line_dates=[(date(2026, 12, 1), "a"), (None, "b")])
-        self.assertEqual((late.verdict, late.need.hi), ((ps.LATE, None), date(2026, 10, 1)))
-        self.assertEqual(late.need.undated, ("b",))
-        early = self.read(header=[(0, date(2026, 12, 1), "hdr")],
-                          line_dates=[(date(2026, 10, 5), "a"), (None, "b")])
-        self.assertEqual((early.verdict, early.need.hi), ((ps.LATE, None), date(2026, 10, 5)))
-
-    def test_lines_that_agree_with_the_header_change_nothing(self):
-        po = self.read(header=[(0, date(2026, 10, 1), "hdr")],
-                       line_dates=[(date(2026, 10, 1), "a")])
-        self.assertEqual((po.verdict, po.need.source, po.need.header_hi),
-                         ((ps.LATE, None), "header", None))
-        self.assertEqual(ps.line_judged(po.need, []), po.need)
+    def test_a_header_date_governs_and_a_lines_own_date_never_does(self):
+        """Owner 12-11 (Vince's rule, the per-line judging of 80a20f9cfc withdrawn): with a
+        header requested-by date, the order is judged against it whatever a line's own date
+        says (BC's line date follows the supplier's promise: never in the request's place)."""
+        cases = {   # header, line dates -> verdict
+            (date(2026, 12, 1), (date(2026, 10, 1),)): (ps.NEITHER, None),   # line passed
+            (date(2026, 10, 1), (date(2026, 12, 1),)): (ps.LATE, None),      # header passed
+            (date(2026, 10, 1), (date(2026, 12, 1), None)): (ps.LATE, None),
+            (date(2026, 12, 1), (date(2026, 10, 5), None)): (ps.NEITHER, None),
+            (date(2026, 10, 1), (date(2026, 10, 1),)): (ps.LATE, None),      # they agree
+        }
+        for (header, days), want in cases.items():
+            with self.subTest(header=header, days=days):
+                po = self.read(header=[(0, header, "hdr")],
+                               line_dates=[(d, f"line-{k}") for k, d in enumerate(days)])
+                self.assertEqual(po.verdict, want)
+                self.assertEqual((po.need.lo, po.need.hi, po.need.source, po.need.header_hi),
+                                 (header, header, "header", None))
+                self.assertEqual(po.need.governing, ("hdr",))
+                self.assertEqual(ps.date_basis(po.need), "header_requested_date")
 
     def test_at_risk_when_the_promise_is_after_the_line_date(self):
         po = self.read(line_dates=[(date(2026, 11, 5), "line-a")],

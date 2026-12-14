@@ -396,7 +396,151 @@ class SearchFollowSplitTests(unittest.TestCase):
         self.assertEqual(split_cur["layers"], fused_cur["layers"])
         self.assertEqual(split_cur["pending_after"], 0)
         self.assertTrue(all(r[3] for r in split_chunks))
-        self.assertNotIn("Email:E-EX", {r[1] for r in split_chunks})
+        # who sent a message decides nothing: the excluded sender's mail is chunked
+        self.assertIn("Email:E-EX", {r[1] for r in split_chunks})
+
+    def test_standby_terminated_layer_restarts_without_leaking_partial_outputs(self):
+        from operating.embed import follow_transport as transport
+        import psycopg
+        from psycopg.errors import SerializationFailure
+
+        layer = self._seed_layer("delta-20261124T120000000000.sqlite")
+        self._copy_layer_to_pg(layer)
+        self._write_pointer([layer])
+        ship, back = self.tmp / "ship", self.tmp / "back"
+        env = self._base_env()
+        common = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "0"]
+        code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
+        self.assertEqual(code, 0, prep)
+        compute = common + ["--context-dir", str(ship), "--export-dir", str(back)]
+        for error, calls in ((SerializationFailure, 2), (psycopg.OperationalError, 1)):
+            with self.subTest(error=error), \
+                    mock.patch("operating.pg.ontology_reader.pg_only", return_value=True), \
+                    mock.patch.object(transport, "PgProjection"), \
+                    mock.patch.object(transport, "_compute_layer", side_effect=error) as failed:
+                with self.assertRaises(error):
+                    self._run_cli(compute, env)
+                self.assertEqual(failed.call_count, calls)
+                self.assertFalse((back / "export.json").exists())
+                self.assertFalse((self.state / "search" / "follow.json").exists())
+
+        projections = [mock.Mock(), mock.Mock()]
+        connections = []
+
+        def interrupted(conn, source, *args, **kw):
+            self.assertTrue(conn.read_only)
+            self.assertIs(source, projections[len(connections)])
+            connections.append(conn)
+            if len(connections) == 1:
+                kw["out_chunks"].append(["discarded"])
+                kw["out_entities"].append({"discarded": True})
+                kw["out_replaced"].append({"discarded": True})
+                kw["out_purge"].add("discarded")
+                kw["out_withheld_units"].add("discarded")
+                kw["out_other_versions"]["discarded"] = "discarded"
+                try:
+                    raise SerializationFailure("standby interrupted")
+                except SerializationFailure:
+                    raise psycopg.OperationalError("cursor cleanup")
+            self.assertTrue(connections[0].closed)
+            self.assertTrue(projections[0].close.called)
+            self.assertTrue(all(not v for k, v in kw.items() if k.startswith("out_")))
+            kw["out_purge"].add("kept")
+            return {}, None
+
+        with mock.patch("operating.pg.ontology_reader.pg_only", return_value=True), \
+                mock.patch.object(transport, "PgProjection", side_effect=projections), \
+                mock.patch.object(transport, "_compute_layer", side_effect=interrupted):
+            code, report = self._run_cli(compute, env)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["layer_read_retries"], 1)
+        self.assertEqual(len(connections), 2)
+        self.assertTrue(connections[1].closed)
+        self.assertTrue(projections[1].close.called)
+        exported = json.loads((back / "export.json").read_text())
+        self.assertEqual(exported["purge_object_ids"], ["kept"])
+        self.assertNotIn("discarded", json.dumps(exported))
+        self.assertIsNone(exported["chunks_file"])
+        self.assertIsNone(exported["entities_file"])
+        self.assertFalse((self.state / "search" / "follow.json").exists())
+        self.assertFalse(transport._standby_conflict(psycopg.OperationalError("unrelated")))
+
+    def test_conflict_uses_remaining_time_and_keeps_an_interrupted_slice_for_replay(self):
+        from operating.embed import follow as fl, follow_transport as transport
+        from psycopg.errors import SerializationFailure
+
+        layer = self._seed_layer("delta-20261124T120000000000.sqlite")
+        self._copy_layer_to_pg(layer)
+        self._write_pointer([layer])
+        ship, back = self.tmp / "ship", self.tmp / "back"
+        env = self._base_env()
+        common = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "0"]
+        code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
+        self.assertEqual(code, 0, prep)
+        manifest = ship / "manifest.json"
+        data = json.loads(manifest.read_text())
+        partial = {"layer": str(layer), "started": 0, "done": 0}
+        data["partial"] = partial
+        manifest.write_text(json.dumps(data))
+        compute = common + ["--context-dir", str(ship), "--export-dir", str(back),
+                            "--layer-seconds", "1"]
+        with (mock.patch("operating.pg.ontology_reader.pg_only", return_value=True),
+              mock.patch.object(transport, "PgProjection"),
+              mock.patch.object(transport, "_current_handles",
+                                side_effect=[SerializationFailure("snapshot lost"), {}]),
+              mock.patch.object(transport, "withheld_messages", return_value=set()),
+              mock.patch.object(transport, "_readonly_layer_shard") as shard,
+              mock.patch.object(fl, "_clock", side_effect=[0.0, 0.0, 2.0])):
+            code, report = self._run_cli(compute, env)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["layer_read_retries"], 1)
+        self.assertEqual(report["layers"][layer.name]["partial"]["slices_done"], 0)
+        self.assertEqual(json.loads((back / "export.json").read_text())["new_partial"], partial)
+        shard.assert_not_called()
+
+    def test_standby_conflict_retries_pending_read_without_rechunking(self):
+        from operating.embed import follow_transport as transport
+        from psycopg.errors import QueryCanceled, SerializationFailure
+
+        self._write_pointer([self._seed_layer("delta-20261124T120000000000.sqlite")])
+        ship, back = self.tmp / "ship", self.tmp / "back"
+        env = self._base_env()
+        common = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "30"]
+        code, prep = self._run_cli(common + ["--prepare-dir", str(ship)], env)
+        self.assertEqual(code, 0, prep)
+        compute = common + ["--context-dir", str(ship), "--export-dir", str(back)]
+        cursor = self.state / "search" / "follow.json"
+        for error, calls in [(SerializationFailure, 2), (QueryCanceled, 1)]:
+            with self.subTest(error=error), mock.patch.object(
+                    self.st, "pending", side_effect=error) as pending:
+                with self.assertRaises(error):
+                    self._run_cli(compute, env)
+                self.assertEqual(pending.call_count, calls)
+                self.assertFalse((back / "export.json").exists())
+                self.assertFalse(cursor.exists())
+
+        real_pending = self.st.pending
+
+        def conflict_once(conn, *args):
+            self.assertTrue(conn.read_only)
+            if pending.call_count == 1:
+                # A real aborted transaction makes a missing rollback fail this test.
+                conn.execute("DO $$ BEGIN RAISE SQLSTATE '40001'; END $$")
+            return real_pending(conn, *args)
+
+        with mock.patch.object(self.st, "pending", side_effect=conflict_once) as pending, \
+                mock.patch.object(transport, "_compute_layer", wraps=transport._compute_layer) as layer:
+            code, report = self._run_cli(compute, env)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(report["pending_read_retries"], 1)
+        self.assertEqual(pending.call_count, 2)
+        self.assertEqual(layer.call_count, 1)
+        self.assertTrue((back / "export.json").is_file())
+        self.assertFalse(cursor.exists())
+        code, applied = self._run_cli(common + ["--apply-dir", str(back)], env)
+        self.assertEqual(code, 0, applied)
+        self.assertGreater(applied["write"]["inserted"], 0)
+        self.assertTrue(cursor.exists())
 
     def test_pg_standby_mode_respects_load_state_and_scopes_to_owned_objects(self):
         l1 = self._seed_layer("delta-20261124T120000000000.sqlite")
@@ -721,7 +865,7 @@ class SearchFollowSplitTests(unittest.TestCase):
         cur3 = json.loads((self.state / "search" / "follow.json").read_text())
         self.assertEqual(cur3["pending_after"], 0)
 
-    def test_newly_excluded_person_or_contact_skipped_in_apply_even_inside_clear_unit(self):
+    def test_a_newly_excluded_person_stays_an_entity_and_one_with_no_identity_never_is(self):
         from operating.embed import follow as fl
         COLLEAGUE = "0c0c0c0c-0000-4000-8000-0000000000c1"
         base_excl = Exclusion(
@@ -786,8 +930,9 @@ class SearchFollowSplitTests(unittest.TestCase):
         all_aliases = {a for r in ents for a in r[2]}
         self.assertIn("Safe Buyer", names)
         self.assertIn("Buyer", names)
-        self.assertNotIn("Colleague Person", names)
-        self.assertNotIn("colleague@example-plx.com", all_aliases)
+        # a person who is excluded since is an ordinary entity (who took part decides nothing)
+        self.assertIn("Colleague Person", names)
+        self.assertIn("colleague@example-plx.com", all_aliases)
 
         # Also verify fail-closed when a person/contact entity carries no decidable identity
         import gzip
@@ -868,6 +1013,39 @@ class ProjectionDocumentsIndexedSliceTest(unittest.TestCase):
                 self.assertIn("WITH target_handles AS", translated)
             finally:
                 conn.close()
+
+
+class LocalEmbedWorkerTests(unittest.TestCase):
+    def test_a_worker_that_dies_before_its_hello_says_why(self):
+        """12-13: 15 of ~20 search-follow runs ended 'spark-local:pipe_ended' with the worker's
+        stderr discarded. The failure now carries the exit status and the stderr's last lines
+        (progress bars dropped), and the temp file is gone with the host."""
+        from operating.embed import follow_transport as ft
+        from operating.embed import remote
+        script = ("import sys; sys.stderr.write('Loading weights: 100%| 391/391 [00:00, 1it/s]\\n'"
+                  "'torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.0 GiB\\n'); sys.exit(3)")
+        host = ft._LocalWorkerHost("spark-local", [sys.executable, "-c", script])
+        try:
+            with self.assertRaises(remote.HostFailed) as caught:
+                host.start()
+        finally:
+            host.close()
+        said = str(caught.exception)
+        self.assertTrue(said.startswith("spark-local:pipe_ended (exit 3: "), said)
+        self.assertIn("CUDA out of memory", said)
+        self.assertNotIn("it/s]", said)
+        self.assertTrue(host._log.closed)
+
+    def test_a_silent_worker_is_said_as_silent(self):
+        from operating.embed import follow_transport as ft
+        from operating.embed import remote
+        host = ft._LocalWorkerHost("spark-local", [sys.executable, "-c", "pass"])
+        try:
+            with self.assertRaises(remote.HostFailed) as caught:
+                host.start()
+        finally:
+            host.close()
+        self.assertIn("(exit 0: no stderr)", str(caught.exception))
 
 
 if __name__ == "__main__":

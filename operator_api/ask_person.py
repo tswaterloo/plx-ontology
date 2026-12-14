@@ -65,8 +65,7 @@ def idle_seconds(environ: Mapping[str, str] = os.environ) -> float:
 
 
 # the person's own answer: as long as a clarify reply may be (``models.ClarifyReply.text``)
-MAX_ANSWER = 400
-MAX_DESCRIPTION = 200
+MAX_ANSWER = MAX_DESCRIPTION = 20000  # abuse guard: over it the text is refused, never cut
 LEAST_OPTIONS, MOST_OPTIONS = 2, 4
 
 # The capability, said once in the Ask's prompt (owner's words, 12-08): not a rule.
@@ -243,11 +242,19 @@ class PersonLine:
                     return "no_other"
                 words = _text(text, MAX_ANSWER)
                 if words is None:
+                    if isinstance(text, str) and text.strip():
+                        logging.getLogger("operator_api.ask").warning(
+                            "a person's answer over the %d-character guard, refused", MAX_ANSWER)
                     return "empty"
                 entry["answer"] = words
             entry["state"] = "answered"
             self._cond.notify_all()
         return "answered"
+
+    def pending(self) -> bool:
+        """Whether a question waits on the person now (the run is waiting, not stalled)."""
+        with self._cond:
+            return any(e["state"] == "pending" for e in self._asks)
 
     def close(self, why: str = "ended") -> None:
         """The session ended: a question still waiting stops waiting (said ``why``)."""

@@ -25,8 +25,8 @@ from typing import Any, Collection, Mapping, Optional, Sequence
 
 from operating import record_lists
 from . import models as m, page_expired
-from .late_page import alert_late_pos, late_page, late_pos  # noqa: F401 - the late list's one read
-from .late_po_rows import NO_VERIFIED_TOTAL, late_reason, late_value, unverified_lines_note
+from .late_page import late_page, late_pos  # noqa: F401 - the late list's facts read
+from .late_po_rows import UNVERIFIED_LINES, late_reason, late_value, unverified_lines_note
 from .page_core import (
     clean_alert_label,
     clean_enum,
@@ -253,15 +253,11 @@ def dating_words(d: m.PoDating) -> str:
     return "; ".join(parts) + "."
 
 
-# ---- the SQL alerts (``operating.pg.alerts``) ---------------------------------------
-# Behind ``PLX_ALERTS_SQL=1`` (off: Home, the late list and the briefing read the gap
-# inbox as before). On, they read the alerts table through the same door: the guarded
-# ``alerts`` view shows an alert only when the reader may read every row it was computed
-# from, as the door is at read time (people exclusion, classes and column classes now).
-# Only the alert types on for the reader (on by default, or named by one of their own
-# watch rules) and routed to them (``briefing.Routing``: chosen by them or suggested from
-# their work) are listed; a type on but not routed to them is counted, never listed. A type whose rule has
-# not finished within ``alerts.STALE_MINUTES`` shows "unavailable since", never old items.
+# ---- the door's screens ------------------------------------------------------------------
+# Behind ``PLX_ALERTS_SQL=1`` (off: Home, the late list and the briefing read the old engine
+# as before). On, Home, the late list, the sidebar and the briefing read through the door:
+# the late purchase orders from their own view (``late_page``) and the record alerts from the
+# model's judgement (``judged_alerts``). The fixed-threshold rules' rows are never read here.
 
 ALERTS_SWITCH = "PLX_ALERTS_SQL"
 
@@ -270,46 +266,10 @@ def alerts_on() -> bool:
     return os.environ.get(ALERTS_SWITCH, "").strip() == "1"
 
 
-def alert_types(enabled: Sequence[str] = (), *, home: bool = False,
-                suggestions: bool = False) -> list[str]:
-    """The SQL rules' alert types on for a reader: on by default in the registry or
-    switched on by them (``enabled``), and (``home``) reaching My work. A type the
-    registry or the API does not know is never asked for (fail closed)."""
-    from typing import get_args
-    from operating import alert_kinds
-    from operating.pg.alerts import RULES
-    known = set(get_args(m.EventType))
-    out = []
-    for name in sorted(RULES):
-        if name not in known or alert_kinds.entry(name) is None:
-            continue
-        if home and not alert_kinds.home(name):
-            continue
-        if alert_kinds.shown(name, enabled) or (suggestions and alert_kinds.suggested(name)):
-            out.append(name)
-    return out
-
-
-def _paged(name: str) -> bool:
-    """A rule whose alerts this page path can show (a mail rule's never are: the page
-    view has no comms door, so its type is said unavailable here, never "none")."""
-    from operating.pg.alerts import RULES
-    rule = RULES.get(name)
-    return rule is not None and not rule.comms
-
-
-_NON_LIVE_OPEN_STATES = frozenset({"nothing_outstanding", "stale", "copy_of_record"})
-_NOREPLY_WHY_RE = re.compile(  # guard-ok: RFC/operational automated no-reply addresses filtered out of reply-owed alerts
-    r"(?:^|[\s<(\"'])(?:no-?reply|do-?not-?reply|updates|newsletter|notifications?|"
-    r"microsoftstore|mailer-daemon|postmaster|bounces?)@",
-    re.IGNORECASE,
-)
-_COS_SYSTEM_RE = re.compile(  # guard-ok: operational system monitoring subjects from cos@petrasoap.com excluded from human reply alerts
-    r"\b(?:health|sync|monitor(?:ing)?|digest|cron|pipeline|ci\s+red|merge[- ]class|relay|"
-    r"stale\s+views?|unavailable|status\s+report|on\s+staging|storage[- ]finalize|"
-    r"gha\s+dispatch|work[- ]routing)\b",
-    re.IGNORECASE,
-)
+# an open order with nothing owed on it, or a copy of an order of record (order_state.NOT_OWED):
+# facts, never "stale" (12-08: how long an order has been quiet is a fact the model judges)
+from operating.pg.order_state import NOT_OWED as _NOT_OWED  # noqa: E402
+_NON_LIVE_OPEN_STATES = frozenset(_NOT_OWED)
 
 
 def routed(event_type: str, routing: Any) -> bool:
@@ -342,8 +302,9 @@ def _door_mark_of(backend: Any, reader: Any) -> Optional[str]:
 
 
 def _sales_order_non_live_handles(backend: Any, handles: Sequence[Any]) -> set[str]:
-    """Batch-read ``biz.sales_orders`` handles whose ``open_state`` is ``nothing_outstanding``,
-    ``stale``, or ``copy_of_record`` so list and customer views never surface zombie ``days_late``."""
+    """Batch-read ``biz.sales_orders`` handles whose ``open_state`` is ``nothing_outstanding`` or
+    ``copy_of_record`` (nothing owed, or another system's copy), so their ``days_late`` is said as
+    such; an order quiet for a long time is still owed and keeps its days."""
     clean = [str(h) for h in handles if isinstance(h, str) and h]
     if not clean or backend is None or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
         return set()
@@ -359,7 +320,7 @@ def _sales_order_non_live_handles(backend: Any, handles: Sequence[Any]) -> set[s
         with (pg_fn() if callable(pg_fn) else backend.pg()).connection() as conn:
             rows = conn.execute(
                 f"SELECT handle FROM {bv.SCHEMA}.sales_orders "
-                "WHERE handle = ANY(%s) AND open_state IN ('nothing_outstanding', 'stale', 'copy_of_record')",
+                "WHERE handle = ANY(%s) AND open_state IN ('nothing_outstanding', 'copy_of_record')",
                 (clean,),
             ).fetchall()
         found = {str(r[0]) for r in rows if r and r[0]}
@@ -377,14 +338,13 @@ def _batches_released_handles(
     handles: Sequence[Any],
 ) -> set[str]:
     """Batch handles whose newest copy's ``quality_status`` in ``ontology.object_values``
-    is no longer a hold word (e.g. FileMaker released a batch whose older Portal row still
-    said On-Hold). Mirrors ``operating.pg.alerts.LOT_ON_HOLD`` so /quality's holds table
-    reconciles with Home Needs."""
+    is no longer a hold word (``stock_state.HOLD_WORDS``: e.g. FileMaker released a batch whose
+    older Portal row still said On-Hold)."""
     wanted = sorted({str(h) for h in handles if isinstance(h, str) and h})
     if not wanted or not getattr(backend, "pg_dsn", None) or not callable(getattr(backend, "pg", None)):
         return set()
     try:
-        from operating.pg.alerts import HOLD_WORDS
+        from operating.stock_state import HOLD_WORDS
         pg_fn = getattr(backend, "pg_read", None)
         with (pg_fn() if callable(pg_fn) else backend.pg()).connection() as conn:
             rows = conn.execute(
@@ -404,6 +364,75 @@ def _batches_released_handles(
         return set()
 
 
+def _systems_words(raw: Any) -> Optional[str]:
+    """A row's ``source_systems`` as a person reads it ("FileMaker, Portal")."""
+    names = dict(_PO_SYSTEM_NAMES)
+    return ", ".join(names.get(x.strip(), x.strip()) for x in str(raw or "").split(",")
+                     if x.strip()) or None
+
+
+# a purchase order's money facts (``purchase_orders``) in the order the page shows them: the
+# order's total first (the page's headline, the owner-approved screens: Sage states it as what
+# is still outstanding with tax), its lines' sum and Sage's received value under it, then its
+# amount before tax and its tax. Each figure as each system holding the order states it, named
+# by the systems (one fact where they state the same, one per system where they differ):
+# never one chosen. ``("figure", label, fig)`` reads ``<system>_<fig>``; ``("other", label,
+# col)`` reads ``col``.
+_PO_MONEY = (("figure", "Total", "total"),
+             ("other", "Lines total (before tax)", "lines_total"),
+             ("other", "Received (Sage, before tax)", "received_value"),
+             ("figure", "Before tax", "subtotal"), ("figure", "Tax", "tax"))
+_PO_SYSTEM_NAMES = (("portal", "Portal"), ("filemaker", "FileMaker"), ("sage", "Sage"),
+                    ("bc", "BC"))
+# Sage's document total is what is still outstanding with tax (0 once complete)
+_PO_FIGURE_WORDS = {("sage", "total"): "Outstanding with tax"}
+
+
+def _po_figure_facts(h: Mapping[str, Any], label: str, fig: str) -> list[m.BizFact]:
+    """One figure (``total``, ``subtotal``, ``tax``) as each system states it."""
+    facts: list[m.BizFact] = []
+    said: dict[tuple[Any, Any], list[str]] = {}
+    for system, name in _PO_SYSTEM_NAMES:
+        col = f"{system}_{fig}"
+        if _hidden(h, col):
+            facts.append(m.BizFact(label=f"{label} ({name})", value=m.BizCell(hidden=True)))
+            continue
+        amount = h.get(col)
+        if amount is None:
+            if _disputed(h, col) is not None:   # two copies of one system differ: each said
+                facts.append(m.BizFact(label=f"{label} ({name})", value=_m(h, col)))
+            continue
+        key = (Decimal(str(amount)), h.get(f"{col}_currency"))
+        words = _PO_FIGURE_WORDS.get((system, fig), label)
+        said.setdefault((key, words), []).append(name)
+    for ((_amount, _cur), words), names in said.items():
+        col = f"{next(s for s, n in _PO_SYSTEM_NAMES if n == names[0])}_{fig}"
+        facts.append(m.BizFact(label=f"{words} ({', '.join(names)})", value=_m(h, col)))
+    if not facts and _shows(h, fig):
+        # no system's own figure readable: the figure the order's copies agree on (or
+        # each copy's where they differ; withheld said withheld)
+        facts.append(m.BizFact(label=label, value=_m(h, fig)))
+    return facts
+
+
+def po_money_facts(h: Mapping[str, Any]) -> list[m.BizFact]:
+    """The order's money facts in ``_PO_MONEY`` order (the first is the page's headline
+    figure); one "No price on record" fact when no system states any figure and the reader
+    is shown no withheld one."""
+    facts: list[m.BizFact] = []
+    for what, label, col in _PO_MONEY:
+        if what == "figure":
+            facts.extend(_po_figure_facts(h, label, col))
+        elif what != "other":
+            raise ValueError(f"unknown PO money entry {what!r}")
+        elif _shows(h, col):
+            if col == "lines_total" and h.get("lines_basis") == "unverified":
+                label += f", {UNVERIFIED_LINES}"
+            facts.append(m.BizFact(label=label, value=_m(h, col)))
+    if not facts:
+        facts.append(m.BizFact(label="Total", value=m.BizCell(text="No price on record")))
+    return facts
+
 # purchase_orders.status_reason of a closed order (business_views_supply.CLOSED_BY) in words:
 # the one definition (``unjudged_words.CLOSED_WORDS``) every list and page says
 from operating.unjudged_words import CLOSED_WORDS as _PO_CLOSED_BY  # noqa: E402
@@ -413,7 +442,8 @@ def _sales_order_live_days_late(
     row: Mapping[str, Any],
     non_live_handles: Collection[str] = (),
 ) -> Optional[int]:
-    """Live ``days_late`` for a sales order row, or None when closed, stale, or nothing left to ship."""
+    """``days_late`` for an owed open sales order row, or None when closed, nothing left to ship
+    or a copy of an order of record."""
     status = str(row.get("status") or "").strip().lower()
     if status and status != "open":
         return None
@@ -576,12 +606,6 @@ def reader_scope(backend: Any, reader: Any) -> ReaderScope:
     return got
 
 
-def _switched_on(scope: Any) -> tuple[str, ...]:
-    """The types on for the reader beyond the registry's default: their watch rules' and the
-    ones they chose as theirs (a retired type stays off: ``alert_kinds.shown``)."""
-    return tuple(dict.fromkeys([*scope.enabled, *getattr(scope.routing, "chosen", ())]))
-
-
 def suggested_alerts(backend: Any, reader: Any) -> tuple[dict[str, str], bool]:
     """The alert types the model picked from the people map's notes about ``reader`` (their
     own, or the person viewed as), each with its reason, as the reader may read those notes
@@ -656,38 +680,24 @@ def _when(value: Any) -> Optional[str]:
     return f"{t:%b} {t.day}, {t:%I:%M %p}".replace(" 0", " ") + " ET"
 
 
-def runs_state(rows: Sequence[Mapping[str, Any]], now: Optional[datetime] = None
-               ) -> dict[str, tuple[bool, Optional[datetime]]]:
-    """Per rule (fresh, its last finished run) from ``alert_runs``: fresh when that run is
-    within ``alerts.STALE_MINUTES``; a rule with no row: not fresh, never finished."""
-    from datetime import timedelta, timezone
-    from operating.pg.alerts import RULES, STALE_MINUTES
-    now = now or datetime.now(timezone.utc)
-    got = {str(r.get("rule")): r.get("ok_at") for r in rows}
-    out: dict[str, tuple[bool, Optional[datetime]]] = {}
-    for name in RULES:
-        ok = got.get(name)
-        ok = ok if isinstance(ok, datetime) and _paged(name) else None
-        out[name] = (ok is not None and now - ok <= timedelta(minutes=STALE_MINUTES), ok)
-    return out
-
-
 RUNS_SECONDS = 30   # how long the alert rules' freshness is held before it is read again
 RUNS_AHEAD_SECONDS = 15   # past this age the next read is started off the request (a request never waits at the 30 s edge)
 _RUNS_LOCK = threading.Lock()
 
 
 def _read_runs(backend: Any) -> Any:
+    """The model judgement's last finished run (``alert_runs`` row ``model_alert``) as one
+    value: a new run changes it, so a screen kept from before is read again."""
     got: Any = "unread"
     try:
+        from operating import alert_judge
         from operating.pg import business_views as bv
         pool = backend.pg() if getattr(backend, "pg_dsn", None) else None
         if pool is not None:
             with pool.connection() as conn:
-                rows = conn.execute(
-                    f"SELECT rule, ok_at FROM {bv.SCHEMA}.alert_runs").fetchall()
-            state = runs_state([{"rule": r[0], "ok_at": r[1]} for r in rows])
-            got = tuple(sorted((name, fresh) for name, (fresh, _ok) in state.items()))
+                row = conn.execute(f"SELECT ok_at FROM {bv.SCHEMA}.alert_runs WHERE rule = %s",
+                                   (alert_judge.RULE,)).fetchone()
+            got = ("judged", str(row[0]) if row else None)
     except Exception:  # noqa: BLE001 - unread: the constant
         got = "unread"
     return got
@@ -705,9 +715,9 @@ def _refresh_runs(backend: Any) -> None:
 
 
 def runs_fresh(backend: Any) -> Any:
-    """Which alert rules are current now (``alerts.STALE_MINUTES``), as one value for a kept
-    screen's inputs: when the rules stop running it changes, so a Home, briefing or sidebar
-    kept from before is read again (and says unavailable) instead of being served as current.
+    """When the model's judgement last ran, as one value for a kept screen's inputs: a new
+    run changes it, so a Home, briefing or sidebar kept from before is read again with the
+    alerts that run opened or closed.
     Read from the alert runs on the backend's Postgres pool, held ``RUNS_SECONDS``, and read
     again off the request once the held one is ``RUNS_AHEAD_SECONDS`` old (the answer is
     never older than ``RUNS_SECONDS``: a request that finds it that old reads it itself);
@@ -749,138 +759,91 @@ def open_po_ids(backend: Any, reader: Any, limit: int) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _drop_reply_alert(row: Mapping[str, Any], *, now: Optional[datetime] = None) -> bool:
-    """True when a ``needs_my_reply`` / ``reply_owed`` alert row is stale (>14 days) or an
-    automated Microsoft / Teams / Planner / noreply / system notification, OR when an open
-    order or purchase-order alert is a multi-year legacy ERP artifact (>365 days) that must
-    not pollute active Home or Alerts queues."""
-    from operating.pg.alerts import (
-        REPLY_ALERT_NAMES,
-        is_below_demand_drop_floor,
-        is_filtered_reply_alert,
-        is_legacy_stale_order_alert,
-    )
-    rule = str(row.get("rule") or "").strip().lower()
-    kind = str(row.get("kind") or "").strip().lower()
-    why = str(row.get("why") or "")
-    if rule in REPLY_ALERT_NAMES or kind in REPLY_ALERT_NAMES:
-        if _NOREPLY_WHY_RE.search(why):
-            return True
-        hay = f"{why} {row.get('subject') or ''}"
-        if "cos@petrasoap.com" in hay.lower() and _COS_SYSTEM_RE.search(hay):
-            return True
-    if is_filtered_reply_alert(
-        rule=row.get("rule"),
-        kind=row.get("kind"),
-        since=row.get("since") or row.get("first_seen"),
-        text=why,
-        subject=row.get("subject") or "",
-        now=now,
-    ):
-        return True
-    if is_below_demand_drop_floor(rule=rule, kind=kind, text=why):
-        return True
-    return is_legacy_stale_order_alert(
-        rule=row.get("rule"),
-        kind=row.get("kind"),
-        since=row.get("since"),
-        text=why,
-        now=now,
-    )
+# ---- the model's judgement of record changes -------------------------------------------
+# The fixed-threshold alert rules (``operating.pg.alerts``) are retired (owner 12-09): every
+# list of record alerts reads the reader's own open model alerts (``alert_judge``, rule
+# ``model_alert``) through their door (``needs_you.record_alerts``: the read Home's Needs you
+# makes), and the late purchase orders read their own view (``late_page``: facts, never a
+# judgement). Nothing here reads a rule's rows.
+JUDGED = "model_alert"
 
 
-def _filter_reply_rows(
-    rows: Sequence[Mapping[str, Any]],
-    counts: Optional[dict[str, int]] = None,
-    *,
-    now: Optional[datetime] = None,
-) -> list[dict[str, Any]]:
-    """Drop stale (>14 days) or automated ``needs_my_reply`` / ``reply_owed`` alert rows
-    and adjust per-rule counts accordingly."""
-    kept: list[dict[str, Any]] = []
-    for row in rows:
-        if _drop_reply_alert(row, now=now):
-            if counts is not None:
-                rule = str(row.get("rule") or "")
-                if rule in counts:
-                    counts[rule] = max(0, counts[rule] - 1)
-            continue
-        kept.append(dict(row))
-    return kept
+def judged_alerts(backend: Any, reader: Any
+                  ) -> tuple[str, list[dict[str, Any]], Optional[str], str]:
+    """(status, the reader's open model alerts in the model's order (its ``when``: now,
+    today, soon, later, unstated; newest first within it), the last judging run, a note).
+    ``status``: "read" (the judging ran well, or open alerts exist; an empty list is then
+    really none), "not_configured" (records not connected, no address to judge for, or
+    nothing judged yet: said in the note), or "unavailable" (their access, the alerts or the
+    last judging run failed with none to show: never an empty list)."""
+    from operating import needs_judgement as nj
+    from .needs_you import record_alerts
+    try:
+        rows, part = record_alerts(backend, reader)
+    except Exception as exc:  # noqa: BLE001 - said as unavailable, never as none
+        logging.getLogger("operator_api.page_sql").warning(
+            "judged alerts unreadable: %s", type(exc).__name__)
+        return "unavailable", [], None, "the record alerts could not be read now"
+    if part.status == "off":
+        return "not_configured", [], None, str(part.note or "")
+    if part.status == "failed":
+        return "unavailable", [], None, str(part.note or "")
+    ranks = nj.WHEN_WORDS
+
+    def when(row: Mapping[str, Any]) -> int:
+        j = row.get("judged") if isinstance(row.get("judged"), Mapping) else {}
+        w = nj.when_of(j.get("when"))
+        return ranks.index(w) if w in ranks else len(ranks)
+    if not rows and part.status != "ok":
+        # nothing judged yet, or the last judging run did not finish well: an empty list here
+        # would read as "nothing open for you". "not_configured" is the status the Alerts tab
+        # words as "hasn't run on this server"; a run that failed is "unavailable" ("couldn't
+        # load"): both said with the note, never an empty read.
+        return ("not_configured" if part.status == "not_run" else "unavailable", [], None,
+                str(part.note or "the record changes could not be read as judged now"))
+    ordered = sorted(rows, key=lambda r: str(r.get("since") or ""), reverse=True)
+    ordered.sort(key=when)
+    return "read", ordered, part.as_of, str(part.note or "")
+
+
+def _judged_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """A model alert as the alert row the briefing's items are made from: its record's own
+    name (the first record it cites the reader may open) and the model's title."""
+    cited = [c for c in row.get("cited") or () if isinstance(c, Mapping)]
+    judged = row.get("judged") if isinstance(row.get("judged"), Mapping) else {}
+    return {**row, "record_table": row.get("record_table") or "records",
+            "first_seen": row.get("first_seen") or row.get("since"),
+            "subject": (cited[0].get("label") if cited else None)
+            or judged.get("title") or None}
+
+
+def judged_item(row: Mapping[str, Any], rank: int, last_visit: Optional[str]
+                ) -> m.BriefingItem:
+    """One model alert as a briefing item (the Alerts tab, the suggestion read)."""
+    return alert_item(_judged_row(row), {}, rank, last_visit)
+
+
+def judged_risk(row: Mapping[str, Any]) -> m.AtRisk:
+    """One model alert as Home's at-risk line: the model's title and reason."""
+    r = _judged_row(row)
+    oid, _otype, url, sources = _alert_ref(r, {})
+    judged = row.get("judged") if isinstance(row.get("judged"), Mapping) else {}
+    return m.AtRisk(object_id=oid, label=clean_text(judged.get("title") or r.get("subject")
+                                                    or alert_label(r)),
+                    kind=str(row.get("kind") or JUDGED),
+                    reason=clean_text(row.get("why") or "", strip_email_noise=True),
+                    open_url=url, sources=sources)
 
 
 def alert_home(backend: Any, reader: Any, *, limit: int = 25
-               ) -> tuple[int, list[m.LatePo], Optional[str], list[m.AtRisk],
-                          dict[str, Optional[datetime]], int, int]:
-    """Home's late POs (``alert_late_pos``) and its at-risk list (the open alerts of the
-    home types other than late POs routed to the reader) in ONE
-    read through the door (one transaction) after the reader's scope: two door reads
-    queued one after the other on the access workers cost Home 0.3-0.8 s each warm (11-18
-    walk). (late total, the first ``limit`` late, as of, at risk, the stale home types, how many
-    open alerts of the at-risk types the reader may read in all: the list is its first
-    ``limit``, and how many late orders show no sign of life: counted here, listed on the late
-    list).
-    The late POs' rule not current: ``alerts_stale`` (raised), never the old list."""
-    scope = reader_scope(backend, reader)
-    types = [t for t in alert_types(_switched_on(scope), home=True)
-             if t != "po_late" and routed(t, scope.routing)]
-    from . import po_closing
-    gone = po_closing.params(backend, reader)
-    # the late card is the late list's own read (``late_page``: one count, one list, the groups):
-    # Home holds no count of its own. The rule not current: ``alerts_stale`` (raised) from there.
-    got = late_page(backend, reader, alerts=True, offset=0, limit=limit)
-    reads: list[dict[str, Any]] = [{"name": "alert_runs"}]
-    if types:
-        reads += [{"name": "alerts_count", "params": {"rules": ",".join(types),
-                                                      "closed": gone["closed"]}},
-                  {"name": "alerts_open", "params": {"rules": ",".join(types),
-                                                     "closed": gone["closed"],
-                                                     "limit": limit, "offset": 0}}]
-    rows, ids = read(backend, reader, reads, ids=True)
-    runs = runs_state(rows["alert_runs"])
-    total, late = got.total, got.items
-    counts_by_rule = {str(r["rule"]): int(r["open"]) for r in rows.get("alerts_count", ())}
-    open_rows = _filter_reply_rows(rows.get("alerts_open", []), counts_by_rule)
-    risk = []
-    for row in open_rows:
-        oid, _otype, url, sources = _alert_ref(row, ids)
-        risk.append(m.AtRisk(object_id=oid, label=alert_label(row), kind=str(row.get("kind")),
-                             reason=clean_text(row.get("why") or "", strip_email_noise=True),
-                             open_url=url, sources=sources))
-    # as the briefing's: a mail type is never paged here (its group says unavailable), so
-    # it never holds Home in "refreshing" (live 11-21: needs_my_reply kept Home's
-    # "Refreshing" on for good and the app polled /api/home every few seconds)
-    stale = {t: runs.get(t, (False, None))[1] for t in types
-             if _paged(t) and not runs.get(t, (False, None))[0]}
-    risk_total = sum(counts_by_rule.values())
-    quiet = sum(b.count for b in got.buckets if b.kind == "no_sign_of_life")
-    return (total, late, got.as_of, risk, stale, max(risk_total, len(risk)), quiet)
-
-
-def late_suppliers(backend: Any, reader: Any, *, limit: int = 10
-                   ) -> tuple[int, list[tuple[str, int]], int]:
-    """The sidebar's late POs: (every late PO the reader may see, the ``limit`` suppliers
-    with the most of them as (name, count) most first, how many suppliers have one), in one
-    transaction; under ``PLX_ALERTS_SQL`` from the po_late alerts as Home reads them (the
-    rule not current: ``alerts_stale``, raised, never an old count)."""
-    alerts = alerts_on()
-    count, by = (("alerts_late_po_count", "alerts_late_po_suppliers") if alerts
-                 else ("late_po_count", "late_po_suppliers"))
-    from . import po_closing
-    gone = po_closing.params(backend, reader)
-    reads: list[dict[str, Any]] = [{"name": count, "params": gone},
-                                   {"name": by, "params": {**gone, "limit": limit}}]
-    if alerts:
-        reads.append({"name": "alert_runs"})
-    rows, _ids = read(backend, reader, reads)
-    if alerts:
-        fresh, ok = runs_state(rows["alert_runs"]).get("po_late", (False, None))
-        if not fresh:
-            raise alerts_stale("Late purchase orders", ok)
-    got = rows[by]
-    return (int(rows[count][0]["late"]),
-            [(str(r["supplier"]), int(r["late"])) for r in got],
-            int(got[0]["suppliers"]) if got else 0)
+               ) -> tuple[list[m.AtRisk], Optional[int], Optional[str]]:
+    """Home's at-risk lines: the reader's own model alerts (``judged_alerts``). (the first
+    ``limit`` of them, every open model alert of the reader (None: they could not be read now,
+    never 0), the last judging run). Home's late purchase orders are the model's pinned answer
+    (``panel_answers.late_count``), never read here."""
+    status, rows, ran, _note = judged_alerts(backend, reader)
+    risk = [judged_risk(r) for r in rows[:limit]]
+    return risk, (len(rows) if status == "read" else None), ran
 
 
 def _alert_ref(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]]
@@ -920,61 +883,11 @@ def alert_label(row: Mapping[str, Any]) -> str:
     )
 
 
-def alerts_read(backend: Any, reader: Any, types: Sequence[str], *, limit: int = 25,
-                offset: int = 0, counted: Sequence[str] = ()
-                ) -> tuple[dict[str, int], list[dict[str, Any]], dict[str, dict[str, str]],
-                           dict[str, tuple[bool, Optional[datetime]]]]:
-    """(open alerts per type of ``types`` + ``counted``, the page of ``types``' oldest
-    first, the record each opens, each rule's (fresh, last finished run)), in one
-    transaction; a stale rule's alerts are neither counted nor listed (the read itself
-    leaves them out). Nothing asked: only the runs are read."""
-    counts, rows, ids, runs, _impact = alerts_read_with_impact(
-        backend, reader, types, limit=limit, offset=offset, counted=counted)
-    return counts, rows, ids, runs
 
 
-IMPACT_ROWS = 3   # the biggest alerts of one Financials kind Home lists (app: its section)
-
-
-def alerts_read_with_impact(backend: Any, reader: Any, types: Sequence[str], *, limit: int = 25,
-                            offset: int = 0, counted: Sequence[str] = (),
-                            impact: Sequence[str] = (), impact_rows: int = IMPACT_ROWS
-                            ) -> tuple[dict[str, int], list[dict[str, Any]],
-                                       dict[str, dict[str, str]],
-                                       dict[str, tuple[bool, Optional[datetime]]],
-                                       list[dict[str, Any]]]:
-    """``alerts_read`` and, in the same transaction, the ``impact`` types' biggest
-    ``impact_rows`` open alerts each (money impact first: ``alerts_impact_top``)."""
-    from . import po_closing
-    closed = po_closing.closed_param(backend)
-    reads: list[dict[str, Any]] = [{"name": "alert_runs"}]
-    every = list(dict.fromkeys([*types, *counted, *impact]))
-    if every:
-        reads.append({"name": "alerts_count", "params": {"rules": ",".join(every),
-                                                         "closed": closed}})
-    if types:
-        reads.append({"name": "alerts_open", "params": {"rules": ",".join(types),
-                                                        "closed": closed,
-                                                        "limit": limit, "offset": offset}})
-    if impact:
-        reads.append({"name": "alerts_impact_top", "params": {"rules": ",".join(impact),
-                                                              "limit": impact_rows}})
-    rows, ids = read(backend, reader, reads, ids=bool(types or impact))
-    counts = {str(r["rule"]): int(r["open"]) for r in rows.get("alerts_count", ())}
-    open_rows = _filter_reply_rows(rows.get("alerts_open", []), counts)
-    return (counts, open_rows, ids, runs_state(rows["alert_runs"]),
-            rows.get("alerts_impact_top", []))
-
-
-_WHY_DAYS_LATE_RE = re.compile(
-    r"\b(\d{1,5})\s+days?\s+(?:late|past\s+due|overdue)\b",
-    re.IGNORECASE,
-)
-
-
-def _alert_days_late(row: Mapping[str, Any], rule: str, summary: str) -> Optional[int]:
-    """Extract days late for an alert row from its joined ``days_late`` column, ``days``
-    field, summary wording, or ``since`` date (for lateness rules)."""
+def _alert_days_late(row: Mapping[str, Any]) -> Optional[int]:
+    """Days late only as a column of the alert's row states it (``days_late``, ``days``);
+    never read out of the sentence (the model's words are shown as written)."""
     status = str(row.get("status") or "").strip().lower()
     if (status and status != "open") or str(row.get("open_state") or "").strip().lower() in _NON_LIVE_OPEN_STATES:
         return None
@@ -982,57 +895,7 @@ def _alert_days_late(row: Mapping[str, Any], rule: str, summary: str) -> Optiona
         val = row.get(key)
         if isinstance(val, int) and not isinstance(val, bool) and val > 0:
             return val
-    found = _WHY_DAYS_LATE_RE.search(summary)
-    if found:
-        n = int(found.group(1))
-        if n > 0:
-            return n
-    if rule in ("po_late", "customer_order_late", "so_late"):
-        since = row.get("since")
-        since_day: Optional[date] = None
-        if isinstance(since, datetime):
-            since_day = since.date()
-        elif isinstance(since, date):
-            since_day = since
-        elif isinstance(since, str) and len(since) >= 10:
-            try:
-                since_day = date.fromisoformat(since[:10])
-            except ValueError:
-                since_day = None
-        if since_day is not None:
-            delta = (date.today() - since_day).days
-            if delta > 0:
-                return delta
     return None
-
-
-_PO_LATE_WHY_RE = re.compile(
-    r"\b(\d+)\s+days?\s+(past\s+its\s+requested\s+date\s+of\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4}))"
-)
-
-
-def _reconcile_po_late_summary(rule: str, summary: str) -> tuple[str, Optional[int]]:
-    """Age a snapshot ``po_late`` alert summary's days-late count to today's business day
-    so Home Needs and Alerts match the live PO page."""
-    if rule != "po_late" or not summary:
-        return summary, None
-    match = _PO_LATE_WHY_RE.search(summary)
-    if not match:
-        return summary, None
-    try:
-        from operating.pg import business_views as bv
-        req_day = datetime.strptime(match.group(3), "%b %d, %Y").date()
-        live = (bv.today() - req_day).days
-    except ValueError:
-        return summary, None
-    if live <= 0:
-        return summary, None
-    old = int(match.group(1))
-    if live == old:
-        return summary, live
-    unit = "day" if live == 1 else "days"
-    updated = summary[:match.start()] + f"{live} {unit} {match.group(2)}" + summary[match.end():]
-    return updated, live
 
 
 def alert_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], rank: int,
@@ -1050,8 +913,7 @@ def alert_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], ran
     new = bool(seen and (last_visit is None or seen > last_visit))
     basis_seen = since if (since and (seen is None or since[:10] < seen[:10])) else seen
     summary = clean_text(row.get("why") or "", strip_email_noise=True)
-    summary, live_po_days = _reconcile_po_late_summary(rule, summary)
-    days = live_po_days if live_po_days is not None else _alert_days_late(row, rule, summary)
+    days = _alert_days_late(row)
     supplier = clean_text(row.get("supplier") or "") if row.get("supplier") else None
     return m.BriefingItem(
         rank=rank, id=f"alert:{rule}:{row.get('handle')}:{row.get('topic') or ''}",
@@ -1066,167 +928,44 @@ def alert_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], ran
         section=alert_kinds.section(rule), first_seen=basis_seen, open_url=url, sources=sources)
 
 
-# what each money impact is, in the words a row says it with (``amount_basis``)
-IMPACT_BASIS = {"price_below_cost": "below_cost", "customer_price_drop": "price_drop"}
-
-
-def _impact_item(row: Mapping[str, Any], ids: Mapping[str, Mapping[str, str]], rank: int,
-                 last_visit: Optional[str]) -> m.BriefingItem:
-    """One open alert of a Financials type as a briefing item with its money impact (the
-    amount, in the currency of its own lines; none when the impact could not be worked out)."""
-    item = alert_item(row, ids, rank, last_visit)
-    impact, cur = row.get("impact"), row.get("cur")
-    if impact is not None and cur:
-        item.amount = m.Money(amount=f"{Decimal(str(impact)):.2f}", currency=str(cur))
-        item.amount_basis = IMPACT_BASIS.get(item.event_type)
-    return item
-
-
 SUGGESTION_ALERTS_READ = 500   # open alerts read for the suggestion cards (the page cap)
-
-
-def _suggestion_record_owners(
-    backend: Any,
-    po_handles: Sequence[str],
-    so_handles: Sequence[str],
-) -> Optional[dict[str, str]]:
-    """Batch-load ERP record owners (``purchase_orders.purchaser`` and
-    ``sales_orders.salesperson``) for suggestion alert handles.
-
-    Returns ``None`` on a database/lookup failure (or when handles need verification and no
-    Postgres pool is available) so callers fail closed instead of treating unverified rows as
-    unassigned."""
-    uniq_po = list(dict.fromkeys(str(h) for h in po_handles if h))
-    uniq_so = list(dict.fromkeys(str(h) for h in so_handles if h))
-    if not uniq_po and not uniq_so:
-        return {}
-    pool_fn = getattr(backend, "pg", None)
-    if not callable(pool_fn) or not getattr(backend, "pg_dsn", None):
-        return None
-    try:
-        from operating.pg import business_views as bv
-        owners: dict[str, str] = {}
-        with pool_fn().connection() as conn:
-            if uniq_po:
-                for h, purchaser in conn.execute(
-                    f"SELECT handle, COALESCE(purchaser, '') FROM {bv.SCHEMA}.purchase_orders "
-                    "WHERE handle = ANY(%s)",
-                    (uniq_po,),
-                ).fetchall():
-                    if h:
-                        owners[str(h)] = str(purchaser or "").strip()
-            if uniq_so:
-                for h, sp in conn.execute(
-                    f"SELECT handle, COALESCE(salesperson, '') FROM {bv.SCHEMA}.sales_orders "
-                    "WHERE handle = ANY(%s)",
-                    (uniq_so,),
-                ).fetchall():
-                    if h:
-                        owners[str(h)] = str(sp or "").strip()
-        return owners
-    except Exception:  # noqa: BLE001 - fail closed when ownership lookup cannot complete
-        return None
 
 
 def alert_suggestion_items(backend: Any, reader: Any, types: Collection[str], *,
                            limit: int = SUGGESTION_ALERTS_READ) -> dict[str, Any]:
-    """The open alerts of ``types`` (the suggestion kinds' event types) on for the reader
-    and routed to them, as briefing items (``alert_item`` dumped), oldest first, for the
-    suggestion cards: the same alerts Home lists, so each card lands on a row Home shows.
-    For real staff (non-fixture), strictly narrows routed alerts by operational draft
-    ownership (PO purchaser / Purchasing buyers for late-PO chases; Finance / Sales owners
-    for margin reviews; Sales / CS for customer order updates) so admins, executives, IT,
-    and unrelated staff never receive another team's drafts in their personal ``Needs you``.
-    ``status`` "read" or "unavailable" (a failed scope or read: never an empty, complete
-    list); ``complete`` only when every asked type is current and every open alert was
-    read; ``as_of`` the oldest last finished run among them. A type the registry or the
-    API does not know is never asked for (``alert_types``)."""
-    from .home_needs import (
-        _SUGGESTION_CUSTOMER_RULES,
-        _SUGGESTION_MARGIN_RULES,
-        _SUGGESTION_PO_RULES,
-        is_fixture_routing,
-        reader_suggestion_ownership,
-        suggestion_row_owned_by_reader,
-    )
-    try:
-        scope = reader_scope(backend, reader)
-    except PageDoorUnavailable:
-        return {"status": "unavailable", "items": [], "complete": False}
+    """What the suggestion cards are made from, as briefing items (dumped): the reader's
+    late purchase orders (their view, the late list's own read: a supplier chase each, the
+    facts of the order) when ``po_late`` is a suggestion type asked for. The other rule types
+    the cards were made from are retired (12-09; what changed is the model's judgement, on
+    Needs you and the Alerts tab): asked for, they are named in ``unavailable_types``, never
+    read as none. ``status`` "read" or "unavailable" (the late read failed: never an empty,
+    complete list); ``complete`` only when every late order was read."""
+    from operating.briefing import NEXT_ACTIONS
     wanted = set(types)
-    is_fixture = is_fixture_routing(scope.routing, reader)
-    ownership = reader_suggestion_ownership(backend, reader, is_fixture=is_fixture)
-    base_routed = [
-        t for t in alert_types(_switched_on(scope), suggestions=True)
-        if t in wanted and routed(t, scope.routing)
-    ]
-    if ownership is not None:
-        # Strictly narrow routed suggestion types by operational draft ownership (never widen
-        # past ``routed(t, scope.routing)`` and stay consistent with ``suggestion_row_owned_by_reader``).
-        asked = []
-        for t in base_routed:
-            if t in _SUGGESTION_PO_RULES:
-                if ownership["purchasing"] or ownership.get("po_tokens"):
-                    asked.append(t)
-            elif t in _SUGGESTION_MARGIN_RULES:
-                if ownership["finance_margin"]:
-                    asked.append(t)
-            elif t in _SUGGESTION_CUSTOMER_RULES:
-                if ownership["customer_sales"]:
-                    asked.append(t)
-    else:
-        asked = base_routed
-    # a type this page path cannot show (a mail rule: no comms door here) is said unavailable,
-    # never counted as none
-    unavailable = [t for t in asked if not _paged(t)]
-    mine = [t for t in asked if _paged(t)]
-    if not mine:
-        return {"status": "read", "items": [], "complete": not unavailable, "as_of": None,
-                "unavailable_types": unavailable}
+    retired = sorted(t for t in wanted if t != "po_late")
+    if "po_late" not in wanted:
+        return {"status": "read", "items": [], "complete": not retired, "as_of": None,
+                "unavailable_types": retired}
     try:
-        counts, rows, ids, runs = alerts_read(backend, reader, mine, limit=limit)
+        got = late_page(backend, reader, offset=0, limit=limit)
     except PageDoorUnavailable:
         return {"status": "unavailable", "items": [], "complete": False}
-    counts = dict(counts)
-    rows = _filter_reply_rows(rows, counts)
-    if ownership is not None and rows:
-        po_handles = list(dict.fromkeys(
-            str(r["handle"]) for r in rows
-            if r.get("handle") and str(r.get("rule") or "").lower() in _SUGGESTION_PO_RULES
-        ))
-        so_handles = list(dict.fromkeys(
-            str(r["handle"]) for r in rows
-            if r.get("handle") and str(r.get("rule") or "").lower() in (
-                _SUGGESTION_MARGIN_RULES | _SUGGESTION_CUSTOMER_RULES
-            )
-        ))
-        rec_owners = _suggestion_record_owners(backend, po_handles, so_handles)
-        if rec_owners is None:
-            return {"status": "unavailable", "items": [], "complete": False}
-        filtered: list[dict[str, Any]] = []
-        removed_by_rule: dict[str, int] = {}
-        for r in rows:
-            rule = str(r.get("rule") or "").lower()
-            handle = str(r.get("handle") or "")
-            if handle and handle in rec_owners and suggestion_row_owned_by_reader(rule, rec_owners[handle], ownership):
-                filtered.append(r)
-            elif not handle and rule in _SUGGESTION_MARGIN_RULES and ownership.get("finance_all"):
-                filtered.append(r)
-            else:
-                removed_by_rule[rule] = removed_by_rule.get(rule, 0) + 1
-        for rule, removed in removed_by_rule.items():
-            if rule in counts:
-                counts[rule] = max(0, counts[rule] - removed)
-        rows = filtered
-    items = [alert_item(r, ids, i + 1, scope.visit).model_dump(mode="json")
-             for i, r in enumerate(rows)]
-    current = all(runs.get(t, (False, None))[0] for t in mine)
+    step = NEXT_ACTIONS.get("po_late") or ("Open the record and check it.", "po_late")
+    items = []
+    for i, po in enumerate(got.items, 1):
+        items.append(m.BriefingItem(
+            rank=i, id=f"late:{po.object_id}", event_type="po_late",
+            label=alert_label({"rule": "po_late"}), evidence="live", object_id=po.object_id,
+            object_type="PurchaseOrder", subject_label=po.label, counterpart=po.supplier,
+            summary=po.reason, next_action=m.NextAction(text=clean_text(step[0]), rule=step[1]),
+            days=po.days_late, amount=po.amount, amount_suspect=po.amount_suspect,
+            new_since_visit=False, new_this_generation=False,
+            first_seen=po.due_date, open_url=po.open_url, sources=po.sources,
+        ).model_dump(mode="json"))
     return {"status": "read", "items": items,
-            "rank_basis": "business impact first, then the oldest open alert",
-            "complete": current and not unavailable
-            and sum(counts.get(t, 0) for t in mine) <= len(rows),
-            "unavailable_types": unavailable,
-            "as_of": _oldest({t: runs.get(t, (False, None))[1] for t in mine})}
+            "rank_basis": "the late list's order (longest past its date first)",
+            "complete": not retired and got.total <= len(items),
+            "unavailable_types": retired, "as_of": got.as_of}
 
 
 def _oldest(times: Mapping[str, Optional[datetime]]) -> Optional[str]:
@@ -1234,153 +973,89 @@ def _oldest(times: Mapping[str, Optional[datetime]]) -> Optional[str]:
     return _iso(min(known)) if known else None
 
 
+def _briefing_unavailable(since_visit: bool, status: str = "unavailable",
+                          note: str = "") -> m.Briefing:
+    return m.Briefing(status=status, count=0, new_since_visit=0, since_visit=since_visit,
+                      other_teams=0, rank_basis="", routing_basis=note, complete=False,
+                      digest_preview="")
+
+
+JUDGED_ROUTING = ("the model's judgement of what changed in the business records, for you "
+                  "alone (each alert is private to you and re-checked through your access)")
+JUDGED_RANK = "the model's when (now, today, soon, later), newest first within it"
+
+
 def alert_briefing(backend: Any, reader: Any, *, since_visit: bool = False,
                    top: int = 7) -> m.Briefing:
-    """The briefing (Home's counts and Watching) from the alerts table: every type on for
-    the reader and routed to them, counted per type (as of its rule's last finished run);
-    the oldest ``top`` one by one; a type not current is a group saying "unavailable
-    since", with no items; types on but not routed to the reader counted (other_teams). A failed
-    read is ``unavailable``, never an empty briefing."""
-    from operating import alert_kinds
+    """The briefing (the Alerts tab) from the model's judgement: the reader's own open model
+    alerts (``judged_alerts``), the first ``top`` one by one, every one counted in its group.
+    Nothing judged yet is said (``routing_basis`` carries the run's note); a failed read is
+    ``unavailable``, never an empty briefing. The rule types are retired (12-09)."""
     try:
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
-        return m.Briefing(status="unavailable", count=0, new_since_visit=0,
-                          since_visit=since_visit, other_teams=0, rank_basis="",
-                          routing_basis="", complete=False, digest_preview="")
-    on = alert_types(_switched_on(scope))
-    mine = [t for t in on if routed(t, scope.routing)]
-    others = [t for t in on if t not in mine and _paged(t)]
-    # the types the registry gathers into a Home section (Financials) are counted and their
-    # biggest few read by money impact; the oldest-first top items are the others'
-    sectioned = [t for t in mine if _paged(t) and alert_kinds.section(t)]
-    try:
-        counts, rows, ids, runs, biggest = alerts_read_with_impact(
-            backend, reader, [t for t in mine if _paged(t) and t not in sectioned],
-            limit=top, counted=[*others, *sectioned], impact=sectioned)
-    except PageDoorUnavailable:
-        return m.Briefing(status="unavailable", count=0, new_since_visit=0,
-                          since_visit=since_visit, other_teams=0, rank_basis="",
-                          routing_basis="", complete=False, digest_preview="")
-    counts = dict(counts)
-    rows = _filter_reply_rows(rows, counts)
-    items = [alert_item(r, ids, i + 1, scope.visit) for i, r in enumerate(rows)]
-    why = getattr(scope.routing, "why", None)
-    for item in items:
-        item.for_you = why(item.event_type) if callable(why) else None
-    # a gathered type counts and lists only while its rule is current, like every other
-    items += [_impact_item(r, ids, len(items) + i + 1, scope.visit)
-              for i, r in enumerate(biggest) if runs.get(str(r.get("rule")), (False, None))[0]]
+        return _briefing_unavailable(since_visit)
+    status, rows, as_of, note = judged_alerts(backend, reader)
+    if status != "read":
+        return _briefing_unavailable(since_visit, status, note)
+    items = [judged_item(r, i + 1, scope.visit) for i, r in enumerate(rows[:top])]
     if since_visit:
         items = [i for i in items if i.new_since_visit]
-    # a paged type not current: the briefing is refreshing (a mail type is never paged
-    # here: its group says unavailable, it does not hold the briefing in "refreshing")
-    stale = {t: runs.get(t, (False, None))[1] for t in mine
-             if _paged(t) and not runs.get(t, (False, None))[0]}
-    groups = []
-    for t in mine:
-        fresh, ok = runs.get(t, (False, None))
-        n = counts.get(t, 0) if fresh else 0
-        if fresh and not n:
-            continue
-        groups.append(m.BriefingGroup(
-            event_type=t, label=alert_label({"rule": t}), count=n,
-            section=alert_kinds.section(t),
-            in_top=sum(1 for i in items if i.event_type == t),
-            new_since_visit=sum(1 for i in items if i.event_type == t and i.new_since_visit),
-            acknowledged=0, as_of=_iso(ok) if fresh else None, unavailable=not fresh,
-            unavailable_since=None if fresh else _iso(ok)))
-    mine_counts = {t: n for t, n in counts.items() if t in mine}
-    total = sum(mine_counts.values())
-    as_of = [ok for t in mine if runs.get(t, (False, None))[0]
-             for ok in [runs[t][1]] if ok is not None]
+    groups = [m.BriefingGroup(
+        event_type=JUDGED, label=alert_label({"rule": JUDGED}), count=len(rows),
+        in_top=len(items), new_since_visit=sum(1 for i in items if i.new_since_visit),
+        acknowledged=0, as_of=as_of)] if rows else []
+    from operating import alert_kinds
     return m.Briefing(
-        status="read", count=total, new_since_visit=sum(1 for i in items if i.new_since_visit),
-        since_visit=since_visit, other_teams=sum(n for t, n in counts.items() if t in others),
-        late_total=mine_counts.get("po_late", 0)
-        if ("po_late" in mine and runs.get("po_late", (False, None))[0]) else None,
-        home_count=sum(n for t, n in mine_counts.items() if alert_kinds.needs_you(t)),
-        watching_count=sum(n for t, n in mine_counts.items() if not alert_kinds.home(t)),
-        rank_basis="oldest first", routing_basis="nothing_chosen"
-        if getattr(scope.routing, "basis", "") == "nothing_chosen"
-        else "every alert type on for you, routed to "
-        "you (chosen by you or suggested from your work), that you may read (routing: "
-        f"{clean_enum(getattr(scope.routing, 'basis', '') or 'unknown', 'routing_basis')})",
-        last_visit=scope.visit,
-        as_of=_iso(min(as_of)) if as_of else None,
-        complete=not stale, refreshing=bool(stale), checked_on=_oldest(stale),
-        more=total > len(items), items=items, groups=groups, digest_preview="")
+        status="read", count=len(rows),
+        new_since_visit=sum(1 for i in items if i.new_since_visit), since_visit=since_visit,
+        other_teams=0, late_total=None,
+        home_count=len(rows) if alert_kinds.needs_you(JUDGED) else 0,
+        watching_count=0 if alert_kinds.home(JUDGED) else len(rows),
+        rank_basis=JUDGED_RANK,
+        routing_basis=JUDGED_ROUTING + (f"; {note}" if note else ""),
+        last_visit=scope.visit, as_of=as_of, complete=True, refreshing=False,
+        more=len(rows) > len(items), items=items, groups=groups, digest_preview="")
 
 
 def alert_briefing_items(backend: Any, reader: Any, event_type: str, *, offset: int = 0,
                          limit: int = 25) -> m.BriefingItems:
-    """One type's open alerts a page at a time; a type not on for the reader or not routed
-    to them: none. A failed read: ``alerts_not_read`` (raised); a type not current:
-    ``alerts_stale`` (raised), never its old items."""
+    """The model alerts a page at a time (``event_type`` ``model_alert``); any other type is
+    retired: none. A failed read: ``alerts_not_read`` (raised), never an empty page."""
     from .briefs import alerts_not_read
+    if event_type != JUDGED:
+        return m.BriefingItems(event_type=event_type, total=0, offset=offset)
     try:
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
         raise alerts_not_read() from None
-    if event_type not in alert_types(_switched_on(scope)) or not routed(event_type, scope.routing):
-        return m.BriefingItems(event_type=event_type, total=0, offset=offset)
-    try:
-        counts, rows, ids, runs = alerts_read(
-            backend, reader, [event_type] if _paged(event_type) else [], limit=limit,
-            offset=offset)
-    except PageDoorUnavailable:
-        raise alerts_not_read() from None
-    fresh, ok = runs.get(event_type, (False, None))
-    if not fresh:
-        raise alerts_stale(alert_label({"rule": event_type}), ok)
-    counts = dict(counts)
-    rows = _filter_reply_rows(rows, counts)
-    total = counts.get(event_type, 0)
-    return m.BriefingItems(event_type=event_type, total=total, offset=offset,
-                           items=[alert_item(r, ids, offset + i + 1, scope.visit)
-                                  for i, r in enumerate(rows)],
-                           more=offset + len(rows) < total)
+    status, rows, _as_of, _note = judged_alerts(backend, reader)
+    if status == "unavailable":
+        raise alerts_not_read()
+    page = rows[offset:offset + limit]
+    return m.BriefingItems(event_type=event_type, total=len(rows), offset=offset,
+                           items=[judged_item(r, offset + i + 1, scope.visit)
+                                  for i, r in enumerate(page)],
+                           more=offset + len(page) < len(rows))
 
 
 def alert_briefing_groups_items(
     backend: Any, reader: Any, event_types: Sequence[str], *, page_size: int = 500
 ) -> tuple[list[m.BriefingItem], list[str]]:
-    """Fetch open alerts for ALL requested ``event_types`` in a single door transaction
-    (paginated only when total exceeds ``page_size``), returning ``(items, stale_types)``.
-    Enforces the exact same ``reader_scope``, ``alert_types``, ``routed``, ``_paged``,
-    ``runs_state`` freshness, and ``_filter_reply_rows`` rules as ``alert_briefing_items``."""
+    """Every item of ``event_types`` in one read: the model alerts when ``model_alert`` is
+    asked (``alert_briefing_items``' rows, all of them); the retired rule types have none.
+    ``(items, stale types)``: no type is stale (nothing is judged from a rule's run)."""
+    if JUDGED not in event_types:
+        return [], []
     from .briefs import alerts_not_read
     try:
         scope = reader_scope(backend, reader)
     except PageDoorUnavailable:
         raise alerts_not_read() from None
-    enabled = set(alert_types(_switched_on(scope)))
-    allowed = [t for t in dict.fromkeys(event_types) if t in enabled and routed(t, scope.routing)]
-    if not allowed:
-        return [], []
-    paged = [t for t in allowed if _paged(t)]
-    items: list[m.BriefingItem] = []
-    stale_types: list[str] = []
-    offset = 0
-    while True:
-        try:
-            counts, rows, ids, runs = alerts_read(
-                backend, reader, paged, limit=page_size, offset=offset)
-        except PageDoorUnavailable:
-            raise alerts_not_read() from None
-        if offset == 0:
-            stale_types = [t for t in allowed if not runs.get(t, (False, None))[0]]
-        fresh_set = {t for t in allowed if runs.get(t, (False, None))[0]}
-        counts = dict(counts)
-        rows = _filter_reply_rows(rows, counts)
-        for i, r in enumerate(rows):
-            if str(r.get("rule") or "") in fresh_set:
-                items.append(alert_item(r, ids, offset + i + 1, scope.visit))
-        total_paged = sum(counts.get(t, 0) for t in paged if t in fresh_set)
-        if not rows or len(rows) < page_size or offset + len(rows) >= total_paged:
-            break
-        offset += len(rows)
-    return items, stale_types
+    status, rows, _as_of, _note = judged_alerts(backend, reader)
+    if status == "unavailable":
+        raise alerts_not_read()
+    return [judged_item(r, i + 1, scope.visit) for i, r in enumerate(rows)], []
 
 
 # ---- the one search box ---------------------------------------------------------------
@@ -1724,23 +1399,46 @@ def _hidden(row: Mapping[str, Any], col: str) -> bool:
     return col in (row.get("withheld") or ())
 
 
+# beside a cell that holds no one copy's value because the copies disagree
+DISPUTED_WHY = "The systems holding this record state different values; none is chosen."
+
+
+def _disputed(row: Mapping[str, Any], col: str) -> Optional[m.BizCell]:
+    """An empty cell whose copies state different values (the row's ``value_disputes``,
+    ``copies_sql.said``): each copy's value with its system, never a blank and never one
+    copy's value chosen. None when the cell is withheld from the reader or not disputed."""
+    if _hidden(row, col):
+        return None
+    from operating.pg.copies_sql import said
+    words = said(row, col)
+    return m.BizCell(text=words, why=DISPUTED_WHY) if words else None
+
+
+def _shows(row: Mapping[str, Any], col: str) -> bool:
+    """Whether a page lists ``col``'s fact: a value, a cell withheld from the reader (said
+    hidden) or copies that disagree (each said, ``_disputed``)."""
+    return row.get(col) is not None or _hidden(row, col) or _disputed(row, col) is not None
+
+
 def _t(row: Mapping[str, Any], col: str, href: Optional[str] = None, *,
        enum_kind: str = "") -> m.BizCell:
     v = row.get(col)
     if v is None:
-        return m.BizCell(hidden=_hidden(row, col))
+        return _disputed(row, col) or m.BizCell(hidden=_hidden(row, col))
     text = clean_enum(v, enum_kind) if enum_kind else clean_text(v)
     return m.BizCell(text=text or None, href=href)
 
 
 def _d(row: Mapping[str, Any], col: str) -> m.BizCell:
-    return m.BizCell(day=_iso(row.get(col)), hidden=row.get(col) is None and _hidden(row, col))
+    if row.get(col) is None:
+        return _disputed(row, col) or m.BizCell(hidden=_hidden(row, col))
+    return m.BizCell(day=_iso(row.get(col)))
 
 
 def _n(row: Mapping[str, Any], col: str) -> m.BizCell:
     v = row.get(col)
     if v is None:
-        return m.BizCell(hidden=_hidden(row, col))
+        return _disputed(row, col) or m.BizCell(hidden=_hidden(row, col))
     return m.BizCell(number=clean_number_text(v))
 
 
@@ -1752,13 +1450,23 @@ STATED_QUANTITIES = frozenset({"on_hand", "remaining_quantity"})
 def _unstated(row: Mapping[str, Any], col: str, why: Optional[str] = None) -> m.BizCell:
     if _hidden(row, col):
         return m.BizCell(hidden=True)
-    return m.BizCell(text="Not stated", why=why)
+    return _disputed(row, col) or m.BizCell(text="Not stated", why=why)
 
 
 def _m(row: Mapping[str, Any], amount: str, currency: Optional[str] = None, *,
        max_decimals: int = 2) -> m.BizCell:
     money = _money(row.get(amount), row.get(currency or f"{amount}_currency"),
                    max_decimals=max_decimals)
+    if money is None:
+        # the amount's copies disagree: each copy said; or its currency's (an amount is
+        # never shown without its currency): the amount with each copy's currency
+        got = _disputed(row, amount)
+        if got is not None:
+            return got
+        cur = _disputed(row, currency or f"{amount}_currency")
+        if cur is not None and row.get(amount) is not None and not _hidden(row, amount):
+            return m.BizCell(text=f"{clean_number_text(row.get(amount))} ({cur.text})",
+                             why=cur.why)
     return m.BizCell(money=money, hidden=money is None and _hidden(row, amount))
 
 
@@ -1843,11 +1551,11 @@ def _open_totals(rows: list[Mapping[str, Any]]) -> tuple[int, int, list[str], in
 
 def _orders_note(n: int, late: int, totals: list[str], unvalued: int, shown: int,
                  pilot: int = 0) -> str:
-    """``pilot``: the BC pilot orders the count leaves out (said beside it, never added)."""
+    """``pilot``: how many of the counted orders are BC pilot orders (counted, said beside it)."""
     if not n:
         return "None open."
     parts = [f"{n} open" + (f", {late} late" if late else "")
-             + (f", {pilot} BC pilot left out" if pilot else "")]
+             + (f", {pilot} of them BC pilot" if pilot else "")]
     if totals:
         parts.append("worth " + " and ".join(totals))
     if unvalued:
@@ -1925,7 +1633,7 @@ def account(backend: Any, reader: Any, kind: str, *, handle: str = "", chain: st
         for label, col in (("Currency", "currency"), ("Rep", "salesperson"),
                            ("Contact", "contact_person"), ("Email", "email"),
                            ("Phone", "phone")):
-            if head.get(col) is not None or _hidden(head, col):
+            if _shows(head, col):
                 facts.append(m.BizFact(label=label, value=_t(head, col)))
         if _hidden(head, "credit_limit"):
             facts.append(m.BizFact(label="Credit limit", value=_m(head, "credit_limit")))
@@ -2084,7 +1792,7 @@ def _supplier(backend: Any, reader: Any, handle: str, day: str, started: float) 
                        ("Email", "email"), ("Phone", "phone"), ("Blocked", "blocked")):
         if col == "blocked" and not _hidden(head, col) and not clean_text(head.get(col)):
             continue
-        if head.get(col) is not None or _hidden(head, col):
+        if _shows(head, col):
             facts.append(m.BizFact(
                 label=label,
                 value=_t(head, col, enum_kind="status" if col == "status" else ""),
@@ -2350,6 +2058,10 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         if shown["also"]:
             facts.append(m.BizFact(label="Also numbered", value=m.BizCell(text=shown["also"])))
         spec = (("Status", "status", lambda r, c: _t(r, c, enum_kind="status")),
+                # each system's own word beside the rule's status (FileMaker "Cancel" stays
+                # "Cancel"; Sage states 1 complete / 0 not)
+                ("FileMaker says", "filemaker_status", _t), ("Portal says", "portal_status", _t),
+                ("Sage complete", "sage_status", _t), ("BC says", "bc_status", _t),
                 ("Ordered", "order_date", _d),
                 ("Needed by", "requested_date", _d), ("Promised", "promised_date", _d),
                 ("Purchaser", "purchaser", _t))
@@ -2370,7 +2082,7 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
             # a copy's header can still say B.Order (FileMaker leaves it stale) or Draft (BC's
             # posting): the page says what closed the order beside the status
             facts.append(m.BizFact(label="Closed because", value=m.BizCell(text=closed_by)))
-        if h.get("copy_statuses") is not None or _hidden(h, "copy_statuses"):
+        if _shows(h, "copy_statuses"):
             facts.append(m.BizFact(label="Each system says", value=_t(h, "copy_statuses")))
         if h.get("pilot"):
             facts.append(m.BizFact(label="Business Central pilot", value=m.BizCell(
@@ -2394,18 +2106,16 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
                  _n(r, "outstanding_quantity"), _t(r, "uom"), _m(r, "unit_price", max_decimals=4),
                  _m(r, "line_amount")] for r in lines]
         if h.get("status") == "open" and (h.get("days_late") or 0) > 0:
-            # only a live order is late: one with nothing left to ship, or that nobody has
-            # worked for longer than closed orders take, is open on the books and said so
+            # an order with nothing left to ship, or a copy of an order of record, is open on
+            # the books and said so; any other open order past its date shows its days
             not_live = {"nothing_outstanding": "Every line states nothing left to ship",
-                        "stale": "Nobody has ordered or invoiced it for longer than closed "
-                                 "orders take",
                         "copy_of_record": "Duplicate copy of an order of record in another "
                                           "system"}.get(h.get("open_state") or "")
             facts.append(m.BizFact(label="Past its required date, not counted late",
                                    value=m.BizCell(text=not_live)) if not_live
                          else m.BizFact(label="Days late", value=_n(h, "days_late")))
     for label, col, cell in spec:
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             facts.append(m.BizFact(label=label, value=cell(h, col)))
     note = None if lines else "No lines on record."
     line_due = (_line_expected_date(lines)
@@ -2419,15 +2129,10 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
         # out (live 11-23: 102 of 111 open POs carry no needed-by or promised date)
         facts.append(m.BizFact(label="Needed by", value=m.BizCell(
             text="No date on record")))
-    if money == "total" and h.get("total") is None and not _hidden(h, "total"):
-        # the view stores NULL where the source states no price (a total of 0 and no priced
-        # line): no amount is known, never "$0.00"
-        facts.append(m.BizFact(label="Total", value=m.BizCell(
-            text=NO_VERIFIED_TOTAL if h.get("total_basis") == "lines_unverified"
-            else "No price on record")))
-    elif money == "total" and h.get("total_basis") == "lines":
-        # no copy states a total above 0: the order is worth its priced lines, said so
-        facts.append(m.BizFact(label="Total (sum of lines)", value=_m(h, "total")))
+    if money == "total":
+        # the order's money as each system states it (``po_money_facts``): never one figure
+        # chosen, a lines' sum never standing in for a header
+        facts.extend(po_money_facts(h))
     elif money == "value":
         val = h.get("value")
         any_priced = any(r.get("line_amount") is not None and Decimal(str(r["line_amount"])) != 0
@@ -2439,11 +2144,6 @@ def order(backend: Any, reader: Any, kind: str, handle: str,
                 text="No price on record")))
         else:
             facts.append(m.BizFact(label="Value", value=_m(h, money)))
-    else:
-        facts.append(m.BizFact(label="Total", value=_m(h, money)))
-        if h.get("header_lines_differ"):
-            # the header and its lines disagree: both shown, the order's value is the header
-            facts.append(m.BizFact(label="Lines total", value=_m(h, "lines_total")))
     if kind == "sales_order" and lines and all(
             r.get("shipped_quantity") is None and not _hidden(r, "shipped_quantity")
             for r in lines):
@@ -2508,8 +2208,9 @@ def _cell(spec_col: Any, row: Mapping[str, Any], href: Optional[str]) -> m.BizCe
             else _n(row, name)
     if spec_col.kind == "boolean":
         v = row.get(name)
-        return m.BizCell(text=None if v is None else ("Yes" if v else "No"),
-                         hidden=v is None and _hidden(row, name))
+        if v is None:
+            return _disputed(row, name) or m.BizCell(hidden=_hidden(row, name))
+        return m.BizCell(text="Yes" if v else "No")
     return _t(row, name, href, enum_kind=_LIST_ENUM_COLS.get(name, ""))
 
 
@@ -2558,8 +2259,8 @@ def record_list(backend: Any, reader: Any, view: str, *, filters: Optional[Mappi
         bound.setdefault(rl.param(f.name), "")
     if spec.search:
         bound["q"] = q.strip()
-    # the SQL sorts on the live-judged days (``record_lists._LIVE_DAYS``): the sales orders'
-    # window is exact; a purchase order's days are aged to today after the read, so it reads a window
+    # a purchase order's stored days are aged to today after the read, so a sort on them reads
+    # a window
     late_sort = view == "purchase_orders" and sort == "days_late" and offset + limit <= 400
     fetch_limit = min(500, max(offset + limit + 120, 200)) if late_sort else limit
     fetch_offset = 0 if late_sort else offset
@@ -2737,10 +2438,10 @@ def item(backend: Any, reader: Any, handle: str) -> m.BizPage:
             ("Category", "category", _t), ("Unit", "uom", _t),
             ("Active", "active", lambda r, c: _t(r, c, enum_kind="boolean")),
             ("Blocked", "blocked", lambda r, c: _t(r, c, enum_kind="boolean"))):
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             facts.append(m.BizFact(label=label, value=cell(h, col)))
     for label, col in (("Unit cost", "unit_cost"), ("Unit price", "unit_price")):
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             facts.append(m.BizFact(label=label, value=_m(h, col, max_decimals=4)))
     stock = rows["product_stock"]
     facts = page_item.with_units(facts, h, stock, rows["product_expired_lots"]) + page_item.item_facts(h)
@@ -2793,8 +2494,16 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
             ("Produced", "produced_quantity", lambda r, c: _qty(r, c, produced_unit)),
             ("Line", "production_line", _t),
             ("Customer PO", "po_number", lambda r, c: _t(r, c, find_url(r.get(c)))),
-            ("Tested by", "tested_by", _t), ("Checked by", "checked_by", _t)):
-        if h.get(col) is not None or _hidden(h, col):
+            ("Tested by", "tested_by", _t), ("Checked by", "checked_by", _t),
+            # each system's own statements (a Portal-only planning batch shows no FileMaker
+            # value and says where it is held)
+            ("FileMaker status", "filemaker_status", _t), ("Portal status", "portal_status", _t),
+            ("FileMaker scheduled", "filemaker_scheduled_date", _d),
+            ("Portal scheduled", "portal_scheduled_date", _d),
+            ("FileMaker made", "filemaker_realized_date", _d),
+            ("Portal made", "portal_realized_date", _d),
+            ("Held in", "source_systems", lambda r, c: m.BizCell(text=_systems_words(r.get(c))))):
+        if _shows(h, col):
             facts.append(m.BizFact(label=label, value=cell(h, col)))
     if order_tokens:
         order_label = "Sales order" if len(order_tokens) == 1 else "Order list"
@@ -2805,6 +2514,11 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
                 href=find_url(order_tokens[0], kind="orders", list_view="sales_orders"),
             ),
         ))
+    held_disputed = _disputed(h, "on_hold") if h.get("on_hold") is None else None
+    if held_disputed is not None:
+        # the QC status copies disagree (one holds it, one released it): each said, no
+        # hold chosen and none hidden
+        facts.insert(0, m.BizFact(label="Hold", value=held_disputed))
     if h.get("on_hold") is True:
         # a cancelled or unmade batch is on no QC hold (the lists and measures leave it out);
         # its QC status line still says what was recorded
@@ -2815,7 +2529,6 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
         made_status = status_low in ("realized", "completed", "manufactured", "filled",
                                      "shipped", "released", "closed", "done")
         unmade = not cancelled and not h.get("realized_date") and no_output and not made_status
-        hold_reason = clean_text(h.get("hold_reason") or "")
         if cancelled:
             facts.insert(0, m.BizFact(label="Hold", value=m.BizCell(
                 text="Cancelled; QC status still reads on hold")))
@@ -2825,12 +2538,10 @@ def batch(backend: Any, reader: Any, handle: str) -> m.BizPage:
         else:
             facts.insert(0, m.BizFact(label="Hold", value=m.BizCell(
                 text="QC holds this batch")))
-            if hold_reason:
-                facts.insert(1, m.BizFact(label="Hold reason", value=m.BizCell(text=hold_reason)))
     qc = [(label, col) for label, col in (
         ("pH after 24 h", "qc_ph_24h"), ("Viscosity after 24 h", "qc_viscosity_24h"),
         ("Plate count / yeast and mould", "qc_tpc_yeast")) if h.get(col) is not None
-        or _hidden(h, col)]
+        or _hidden(h, col) or _disputed(h, col) is not None]
     sections = [m.BizTable(key="qc", title="QC readings", columns=["Reading", "Result"],
                            rows=[[m.BizCell(text=label), _t(h, col)] for label, col in qc],
                            total=len(qc))] if qc else []
@@ -2864,7 +2575,7 @@ def supplier_invoice(backend: Any, reader: Any, handle: str) -> m.BizPage:
             ("Purchase order", "po_number", lambda r, c: _t(r, c, find_url(r.get(c)))),
             ("For", "description", _t), ("Supplier group", "vendor_group", _t),
             ("Kind of payee", "payee_class", lambda r, c: _t(r, c, enum_kind="payee_class"))):
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             facts.append(m.BizFact(label=label, value=cell(h, col)))
     if h.get("paid") is not None:
         facts.append(m.BizFact(label="Paid", value=m.BizCell(text="Yes" if h["paid"] else "No")))

@@ -40,7 +40,8 @@ TIMES = 3.0          # and one over it must also be this many times the job's us
 NAMED = 3
 
 
-def _usage_dir(environ: Mapping[str, str]) -> Path:
+def usage_dir(environ: Mapping[str, str]) -> Path:
+    """The usage meter's directory: ``PLX_USAGE_DIR``, else ``usage_report.DEFAULT_DIR``."""
     return Path(environ.get(USAGE_DIR_ENV) or usage_report.DEFAULT_DIR)
 
 
@@ -137,7 +138,7 @@ def update(state: Path, now: datetime, environ: Mapping[str, str] = os.environ
     """Read what the meter added since the last pass into the kept hours; returns the kept
     state (with ``unreadable`` counting lines that could not be read)."""
     held = _load(state)
-    directory = _usage_dir(environ)
+    directory = usage_dir(environ)
     keep_from = _hour(now - timedelta(hours=KEEP_HOURS))
     bad = 0
     first = (now - timedelta(hours=KEEP_HOURS)).date()
@@ -205,7 +206,7 @@ def spend_checks(state: Path, now: datetime, environ: Mapping[str, str] = os.env
                  ) -> list[Check]:
     """``model_spend`` (module text); ``unknown`` when the usage files or the kept state cannot
     be read; nothing without a meter directory."""
-    directory = _usage_dir(environ)
+    directory = usage_dir(environ)
     if not directory.is_dir():
         return []
     try:

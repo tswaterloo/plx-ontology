@@ -705,7 +705,7 @@ def event_of(owner: str, job: Mapping[str, Any], now: datetime,
     cited = list(handles) or list(job.get("examples") or ())[-EXAMPLES:]
     return {"event_id": _digest("record.due", "job_recurring", owner, job["id"],
                                 _local(now).date().isoformat(), "prep" if prep else ""),
-            "event_type": "record.due", "object_id": object_id,
+            "event_type": "record.due", "due_for": "job_recurring", "object_id": object_id,
             "object_type": "RecurringJob", "at": now.astimezone(timezone.utc).isoformat(),
             "status": "recurring", "owner_hint": owner, "audience": f"mail:{owner}",
             "handles": cited[-EXAMPLES:], "subject": title[:200], "fields": fields}

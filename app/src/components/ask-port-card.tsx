@@ -11,7 +11,6 @@ import {
   ChevronDown,
   ChevronUp,
   CornerDownRight,
-  Database,
   FileText,
   Sparkles,
   X,
@@ -71,7 +70,6 @@ export function AskPortCard({
   compact?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const [showSql, setShowSql] = useState(false);
 
   const cleanMetadata = sanitizePortMetadata(payload.metadata) ?? [];
   const hasDetails = Boolean(
@@ -109,6 +107,7 @@ export function AskPortCard({
         <div className="flex shrink-0 items-center gap-1">
           {payload.backHref && (
             <Link
+              prefetch={false}
               href={payload.backHref}
               className="hidden h-7 items-center gap-1 rounded-lg px-2 text-[11.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-fg sm:inline-flex"
             >
@@ -182,6 +181,7 @@ export function AskPortCard({
               <span className="text-[11px] font-medium text-muted">Linked records:</span>
               {payload.linkedRecords.map((rec) => (
                 <Link
+                  prefetch={false}
                   key={`${rec.type}:${rec.object_id}`}
                   href={objectHref(rec.type, rec.object_id)}
                   className="inline-flex items-center gap-1 rounded-[var(--radius)] border border-border/65 bg-bg/75 px-2 py-0.5 text-[11.5px] text-fg transition-colors hover:border-border-strong hover:bg-hover"
@@ -199,23 +199,6 @@ export function AskPortCard({
             </div>
           )}
 
-          {payload.sql && (
-            <div>
-              <button
-                type="button"
-                onClick={() => setShowSql((v) => !v)}
-                className="inline-flex items-center gap-1 text-[11.5px] font-medium text-muted hover:text-fg"
-              >
-                <Database className="size-3" strokeWidth={1.9} aria-hidden />
-                <span>{showSql ? "Hide SQL" : "Show SQL"}</span>
-              </button>
-              {showSql && (
-                <pre className="mt-1.5 max-h-40 overflow-auto rounded-lg border border-border/60 bg-subtle/80 p-2.5 font-mono text-[11.5px] leading-4 text-fg">
-                  {payload.sql}
-                </pre>
-              )}
-            </div>
-          )}
         </div>
       )}
     </section>

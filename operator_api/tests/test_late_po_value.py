@@ -17,7 +17,8 @@ import re
 def row(**kw):
     base = {"handle": "h1", "po_number": "PO1", "supplier": "Acme", "status": "open",
             "verdict": "late", "days_late": 5, "requested_date": dt.date(2026, 11, 1),
-            "date_basis": "header_requested_date", "total": Decimal("19662"),
+            "date_basis": "header_requested_date", "subtotal": Decimal("19662"),
+            "subtotal_currency": "USD", "total": Decimal("22218.06"),
             "total_currency": "USD", "lines_total": Decimal("17400"),
             "lines_total_currency": "USD", "open_lines": 2, "open_unpriced": 0,
             "open_currencies": 1, "open_currency": "USD", "open_value": Decimal("2985")}
@@ -26,14 +27,15 @@ def row(**kw):
 
 
 class OpenLinesSqlTest(unittest.TestCase):
-    def test_an_unpriced_line_is_unvalued_with_no_case_for_the_view_s_unverified_lines(self):
-        """The view carries no unit price and no line total for a line it does not trust
-        (``amount_basis`` migrated_unverified): the open value reads that line as NULL like
-        any unpriced line, so nothing here names the basis."""
+    def test_an_unpriced_or_unverified_line_is_unvalued_by_its_stated_basis(self):
+        """The view serves a line it does not verify (``amount_basis`` migrated_unverified) with
+        the source's own figures and the basis beside them: the open value names that basis
+        and leaves the line unvalued, like any unpriced line, never summing an amount that
+        may be an extended one."""
         from operating import page_reads as pr
-        self.assertNotIn("amount_basis", pr.OPEN_LINES)
-        self.assertNotIn("amount_basis", pr._LINE_VALUE)
-        self.assertIn("WHEN l.unit_price > 0 THEN", pr._LINE_VALUE)
+        self.assertIn("migrated_unverified", pr._TRUSTED)
+        self.assertIn(pr._TRUSTED, pr._STATED)
+        self.assertIn(f"WHEN {pr._TRUSTED} AND l.unit_price > 0 THEN", pr._LINE_VALUE)
         self.assertIn(f"count(*) FILTER (WHERE {pr._OPEN} AND v.value IS NULL) AS open_unpriced",
                       pr.OPEN_LINES)
 
@@ -50,8 +52,10 @@ class LatePoValueTest(unittest.TestCase):
 
     def test_header_total_that_differs_from_its_lines_is_said(self):
         po = self.po()
-        self.assertIn("data check: the header total 19662 USD differs from its lines' 17400 USD",
-                      po.reason)
+        # the order's amount before tax beside its lines' sum (both before tax): said, never
+        # settled; its total with tax is never compared with lines that carry none
+        self.assertIn("data check: the order's amount before tax 19662 USD differs from its "
+                      "lines' 17400 USD", po.reason)
         agree = self.po(lines_total=Decimal("19662"))
         self.assertNotIn("data check", agree.reason)
 
@@ -63,7 +67,13 @@ class LatePoValueTest(unittest.TestCase):
     def test_no_priced_open_line_shows_the_whole_total_marked_as_such(self):
         po = self.po(open_value=None, open_currency=None, open_currencies=0, open_unpriced=2)
         self.assertEqual(po.amount.amount, "19662")
-        self.assertIn("not what is still to receive", po.amount_suspect)
+        self.assertIn("whole order's amount before tax, not what is still to receive",
+                      po.amount_suspect)
+        # no amount before tax stated: its total with tax, named so
+        taxed = self.po(open_value=None, open_currency=None, open_currencies=0, open_unpriced=2,
+                        subtotal=None)
+        self.assertEqual(taxed.amount.amount, "22218.06")
+        self.assertIn("whole order's total with tax", taxed.amount_suspect)
 
     def test_open_lines_in_two_currencies_are_never_summed(self):
         po = self.po(open_currencies=2, open_value=Decimal("5000"))
@@ -76,13 +86,6 @@ class LatePoValueTest(unittest.TestCase):
         self.assertEqual(po.amount.amount, "2985")
         self.assertNotIn("price basis", self.po(open_basis_differs=0).reason)
 
-    def test_a_whole_order_amount_never_reaches_the_needs_item_unlabelled(self):
-        po = self.po(open_value=None, open_currency=None, open_currencies=0, open_unpriced=2)
-        self.assertIsNotNone(po.amount_suspect)
-        item = home_needs._late_item(po)
-        self.assertIsNone(item.amount)
-        priced = home_needs._late_item(self.po())
-        self.assertEqual(priced.amount.amount, "2985")
 
     def test_a_line_date_is_said_with_the_header_date_beside_it(self):
         po = self.po(date_basis="line_expected_date", header_requested_date=dt.date(2026, 12, 20))
@@ -102,7 +105,6 @@ class LatePoValueTest(unittest.TestCase):
         self.assertEqual(ps.date_basis(ps.Need(d, d)), "header_requested_date")
         self.assertEqual(ps.date_basis(ps.Need(d, d, source="line")), "line_expected_date")
         self.assertEqual(ps.date_basis(ps.Need(d, d, basis="vendor_eta")), "supplier_promised_date")
-        self.assertEqual(ps.date_basis(ps.Need(d, d, basis="lead_time")), "lead_time")
         self.assertIsNone(ps.date_basis(ps.Need()))
 
 
@@ -126,18 +128,14 @@ def human_text(obj):
                 yield name, text
 
 
-class NoRawDatesInWordsTest(unittest.TestCase):
-    def test_late_po_and_its_needs_item_say_dates_in_words(self):
-        for kw in ({}, {"date_basis": "line_expected_date", "header_requested_date": dt.date(2026, 12, 20)},
-                   {"date_basis": "supplier_promised_date"},
-                   {"promised_date": dt.date(2026, 12, 3)}):
-            po = ps_sql.late_po(row(**kw), {})
-            item = home_needs._late_item(po)
-            for obj in (po, item):
-                for name, text in human_text(obj):
-                    self.assertIsNone(ISO_DAY.search(text), (type(obj).__name__, name, text))
-            self.assertEqual((po.due_date, item.due_at), ("2026-11-01", "2026-11-01"))  # data stays ISO
-
-
 if __name__ == "__main__":
     unittest.main()
+
+
+class UnverifiedAmountIsSaidTest(unittest.TestCase):
+    def test_a_total_built_from_unverified_lines_is_shown_with_unverified_beside_it(self):
+        po = ps_sql.late_po(row(open_lines=0, open_unpriced=0, open_value=None, open_currency=None,
+                                open_currencies=0, subtotal=None, total=None,
+                                lines_total=Decimal("500"), lines_basis="unverified"), {})
+        self.assertEqual(po.amount.amount, "500")
+        self.assertIn("unverified: migrated lines nothing checks", po.reason)

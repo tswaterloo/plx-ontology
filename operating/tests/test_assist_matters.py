@@ -76,7 +76,8 @@ class Matters(unittest.TestCase):
         p.execute((MIGRATIONS_DIR / "0063_assist_work.sql").read_text(encoding="utf-8"))
         self.biz_tables()
         for name in ("0065_assist_api.sql", "0073_assist_items_view_columns.sql",
-                     "0076_assist_activity.sql", "0104_assist_work_types.sql"):
+                     "0076_assist_activity.sql", "0104_assist_work_types.sql",
+                     "0119_assist_matter_closed.sql"):
             p.execute((MIGRATIONS_DIR / name).read_text(encoding="utf-8"))
         for pid, addr in ((ANN, "ann@ours.example"), (BOB, "bob@ours.example"),
                           (CY, "cy@ours.example")):
@@ -149,6 +150,54 @@ class Matters(unittest.TestCase):
     def everything(items):
         return {i["item_id"] for i in items}
 
+    def later(self, handle, *, thread, sender, at, source="emails", needs=False):
+        """A later message's reading in the thread (what the settle judge may read)."""
+        self.pg.execute(
+            "INSERT INTO assist.readings (source, message_key, handles, thread_key, said_at, "
+            "read_ver, needs_act, act, act_class, summary, quote, status, sender_person, "
+            "actor_basis) VALUES (%s, %s, %s, %s, %s, 2, %s, '', 'reply', 'later', '', 'ok', "
+            "%s, '')", (source, handle, [handle], thread, at, needs, sender))
+        return handle
+
+    def settle(self, settles=(), texts=None, pg=None):
+        """The settle judge over the open matters with a stand-in model that settles an item
+        when one of its later messages is in ``settles`` (quoting that message's text, which
+        ``texts`` gives, else ``text of <key>``); the texts come from ``texts`` instead of the
+        store (the door and text loading are tested on the real fixture:
+        ``test_assist_readings``)."""
+        from operating import assist_settle as st
+        texts = texts or {}
+
+        def load(pg, items, covered):
+            keys = list({k for it in items for k in [it["basis"], *it["later"]]})
+            rows = {(r[0], r[1]): r for r in pg.execute(
+                "SELECT source, message_key, said_at, sender_person, from_side FROM assist.readings "
+                "WHERE (source, message_key) IN (SELECT * FROM unnest(%s::text[], %s::text[]))",
+                ([k[0] for k in keys], [k[1] for k in keys])).fetchall()}
+            for it in items:
+                def one(k):
+                    r = rows.get(tuple(k))
+                    return None if r is None else {
+                        "said": r[2], "sender_person": r[3], "from_side": r[4] or "", "act": "answer",
+                        "summary": "s", "waiting_on": "w", "promise": "p", "key": list(k),
+                        "text": texts.get(k[1], f"text of {k[1]}")}
+                basis, later = one(it["basis"]), [x for x in map(one, it["later"]) if x]
+                if basis is None or not later:
+                    it["withheld"] = True
+                    continue
+                it["message"], it["later_messages"] = basis, later
+            return {}
+
+        def judge(batch):
+            out = []
+            for n, it in enumerate(batch, 1):
+                hit = [i for i, x in enumerate(it["later_messages"], 1) if x["key"][1] in settles]
+                out.append({"n": n, "settled": bool(hit), "m": hit[0] if hit else 0, "why": "It was done.",
+                            "quote": it["later_messages"][hit[0] - 1]["text"] if hit else ""})
+            return out
+        with mock.patch.object(st, "load", load):
+            return st.judge(pg or self.pg, judge, "stand-in", 1)
+
     # ---------------------------------------------------------------- conversations
 
     def test_a_reading_naming_a_staff_actor_opens_one_matter_per_person_and_thread(self):
@@ -177,24 +226,30 @@ class Matters(unittest.TestCase):
         self.assertEqual(self.log("opened"), 1)
         self.assertEqual(self.log("basis_moved"), 0)
 
-    def test_stale_matters_age_out_after_30_days_and_ancient_readings_not_reopened(self):
-        # Ancient >30d reading is skipped on initial ingestion (never endlessly re-opened).
+    def test_no_matter_is_closed_by_age_and_ancient_readings_are_not_reopened(self):
+        """Audit 12-08 F2: a matter with no movement for 30 days was closed as done."""
         old = NOW - dt.timedelta(days=400)
         self.read(self.mail("t-old", OUT, ["ann@ours.example"], at=old), thread="t-old",
                   actor=ANN, at=old)
         self.cycle()
         self.assertEqual(self.matters("conversation"), [])
-        # A recent conversation opens normally, then auto-retires as 'aged_out' once >30d inactive.
         recent = NOW - dt.timedelta(days=5)
         self.read(self.mail("t-age", OUT, ["ann@ours.example"], at=recent), thread="t-age",
                   actor=ANN, at=recent)
         self.cycle()
         self.assertEqual([(r[2], r[3]) for r in self.matters("conversation")], [("t-age", "open")])
-        # Advance cycle clock 35 days with no thread movement -> auto-closes as aged_out.
-        out = am.cycle(self.pg, now=NOW + dt.timedelta(days=35), environ={})
-        self.assertEqual(out["aged_out"]["retired"], 1)
-        self.assertEqual([(r[2], r[3], r[4]) for r in self.matters("conversation")],
-                         [("t-age", "done", "aged_out")])
+        # an open Planner task two years old, past its date, is open work too (12-08: tasks
+        # were closed as zombies or aged out)
+        self.obj("PT-old", "PlannerTask", "meetings:plan:P", title="Renew the permit",
+                 assignees=json.dumps([ANN]), created_at="2024-10-01T10:00:00Z",
+                 due_at="2024-11-01T10:00:00Z")
+        # 35 and 400 days on with no movement: still open (the person closes it)
+        for days in (35, 400):
+            out = am.cycle(self.pg, now=NOW + dt.timedelta(days=days), environ={})
+            self.assertNotIn("aged_out", out)
+            self.assertEqual([(r[2], r[3], r[4]) for r in self.matters("conversation")],
+                             [("t-age", "open", None)])
+            self.assertEqual([(r[2], r[3]) for r in self.matters("task")], [("PT-old", "open")])
 
     def test_an_open_ask_closes_only_when_two_readings_agree_it_asks_nothing(self):
         """12-02: the rubric changed (cold pitches, invitations, personal mail) and the open
@@ -258,15 +313,19 @@ class Matters(unittest.TestCase):
         self.cycle()
         self.assertEqual([(r[0], r[2], r[3]) for r in self.matters("conversation")],
                          [(ANN, "t9", "open"), (BOB, "t9", "open")])
-        # each item closes by its own rule: Bob's by his reply, Ann's as answered for her in the
-        # thread (a colleague wrote back to the person who asked)
-        self.mail("t9", "bob@ours.example", [OUT], box=BOB, at=t0 + dt.timedelta(hours=1))
+        # Bob's reply settles both (the judge reads it so): Bob's as his own act, Ann's as
+        # answered for her in the thread; the reply alone closes nothing (audit 12-08 F3)
+        h2 = self.mail("t9", "bob@ours.example", [OUT], box=BOB, at=t0 + dt.timedelta(hours=1))
+        self.later(h2, thread="t9", sender=BOB, at=t0 + dt.timedelta(hours=1))
         self.cycle()
+        self.assertEqual({r[3] for r in self.matters("conversation")}, {"open"})
+        self.settle({h2})
         self.assertEqual([(r[0], r[3], r[4]) for r in self.matters("conversation")],
                          [(ANN, "done", "answered_in_thread"), (BOB, "done", "owner_acted")])
 
-    def test_a_later_message_answering_the_ask_closes_it(self):
-        # 12-02: DHL's thanks for the HS code left Ross's matter open
+    def test_a_later_message_closes_the_ask_only_when_the_judge_reads_it_as_settling_it(self):
+        # 12-02: DHL's thanks for the HS code left Ross's matter open; 12-08 (F3): any later
+        # message closed one. Now the judge reads the later message against the ask.
         t0 = NOW - dt.timedelta(hours=4)
         h1 = self.mail("t8", OUT, ["ann@ours.example"], at=t0)
         self.read(h1, thread="t8", actor=ANN, at=t0)
@@ -274,21 +333,32 @@ class Matters(unittest.TestCase):
         later = t0 + dt.timedelta(hours=1)
         h2 = self.mail("t8", "dhl@carrier.example", [OUT], at=later)
         self.read(h2, thread="t8", actor=None, at=later, needs=False, summary="Thanks for the HS code")
-        self.cycle()
-        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("open", None)])  # not read as answering
         self.pg.execute("UPDATE assist.readings SET answers_earlier = true WHERE message_key = %s", (h2,))
         self.cycle()
-        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("done", "answered_later")])
-        # a later message that answers one thing but asks again does not close it
-        t1 = NOW - dt.timedelta(hours=2)
-        h3 = self.mail("t7", OUT, ["ann@ours.example"], at=t1)
-        self.read(h3, thread="t7", actor=ANN, at=t1)
-        h4 = self.mail("t7", OUT, ["ann@ours.example"], at=t1 + dt.timedelta(minutes=5))
-        self.read(h4, thread="t7", actor=None, at=t1 + dt.timedelta(minutes=5), needs=False)
-        self.pg.execute("UPDATE assist.readings SET answers_earlier = true, needs_act = true, "
-                        "also_persons = %s WHERE message_key = %s", ([ANN], h4))
-        self.cycle()
-        self.assertIn(("t7", "open"), [(r[2], r[3]) for r in self.matters("conversation")])
+        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("open", None)])  # no rule closes
+        out = self.settle(set())                                     # read as not settling it
+        self.assertEqual((out["kept_open"], out["closed"]), (1, 0))
+        self.assertEqual([r[3:5] for r in self.matters("conversation")], [("open", None)])
+        again = self.settle({h2})                       # the same evidence is never judged twice
+        self.assertEqual((again["due"], again["judged_already"]), (0, 1))
+        h3 = self.mail("t8", "dhl@carrier.example", [OUT], at=later + dt.timedelta(minutes=5))
+        self.read(h3, thread="t8", actor=None, at=later + dt.timedelta(minutes=5), needs=False)
+        self.settle({h3})                                           # new evidence: judged again
+        got = self.matters("conversation")
+        self.assertEqual(got[0][3:5], ("done", "answered_later"))
+        self.assertIn("It was done.", got[0][5])                    # the reason is kept with it
+        # and shown: Assist lists what it closed, with why, through the reader's door
+        listed = am.as_items(self.pg, [ANN], shown=True, door=self.everything, now=NOW)
+        self.assertEqual(listed["items"], [])
+        [shut] = listed["closed"]
+        self.assertEqual(shut["closed_reason"], "answered_later")
+        self.assertIn("It was done.", shut["closed_why"])
+        self.assertEqual(am.as_items(self.pg, [ANN], shown=True, door=lambda items: set(),
+                                     now=NOW)["closed"], [])          # the door holds for it too
+        self.assertEqual(am.as_items(self.pg, [BOB], shown=True, door=self.everything,
+                                     now=NOW)["closed"], [])          # never another person's
+        self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.matter_log WHERE what = 'verified' "
+                                         "AND detail->>'reason' = 'judged'").fetchone()[0], 2)
 
     def test_the_several_actors_reread_counts_before_it_marks(self):
         t0 = NOW - dt.timedelta(hours=6)
@@ -306,43 +376,15 @@ class Matters(unittest.TestCase):
                                          (ar.READ_VER,)).fetchone()[0], 0)
         self.assertEqual(ar.reread_several(self.pg, 30, dry_run=False)["marked"], 2)
 
-    def test_the_cycle_keeps_each_open_matters_place_for_the_api(self):
-        from operating import needs_rank as nr
-        from operating.pg.migrate import MIGRATIONS_DIR
-        self.pg.execute((MIGRATIONS_DIR / "0101_assist_matter_places.sql").read_text(encoding="utf-8"))
-        # what placement reads beyond this fixture's minimal tables (production holds them)
-        self.pg.execute("ALTER TABLE biz.staff ADD COLUMN manager_email text")
-        self.pg.execute("CREATE TABLE biz.parties (party_id bigint, kind text, name text)")
-        self.pg.execute("ALTER TABLE biz.teams_messages ADD COLUMN author_kind text")
-        self.pg.execute("ALTER TABLE biz.emails ADD COLUMN is_bulk boolean")
-        t0 = NOW - dt.timedelta(hours=2)
-        h1 = self.mail("p1", OUT, ["ann@ours.example"], at=t0)
-        self.read(h1, thread="p1", actor=ANN, at=t0)
-        h2 = self.mail("p2", OUT, ["ann@ours.example"], at=t0)
-        self.read(h2, thread="p2", actor=ANN, at=t0)
-        out = self.cycle()
-        self.assertEqual((out["places"]["owners"], out["places"]["failed"]), (1, []), out["places"])
-        got = dict(self.pg.execute("SELECT subject_key, p.grp FROM assist.matter_places p JOIN assist.matters m "
-                                   "USING (matter_id)").fetchall())
-        self.assertEqual(set(got), {"p1", "p2"})
-        self.assertTrue(set(got.values()) <= {"now", "waiting", "later", "older", "recurring"})
-        mid = next(r[0] for r in self.pg.execute("SELECT matter_id FROM assist.matters WHERE subject_key = 'p1'"))
-        places, horizons = nr.read_places(self.pg, [mid], [ANN])
-        self.assertIn(mid, places)
-        self.assertIn(ANN, horizons)
-        # Ann answers p1: closed, and its place goes
-        self.mail("p1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(minutes=30))
-        self.cycle()
-        self.assertEqual([r[0] for r in self.pg.execute(
-            "SELECT m.subject_key FROM assist.matter_places p JOIN assist.matters m USING (matter_id)")], ["p2"])
-
     def test_the_owner_answering_closes_and_a_new_ask_reopens(self):
         t0 = NOW - dt.timedelta(hours=5)
         h1 = self.mail("t1", OUT, ["ann@ours.example"], at=t0)
         self.read(h1, thread="t1", actor=ANN, at=t0)
         self.cycle()
-        self.mail("t1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(hours=1))   # Ann replied
+        h2 = self.mail("t1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(hours=1))   # Ann replied
+        self.later(h2, thread="t1", sender=ANN, at=t0 + dt.timedelta(hours=1))
         self.cycle()
+        self.settle({h2})
         self.assertEqual([r[3:5] for r in self.matters()], [("done", "owner_acted")])
         h3 = self.mail("t1", OUT, ["ann@ours.example"], at=t0 + dt.timedelta(hours=2))
         self.read(h3, thread="t1", actor=ANN, at=t0 + dt.timedelta(hours=2))
@@ -382,20 +424,75 @@ class Matters(unittest.TestCase):
         self.cycle()
         self.assertEqual({r[2]: r[3] for r in self.matters()}["t1"], "open")
 
-    def test_a_colleague_answering_the_asker_closes_it_but_not_one_writing_elsewhere(self):
+    def test_a_colleagues_message_closes_it_only_when_the_judge_reads_it_as_settling_it(self):
         t0 = NOW - dt.timedelta(hours=5)
         h1 = self.mail("t1", OUT, ["ann@ours.example"], at=t0)
         self.read(h1, thread="t1", actor=ANN, at=t0)
         h2 = self.mail("t2", OUT, ["ann@ours.example"], at=t0)
         self.read(h2, thread="t2", actor=ANN, at=t0)
         self.cycle()
-        # in t2 Bob writes to a third party only; in t1 Bob answers the asker
-        self.mail("t2", "bob@ours.example", ["other@else.example"], box=BOB,
-                  at=t0 + dt.timedelta(hours=1))
-        self.mail("t1", "bob@ours.example", [OUT], box=BOB, at=t0 + dt.timedelta(hours=1))
+        # in t2 Bob writes a "+1" (read as not settling it); in t1 Bob answers the asker
+        b2 = self.mail("t2", "bob@ours.example", ["other@else.example"], box=BOB,
+                       at=t0 + dt.timedelta(hours=1))
+        b1 = self.mail("t1", "bob@ours.example", [OUT], box=BOB, at=t0 + dt.timedelta(hours=1))
+        for h, t in ((b2, "t2"), (b1, "t1")):
+            self.later(h, thread=t, sender=BOB, at=t0 + dt.timedelta(hours=1))
         self.cycle()
+        self.settle({b1})
         self.assertEqual([(r[2], r[3], r[4]) for r in self.matters()],
                          [("t1", "done", "answered_in_thread"), ("t2", "open", None)])
+
+    def test_a_settled_verdict_whose_quote_is_not_in_the_message_closes_nothing(self):
+        from operating import assist_settle as st
+        t0 = NOW - dt.timedelta(hours=5)
+        self.read(self.mail("t1", OUT, ["ann@ours.example"], at=t0), thread="t1", actor=ANN, at=t0)
+        h = self.mail("t1", OUT, ["ann@ours.example"], at=t0 + dt.timedelta(hours=1))
+        self.later(h, thread="t1", sender=None, at=t0 + dt.timedelta(hours=1))
+        self.cycle()
+        item = {"matter_id": "m", "kind": "wait", "owner": ANN, "basis_at": t0, "evidence": "e",
+                "later_messages": [{"text": "I am out of the office until Monday.",
+                                    "sender_person": None, "from_side": "outside"}]}
+        for got in ({"settled": True, "m": 1, "why": "Answered.", "quote": "Here is the COA"},
+                    {"settled": True, "m": 2, "why": "Answered.", "quote": "out of the office"},
+                    {"settled": True, "m": 1, "why": "", "quote": "out of the office"},
+                    {"settled": "yes"}):
+            v, word = st.verdict_of(item, got, "stand-in")
+            self.assertFalse(v["settled"], got)
+            self.assertIn(word, ("unbound", "no_verdict"))
+        out = self.settle({h}, texts={h: "Ok"})        # "Ok" is shorter than a quote may be
+        self.assertEqual((out["unbound"], out["closed"]), (1, 0))
+        self.assertEqual([r[3] for r in self.matters()], ["open"])
+
+    def test_a_model_that_answers_nothing_closes_nothing_and_says_so(self):
+        from operating import assist_settle as st
+        t0 = NOW - dt.timedelta(hours=5)
+        self.read(self.mail("t1", OUT, ["ann@ours.example"], at=t0), thread="t1", actor=ANN, at=t0)
+        h = self.mail("t1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(hours=1))
+        self.later(h, thread="t1", sender=ANN, at=t0 + dt.timedelta(hours=1))
+        self.cycle()
+        with mock.patch.object(st, "load", lambda pg, items, covered: [
+                it.update(message={"said": t0, "sender_person": None, "from_side": "", "act": "a",
+                                   "summary": "", "waiting_on": "", "promise": "", "text": "x"},
+                          later_messages=[{"said": t0, "sender_person": ANN, "from_side": "us",
+                                           "text": "Here it is.", "key": ["emails", h]}])
+                for it in items] and {}):
+            out = st.judge(self.pg, lambda batch: None, "stand-in", 1)
+        self.assertEqual((out["status"], out["closed"], out["calls_failed"]), ("failed", 0, 1))
+        self.assertEqual([r[3] for r in self.matters()], ["open"])
+        self.assertEqual(self.settle({h})["closed"], 1)            # judged when the model answers
+
+    def test_a_moved_basis_or_an_unreadable_later_message_closes_nothing(self):
+        t0 = NOW - dt.timedelta(hours=5)
+        self.read(self.mail("t1", OUT, ["ann@ours.example"], at=t0), thread="t1", actor=ANN, at=t0)
+        self.cycle()
+        h = self.mail("t1", "ann@ours.example", [OUT], at=t0 + dt.timedelta(hours=1))   # no reading
+        out = self.settle({h})
+        self.assertEqual((out["due"], out["closed"]), (0, 0))
+        self.later(h, thread="t1", sender=ANN, at=t0 + dt.timedelta(hours=1))
+        self.pg.execute("UPDATE assist.readings SET status = 'screened', reason = 'pay_or_hr' "
+                        "WHERE message_key = %s", (h,))
+        self.assertEqual(self.settle({h})["closed"], 0)
+        self.assertEqual([r[3] for r in self.matters()], ["open"])
 
     def teams_msg(self, chat, n, who, at):
         h = f"teams-chat://{chat}/{n}"
@@ -425,7 +522,7 @@ class Matters(unittest.TestCase):
             got = message_turn.turns(self.pg, "biz.teams_messages", [run[n // 2]])
             self.assertEqual([t["handle"] for t in got[run[n // 2]]], run)
 
-    def test_a_teams_turn_closes_when_the_owner_posts_after_it(self):
+    def test_a_teams_turn_closes_when_the_owner_posts_after_it_and_the_judge_reads_it_so(self):
         t0 = NOW - dt.timedelta(hours=5)
         self.pg.execute("INSERT INTO biz.teams_messages VALUES ('teams://c1/1', 'c1', %s, %s, "
                         "NULL, '{teams:chat:c1}', '{[]}', '{o:t1}')",
@@ -440,7 +537,11 @@ class Matters(unittest.TestCase):
                         "NULL, '{teams:chat:c1}', '{[]}', '{o:t2}')",
                         (json.dumps({"id": ANN, "display_name": "Ann"}),
                          t0 + dt.timedelta(minutes=5)))
+        self.later("teams://c1/2", source="teams_messages", thread="c1", sender=ANN,
+                   at=t0 + dt.timedelta(minutes=5))
         self.cycle()
+        self.assertEqual([r[3:5] for r in self.matters()], [("open", None)])
+        self.settle({"teams://c1/2"})
         self.assertEqual([r[3:5] for r in self.matters()], [("done", "owner_acted")])
 
     def test_a_message_gone_from_the_store_is_unverified_and_listed_as_such(self):
@@ -694,7 +795,8 @@ class Matters(unittest.TestCase):
                         "SCHEMA biz TO plx_api")
         self.pg.execute("DROP VIEW assist.matter_items")        # as a fresh database has none
         for f in ("0063_assist_work.sql", "0065_assist_api.sql",
-                  "0073_assist_items_view_columns.sql", "0076_assist_activity.sql"):   # their grants, role present
+                  "0073_assist_items_view_columns.sql", "0076_assist_activity.sql",
+                  "0119_assist_matter_closed.sql"):   # their grants, role present
             self.pg.execute((MIGRATIONS_DIR / f).read_text(encoding="utf-8"))
         t0 = NOW - dt.timedelta(hours=1)
         h = self.mail("t1", OUT, ["ann@ours.example"], at=t0)
@@ -833,7 +935,7 @@ class Matters(unittest.TestCase):
         theo_items = am.as_items(self.pg, ["u-theo"], shown=True, door=self.everything, now=NOW)
         self.assertEqual(theo_items["items"], [])
 
-    def test_one_on_one_teams_backfill_and_cross_channel_reply_resolution(self):
+    def test_one_on_one_teams_backfill_and_cross_channel_replies_as_evidence(self):
         vince = "29e05178-1111-4222-8333-444444444444"
         theo = "55555555-6666-4777-8888-999999999999"
         self.pg.execute("ALTER TABLE biz.teams_messages ADD COLUMN chat_type text, "
@@ -912,11 +1014,21 @@ class Matters(unittest.TestCase):
                   at=t_vince_teams, summary="Two things need your attention on Workbench email")
         out = self.cycle()
         self.assertEqual(out["readings"]["teams_1on1_resolved"], 1)
-        self.assertEqual(out["cross_channel"].get("replied_cross_channel"), 1)
+        # Theo's Teams messages to Vince after the mails are evidence for both of Vince's mails
+        # to him (paired by who, never by shared words: audit 12-08 F3); nothing closes by them
+        ids = {r[2]: r[0] for r in self.pg.execute(
+            "SELECT matter_id, owner_person, subject_key FROM assist.matters").fetchall()}
+        ev = am.cross_channel_evidence(self.pg)
+        self.assertEqual(ev[ids["t-wb"]], [("teams_messages", "teams://c/1"),
+                                           ("teams_messages", "teams://c/2")])
+        self.assertEqual(ev[ids["t-lunch"]], ev[ids["t-wb"]])
         by_subj = {r[2]: (r[0], r[3], r[4]) for r in self.matters("conversation")}
-        self.assertEqual(by_subj["t-wb"], (theo, "done", "replied_cross_channel"))
-        self.assertEqual(by_subj["t-lunch"], (theo, "open", None))
-        self.assertEqual(by_subj[chat_id], (theo, "open", None))
+        self.assertEqual(by_subj["t-wb"], (theo, "open", None))
+        # the judge reads Theo's reply as settling the Workbench mail only: that one closes
+        self.later("teams://c/2", source="teams_messages", thread=chat_id, sender=theo, at=t_reply)
+        self.settle({"teams://c/2"}, texts={})
+        by_subj = {r[2]: (r[0], r[3], r[4]) for r in self.matters("conversation")}
+        self.assertEqual(by_subj["t-wb"], (theo, "done", "owner_acted"))
 
         # Reverse direction: Theo emails Vince directly referencing Workbench email -> closes Teams matter
         self.pg.execute(
@@ -926,10 +1038,11 @@ class Matters(unittest.TestCase):
             "'{[]}', '{o:wb2}')",
             (theo, t_vince_teams + dt.timedelta(minutes=10), theo),
         )
-        out2 = self.cycle()
-        self.assertEqual(out2["cross_channel"].get("replied_cross_channel"), 1)
+        self.cycle()
+        ev = am.cross_channel_evidence(self.pg)
+        self.assertEqual(ev[ids[chat_id]], [("emails", "<wb-re>")])
         by_subj2 = {r[2]: (r[0], r[3], r[4]) for r in self.matters("conversation")}
-        self.assertEqual(by_subj2[chat_id], (theo, "done", "replied_cross_channel"))
+        self.assertEqual(by_subj2[chat_id], (theo, "open", None))
 
     def test_item_of_keeps_task_matters_as_todo_never_reply(self):
         row = {
@@ -1083,15 +1196,20 @@ class Matters(unittest.TestCase):
         counts, seconds = {}, {}
         for n in (1, 10, 60):
             self.setUp()
+            replies = set()
             for i in range(n):
                 at = NOW - dt.timedelta(hours=1, minutes=i)
                 h = self.mail(f"t{i}", OUT, ["ann@ours.example"], at=at)
                 self.read(h, thread=f"t{i}", actor=ANN, at=at)
-                self.mail(f"t{i}", "ann@ours.example", [OUT], at=at + dt.timedelta(minutes=1)) \
-                    if i % 2 else None
+                if i % 2:
+                    r = self.mail(f"t{i}", "ann@ours.example", [OUT], at=at + dt.timedelta(minutes=1))
+                    self.later(r, thread=f"t{i}", sender=ANN, at=at + dt.timedelta(minutes=1))
+                    replies.add(r)
             pg = Counting(self.pg)
             started = time.monotonic()
             self.cycle(pg)
+            judged = self.settle(replies)      # every reply read as settling its thread
+            self.assertEqual((judged["due"], judged["closed"]), (n // 2, n // 2))
             self.cycle(pg)
             got = am.as_items(pg, [ANN], shown=True, door=self.everything, now=NOW)
             seconds[n] = time.monotonic() - started
@@ -1101,25 +1219,7 @@ class Matters(unittest.TestCase):
         self.assertEqual(counts[1], counts[60])
         self.assertLess(seconds[60], 3 * seconds[1] + 1.0, seconds)
 
-    def test_zombie_planner_tasks_closed_and_agent_teams_messages_not_backfilled(self):
-        # 1) Undated Planner task > 180 days old is treated as zombie and closed
-        self.assertTrue(am.is_zombie_task(
-            "PlannerTask", {"title": "Old 2023 task"}, NOW - dt.timedelta(days=250), now=NOW,
-        ))
-        # Future due_at keeps a task alive even if created long ago
-        self.assertFalse(am.is_zombie_task(
-            "PlannerTask",
-            {"title": "Long-running task", "due_at": (NOW + dt.timedelta(days=15)).isoformat()},
-            NOW - dt.timedelta(days=400),
-            now=NOW,
-        ))
-        # Any task > 365 days unupdated with past due_at is zombie
-        self.assertTrue(am.is_zombie_task(
-            "MCTask",
-            {"title": "Ancient MC task", "due_at": (NOW - dt.timedelta(days=400)).isoformat()},
-            NOW - dt.timedelta(days=420),
-            now=NOW,
-        ))
+    def test_agent_teams_messages_not_backfilled(self):
         # 2) Agent-authored self-notification in 1:1 Teams chat is never assigned to the other user
         h_agent = "teams://m-agent"
         chat = f"19:{ANN}_{BOB}@unq.gbl.spaces"

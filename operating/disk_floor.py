@@ -7,6 +7,7 @@ test runner that reads the floor does not import the health checks and everythin
 """
 from __future__ import annotations
 
+import math
 import os
 from pathlib import Path
 from typing import Mapping
@@ -16,12 +17,17 @@ from typing import Mapping
 # backup (a copy of this table in deploy/backup/capture_backup.py, which runs alone from
 # /usr/local/lib/plx: a test keeps them equal) and the test cluster guard (tools/testslot.py)
 # all read this one table; the ``disk_free_gb`` alarm warns well above it. A mount not
-# listed has the root disk's floor.
+# listed has the root disk's floor (the box disk alarm says so when that floor is not below
+# the mount's whole size: such a mount needs its own line here).
 # /data's floor is the one disk budget's (operating.disk_budget.FLOOR_GB, the standby / WAL
 # line, speed specs P3): one number for every job that writes there.
 from operating.disk_budget import FLOOR_GB as _DATA_FLOOR_GB  # noqa: E402 (stdlib-only leaf)
 
-DISK_FLOOR_GB: dict[str, float] = {"/": 10.0, "/data": _DATA_FLOOR_GB}
+# /boot (881 MiB on the box) holds the installed kernels: one kernel set measured 12-13
+# (7.0.0-1018-aws: initrd 65.2 MB, vmlinuz 17.0 MB, System.map 10.3 MB, config 0.3 MB) is
+# 92.8 MB, and a kernel update writes the new set before the old one is removed, so its floor
+# is room for two sets (0.2 GiB). The root disk's 10 GiB would sit above the whole partition.
+DISK_FLOOR_GB: dict[str, float] = {"/": 10.0, "/data": _DATA_FLOOR_GB, "/boot": 0.2}
 
 
 def mount_of(path: "str | Path") -> str:
@@ -47,6 +53,6 @@ def mount_floor_bytes(mount: str, environ: Mapping[str, str] = os.environ) -> in
         gb = float(environ.get(f"PLX_DISK_FLOOR_GB_{name}", ""))
     except ValueError:
         gb = -1.0
-    if gb < 0:
+    if gb < 0 or not math.isfinite(gb * 1024 ** 3):
         gb = DISK_FLOOR_GB.get(mount, DISK_FLOOR_GB["/"])
     return int(gb * 1024 ** 3)

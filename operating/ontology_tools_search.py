@@ -160,6 +160,8 @@ CHECK_PAGE_CHARS: int = _TOOLS[READ]["input"]["properties"]["max_chars"]["maximu
 DESCRIPTION: str = _CONTRACT["description"]
 INPUT_SCHEMA: dict[str, Any] = _CONTRACT["input"]
 _OK = _CONTRACT["output"]["oneOf"][0]
+MAX_GAPS = _OK["properties"]["gaps"]["maxItems"]
+READ_ALL, READ_FAILED = _OK["properties"]["rollup"]["properties"]["read"]["enum"]
 _KEPT = frozenset(_OK["properties"]) - {"documents", "egress_withheld"}
 _HIT = frozenset(_OK["properties"]["documents"]["items"]["properties"])
 TOOL: dict[str, Any] = {"name": TOOL_NAME, "description": DESCRIPTION,
@@ -368,6 +370,8 @@ def run(call_documents: Callable[[dict[str, Any]], Any], arguments: Any,
     docs = [] if wanted.get("participant") and comms else [
         x for x in sources if x not in comms]
     if isinstance(cursor, str):
+        if cursor.startswith("a1:") and "graph_mail" not in comms:
+            return _error("invalid_input", "not a cursor of this search")
         comms, docs, records = ((comms, [], False) if cursor.startswith(("c1:", "a1:", "m1:")) else
                                 ([], [], records) if cursor.startswith("r1:") else
                                 ([], docs, False))
@@ -544,6 +548,9 @@ def _joined(got: list[dict[str, Any]], wanted: dict[str, Any], sources: list[str
         if comms_timed_out:
             got.append(one)
         elif isinstance(one, Mapping) and (one.get("error") or {}).get("code") in FALLBACK:
+            if isinstance(cursor, str) and cursor.startswith("a1:"):
+                # Only the guarded mail reader can resume an attachment search.
+                return _error("not_ready", "Attachment text search was incomplete.")
             if sp_served_in_comms:
                 comms, docs = [], [x for x in sources if x != "sharepoint"]
             else:
@@ -742,11 +749,44 @@ def _documents(call_documents: Callable[[dict[str, Any]], Any], wanted: dict[str
     return compact(call_documents(wanted))
 
 
+def unread_gap(gap: Mapping[str, Any]) -> bool:
+    """A search that failed to read a source, not an optional ranking or display note."""
+    reason = gap.get("reason")
+    return reason not in ("search_partial", "search_fallback", "snippets_shortened") and (
+        gap.get("state") in ("inaccessible", "not_ingested")
+        or reason in ("attachment_timeout", "attachment_unread", "query_timeout",
+                      "query_failed", "timeout", "cursor_repeated"))
+
+
+def unread_source(result: Mapping[str, Any]) -> str | None:
+    """A mandatory read can fail alongside a successful, paginated sibling."""
+    for gap in result.get("gaps") or ():
+        if isinstance(gap, Mapping) and unread_gap(gap):
+            return gap.get("reason") or "query_failed"
+    if result.get("timed_out_sources"):
+        return "timeout"
+    reason = (result.get("completeness") or {}).get("reason")
+    return reason if reason in ("timeout", "query_timeout", "query_failed", "page_failed",
+                                "scan_cap", "partial_scope", "withheld_run") else None
+
+
+def _incomplete(result: dict[str, Any], reason: str) -> dict[str, Any]:
+    # Neither coverage basis (every match read, known additional matches) holds.
+    done = dict(result.get("completeness") or {})
+    done["complete"] = False
+    done.setdefault("reason", reason)
+    done.pop("total", None)
+    out = {**result, "completeness": done}
+    out.pop("coverage", None)
+    return out
+
+
 def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
     """Several lists as one, newest first; truncated when any is (the first truncated
     list's cursor continues it)."""
     if len(results) == 1:
-        return results[0]
+        reason = unread_source(results[0])
+        return _incomplete(results[0], reason) if reason else results[0]
     raw_docs = sorted((d for r in results for d in r["documents"]),
                       key=lambda d: d.get("date") or "", reverse=True)
     documents = []
@@ -783,9 +823,13 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
         (r.get("completeness") or {}).get("total"), int) else
         len(r["documents"]) if not (r.get("completeness") or {}).get("truncated") else None
         for r in results]
+    gaps = [g for r in results for g in r.get("gaps") or ()]
+    if len(gaps) > MAX_GAPS:
+        # A page full of notices must not hide a failed sibling.
+        gaps.sort(key=lambda g: not unread_gap(g))
     out: dict[str, Any] = {
         "documents": documents, "searched": searched,
-        "gaps": [g for r in results for g in r.get("gaps") or ()][:20],
+        "gaps": gaps[:MAX_GAPS],
         "completeness": {"complete": not cut and all(
             (r.get("completeness") or {}).get("complete", True) for r in results),
             "truncated": bool(cut), "returned": len(documents),
@@ -799,6 +843,8 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
                 {"sources": list((r.get("searched") or {}).get("sources") or ()),
                  "cursor": (r.get("completeness") or {}).get("next_cursor")}])
             if c.get("cursor")]
+    if more and not out["completeness"]["next_cursor"]:
+        out["completeness"]["next_cursor"] = more[0]["cursor"]
     if len(more) > 1:
         out["completeness"]["continue"] = more
     if cut and None not in each:
@@ -816,7 +862,14 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
     ))
     if timed_out:
         out["timed_out_sources"] = timed_out
-    return out
+    reason = unread_source(out)
+    if not reason:
+        # A leg may say why it stopped only in completeness. A sibling cursor
+        # must still be followed, but page_cap alone would lose the failure.
+        reason = next((why for r in results if (why := unread_source(r))), None)
+        if reason:
+            out["completeness"]["reason"] = reason
+    return _incomplete(out, reason) if reason else out
 
 
 # the continuations a reader of a list need not follow: the widened streams (hits holding
@@ -852,6 +905,14 @@ def with_coverage(result: Any, arguments: Any) -> Any:
     the cursor reaches the rest)."""
     if not isinstance(result, dict) or "error" in result:
         return result
+    reason = unread_source(result)
+    if reason:
+        return _incomplete(result, reason)
+    # A table continuation temporarily replaces the failed source's reason.
+    # Its cursor pages the table, not the matches the source could not read.
+    rollup = result.get("rollup")
+    if isinstance(rollup, Mapping) and rollup.get("read") == READ_FAILED:
+        return _incomplete(result, "page_failed")
     searched = result.get("searched") or {}
     done = result.get("completeness") or {}
     shown = len(result.get("documents") or ())
@@ -888,7 +949,7 @@ def with_cut_note(result: dict[str, Any]) -> dict[str, Any]:
     if any(g.get("reason") == "snippets_shortened" for g in gaps) \
             or SNIPPETS_CUT in str((result.get("searched") or {}).get("depth") or ""):
         return result
-    if len(gaps) < 20:
+    if len(gaps) < MAX_GAPS:
         return {**result, "gaps": gaps + [{
             "state": "unknown", "reason": "snippets_shortened", "subject": "snippets",
             "detail": SNIPPETS_CUT}]}

@@ -10,6 +10,8 @@
                 "quotes": {"number": "quote_number", "also": []}},
   "systems": {
     "bc": {"label": "BC", "binding_prefixes": ["bc."], "base_env": "PLX_BC_WEB_URL",
+           "_users_env": "Who holds a Business Central account: the setting named here lists their addresses or Entra object ids, comma separated. A reader not listed (or none listed) gets no Business Central link, only the in-app page (operator_api.source_links.LinkReader).",
+           "users_env": "PLX_BC_WEB_USERS",
            "company": {"query_param": "company", "names_file": "integrations/bc_company_books.json",
                        "handle_pattern": "^bc://(?P<environment>[^/]+)/(?P<company>[0-9A-Fa-f-]{36})/"},
            "records": {"PurchaseOrder": "&page=50&filter='Purchase%20Header'.'No.'%20IS%20'{number}'",

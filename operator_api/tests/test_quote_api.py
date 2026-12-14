@@ -204,7 +204,7 @@ class QuoteApiTests(unittest.TestCase):
                 + "<table>" + lines + "</table>"
                 + f"<p>{ref('taxes', 'authority')} {ref('taxes', 'amount', 0, '|money')}</p>"
                 + f"<p>Subtotal {ref('totals', 'subtotal', 0, '|money')}</p>"
-                + f"<p>Total {total}</p></main>")
+                + f"<p>Total {total} {ref('totals', 'currency')}</p></main>")
 
     def letterhead(self):
         """The company's own quotation layout, as the sent-documents miner keeps it."""
@@ -305,6 +305,37 @@ class QuoteApiTests(unittest.TestCase):
         self.assertEqual((kept["status"], kept["finish"]["document"]["file_id"]),
                          ("finished", fid))
 
+    def test_the_quotes_page_follows_the_layout_the_person_chose_or_says_it_could_not(self):
+        """The person's remembered layout choice (``doc_layout.remember``) shapes the Quotes
+        page's designed quotation; one they can no longer open (another reader's file) is
+        said, and the house layout is used."""
+        from operator_api import doc_layout, quote_design
+        from operator_api.tests.test_report_layout import Prefs
+        self.letterhead()
+        _tool, got = self.start()
+        draft = self.backend.quote_store().get(self.ana.key, got["draft"]["id"])
+        prompts = []
+
+        def writer(prompt):
+            prompts.append(prompt)
+            return self.quotation(got)
+        mem = Prefs()
+        with mock.patch.object(self.backend, "memory", mem, create=True):
+            doc_layout.remember(mem, self.ana, purpose="quote", customer="", name="theirs",
+                                handle=f"file:{self.made(self.ben)}")
+            other = quote_design.design(self.backend, self.ana, draft, writer=writer)
+            self.assertTrue(other["made"], other)
+            self.assertIn("house layout was used", other["note"])
+            self.assertIn("THE COMPANY'S OWN QUOTATION LAYOUT", prompts[-1])
+            doc_layout.remember(mem, self.ana, purpose="quote", customer="", name="mine",
+                                handle=f"file:{self.made(self.ana)}")
+            mine = quote_design.design(self.backend, self.ana, draft, writer=writer)
+        self.assertTrue(mine["made"], mine)
+        self.assertNotIn("house layout", mine.get("note", ""))   # (a PDF engine's absence
+        # is said there too: a host without WeasyPrint makes the page as Word)
+        self.assertIn("THE LAYOUT THEY CHOSE", prompts[-1])
+        self.assertNotIn("row 12: Sold To", prompts[-1])   # theirs, not the house layout
+
     def test_a_designer_that_never_makes_a_valid_page_is_said_and_the_draft_stays_open(self):
         _tool, got = self.start()
         did = got["draft"]["id"]
@@ -342,8 +373,9 @@ class QuoteApiTests(unittest.TestCase):
         def writer(prompt):
             ids = {r["part"]: r["result"] for r in view["results"]}
             return ("<main data-plx-currency=\"USD\"><h1>QUOTATION</h1><p>{{today}}</p>"
-                    "<p>{{%s#row=0.item_code}} {{%s#row=0.extended_price|money}}</p></main>"
-                    % (ids["lines"], ids["lines"]))
+                    "<p>{{%s#row=0.item_code}} {{%s#row=0.extended_price|money}} "
+                    "{{%s#row=0.currency}}</p></main>" % (ids["lines"], ids["lines"],
+                                                         ids["lines"]))
         with mock.patch.object(quote_design_mod(), "writer_for", lambda: writer):
             body = self.client(ANA).post(f"/api/quotes/{did}/finish",
                                          json={"to": ["buyer@harbor.example"]}).json()

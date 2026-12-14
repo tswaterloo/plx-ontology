@@ -7,7 +7,7 @@ import os
 import unittest
 from unittest import mock
 
-from operating import humanize, mcp_server, measures, ontology_tools_sql as sqlt
+from operating import humanize, mcp_server, measures, ontology_tools_sql as sqlt  # noqa: F401
 from operating import ontology_tools_packages as pkgs, purchasing_loop as pl
 from operator_api import (
     ask_queries,
@@ -17,19 +17,6 @@ from operator_api import (
 
 
 class Wave20ESpeedAndAccuracyTests(unittest.TestCase):
-    def test_measure_listing_backward_compat_and_compact_fits_mcp_ceiling(self) -> None:
-        full_lst = measures.listing(full=True)
-        self.assertGreaterEqual(len(full_lst["measures"]), 40)
-        self.assertIn("dimensions", full_lst["measures"][0])
-        self.assertIn("period", full_lst["measures"][0])
-        self.assertIn("owner", full_lst["reports"][0])
-
-        compact_lst = measures.listing(full=True, compact=True)
-        self.assertTrue(mcp_server.value_shown_fits(compact_lst, "plx.sql"))
-        self.assertTrue(sqlt._fits_response(compact_lst))
-        self.assertGreaterEqual(len(compact_lst["measures"]), 40)
-        self.assertIn("owner", compact_lst["reports"][0])
-
     def test_dimension_tokens_trace_cleanly(self) -> None:
         back = ask_refs.Backing()
         back.read("Order for 2x2x55 corner guards.")

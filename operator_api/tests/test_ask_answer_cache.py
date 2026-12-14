@@ -155,10 +155,10 @@ class RepeatHitAndWatermarkTest(unittest.TestCase):
         self.assertEqual(len(h.calls), 1)
         self.assertEqual(first.as_of, "2026-11-25T10:00:00+00:00")
 
-        # Repeat with extra whitespace and different case: 0 new model calls!
+        # Only a verbatim repeat can reuse this answer.
         emitted_2: list[tuple[str, dict]] = []
         second = h.run_ask(
-            question="  how   MANY open purchase orders?  ",
+            question="How many open purchase orders?",
             emit=lambda k, d: emitted_2.append((k, dict(d))),
         )
         self.assertTrue(second.cached)
@@ -176,7 +176,7 @@ class RepeatHitAndWatermarkTest(unittest.TestCase):
         self.assertNotIn("cache", note_text.lower())
         self.assertNotIn("watermark", note_text.lower())
         # Payload surfaces as_of + plain provenance label
-        payload = sa.answer_payload(second, "how many open purchase orders?", "c2", 1, "a" * 24)
+        payload = sa.answer_payload(second, "How many open purchase orders?", "c2", 1, "a" * 24)
         self.assertEqual(payload.freshness.as_of, "2026-11-25T10:00:00+00:00")
         self.assertIsNotNone(payload.freshness.label)
         self.assertIn("unchanged", payload.freshness.label.lower())
@@ -187,6 +187,17 @@ class RepeatHitAndWatermarkTest(unittest.TestCase):
         self.assertTrue(third.cached)
         self.assertEqual(len(third.events), 1)
         self.assertEqual(len(h.calls), 1)
+
+    def test_question_case_and_whitespace_are_part_of_the_cache_key(self):
+        h = _Harness()
+        questions = ['Find "Ab C"', 'Find "ab C"', 'Find "Ab  C"', 'Find "Ab\nC"',
+                     ' Find "Ab C" ']
+        for question in questions:
+            with self.subTest(question=question):
+                self.assertFalse(h.run_ask(question=question).cached)
+                self.assertTrue(h.run_ask(question=question).cached)
+        self.assertEqual(len(h.calls), len(questions))
+        self.assertEqual(ac.eligible(" \n\t", environ={}), (False, "empty"))
 
     def test_moving_any_read_view_watermark_invalidates_and_reruns_live(self):
         h = _Harness()
@@ -439,7 +450,23 @@ class FailClosedBypassTest(unittest.TestCase):
                                    context=["ctx1"], memory="mem1").cached)
         self.assertEqual(len(h.calls), 6)
 
-    def test_errors_refusals_untraced_clarify_gaps_and_side_effects_never_cache(self):
+    def test_provider_failure_with_result_text_never_answers_or_populates_cache(self):
+        for events in ([], [_sql_event()]):
+            with self.subTest(reads=len(events)):
+                h = _Harness()
+                h.responses = [AgentRun(events=events, final_text="Provider diagnostic.",
+                                        usage={"subtype": "success", "is_error": True})]
+                ran = h.run_ask()
+                self.assertEqual((ran.failure, ran.agent_text), ("error", ""))
+                answer = sa.answer_payload(ran, "q", "c", 1, "a" * 24)
+                self.assertEqual((answer.outcome, answer.assistant_unavailable),
+                                 ("not_found", "error"))
+                self.assertNotIn("Provider diagnostic", answer.direct_answer)
+                self.assertEqual(len(h.cache), 0)
+                self.assertFalse(h.run_ask().cached)
+                self.assertEqual(len(h.calls), 2)
+
+    def test_errors_refusals_clarify_gaps_and_side_effects_never_cache(self):
         bad_runs = [
             # Tool error flag
             AgentRun(events=[_sql_event(is_error=True)], final_text="Failed.",
@@ -450,9 +477,8 @@ class FailClosedBypassTest(unittest.TestCase):
             # Session timeout
             AgentRun(events=[_sql_event()], final_text="Partial.",
                      usage={"subtype": "timeout"}),
-            # Untraced figure (999 not in result)
-            AgentRun(events=[_sql_event()], final_text="There are 999 open purchase orders.",
-                     usage={"subtype": "success"}),
+            # (an untraced figure no longer bars reuse: the Ask has no checker, owner 12-08;
+            # a cached answer is the model's own, served again only at unchanged watermarks)
             # Clarification block
             AgentRun(events=[_sql_event()],
                      final_text='```clarify\n{"question": "Which currency?", "options": ["CAD", "USD"]}\n```',

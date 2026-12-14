@@ -1,6 +1,6 @@
 """Contract C5 made visible: every column the registry marks zero-prone says what its 0 means
-(blank by a ``BLANKS`` rule, real, or ambiguous, with its evidence), the census's open cases
-are settled, a conditional blank holds only where its record says so, and ``column_health``
+(the source's unset default, kept as stated and shown as evidence, real, or ambiguous), the census's open cases
+are settled, a stated 0 is never blanked, and ``column_health``
 keeps a zero reading per number column and source system that the ``zero_defaults`` alarm
 reads. Evidence: isolated-fixture."""
 from __future__ import annotations
@@ -66,7 +66,7 @@ class EveryZeroProneColumnIsDecided(unittest.TestCase):
             self.assertEqual(zeros.gaps([view]), [(view, "price"), (view, "qty"), (view, "cost")])
             zeros.ZEROS[view]["price"] = zeros.Zero(
                 zeros.BLANK, "50 of 100 rows state 0, the card's unfilled default",
-                (contract.BLANKS[0],))
+                (contract.UNSET_READINGS[0],))
             self.assertNotIn((view, "price"), zeros.gaps([view]))
         finally:
             zeros.ZERO_PRONE.pop(view, None)
@@ -90,93 +90,46 @@ class EveryZeroProneColumnIsDecided(unittest.TestCase):
         self.assertEqual(fields[("stock_monthly", "on_order")], {"row.amtordered_c"})
 
 
-class AConditionalBlankHoldsWhereItsRecordSaysSo(unittest.TestCase):
-    def test_a_misc_charge_lines_zero_price_is_blank_and_an_item_lines_stays(self):
-        b, path = "portal.sage_oe_order_detail", "row.unitprice"
-        misc, item = _rec(b, "l1", line_type="2"), _rec(b, "l2", line_type="1")
-        self.assertIsNotNone(contract.declared_blank(b, _cell("0", path), misc))
-        self.assertIsNone(contract.declared_blank(b, _cell("0", path), item))
-        self.assertIsNone(contract.declared_blank(b, _cell("0", path)))     # no record: kept
-        self.assertIsNone(contract.declared_blank(b, _cell("12.50", path), misc))
-        misc.cells["unit_price"] = [_cell("0.000", path)]
-        self.assertEqual(bv.pick(bv.Thing([misc]), "unit_price"), (None, None))
-        for qpath in ("row.origqty", "row.qtyshptodt", "row.qtyordered"):
-            self.assertIsNotNone(contract.declared_blank(b, _cell("0", qpath), misc), qpath)
-            self.assertIsNone(contract.declared_blank(b, _cell("0", qpath), item), qpath)
-            self.assertIsNone(contract.declared_blank(b, _cell("5", qpath), misc), qpath)
-        self.assertGreaterEqual(_views()["sales_order_lines"].version, 8)
+class AStatedZeroIsKept(unittest.TestCase):
+    """Business rule 12-09: data is never blanked by rule. Every source 0 the registry reads as
+    its likely unset default (``UNSET_READINGS``, evidence only) stays in the view as stated."""
 
-    def test_a_portal_po_lines_zero_price_is_blank_only_when_no_qty_is_stated(self):
-        b = "portal.app_purchase_order_line"
-        # 0 ordered and received/invoiced absent -> blank
-        row = bv.Row()
-        contract.money(row, "unit_price", _cell("0", "row.unit_price"),
-                       _rec(b, "p1", ordered_quantity="0.0000"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
-                         (None, None))
-        # 0 ordered, 0 received, 0 invoiced -> blank
-        row = bv.Row()
-        contract.money(row, "unit_price", _cell("0", "row.unit_price"),
-                       _rec(b, "p1b", ordered_quantity="0", received_quantity="0.0",
-                            invoiced_quantity="0"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
-                         (None, None))
-        # ordered > 0 -> stays
-        row = bv.Row()
-        contract.money(row, "unit_price", _cell("0", "row.unit_price"),
-                       _rec(b, "p2", ordered_quantity="4"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
-                         (Decimal("0"), "CAD"))
-        # ordered 0 but received > 0 -> stays
-        row = bv.Row()
-        contract.money(row, "unit_price", _cell("0", "row.unit_price"),
-                       _rec(b, "p3", ordered_quantity="0", received_quantity="5"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
-                         (Decimal("0"), "CAD"))
-        # ordered 0 but invoiced > 0 -> stays
-        row = bv.Row()
-        contract.money(row, "unit_price", _cell("0", "row.unit_price"),
-                       _rec(b, "p4", ordered_quantity="0", invoiced_quantity="2"))
-        self.assertEqual((row.values["unit_price"], row.values["unit_price_currency"]),
-                         (Decimal("0"), "CAD"))
+    def _every_reading(self):
+        for rule in contract.UNSET_READINGS:
+            for path in rule.fields:
+                rec = bv.Rec(f"Line:{rule.binding.rstrip('._')}:x", "Line",
+                             rule.binding if not rule.binding.endswith((".", "_"))
+                             else rule.binding + "x", "aud")
+                for prop, want in rule.when:
+                    value = want.lstrip(">=").rstrip("?")
+                    rec.cells[prop] = [_cell(value, f"row.{prop}")]
+                yield rule, path, rec
 
-    def test_assembly_orders_expected_quantity_is_blank_only_from_2025_on(self):
-        for binding, path in (("portal.fm_assembly_order", "row.qtymanufold"),
-                              ("portal.app_manufacturing_order", "row.yield_expected")):
-            r25 = _rec(binding, "a25", scheduled_date="2025-01-01")
-            r24 = _rec(binding, "a24", scheduled_date="2024-12-31")
-            r_no_dt = _rec(binding, "a0")
-            self.assertIsNotNone(contract.declared_blank(binding, _cell("0", path), r25), binding)
-            self.assertIsNone(contract.declared_blank(binding, _cell("250", path), r25), binding)
-            self.assertIsNone(contract.declared_blank(binding, _cell("0", path), r24), binding)
-            self.assertIsNone(contract.declared_blank(binding, _cell("0", path), r_no_dt), binding)
-            self.assertIsNone(contract.declared_blank(binding, _cell("0", path)), binding)
-        views = _views()
-        self.assertGreaterEqual(views["assembly_orders"].version, 4)
-        self.assertGreaterEqual(views["purchase_order_lines"].version, 18)
+    def test_a_stated_zero_stays_through_money_and_pick_for_every_unset_reading(self):
+        n = 0
+        for rule, path, rec in self._every_reading():
+            rec.cells["figure"] = [_cell("0", path)]
+            row = bv.Row()
+            contract.money(row, "figure", rec.cell("figure"), rec)
+            self.assertEqual(row.values["figure"], Decimal("0"), (rule.binding, path))
+            cell, _r = bv.pick(bv.Thing([rec]), "figure")
+            self.assertIsNotNone(cell, (rule.binding, path))
+            self.assertEqual(bv.to_decimal(cell.value), Decimal("0"))
+            n += 1
+        self.assertEqual(n, sum(len(r.fields) for r in contract.UNSET_READINGS))  # none skipped
 
-    def test_projects_target_price_is_blank_only_when_moq_is_zero(self):
-        b, path = "gen.public.project", "row.targetprice"
-        self.assertIsNotNone(contract.declared_blank(b, _cell("0", path), _rec(b, "p1", moq="0")))
-        self.assertIsNone(contract.declared_blank(b, _cell("0", path), _rec(b, "p2", moq="500")))
-        self.assertIsNone(contract.declared_blank(b, _cell("0", path), _rec(b, "p3")))
-        self.assertIsNone(contract.declared_blank(b, _cell("0", path)))
-        self.assertIsNone(contract.declared_blank(b, _cell("3.50", path), _rec(b, "p1", moq="0")))
+    def test_the_unset_evidence_is_still_served_and_nothing_is_applied(self):
+        self.assertFalse(hasattr(contract, "declared_blank"))
+        self.assertTrue(all(r.kind != contract.DATE for r in contract.UNSET_READINGS))
+        self.assertGreater(len(contract.UNSET_READINGS), 12)
+        for view, cols in zeros.ZEROS.items():
+            for col, z in cols.items():
+                if z.decision == zeros.BLANK:
+                    self.assertTrue(z.rules and all(r in contract.UNSET_READINGS for r in z.rules))
+        self.assertGreaterEqual(_views()["sales_order_lines"].version, 11)
+        self.assertGreaterEqual(_views()["customers"].version, 9)
 
-    def test_the_census_defaults_are_blank_and_a_stated_figure_stays(self):
-        for binding, path in (("gen.public.project", "row.moq"),
-                              ("gen.public.project", "row.packmcqty"),
-                              ("portal.app_quote", "row.total_amount"),
-                              ("gen.public.inventory_raw", "row.amtordered_c"),
-                              ("gen.public.inventory_trade", "row.amtordered_c"),
-                              ("gen.public.packaging_inventory", "row.amtordered_c")):
-            self.assertIsNotNone(contract.declared_blank(binding, _cell("0", path)), binding)
-            self.assertIsNone(contract.declared_blank(binding, _cell("250", path)), binding)
-        # FileMaker's on hand is a counted balance: its 0 is a value
-        self.assertIsNone(contract.declared_blank("gen.public.inventory_raw",
-                                                  _cell("0", "row.amtonhand_c")))
-
-    def test_other_records_leaves_a_conditional_rule_out(self):
+    def test_only_the_date_zero_is_read_as_no_date_and_other_records_serves_numbers_whole(self):
         from operating.pg import other_records
 
         class Pg:
@@ -188,10 +141,11 @@ class AConditionalBlankHoldsWhereItsRecordSaysSo(unittest.TestCase):
                     return [("T", [self.source], [{"name": self.field, "kind": "money"}])]
                 return [(self.field,)]
         held = frozenset()
-        self.assertEqual(other_records.blank_sql(Pg("portal.sage_oe_order_detail",
-                                                    "unit_price"), "biz", held), 't."fields"')
-        self.assertIn("bc.customers", other_records.blank_sql(Pg("bc.customers", "creditLimit"),
-                                                              "biz", held))
+        for source, field in (("bc.customers", "creditLimit"),
+                              ("portal.sage_oe_order_detail", "unit_price")):
+            self.assertEqual(other_records.blank_sql(Pg(source, field), "biz", held),
+                             't."fields"')
+        self.assertIsNone(bv.to_date("0"))
 
 
 class ZeroReadingsAndTheAlarm(unittest.TestCase):

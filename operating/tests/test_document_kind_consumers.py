@@ -23,13 +23,11 @@ NAME_ONLY = "names the view (a label, a join map, a doc, a mapping): reads no fi
 
 CONSUMERS: dict[str, tuple[str, bool]] = {
     # (decision, the file's text must name document_kind)
-    "operating/briefs.py": (INVOICES_ONLY + " (weekly review count); its sum nets credits", True),
     "operating/currency_audit.py": (INVOICES_ONLY + " (invoice counts); revenue and margin sums by measure", True),
     "operating/numbers_checks.py": (INVOICES_ONLY + " for counts and subjects; sums net credits", True),
     "operating/ontology_tools_business.py": (INVOICES_ONLY + " (invoiced, latest invoice)", True),
     "operating/ontology_tools_packages.py": (INVOICES_ONLY + " (invoice count, listed with its kind); sales net", True),
     "operating/ontology_tools_sql_catalog.py": ("tells the Ask the view holds both kinds and names the field", True),
-    "operating/pg/alerts.py": (INVOICES_ONLY + " (billed, roots, newest, slip and usual days)", True),
     "operating/quote_evidence.py": (INVOICES_ONLY + " for the rate an invoice states", True),
     "operating/schedule_productivity.py": (INVOICES_ONLY + " for the latest stated rate", True),
     "operating/pg/business_views.py": ("defines document_kind on both views", True),
@@ -37,7 +35,6 @@ CONSUMERS: dict[str, tuple[str, bool]] = {
     "operating/governed_truth.py": (BY_MEASURE + "; qualifies document_kind by alias", True),
     "operating/measures.json": ("invoices_issued and customers_invoiced count invoices only (checked below)", True),
     "operating/fx_rate.py": (NAME_ONLY, False),
-    "operating/measures.py": (NAME_ONLY, False),
     "operating/page_reads.py": (BY_MEASURE + " (sales years net credits: exclusions_sql; counts: invoices_issued)", False),
     "operating/ops_alarms_invoices.py": ("per row: a credit note's line must equal its own subtotal", False),
     "operating/read_ceiling.py": (NAME_ONLY, False),
@@ -60,11 +57,18 @@ CONSUMERS: dict[str, tuple[str, bool]] = {
     "operating/pg/teams_links.py": (RECORD, False),
     "operator_api/ask_evidence.py": (RECORD, False),
     "operator_api/backend.py": (RECORD, False),
-    "operator_api/insights_builtin.json": (BY_MEASURE + " ({where:revenue}: nets credits)", False),
     "operator_api/page_parts.py": (NAME_ONLY, False),
     "operator_api/page_sql.py": (RECORD, False),
     "operator_api/record_summary.py": (RECORD, False),
     "operator_api/source_links.py": (NAME_ONLY, False),
+    # readers added since: each decision read from the file (12-09 red-on-main triage)
+    "operating/numbers_invariants.py": ("per row checks of remaining; the sums over invoices read document_kind = 'invoice'", True),
+    "operating/pg/cash_reads.py": ("carries document_kind into each row's kind (invoice, debit, credit): never mixed", True),
+    "operating/pg/receivable_reads.py": ("selects document_kind with each row", True),
+    "operating/pg/business_views_contract.py": (NAME_ONLY, False),
+    "operating/pg/business_views_twins.py": (NAME_ONLY, False),
+    "operating/pg/business_views_zeros.py": (NAME_ONLY, False),
+    "operating/proactive_cash.py": (NAME_ONLY + " (reads through cash_reads)", False),
 }
 
 

@@ -5,12 +5,16 @@ the restore test, and a copy older than 36 hours fails it too."""
 from __future__ import annotations
 
 import datetime as dt
+import gzip
+import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -90,6 +94,294 @@ class CaptureBackupTest(unittest.TestCase):
         with open(self.root / "files.tar.zst", "ab") as handle:
             handle.write(b"x")
         self.assertIn("digest:files.tar.zst", self.cb.restore_test()[1]["problems"])
+
+    def assert_shard_order(self, names: list[str]) -> None:
+        key = "blobs/mail-aa.tar.zst"
+        piece = json.loads((self.root / "manifest.json").read_text())["pieces"][key]
+        raw = gzip.decompress((self.root / "lists/blobs_mail-aa.tar.zst.gz").read_bytes())
+        self.assertEqual(piece["listing"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(raw.decode().splitlines(), names)
+        held = subprocess.check_output(["tar", "--zstd", "-tf", str(self.root / key)])
+        self.assertEqual(held, raw)
+        self.assertEqual(piece["members"], len(names))
+
+    def test_legacy_sorted_blob_list_appends_new_names_and_drops_only_purged_names(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        # The old writer's exact v1 format, a sorted list and its uncompressed digest.
+        legacy = ["aa/aa01.z", "aa/aa02.z"]
+        self.assert_shard_order(legacy)
+        expected = legacy.copy()
+        for name in ("aa/aa00.z", "aa/aa001.z"):
+            (self.blobs / name).write_bytes(name.encode())
+            expected.append(name)
+            # The verified .gz lists suffice throughout backup, even for both loss checks.
+            with self.stage_free, mock.patch.object(self.cb, "unzstd", side_effect=AssertionError):
+                self.assertEqual(self.cb.backup()[0], 0)
+            self.assert_shard_order(expected)
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[1]["kept"], 2)
+        self.assert_shard_order(expected)
+        (self.blobs / legacy[0]).unlink()
+        db = sqlite3.connect(self.state / "mail-capture" / "capture.db")
+        try:
+            db.execute("CREATE TABLE blobs (sha256 TEXT PRIMARY KEY)")
+            db.executemany("INSERT INTO blobs VALUES (?)", [(Path(n).stem,) for n in expected[1:]])
+            db.commit()
+        finally:
+            db.close()
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assert_shard_order(expected[1:])
+        self.assertEqual(self.cb.restore_test()[0], 0)
+        # An emptied shard has a digest over the empty list, with no phantom newline.
+        db = sqlite3.connect(self.state / "mail-capture" / "capture.db")
+        try:
+            db.execute("DELETE FROM blobs")
+            db.commit()
+        finally:
+            db.close()
+        for name in expected[1:]:
+            (self.blobs / name).unlink()
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assert_shard_order([])
+        self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_legacy_empty_shard_requires_empty_archive_and_rewrites_before_new_additions(self):
+        for name in ("aa01.z", "aa02.z"):
+            (self.blobs / "aa" / name).unlink()
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assert_shard_order([])
+        key = "blobs/mail-aa.tar.zst"
+        manifest = self.root / "manifest.json"
+        legacy = json.loads(manifest.read_text())
+        self.assertEqual(legacy["format"], "plx-capture-backup/v1")
+        legacy["pieces"][key]["listing"] = hashlib.sha256(b"\n").hexdigest()
+        manifest.write_text(json.dumps(legacy))
+        cache = self.root / "lists/blobs_mail-aa.tar.zst.gz"
+        held = (self.root / key).read_bytes()
+        # Empty metadata alone never authorizes replacement on a failed archive read.
+        with self.stage_free, mock.patch.object(self.cb, "unzstd", return_value=1):
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["skipped"]), (3, {key: "held_blob_listing_unreadable"}))
+        self.assertEqual((self.root / key).read_bytes(), held)
+        for members, digest, listing in (
+                (1, hashlib.sha256(b"\n").hexdigest(), b""),
+                (0, hashlib.sha256(b"other").hexdigest(), b""),
+                (0, hashlib.sha256(b"\n").hexdigest(), b"not-empty\n")):
+            with self.subTest(members=members, listing=listing):
+                altered = json.loads(json.dumps(legacy))
+                altered["pieces"][key].update(members=members, listing=digest)
+                manifest.write_text(json.dumps(altered))
+                cache.write_bytes(gzip.compress(listing))
+                run = self.cb.Run(self.root, self.tmp / "stage", 0)
+                with self.assertRaises(self.cb.HeldListingUnavailable):
+                    run.old_names(key)
+        manifest.write_text(json.dumps(legacy))
+        cache.write_bytes(gzip.compress(b""))
+        with self.stage_free:
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["kept"]), (0, 1))
+        self.assert_shard_order([])
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[1]["kept"], 2)
+        (self.blobs / "aa/aa00.z").write_bytes(b"new after empty")
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assert_shard_order(["aa/aa00.z"])
+        self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_unverified_list_cannot_inject_a_name_or_hide_a_loss(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        held = (self.root / "blobs/mail-aa.tar.zst").read_bytes()
+        cache = self.root / "lists/blobs_mail-aa.tar.zst.gz"
+        original = cache.read_bytes()
+        (self.blobs / "aa/aa01.z").unlink()
+        (self.blobs / "aa/aa00.z").write_bytes(b"new")
+        # Reordered cache, wrong digest and a missing member. The actual archive
+        # remains authoritative for the loss check.
+        cache.write_bytes(gzip.compress(b"aa/aa02.z\n../../not-a-blob\n"))
+        with self.stage_free:
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["skipped"]["blobs/mail-aa.tar.zst"]), (3, "source_missing:1"))
+        self.assertEqual((self.root / "blobs/mail-aa.tar.zst").read_bytes(), held)
+        external = self.tmp / "external.gz"
+        external.write_bytes(original)
+        cache.unlink()
+        cache.symlink_to(external)
+        run = self.cb.Run(self.root, self.tmp / "stage", 0)
+        self.assertIsNone(run._blob_listing("blobs/mail-aa.tar.zst"))
+        # Failure of both sources keeps the shard and reports it, while later shards run.
+        (self.blobs / "bb/bb02.z").write_bytes(b"another shard")
+        with self.stage_free, mock.patch.object(self.cb, "unzstd", return_value=1):
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["skipped"]), (3, {"blobs/mail-aa.tar.zst": "held_blob_listing_unreadable"}))
+        self.assertEqual((self.root / "blobs/mail-aa.tar.zst").read_bytes(), held)
+        self.assertEqual(json.loads((self.root / "manifest.json").read_text())
+                         ["pieces"]["blobs/mail-bb.tar.zst"]["members"], 2)
+
+    def test_blob_addition_keeps_a_measurable_rsyncable_zstd_prefix(self):
+        # A fixed, nearly incompressible shard spanning several zstd jobs. A sorted
+        # rebuild would insert the addition ahead of all the old data.
+        rng = random.Random(728)
+        for i in range(32):
+            (self.blobs / f"aa/aa1{i:02x}.z").write_bytes(rng.randbytes(1 << 20))
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        archive = self.root / "blobs/mail-aa.tar.zst"
+        before = archive.read_bytes()
+        (self.blobs / "aa/aa00.z").write_bytes(rng.randbytes(1 << 16))
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        after = archive.read_bytes()
+        self.assertNotEqual(before, after)
+        block = 1 << 16
+        shared = 0
+        while (shared + block <= min(len(before), len(after)) and
+               before[shared:shared + block] == after[shared:shared + block]):
+            shared += block
+        print(f"blob shard retained at least {shared} of {len(before)} compressed prefix bytes")
+        self.assertGreater(shared, len(before) // 2)
+        self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_blob_read_failure_and_tar_exit_one_preserve_the_previous_shard(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        key = "blobs/mail-aa.tar.zst"
+        cache = self.root / "lists/blobs_mail-aa.tar.zst.gz"
+        held = (self.root / key).read_bytes(), cache.read_bytes()
+        before = json.loads((self.root / "manifest.json").read_text())["pieces"][key]
+        (self.blobs / "aa/aa00.z").write_bytes(b"still on disk")
+        start = subprocess.Popen
+        for fault in ("unreadable", "changed"):
+            (self.blobs / f"bb/bb-{fault}.z").write_bytes(b"new")
+            seen = []
+
+            def inject(args, *a, **kw):
+                if args[0] != "tar" or "-T" not in args:
+                    return start(args, *a, **kw)
+                listing = Path(args[args.index("-T") + 1])
+                if "aa/aa00.z" not in listing.read_text().splitlines():
+                    return start(args, *a, **kw)
+                self.assertNotIn("--ignore-failed-read", args)
+                seen.append(True)
+                if fault == "unreadable":
+                    # An actual tar read failure, while all scanned files still stat.
+                    listing.write_text(listing.read_text() + "aa/absent.z\n")
+                proc = start(args, *a, **kw)
+                if fault == "changed":
+                    wait = proc.wait
+                    proc.wait = lambda *a, **kw: wait(*a, **kw) or 1
+                return proc
+
+            with self.subTest(fault=fault), self.stage_free, \
+                    mock.patch.object(subprocess, "Popen", side_effect=inject):
+                code, out = self.cb.backup()
+                self.assertEqual(seen, [True])
+                self.assertEqual((code, out["skipped"]), (3, {key: "source_unreadable"}))
+                self.assertEqual(((self.root / key).read_bytes(), cache.read_bytes()), held)
+                self.assertFalse((self.root / (key + ".tmp")).exists())
+                manifest = json.loads((self.root / "manifest.json").read_text())
+                self.assertFalse(manifest["complete"])
+                self.assertEqual(manifest["pieces"][key], before)
+                self.assertIn(f"bb/bb-{fault}.z", self.cb.Run(self.root, self.tmp / "stage", 0)
+                              .old_names("blobs/mail-bb.tar.zst"))
+            self.assertEqual(self.cb.restore_test()[0], 1)
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_loose_log_still_accepts_tar_exit_one(self):
+        start = subprocess.Popen
+        seen = []
+
+        def inject(args, *a, **kw):
+            proc = start(args, *a, **kw)
+            if args[0] == "tar" and "-T" in args and args[args.index("-C") + 1] == "/":
+                self.assertIn("--ignore-failed-read", args)
+                seen.append(True)
+                wait = proc.wait
+                proc.wait = lambda *a, **kw: wait(*a, **kw) or 1
+            return proc
+
+        with self.stage_free, mock.patch.object(subprocess, "Popen", side_effect=inject):
+            self.assertEqual(self.cb.backup()[0], 0)
+        self.assertEqual(seen, [True])
+        self.assertEqual(self.cb.restore_test()[0], 0)
+
+    def test_truncated_missing_and_symlinked_shards_rebuild_and_digest_catches_same_size(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        key = "blobs/mail-aa.tar.zst"
+        archive = self.root / key
+        good = archive.read_bytes()
+        target = self.tmp / "outside"
+        target.write_bytes(b"x" * len(good))
+        for fault in ("truncated", "missing", "symlink"):
+            with self.subTest(fault=fault):
+                archive.unlink()
+                if fault == "truncated":
+                    archive.write_bytes(good[:-1])
+                if fault == "symlink":
+                    archive.symlink_to(target)
+                with self.stage_free:
+                    code, out = self.cb.backup()
+                self.assertEqual((code, out["kept"]), (0, 1))
+                self.assertFalse(archive.is_symlink())
+                self.assertEqual(target.read_bytes(), b"x" * len(good))
+                self.assert_shard_order(["aa/aa01.z", "aa/aa02.z"])
+                self.assertEqual(self.cb.restore_test()[0], 0)
+        damaged = bytearray(archive.read_bytes())
+        damaged[-1] ^= 1
+        archive.write_bytes(damaged)
+        code, out = self.cb.restore_test()
+        self.assertEqual(code, 1)
+        self.assertIn(f"digest:{key}", out["problems"])
+
+    def test_truncated_archive_still_uses_verified_names_for_loss_protection(self):
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        key = "blobs/mail-aa.tar.zst"
+        archive = self.root / key
+        archive.write_bytes(b"cut")
+        (self.blobs / "aa/aa01.z").unlink()
+        with self.stage_free:
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["skipped"]), (3, {key: "source_missing:1"}))
+        self.assertEqual(archive.read_bytes(), b"cut")
+
+    def test_sealed_shard_uses_held_archive_on_cache_loss_and_rejects_read_error(self):
+        from operating.crypto import filestream
+        os.environ["PLX_CRYPTO_LOCAL_DEV"] = "1"
+        recipient = filestream.dev_keygen(self.tmp / "keys")
+        os.environ.update({"PLX_CAPTURE_BACKUP_ENCRYPT": "on",
+                           "PLX_CAPTURE_BACKUP_RECIPIENT": str(recipient)})
+        with self.stage_free:
+            self.assertEqual(self.cb.backup()[0], 0)
+        key = "blobs/mail-aa.tar.zst"
+        archive = self.root / key
+        cache = self.root / "lists/blobs_mail-aa.tar.zst.gz"
+        cache.unlink()
+        with self.stage_free:
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["kept"]), (0, 1))
+        self.assertTrue(cache.is_file())
+        self.assertEqual(self.cb.restore_test()[0], 0)
+        held = archive.read_bytes()
+        cache.unlink()
+        with self.stage_free, mock.patch.object(filestream, "open_stream", side_effect=OSError):
+            code, out = self.cb.backup()
+        self.assertEqual((code, out["skipped"]), (3, {key: "held_blob_listing_unreadable"}))
+        self.assertEqual(archive.read_bytes(), held)
+        # A failure before the sealed stream opens must not strand the reader.
+        import select
+        with self.assertRaises(FileNotFoundError):
+            with self.cb.plain_stream(self.tmp / "absent", key, True) as stream:
+                self.assertTrue(select.select([stream], [], [], 5)[0])
+                self.assertEqual(stream.read(1), b"")
 
     def test_sealing_on_reseals_every_piece_and_the_restore_test_opens_them(self) -> None:
         """PLX_CAPTURE_BACKUP_ENCRYPT=on: every piece (stores, blob shards, files) is written

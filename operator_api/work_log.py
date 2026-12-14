@@ -88,7 +88,7 @@ EVENT_BATCH = 500         # matching rows read (and exclusion-checked) at a time
 # instruction and drafts; ``_kept`` says it is partial.
 _KEPT_CORE = ("question", "conversation_id", "answer_id", "outcome", "latency_ms",
               "direct_answer", "charts", "documents", "work_items", "instruction", "drafts",
-              "answer", "markdown", "summary", "_door_mark", "service")
+              "answer", "markdown", "summary", "_door_mark", "_sql_tables", "service")
 PARTIAL_TURN = ("This answer was too large to keep in full: its drafts and the question "
                 "are kept. Ask again to see the whole answer.")
 
@@ -564,17 +564,21 @@ class WorkLog:
 
     def organise(self, reader_key: str, thread: str, *, name: Any = None,
                  pinned: Optional[bool] = None, case_id: Any = None,
-                 closed: Optional[bool] = None) -> dict[str, Any]:
+                 closed: Optional[bool] = None, running: bool = False) -> dict[str, Any]:
         """Name, pin, attach to a case or close one of the reader's own threads (KeyError:
-        no event of theirs is in it)."""
+        no event of theirs is in it). ``running``: the caller holds a run of this reader's
+        under way in it (``ask_runs``), whose first event is not logged yet: the name or pin
+        is kept for the thread now and holds once the answer lands (12-08: a chat renamed
+        while its first answer ran was "not found")."""
         if not valid_thread(thread):
             raise ValueError("work_log_thread_invalid")
         if case_id not in (None, "") and not (isinstance(case_id, str)
                                              and _CASE.match(case_id)):
             raise ValueError("work_log_case_invalid")
         with self._lock:
-            if self._conn.execute("SELECT 1 FROM event WHERE reader = ? AND thread = ? "
-                                  "LIMIT 1", (reader_key, thread)).fetchone() is None:
+            if not running and self._conn.execute(
+                    "SELECT 1 FROM event WHERE reader = ? AND thread = ? LIMIT 1",
+                    (reader_key, thread)).fetchone() is None:
                 raise KeyError("work_log_thread_not_found")
             meta = self._meta(reader_key, thread)
             if name is not None:
@@ -664,14 +668,16 @@ class WorkLog:
         t.start()
         return t
 
-    def hide(self, reader_key: str, thread: str) -> None:
+    def hide(self, reader_key: str, thread: str, *, running: bool = False) -> None:
         """Delete one of the reader's own Ask conversations from their chats list (its
-        events stay in the log; KeyError: no event of theirs is in it)."""
+        events stay in the log; KeyError: no event of theirs is in it). ``running``: a run
+        of theirs is under way in it (``organise``): it stays deleted once its answer lands."""
         if not valid_thread(thread) or not thread.startswith("ask:"):
             raise ValueError("work_log_thread_invalid")
         with self._lock:
-            if self._conn.execute("SELECT 1 FROM event WHERE reader = ? AND thread = ? "
-                                  "LIMIT 1", (reader_key, thread)).fetchone() is None:
+            if not running and self._conn.execute(
+                    "SELECT 1 FROM event WHERE reader = ? AND thread = ? LIMIT 1",
+                    (reader_key, thread)).fetchone() is None:
                 raise KeyError("work_log_thread_not_found")
             self._conn.execute("INSERT OR REPLACE INTO thread_hidden (reader, thread, at) "
                                "VALUES (?, ?, ?)", (reader_key, thread, _iso(self.clock())))
@@ -719,6 +725,7 @@ class WorkLog:
                 continue
             out.append({"seq": chat["seq"], "conversation_id": chat["thread"][len("ask:"):],
                         "title": name or _clean_chat_title(chat["first"]), "named": bool(name),
+                        "question": chat["questions"][-1] or None,
                         "pinned": bool(kept is not None and kept["pinned"]),
                         "questions": len(chat["questions"]), "last_at": chat["last_at"]})
         out.sort(key=lambda c: (c["pinned"], c["last_at"], c.pop("seq")), reverse=True)
@@ -1026,6 +1033,15 @@ class WorkLog:
         return out
 
     # -- reads --
+
+    def thread_state(self, reader_key: str, thread: str) -> dict[str, Any]:
+        """The name and pin the reader gave one of their threads and whether they deleted it
+        (a chat still running is listed from its run: ``organise(running=True)``)."""
+        with self._lock:
+            meta = self._meta(reader_key, thread)
+            hidden = self._conn.execute("SELECT 1 FROM thread_hidden WHERE reader = ? AND "
+                                        "thread = ?", (reader_key, thread)).fetchone()
+        return {"name": meta["name"], "pinned": meta["pinned"], "hidden": hidden is not None}
 
     def _meta(self, reader_key: str, thread: str) -> dict[str, Any]:
         row = _rows.WORK_LOG_THREAD.first(self._conn, {"reader": reader_key, "thread": thread})
@@ -1568,20 +1584,30 @@ class Notes:
             return None
 
     def ask(self, reader: Any, answer: Any, review: Optional[Mapping[str, Any]] = None,
-            *, door_mark: Optional[str] = None, raw: Optional[str] = None) -> None:
+            *, door_mark: Optional[str] = None, raw: Optional[str] = None,
+            untrusted_by: Sequence[str] = ()) -> None:
         """An answer as its reader saw it.
         ``door_mark``: the reader's permission door digest at answer time so reopening a
         saved turn that cites ephemeral ``sql://`` results can re-verify permissions fail-closed.
         ``raw``: what the answer's text was printed from (``ask_rerender.checked``), kept
         beside it (``_raw``) so a reopen prints it with the host's code of the day it is
-        reopened; never in memory."""
+        reopened; never in memory. ``untrusted_by``: what tainted the session that answered
+        (``operating.taint``), kept (``_untrusted_by``) so a session reading the answer later
+        is tainted by it (``ask_history``)."""
         data = _dump(answer)
         if review:
             data = {**data, "_review": dict(review)}
         if door_mark:
             data = {**data, "_door_mark": str(door_mark)}
+        # Empty slots distinguish search-only turns from legacy turns with no provenance.
+        if getattr(answer, "_sql_tables", ()) or (
+                data.get("cited") and getattr(answer, "_sql_tables", None) == ()):
+            # Preserve this even if a large turn loses review traces or tables.
+            data = {**data, "_sql_tables": list(answer._sql_tables)}
         if raw:
             data = {**data, "_raw": str(raw)}
+        if untrusted_by:
+            data = {**data, "_untrusted_by": [str(s) for s in untrusted_by]}
         thread = f"ask:{data['conversation_id']}"
         seq = self._put(reader, kind="ask", verb="asked", title=data.get("question") or "",
                         thread=thread, source="ask",
@@ -1589,7 +1615,8 @@ class Notes:
                         records=linked_records(data), detail=data,
                         once=f"ask:{data.get('answer_id')}")
         self._remember("answer", reader, {k: v for k, v in data.items()
-                                          if k not in ("_review", "_door_mark", "_raw")})
+                                          if k not in ("_review", "_door_mark", "_raw",
+                                                       "_untrusted_by", "_sql_tables")})
         service = data.get("service") or getattr(getattr(reader, "session", None), "service", None)
         if seq is not None and not MACHINE_ASK.get() and not service:
             raw_preview = str(data.get("direct_answer") or data.get("summary")

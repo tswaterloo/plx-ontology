@@ -167,16 +167,24 @@ class IntegrityAlerts(Engine):
         # another series whose occurrences are all within their cycle
         for due in (35, 28, 21, 14):
             task(w, "Synthetic sanitation", due, due - 3)
-        # an excluded person's series is never judged
-        for due in (35, 28, 21):
-            task(w, "Synthetic hidden check", due, None, assignee=EXCLUDED_OID)
+        # an excluded person's series: judged when serving (who a task is assigned to is
+        # participation, owner 2026-11-21/23, ccf523b514), skipped by a tuning run
+        hidden = {task(w, "Synthetic hidden check", due, None, assignee=EXCLUDED_OID)
+                  for due in (35, 28, 21)}
         summary = self.run_rules(w)
-        (gap,) = self.kinds(pi.CYCLE_RULE)
-        self.assertEqual(gap["object_id"], missed)
+        gaps = {g["object_id"]: g for g in self.kinds(pi.CYCLE_RULE)}
+        gap = gaps.pop(missed)
         self.assertEqual(gap["summary"],
                          "Recurring task Synthetic scale calibration in Synthetic checks "
                          "(every 7 days) missed 1 cycle in the last 90 days")
-        self.assertEqual(summary["not_evaluated"][pi.CYCLE_RULE], {"person_not_cleared": 3})
+        self.assertEqual(len(gaps), 1, gaps)
+        self.assertLessEqual(set(gaps), hidden)
+        self.assertIsNone(summary["not_evaluated"].get(pi.CYCLE_RULE, {}).get(
+            "person_not_cleared"))
+        self.setUp()
+        tuned = self.run_rules(w, people=people().for_tuning())
+        self.assertEqual([g["object_id"] for g in self.kinds(pi.CYCLE_RULE)], [missed])
+        self.assertEqual(tuned["not_evaluated"][pi.CYCLE_RULE], {"person_not_cleared": 3})
         self.setUp()
         blocked = self.run_rules(w, people=people(unavailable=True))
         self.assertEqual(blocked["detectors"][pi.CYCLE_RULE], "blocked")

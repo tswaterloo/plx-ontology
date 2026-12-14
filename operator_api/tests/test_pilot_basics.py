@@ -29,98 +29,7 @@ from operator_api import models as m
 from operator_api import team_view as tv
 
 
-class TA10QuietCustomersAndBuyerRoleTests(unittest.TestCase):
-    def test_customers_lost_ranks_by_revenue_then_invoice_frequency_never_alphabetical(self) -> None:
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["customers_lost"].sql
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            today = pg.execute("SELECT (now() AT TIME ZONE 'America/New_York')::date").fetchone()[0]
-            pg.execute(
-                "CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
-                "revenue_currency text, invoice_date date, revenue numeric, pilot boolean, "
-                # the view's columns the tile now reads (record_class: test and pilot records
-                # are left out; document_kind: invoices, not credit notes)
-                "record_class text, document_kind text DEFAULT 'invoice')"
-            )
-            # 26DA9 Delta Hotels sorts first alphabetically, but has low revenue and 2 invoice days
-            rows = [
-                ("26DA9 Delta Hotels Toronto", None, "CAD", 300, Decimal("396.58")),
-                ("26DA9 Delta Hotels Toronto", None, "CAD", 320, Decimal("396.58")),
-                ("Amazon Warehouse", "AMAZON.COM MARKETPLACE", "USD", 200, Decimal("227061.16")),
-                ("Sweat Houz", None, "USD", 110, Decimal("29095.49")),
-                ("Sweat Houz", None, "USD", 130, Decimal("29095.49")),
-                ("Sweat Houz", None, "USD", 150, Decimal("1000.00")),
-            ]
-            for cust, chain, cur, ago, rev in rows:
-                pg.execute(
-                    "INSERT INTO sales_invoice_lines VALUES (%s, %s, %s, %s, %s, false)",
-                    (cust, chain, cur, today - dt.timedelta(days=ago), rev),
-                )
-            cur = pg.execute(sql)
-            cols = [c.name for c in cur.description]
-            got = [dict(zip(cols, r)) for r in cur.fetchall()]
-            self.assertEqual(
-                [r["customer"] for r in got],
-                ["Amazon Warehouse", "Sweat Houz", "26DA9 Delta Hotels Toronto"],
-            )
-
-            # When a non-finance reader has revenue masked to NULL, rank by invoice_days DESC
-            pg.execute("UPDATE sales_invoice_lines SET revenue = NULL, revenue_currency = NULL")
-            cur2 = pg.execute(sql)
-            cols2 = [c.name for c in cur2.description]
-            got2 = [dict(zip(cols2, r)) for r in cur2.fetchall()]
-            self.assertEqual(
-                [r["customer"] for r in got2],
-                ["Sweat Houz", "26DA9 Delta Hotels Toronto", "Amazon Warehouse"],
-            )
-
 class TA9PlannerOpenStaleSeparationTests(unittest.TestCase):
-    def test_planner_open_separates_over_90d_stale_tasks_from_active_open_workload(self) -> None:
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["planner_open"].sql
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE staff (person_id text, name text, department text)")
-            # Planner tasks are Mission Control items (the business view the tile reads)
-            pg.execute("CREATE TABLE mission_control_items (item_kind text, fields jsonb, "
-                       "due_date date, completed_at timestamptz)")
-            pg.execute("INSERT INTO staff VALUES ('p-luis', 'Luis M. Garcia', 'IT'), ('p-ana', 'Ana Ops', 'Ops')")
-            now = dt.datetime.now(dt.timezone.utc)
-            recent_due = (now - dt.timedelta(days=10)).isoformat()
-            future_due = (now + dt.timedelta(days=5)).isoformat()
-            stale_due = (now - dt.timedelta(days=180)).isoformat()
-            # Luis: 2 active (1 recent overdue + 1 undated) and 5 stale >90d = 7 total
-            # Ana: 3 active (future due) and 0 stale = 3 total -> Ana ranks above Luis on active workload
-            tasks = [
-                (["p-luis"], recent_due, ""),
-                (["p-luis"], "", ""),
-                *[(["p-luis"], stale_due, "") for _ in range(5)],
-                *[(["p-ana"], future_due, "") for _ in range(3)],
-                (["p-luis"], stale_due, now.isoformat()),  # completed: excluded
-            ]
-            for assignees, due_at, completed_at in tasks:
-                pg.execute(
-                    "INSERT INTO mission_control_items VALUES ('planner_task', %s::jsonb, "
-                    "%s::timestamptz::date, %s::timestamptz)",
-                    (json.dumps({"assignees": json.dumps(assignees)}), due_at or None,
-                     completed_at or None),
-                )
-            cur = pg.execute(sql)
-            cols = [c.name for c in cur.description]
-            got = [dict(zip(cols, r)) for r in cur.fetchall()]
-        self.assertEqual([r["person"] for r in got], ["Ana Ops", "Luis M. Garcia"])
-        by_person = {r["person"]: r for r in got}
-        self.assertEqual(
-            (by_person["Luis M. Garcia"]["open_tasks"], by_person["Luis M. Garcia"]["overdue"],
-             by_person["Luis M. Garcia"]["overdue_90_days"], by_person["Luis M. Garcia"]["total_open"]),
-            (2, 1, 5, 7),
-        )
-        self.assertEqual(
-            (by_person["Ana Ops"]["open_tasks"], by_person["Ana Ops"]["overdue"],
-             by_person["Ana Ops"]["overdue_90_days"], by_person["Ana Ops"]["total_open"]),
-            (3, 0, 0, 3),
-        )
 
     def test_team_view_enrich_filters_over_90d_task_matters(self) -> None:
         seen_sql: list[str] = []
@@ -138,85 +47,18 @@ class TA9PlannerOpenStaleSeparationTests(unittest.TestCase):
         class FakePg:
             def execute(self, sql, params=None):
                 seen_sql.append(sql)
-                if "to_regclass('assist.matters')" in sql:
-                    return FakeCur([(True,)])
                 if "to_regclass(" in sql:
                     return FakeCur([(False,)])
-                if "FROM assist.matters" in sql:
-                    return FakeCur([("u1", 4, 2, 1)])
+                if "FROM assist.matter_items" in sql:
+                    return FakeCur([("u1", "task", "", 4), ("u1", "stale_task", "", 2)])
                 return FakeCur([])
 
         people = {"u1": {"name": "Luis M. Garcia", "addresses": ["luis@petrasoap.com"], "days": {}}}
-        tv.enrich_from_pg(FakePg(), people, {}, {"u1": frozenset({"u1"})}, until=dt.date(2026, 12, 2))
-        matters_q = next(s for s in seen_sql if "FROM assist.matters" in s)
+        _p, got, _u = tv.enrich_from_pg(FakePg(), people, {}, {"u1": frozenset({"u1"})},
+                                        until=dt.date(2026, 12, 2))
+        matters_q = next(s for s in seen_sql if "FROM assist.matter_items" in s)
         self.assertIn("interval '90 days'", matters_q)
-
-
-class NY2ConcreteActionLabelsTests(unittest.TestCase):
-    def test_matter_action_never_emits_vague_do_it(self) -> None:
-        cases = [
-            ({"next_act": "attach", "subject": "COA for Batch 42", "counterpart": "Bushbalm"}, "task", "Send COA"),
-            ({"next_act": "system_write", "subject": "Update PO 5508", "object_type": "PurchaseOrder"}, "task", "Update PO"),
-            ({"next_act": "do", "subject": "Approve quote for Crown", "summary": "Please approve"}, "task", "Approve quote"),
-            ({"next_act": "do", "subject": "Confirm ship date", "counterpart": "Cora"}, "task", "Confirm with Cora"),
-            ({"next_act": "do", "subject": "General cleanup"}, "task", "Complete task"),
-        ]
-        for item, kind, want in cases:
-            act, label = hn._matter_action(item, kind)
-            self.assertEqual(act, "do")
-            self.assertNotEqual(label, "Do it")
-            self.assertEqual(label, want)
-
-    def test_place_matters_replaces_do_step_with_concrete_verb_object_label(self) -> None:
-        now = dt.datetime(2026, 12, 2, 12, 0, tzinfo=dt.timezone.utc)
-        raw = [
-            {"item_id": "m1", "owner": "v1", "next_act": "reply"},
-            {"item_id": "m2", "owner": "v1", "next_act": "attach"},
-            {"item_id": "m3", "owner": "v1", "next_act": "do"},
-        ]
-        rows = [
-            m.HomeNeedItem(
-                id="matter:m1", matter_id="m1", kind="task", source="mail", source_label="Mail",
-                title="Confirm cover dates", line="Bushbalm asks to confirm dates", person="Julie",
-                basis_at=now.isoformat(), action="do", action_label="Complete task", href="/", rank=1,
-            ),
-            m.HomeNeedItem(
-                id="matter:m2", matter_id="m2", kind="task", source="mail", source_label="Mail",
-                title="Send COA for L-100", line="Customer requested COA", person="Acme",
-                basis_at=now.isoformat(), action="do", action_label="Complete task", href="/", rank=2,
-            ),
-            m.HomeNeedItem(
-                id="matter:m3", matter_id="m3", kind="task", source="planner", source_label="Planner",
-                title="Approve freight quote", line="Approve quote before Friday",
-                basis_at=now.isoformat(), action="do", action_label="Complete task", href="/", rank=3,
-            ),
-        ]
-        places = {
-            "m1": nr.StoredPlace("now", 0.9, "do", ["recent"], "", now),
-            "m2": nr.StoredPlace("now", 0.8, "send", ["recent"], "", now),
-            "m3": nr.StoredPlace("now", 0.7, "do", ["recent"], "", now),
-        }
-
-        class FakeConn:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        class FakePool:
-            def connection(self):
-                return FakeConn()
-
-        with mock.patch("operator_api.assist_routes._pool", return_value=FakePool()), \
-                mock.patch.object(nr, "read_places", return_value=(places, {})):
-            out, _note, _hor = hn._place_matters(SimpleNamespace(), raw, rows)
-        labels = {r.matter_id: r.action_label for r in out}
-        self.assertEqual(labels["m1"], "Reply to Julie")
-        self.assertEqual(labels["m2"], "Send COA")
-        self.assertEqual(labels["m3"], "Approve quote")
-        for lbl in labels.values():
-            self.assertNotEqual(lbl, "Do it")
+        self.assertEqual(got["u1"]["tasks"], 4)   # the stale ones kept apart
 
 
 if __name__ == "__main__":

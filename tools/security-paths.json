@@ -1,0 +1,9 @@
+{
+  "why": "A path ending in / covers everything under it.",
+  "paths": [
+    "tools/security-paths.json",
+    "tools/reviews_ledger.py",
+    "deploy/ops/lander/batch_land.sh",
+    "deploy/ops/lander/review_add.sh"
+  ]
+}

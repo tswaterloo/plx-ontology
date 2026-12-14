@@ -21,8 +21,11 @@ sign: ``total`` and ``remaining`` as the view states them). ``cells`` maps a fie
 handle to cite. A figure the views do not state is None, never 0 (``remaining`` None is "not
 stated", so never "paid"). Left out, as ``stock_reads`` leaves them: a row no AI reader may open
 or whose ``remaining`` column carries a marking or requirement, a field whose own column is
-marked (None), and a pilot or test record. Two views stating one open document's balance
-differently state nothing for it. A store that is not Postgres states nothing."""
+marked (None), and a test record (a pilot record is kept: no default pilot exclusion, owner
+12-09, a1867b7c62). Two views stating one open document's balance
+differently: neither is chosen, its ``remaining`` is None and ``copies`` lists each view's
+statement (view, handle when known, remaining, status). A store that is not Postgres states
+nothing."""
 
 from __future__ import annotations
 
@@ -155,7 +158,9 @@ def book(conn: Any, side: str) -> list[dict[str, Any]]:
             seen = {a for oid in row["oids"] for a in stated.get(oid, ())}
             if row["status"] == "open" and seen:
                 if row["remaining"] is not None and seen != {row["remaining"]} or len(seen) > 1:
-                    _unstate(row)
+                    _unstate(row, [_copy(row)] + [
+                        {"view": _BALANCES[view], "handle": None, "remaining": amount,
+                         "status": "open"} for amount in sorted(seen)])
             if row["oids"]:
                 docs.append(row)
     by_handle = {r["handle"]: r for r in docs if r["source"] == _AR_TWIN.secondary}
@@ -167,12 +172,22 @@ def book(conn: Any, side: str) -> list[dict[str, Any]]:
                 (by_oid[o] for o in row["oids"] if o in by_oid), None)
             if doc is not None and "open" in (doc["status"], row["status"]) \
                     and _disagree(doc, row):
-                _unstate(doc)
+                _unstate(doc, [_copy(doc), _copy(row)])
             continue
         out.append(row)
     return sorted(out, key=lambda r: (r["oids"][0], r["handle"]))
 
 
-def _unstate(row: dict[str, Any]) -> None:
+def _copy(row: Mapping[str, Any]) -> dict[str, Any]:
+    """One view's statement of a document's balance, as ``copies`` lists it."""
+    return {"view": row["source"], "handle": row["handle"], "remaining": row["remaining"],
+            "status": row["status"]}
+
+
+def _unstate(row: dict[str, Any], copies: list[dict[str, Any]]) -> None:
+    """``row``'s views state its balance differently: none is chosen (``remaining`` None, its
+    cite dropped) and every statement is kept in ``copies``."""
+    row["copies"] = [*row.get("copies", ()), *(c for c in copies
+                                               if c not in row.get("copies", ()))]
     row["remaining"] = None
     row["cells"] = {k: v for k, v in row["cells"].items() if k != "remaining"}

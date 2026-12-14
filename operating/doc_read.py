@@ -76,6 +76,8 @@ class Reading:
     # a Word file's tables kept as tables (name, rows (number, cells)): ``query`` reads them
     # like sheets (the text keeps its own ``| a | b |`` lines)
     grids: list[tuple[str, list[tuple[int, list[str]]]]] = field(default_factory=list)
+    # Whole PDF conversion without page spans, in the legacy page-one envelope.
+    unpaged_pdf: bool = False
 
 
 # ------------------------------------------------------------------ package helpers
@@ -193,8 +195,13 @@ def excel_date(serial: float, kind: str, date1904: bool = False) -> Optional[str
     if not date1904 and serial < 61:
         # Excel's 1900 leap-year bug: serials before 1 March 1900 are one day later
         base = dt.datetime(1899, 12, 31)
-    moment = base + dt.timedelta(days=serial)
-    moment = moment.replace(microsecond=0) + dt.timedelta(seconds=round(moment.microsecond / 1e6))
+    try:
+        moment = base + dt.timedelta(days=serial)
+        moment = moment.replace(microsecond=0) + dt.timedelta(seconds=round(moment.microsecond / 1e6))
+    except OverflowError:
+        # The 1904 epoch reaches year 10000 earlier, including on rounding.
+        # Let _cell preserve this serial as a number and continue with later rows.
+        return None
     if moment.time() == dt.time(0, 0):
         return moment.date().isoformat()
     return moment.strftime("%Y-%m-%d %H:%M" + (":%S" if moment.second else ""))
@@ -224,7 +231,20 @@ def _col(ref: str) -> int:
     return n - 1
 
 
-def _xlsx(data: bytes, unzipped: int = MAX_UNZIPPED) -> Reading:
+@dataclass
+class Sheet:
+    """One worksheet as cells: its name, whether it is hidden, its populated rows (number,
+    shown values with empty cells kept so columns stay in place) and, when its part is
+    missing or its XML damaged, why it was not read (whole)."""
+    name: str
+    hidden: bool
+    rows: list[tuple[int, list[str]]]
+    unread: Optional[str] = None
+
+
+def xlsx_sheets(data: bytes, unzipped: int = MAX_UNZIPPED) -> list[Sheet]:
+    """Every sheet of a workbook as cells, in the workbook's order (``read`` renders the
+    same cells as text). Raises ``Unread`` when it is not a workbook."""
     pkg = _Package(data, unzipped)
     if "xl/workbook.xml" not in pkg.names:
         raise Unread("It is not a workbook.")
@@ -238,24 +258,37 @@ def _xlsx(data: bytes, unzipped: int = MAX_UNZIPPED) -> Reading:
     props = book.find(f"{_S}workbookPr") if book is not None else None
     date1904 = props is not None and str(props.get("date1904") or "").lower() in ("1", "true")
     targets = pkg.targets("xl/_rels/workbook.xml.rels", "xl")
-    sheets = list(book.iter(f"{_S}sheet")) if book is not None else []
-    out: list[str] = []
-    unread: list[str] = []
-    for sheet in sheets:
+    out: list[Sheet] = []
+    for sheet in (list(book.iter(f"{_S}sheet")) if book is not None else []):
         name = re.sub(r"[\x00-\x1f]+", " ", str(sheet.get("name") or "sheet"))
         hidden = str(sheet.get("state") or "") in ("hidden", "veryHidden")
         path = targets.get(str(sheet.get(f"{_R}id")))
         raw = pkg.raw(path) if path else None
         if raw is None:
-            unread.append(f"sheet {name} (its part is missing)")
+            out.append(Sheet(name, hidden, [], "its part is missing"))
             continue
-        lines: list[str] = []
+        got = Sheet(name, hidden, [])
         try:
-            for number, cells in _rows(raw, shared, styles, date1904):
-                lines.append(f"r{number} | " + " | ".join(_flat(c) for c in cells))
+            for row in _rows(raw, shared, styles, date1904):
+                got.rows.append(row)
         except ElementTree.ParseError:
-            unread.append(f"sheet {name} (damaged)")
-        head = f"[sheet {name}: {len(lines)} rows" + (", hidden" if hidden else "") + "]"
+            got.unread = "damaged"     # the rows read before the damage are kept, as before
+        out.append(got)
+    return out
+
+
+def _xlsx(data: bytes, unzipped: int = MAX_UNZIPPED) -> Reading:
+    out: list[str] = []
+    unread: list[str] = []
+    for sheet in xlsx_sheets(data, unzipped):
+        if sheet.unread == "its part is missing":
+            unread.append(f"sheet {sheet.name} (its part is missing)")
+            continue
+        if sheet.unread:
+            unread.append(f"sheet {sheet.name} ({sheet.unread})")
+        lines = [f"r{number} | " + " | ".join(_flat(c) for c in cells)
+                 for number, cells in sheet.rows]
+        head = f"[sheet {sheet.name}: {len(lines)} rows" + (", hidden" if sheet.hidden else "") + "]"
         out.append("\n".join([head, *lines]))
     text = "\n\n".join(out)
     if not re.search(r"\w", re.sub(r"\[sheet [^\]]*\]|r\d+ \|", "", text)):
@@ -442,7 +475,8 @@ def _pdf(data: bytes, ocr: bool, cap: Optional[int] = None,
     if reading.status == "unsupported":
         raise Unread("It could not be read as a PDF.")
     pages = {p.number: p.text.strip() for p in reading.pages} if reading.pages else {}
-    if not pages and reading.text.strip():
+    unpaged = not pages and bool(reading.text.strip())
+    if unpaged:
         pages = {1: reading.text.strip()}
     unread = []
     if reading.skipped_pages:   # the PDF reader's own bound, said
@@ -478,7 +512,8 @@ def _pdf(data: bytes, ocr: bool, cap: Optional[int] = None,
     if not re.search(r"\w", re.sub(r"\[page \d+\]", "", text)):
         raise Unread("It has no text to read (a scan that OCR could not read).")
     return Reading("pdf", text, parts=len(pages), unread=unread, ocr_pages=ocr_done,
-                   ocr_pending=pending, ocr_total=total, ocr_numbers=sorted(got))
+                   ocr_pending=pending, ocr_total=total, ocr_numbers=sorted(got),
+                   unpaged_pdf=unpaged and not got)
 
 
 def ocr_rest(data: bytes) -> dict[int, str]:
@@ -673,13 +708,14 @@ def read(name: str, data: bytes, *, ocr: bool = True, unzipped: int = MAX_UNZIPP
     return got
 
 
-def window(text: str, offset: int = 0, chars: int = WINDOW) -> dict:
+def window(text: str, offset: int = 0, chars: int = WINDOW, *,
+           exact_offset: bool = False) -> dict:
     """One page of ``text``: from ``offset`` (moved back to a line start when it falls
-    inside a line) up to ``chars`` characters ending on a line end, with where the next
+    inside a line unless ``exact_offset`` is set) up to ``chars`` characters ending on a line end, with where the next
     page starts (None at the end) and the whole text's length."""
     chars = max(1000, min(int(chars), MAX_WINDOW))
     offset = max(0, min(int(offset), len(text)))
-    if offset and text[offset - 1] != "\n":
+    if not exact_offset and offset and text[offset - 1] != "\n":
         back = text.rfind("\n", max(0, offset - 2000), offset)
         offset = back + 1 if back >= 0 else offset
     end = min(len(text), offset + chars)
@@ -693,8 +729,50 @@ def window(text: str, offset: int = 0, chars: int = WINDOW) -> dict:
             "next_offset": end if end < len(text) else None}
 
 
+def _first_match_span(line: str, low: str, terms: list[str]) -> tuple[int, int]:
+    """Cover the first occurrence of each matched term, in original characters."""
+    starts = [low.index(term) for term in terms]
+    first = min(starts)
+    last = max(pos + len(term) for pos, term in zip(starts, terms))
+    if len(low) == len(line):
+        return first, last
+    # A lowercase expansion (e.g. capital dotted I) moves later positions.
+    at = left = 0
+    for i, char in enumerate(line):
+        if at <= first:
+            left = i
+        at += len(char.lower())
+        if at >= last:
+            return left, i + 1
+    return left, len(line)
+
+
+def find_excerpt(hit: Mapping[str, Any], width: int) -> dict[str, Any]:
+    """Shrink a hit again without changing its absolute match coordinates.
+    Readers without exact offsets retain their original prefix behavior."""
+    if width < 0:
+        raise ValueError("limit must not be negative")
+    line = hit["line"]
+    out = dict(hit)
+    if len(line) <= width:
+        return out
+    left = 0
+    if "match_start" in hit:
+        origin = hit["offset"]
+        first, last = hit["match_start"] - origin, hit["match_end"] - origin
+        if last > width:
+            # When the terms span more than one window, start at the first.
+            left = min(first, (first + last - width) // 2, len(line) - width)
+        out.setdefault("line_offset", origin)
+        out.setdefault("line_chars", len(line))
+        out["offset"] = origin + left
+    out.update(line=line[left:left + width], truncated=True)
+    return out
+
+
 def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0,
-         max_line_chars: int = 600) -> dict:
+         max_line_chars: int = 600, *, exact_offset: bool = False,
+         parse_markers: bool = True) -> dict:
     """The lines of ``text`` holding every one of ``words`` (case and accents as written,
     case-insensitive), each with its offset and the part (sheet, page or slide) it is in:
     ``limit`` of them from the ``skip``-th match on; ``more``: how many further lines
@@ -708,7 +786,7 @@ def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0,
         start = at
         at += len(line) + 1
         marker = re.match(r"\[(sheet [^\]:]*|page \d+|slide \d+|rows)", line)
-        if marker:
+        if parse_markers and marker:
             part = marker.group(1)
         low = line.lower()
         if all(t in low for t in terms):
@@ -716,11 +794,14 @@ def find(text: str, words: str, limit: int = MAX_FIND, skip: int = 0,
             if seen <= skip:
                 continue
             if len(out) < limit:
-                shown_line = cut(line, max_line_chars)
-                entry: dict[str, Any] = {"offset": start, "in": part, "line": shown_line.text}
-                if shown_line.cut:
-                    entry["truncated"] = True
+                entry: dict[str, Any] = {"offset": start, "in": part, "line": line}
+                if exact_offset:
+                    # Even an initially complete line may later exceed a byte budget.
+                    first, last = _first_match_span(line, low, terms)
+                    entry.update(match_start=start + first, match_end=start + last)
+                if len(line) > max_line_chars:
                     entry["line_chars"] = len(line)
+                    entry = find_excerpt(entry, max_line_chars)
                 out.append(entry)
             else:
                 more += 1
@@ -810,7 +891,7 @@ def _sheets(text: str) -> list[tuple[str, list[tuple[int, list[str]]]]]:
     return out
 
 
-def line_sheet(reading: "Reading") -> list[tuple[str, list[tuple[int, list[str]]]]]:
+def line_sheet(reading: "Reading", *, parse_markers: bool = True) -> list[tuple[str, list[tuple[int, list[str]]]]]:
     """The lines of a reading that is not a sheet, as one table named ``lines`` for
     ``query``: the header (row 0: part, text, how_sure) and one row per text line, the row
     number being the line's number in the reading. ``part`` is the marker the reading put
@@ -822,7 +903,7 @@ def line_sheet(reading: "Reading") -> list[tuple[str, list[tuple[int, list[str]]
     part, n = "", 0
     for line in reading.text.split("\n"):
         marker = re.fullmatch(r"\[([^\]]{1,60})\]", line.strip())
-        if marker:
+        if parse_markers and marker:
             part = marker.group(1)
             continue
         if not line.strip():

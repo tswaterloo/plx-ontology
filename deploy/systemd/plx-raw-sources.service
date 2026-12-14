@@ -1,0 +1,39 @@
+# PLX Workbench: every source system's own rows in Postgres (operating/pg/raw_sources.py,
+# migration 0128_raw_sources): one run of `python3 -m operating.pg.raw_sources sync`. Each
+# relation of the source mirror whose change counter moved (or whose columns or markings
+# changed) is brought up to the mirror: a new or changed relation copied whole, otherwise
+# only the rows that changed, appeared or went are written (little WAL: the standby's stream
+# is paid egress). The Ask reads the copies through the source_rows door (ontology_tools_sql).
+# Low priority: the copy waits between chunks while the box's I/O or memory pressure is over
+# its line (Postgres and the app outrank it); started only with the disk floor plus 15 GB
+# free on /data (its WAL) and stopped 5 GB above it (free_space_run.sh; exit 75 = skipped or
+# stopped short). The copies live on the plx_data2 tablespace (/data2).
+# Started by plx-raw-sources.timer; skipped in a migration window (window_lock).
+[Unit]
+Description=PLX source systems' rows copied into Postgres (one run)
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=@PLX_SECRETS@/plx.env
+# Reads no business system: the credentials that can send, write or reach one are dropped
+# (SEC-S-05; tests/test_deploy_release.py names the units that may keep them).
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PLX_ONTOLOGY_PG=only
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment="PGOPTIONS=-c max_parallel_workers_per_gather=1 -c client_connection_check_interval=2s"
+ExecCondition=/bin/sh -c '/data/venv/bin/python3 -c "import ontology.window_lock" 2>/dev/null || exit 0; exec /data/venv/bin/python3 -m ontology.window_lock check delta'
+SuccessExitStatus=75
+ExecStart=@PLX_CURRENT@/deploy/ops/guards/free_space_run.sh floor+15 floor+5 /data -- /data/venv/bin/python3 -m operating.pg.raw_sources sync --state-dir /data/plx-state --workers 4 --pressure 50
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=20
+IOWeight=20
+MemoryHigh=6G
+MemoryMax=8G
+TimeoutStartSec=6h
+UMask=0077

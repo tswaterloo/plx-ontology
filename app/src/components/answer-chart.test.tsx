@@ -4,8 +4,9 @@ import { describe, expect, it, vi } from "vitest";
 const readStatement = vi.fn();
 const proposeMeasureCandidate = vi.fn();
 let ownerReader = true;
+let opsReader = true;
 vi.mock("@/components/auth", () => ({
-  useAuth: () => ({ state: { status: "signed-in", config: { mode: "local" }, me: { principal: "employee:o1", owner: ownerReader } } }),
+  useAuth: () => ({ state: { status: "signed-in", config: { mode: "local" }, me: { principal: "employee:o1", owner: ownerReader, ops_reader: opsReader } } }),
 }));
 vi.mock("@/lib/api", () => ({
   readStatement: (...a: unknown[]) => readStatement(...a),
@@ -374,6 +375,22 @@ describe("the work behind a chart", () => {
     await waitFor(() => expect(screen.getByTestId("chart-filtered")).toHaveTextContent("Your filters (not saved): 1 rows"));
     expect(readStatement).toHaveBeenLastCalledWith("SELECT currency, total FROM v WHERE x", [{ index: 0, text: null }]);
     expect(screen.queryByTestId("chart-checked")).toBeNull();     // a changed read is not the chart's figures
+  });
+  it("shows staff the conditions in words, never a filter as the statement writes it (owner 12-09)", async () => {
+    opsReader = false;
+    try {
+      readStatement.mockReset().mockResolvedValueOnce({ ...read([["CAD", "703058.44"], ["USD", "701688.25"]]), work: { views: ["biz.sales_invoices"], filters: [{ index: 0, text: "status = 'posted'" }], more_filters: 0, said: ["status is posted"] } });
+      render(<AnswerCharts charts={[{ ...bars, sql: "SELECT currency, total FROM v WHERE x" }]} question="invoiced by currency" />);
+      const details = screen.getByText("How this was worked out").closest("details") as HTMLDetailsElement;
+      details.open = true;
+      fireEvent(details, new Event("toggle"));
+      await waitFor(() => expect(screen.getByTestId("chart-work")).toHaveTextContent("Reads Sales invoices"));
+      expect(screen.getByTestId("chart-work")).toHaveTextContent("Where status is posted.");
+      expect(screen.queryByRole("button", { name: "status = 'posted'" })).toBeNull();
+      expect(document.body).not.toHaveTextContent(/status = 'posted'|biz\./);
+    } finally {
+      opsReader = true;
+    }
   });
   it("allocates enough SVG height and left padding for rotated long person names without clipping", () => {
     const longNames = [

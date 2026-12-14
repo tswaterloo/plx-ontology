@@ -1,0 +1,14 @@
+[Unit]
+Description=PLX search word index process (exact BM25 in memory)
+
+# Under system.slice, the serving tier beside Postgres and the API: a name with a dash nests
+# (plx-search.slice sat inside plx.slice, the background jobs' CPU weight, and answered 2x
+# slower under load). Its own slice: the index is locked in memory (mlockall), so its size is set here from the
+# measurement and nothing else shares the budget. Measured 2026-12-11 on a copy of
+# search.chunks (11.76M chunks, the compact words-only form): 3.64 GB held, 3.98 GB peak; the box's
+# protections stay: Postgres MemoryMin 12G / MemoryLow 20G, the API MemoryLow 12G.
+[Slice]
+CPUWeight=1000
+IOWeight=1000
+MemoryMax=6G
+MemorySwapMax=0

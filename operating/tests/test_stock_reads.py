@@ -98,7 +98,7 @@ class StockReads(unittest.TestCase):
         self.assertEqual(list(got), ["Product:zero"])          # a stated 0 is a figure
         self.assertEqual(got["Product:zero"]["value"], "0")
 
-    def test_pilot_and_test_records_and_rows_a_reader_may_not_open_are_left_out(self):
+    def test_test_records_and_rows_a_reader_may_not_open_are_left_out_and_a_pilot_one_is_read(self):
         self.item(["Product:pilot"], "5", record_class="pilot")
         self.item(["Product:test"], "5", record_class="test")
         self.item(["Product:finance"], "5", access=2)
@@ -110,7 +110,7 @@ class StockReads(unittest.TestCase):
         ids = ["Product:pilot", "Product:test", "Product:finance", "Product:doc",
                "Product:no-ai", "Product:marked", "Product:real"]
         got = stock_reads.stated(self.conn, stock_reads.ITEM, ids)
-        self.assertEqual(sorted(got), ["Product:real"])
+        self.assertEqual(sorted(got), ["Product:pilot", "Product:real"])
 
     def test_an_expired_lot_is_unavailable_judged_the_day_it_is_read(self):
         today = date.today()
@@ -122,7 +122,7 @@ class StockReads(unittest.TestCase):
         self.lot(["Lot:column"], "9", today + timedelta(days=10), col=2)
         got = stock_reads.stated(self.conn, stock_reads.LOT, [
             "Lot:past", "Lot:future", "Lot:stored", "Lot:unstated", "Lot:pilot", "Lot:column"])
-        self.assertEqual(list(got), ["Lot:future"])
+        self.assertEqual(list(got), ["Lot:future", "Lot:pilot"])   # a pilot lot is read
         self.assertEqual((got["Lot:future"]["state"], got["Lot:future"]["value"],
                           got["Lot:future"]["expiry"]),
                          ("released", "9", str(today + timedelta(days=10))))
@@ -139,7 +139,7 @@ class StockReads(unittest.TestCase):
         self.lot(["Lot:z"], "9", soon, product="p1")                       # not expired
         self.lot(["Lot:q"], "1", past, record_class="pilot", product="p1")
         self.lot(["Lot:n"], None, past, product="p1")                      # no stated quantity
-        self.assertEqual(self.expired_line(), "6.5 kg in expired lots")
+        self.assertEqual(self.expired_line(), "7.5 kg in expired lots")   # the pilot lot's 1 counts
         self.assertEqual(stock_reads.stated(self.conn, stock_reads.ITEM, ["Product:a"])
                          ["Product:a"]["value"], "20")                    # on_hand unchanged
 
@@ -166,14 +166,15 @@ class StockReads(unittest.TestCase):
         self.lot(["Lot:c"], "3", past, unit="L", product="p1")
         self.lot(["Lot:d"], "2.5", past, status="expired", unit="kg", product="p2")
         self.lot(["Lot:e"], "9", soon, product="p3")                       # not expired
-        self.lot(["Lot:f"], "7", past, record_class="pilot", product="p4")  # pilot lot
+        self.lot(["Lot:f"], "7", past, record_class="pilot", product="p4")  # pilot lot: counted
         self.lot(["Lot:g"], "7", past, record_class="test", product="p4")   # test lot
         self.lot(["Lot:h"], None, past, product="p5")                      # no stated quantity
         self.lot(["Lot:i"], "8", None, product="p6")                       # expiry unknown
         self.lot(["Lot:j"], "5", past, product="elsewhere")                # not asked for
         got = self.expired_by_handle("p1", "p2", "p3", "p4", "p5", "p6", "p7")
         self.assertEqual(got, {"p1": "3 L and 5 kg in expired lots",
-                               "p2": "2.5 kg in expired lots"})
+                               "p2": "2.5 kg in expired lots",
+                               "p4": "7 kg in expired lots"})   # the pilot lot counts, the test one not
         # the same words as the one-item read gives for each
         self.assertEqual(got["p1"], self.expired_line("p1"))
         self.assertEqual(got["p2"], self.expired_line("p2"))

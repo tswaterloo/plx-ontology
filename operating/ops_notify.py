@@ -28,7 +28,7 @@ Config: ``/etc/plx/ops-notify.json`` (``PLX_OPS_NOTIFY_CONFIG``), on the root di
     {"enabled": false, "sender": "", "owner_address": "", "recipients": ["owner"],
      "credentials_file": "~/.config/plx/plx.env", "credentials_prefix": "AZURE",
      "heartbeat_hour_et": 8, "resend_hours": 4, "max_mails_per_pass": 4,
-     "max_mails_per_hour": 10, "flap_hours": 6,
+     "max_mails_per_hour": 10, "flap_hours": 6, "min_level": "warning",
      "state_file": "/var/lib/plx-ops/notify.json", "ops_url": ""}
 
 ``owner_address`` is who receives the alarms: the ops owner's one mailbox (handover: set it
@@ -84,7 +84,7 @@ DEFAULTS: dict[str, Any] = {
     "enabled": False, "sender": "", "owner_address": "", "recipients": ["owner"],
     "credentials_file": "~/.config/plx/plx.env", "credentials_prefix": "AZURE",
     "heartbeat_hour_et": 8, "resend_hours": 4, "max_mails_per_pass": 4,
-    "max_mails_per_hour": 10, "flap_hours": 6,
+    "max_mails_per_hour": 10, "flap_hours": 6, "min_level": "warning",
     "state_file": "/var/lib/plx-ops/notify.json", "ops_url": "",
 }
 FUTURE_SLACK = timedelta(hours=1)   # an opened_at further ahead than this is not a real time
@@ -531,6 +531,9 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
         if when is None or now - when > flap:
             recent.pop(key)
     live = why_off(cfg) is None
+    # the lowest level mailed (config ``min_level``: warning mails everything; an unknown
+    # name is read as warning, never as mail nothing)
+    floor = LEVELS.get(str(cfg.get("min_level") or "warning"), LEVELS["warning"])
     stamp, out = _iso(now), []
     for key, inc in current.items():
         level = int(inc.get("level") or level_for(key, inc))
@@ -542,13 +545,13 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
                                  "last_mailed_at": None}
             if key in recent:   # reopened within the flap window: counted, not mailed
                 entry["flaps"] = int(recent[key].get("flaps") or 0) + 1
-                if level >= LEVELS["warning"]:
+                if level >= floor:
                     entry.update(mailed_level=level, last_mailed_at=stamp, quiet=True)
         entry.update(level=level, line=line, by=by)
         mailed = int(entry.get("mailed_level") or 0)
         last = _parse(entry.get("last_mailed_at"))
-        if level > mailed and level >= LEVELS["warning"]:
-            kind = "open" if mailed < LEVELS["warning"] else "escalate"
+        if level > mailed and level >= floor:
+            kind = "open" if mailed < floor else "escalate"
         elif level >= LEVELS["high"] and (last is None or now - last >= resend):
             kind = "resend"
         else:
@@ -565,7 +568,7 @@ def _events(held: dict[str, Any], current: Mapping[str, Mapping[str, Any]],
         keys.pop(key)
         recent[key] = {"recovered_at": stamp, "flaps": int(entry.get("flaps") or 0),
                        "line": str(entry.get("line"))}
-        if int(entry.get("mailed_level") or 0) >= LEVELS["warning"] \
+        if int(entry.get("mailed_level") or 0) >= floor \
                 and not entry.get("quiet"):
             out.append({"kind": "recover", "key": key, "line": str(entry.get("line")),
                         "level": int(entry.get("mailed_level") or 0),

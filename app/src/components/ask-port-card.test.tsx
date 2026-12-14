@@ -50,8 +50,9 @@ describe("AskPortCard", () => {
     expect(preview).toHaveTextContent("Check PO-55 delivery date.");
     expect(preview.querySelector("strong")?.textContent).toBe("PO-55");
 
-    fireEvent.click(screen.getByRole("button", { name: "Show SQL" }));
-    expect(preview).toHaveTextContent("SELECT id FROM po WHERE status = 'late'");
+    // a ported statement is never shown (owner 12-09)
+    expect(screen.queryByRole("button", { name: "Show SQL" })).toBeNull();
+    expect(preview).not.toHaveTextContent("SELECT id FROM po");
 
     // Detach context
     fireEvent.click(screen.getByRole("button", { name: "Remove ported context" }));

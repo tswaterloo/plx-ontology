@@ -88,6 +88,9 @@ class AssistRoutes(unittest.TestCase):
                 return env
             allowed = kw["door"](env["items"])
             env["items"] = [i for i in env["items"] if i["item_id"] in allowed]
+            if env.get("closed"):
+                shut = kw["door"](env["closed"])
+                env["closed"] = [i for i in env["closed"] if i["item_id"] in shut]
             return env
         patcher = patch("operating.assist_matters.as_items", as_items)
         patcher.start()
@@ -105,6 +108,19 @@ class AssistRoutes(unittest.TestCase):
         got = self.client(who).get("/api/autopilot/drafts", params=query)
         self.assertEqual(got.status_code, 200, got.text)
         return got.json()
+
+    def test_what_assist_closed_is_listed_with_why_through_the_same_door(self) -> None:
+        """Audit 12-08: a matter the settle judge closed is shown on Assist ("Closed for
+        you") with the model's why and quote; one the reader's door refuses is not."""
+        shut = {**matter("c" * 24), "closed_at": NOW, "closed_reason": "answered",
+                "closed_why": 'They sent the COA. ("COA attached")'}
+        hidden = {**matter("d" * 24, markings=["finance"]), "closed_at": NOW,
+                  "closed_reason": "kept", "closed_why": "x"}
+        self.envelope["closed"] = [shut, hidden]
+        got = self.listed()
+        self.assertEqual([(c["item_id"], c["reason"], c["why"]) for c in got["closed"]],
+                         [("c" * 24, "answered", 'They sent the COA. ("COA attached")')])
+        self.assertNotIn("c" * 24, self.matters(got))      # closed: not on the open list
 
     def test_the_list_is_the_matters_through_one_door_over_the_whole_list(self) -> None:
         got = self.listed()
@@ -268,51 +284,37 @@ class AssistRoutes(unittest.TestCase):
         self.assertTrue(assist_routes.reopen_matter(self.backend, who, M_OK, reason="undo"))
         self.assertIn(M_OK, self.matters(self.listed()))
 
-    def test_mc_merge_gate_spam_filtered_by_default_and_available_via_approvals_flag(self) -> None:
+    def test_mc_approvals_are_kept_out_by_kind_never_by_words_and_listed_on_request(self) -> None:
+        """Audit 12-08 F4: a task was hidden as "MC spam" when its text said "merge approval";
+        an MC approval is known by its kind or autopilot (keys), never by words."""
         m_merge = "1" * 24
-        m_stage = "2" * 24
-        m_cos = "3" * 24
+        m_appr = "2" * 24
         self.envelope["items"] = [
             matter(M_OK, subject="Confirm PO P-1", summary="Confirm PO P-1"),
             matter(m_merge, kind_of_matter="task", subject="Merge approval for PR 412", summary="Merge approval for PR 412"),
-            matter(m_stage, kind_of_matter="task", subject="stage TASK-5816", summary="stage TASK-5816"),
-            matter(m_cos, kind_of_matter="task", subject="via Chief of Staff: get everything merged", summary="get everything merged"),
+            matter(m_appr, kind_of_matter="record", subject="Approve PO 9", summary="Approve PO 9",
+                   sources_detail={"autopilot": "job_approval"}),
         ]
-        default_ids = self.matters(self.listed())
-        self.assertEqual(default_ids, [M_OK])
+        self.assertEqual(self.matters(self.listed()), [M_OK, m_merge])
         with_approvals = self.matters(self.listed(include_approvals="true"))
-        self.assertIn(M_OK, with_approvals)
-        self.assertIn(m_merge, with_approvals)
-        self.assertIn(m_stage, with_approvals)
-        only_approvals = self.matters(self.listed(kind="approvals"))
-        self.assertNotIn(M_OK, only_approvals)
-        self.assertIn(m_merge, only_approvals)
+        self.assertEqual(set(with_approvals), {M_OK, m_merge, m_appr})
+        self.assertEqual(self.matters(self.listed(kind="approvals")), [m_appr])
 
-    def test_duplicate_task_ids_and_identical_titles_collapse_to_newest(self) -> None:
-        t_old = "4" * 24
-        t_new = "5" * 24
-        dup_old = "6" * 24
-        dup_new = "7" * 24
+    def test_matters_with_one_title_or_task_number_are_never_merged(self) -> None:
+        """Audit 12-08 F5: distinct asks with the same title (two customers, two orders) were
+        collapsed into one row; only keys merge."""
+        ids = ["4" * 24, "5" * 24, "6" * 24, "7" * 24]
         self.envelope["items"] = [
-            matter(t_old, kind_of_matter="task", subject="Fix TASK-5816 build", summary="Fix TASK-5816",
-                   note="First note", basis_at=NOW - timedelta(minutes=10)),
-            matter(t_new, kind_of_matter="task", subject="TASK-5816 follow-up", summary="TASK-5816",
-                   note="Second note", basis_at=NOW),
-            matter(dup_old, subject="Re: Order 42", summary="Confirm order 42",
-                   note="Older", basis_at=NOW - timedelta(minutes=5)),
-            matter(dup_new, subject="Order 42", summary="Confirm order 42",
-                   note="Newer", basis_at=NOW),
+            matter(ids[0], kind_of_matter="task", subject="Fix TASK-5816 build", summary="Fix TASK-5816",
+                   basis_at=NOW - timedelta(minutes=10)),
+            matter(ids[1], kind_of_matter="task", subject="TASK-5816 follow-up", summary="TASK-5816",
+                   basis_at=NOW),
+            matter(ids[2], subject="Re: Order 42", summary="Confirm order 42", sender="a@walmart.example",
+                   basis_at=NOW - timedelta(minutes=5)),
+            matter(ids[3], subject="Order 42", summary="Confirm order 42", sender="b@costco.example",
+                   basis_at=NOW),
         ]
-        listed = self.matters(self.listed())
-        self.assertIn(t_new, listed)
-        self.assertNotIn(t_old, listed)
-        self.assertIn(dup_new, listed)
-        self.assertNotIn(dup_old, listed)
-
-    def test_already_replied_conversation_matter_is_hidden(self) -> None:
-        from operator_api import assist_routes
-        with patch.object(assist_routes, "_already_replied_matter_ids", return_value={M_OK}):
-            self.assertEqual(self.matters(self.listed()), [])
+        self.assertEqual(set(self.matters(self.listed())), set(ids))
 
     def test_non_opted_in_operator_with_open_matters_sees_them_while_unreadable_journal_fails_closed(self) -> None:
         from operator_api import assist_routes

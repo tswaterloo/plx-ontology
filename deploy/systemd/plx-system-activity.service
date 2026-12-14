@@ -15,7 +15,7 @@ Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 UnsetEnvironment=PLX_WORKBENCH_API_KEY AZURE_CLIENT_SECRET

@@ -367,190 +367,6 @@ class TeamsChats(World):
                                 chat_members={**{c: [OURS_OID, APPROVER_OID] for c in chats},
                                               **members})
 
-    def test_cardinality_the_model_reads_which_chat_messages_ask_and_only_asks_are_owed(self):
-        """Owner walk 11-17: items for "send a note too so people are aware", a joke, a
-        pleasantry were never used; the regex filter after it dropped real asks with no "?".
-        The cheap certain rules (no words, a note to all) decide
-        without a call; every other message the small model reads, batched, and only an
-        ask is prepared. Every ask survives at N=1/10/60 notes; calls stay batched."""
-        from operating import chat_ask_model as cam
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                _texts, guard = self.asks_world(n)
-                model = StubAsks(yes=self.ASKS)
-                judge = cam.Judge(model, batch=25)
-                out = Replay.replay(self, role=f"person:{OURS}", guard=guard, ask_judge=judge)
-                self.assertEqual(out["status"], "complete")
-                self.assertEqual(out["prepared_by_autopilot"], {"teams_reply": len(self.ASKS)})
-                sent = [t for b in model.batches for t in b]
-                # no words and the note to all are decided in code: never sent
-                self.assertNotIn("\U0001F44D\U0001F44D", sent)
-                self.assertNotIn("Hi all, the truck is at the dock now", sent)
-                self.assertEqual(len(sent), len(set(sent)) if n <= len(self.NOTES) else
-                                 len(sent))    # each message read once
-                self.assertTrue(all(len(b) <= 25 for b in model.batches))
-                self.assertLessEqual(len(model.batches), -(-len(sent) // 25) + 1)
-                # the reader is the owner, by first name, never an address
-                self.assertTrue(all(m["reader"] == "Ops" for b in model.sent for m in b))
-                self.assertFalse(any("@" in json.dumps(m) for b in model.sent for m in b))
-
-    def test_cardinality_open_reply_items_made_unread_are_read_once_and_junk_closed(self):
-        """Live 11-21: 6 of the 10 open Teams reply items were closers or a bare address,
-        made before their message had a reading. A cycle with the model reads each open
-        item's message once (``recheck_open_replies``): one read as fyi is closed
-        (``triaged_fyi``), a real ask stays, nothing is read twice; a failed reading keeps
-        every item. N=1/10/60."""
-        from operating import chat_ask_model as cam
-        from operating.tests.test_autopilot_triage import StubTriage
-        registry = ap.load_registry()
-
-        def recheck(classify):
-            q, _items = self._items()
-            return q, ap.recheck_open_replies(q, registry, cam.Judge(classify, batch=25),
-                                              guard, {}, "2026-11-21T12:00:00Z")
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                _texts, guard = self.asks_world(n)
-                first = Replay.replay(self, role=f"person:{OURS}", guard=guard)
-                made = first["prepared_by_autopilot"].get("teams_reply", 0)
-                notes = made - len(self.ASKS)
-                self.assertGreater(notes, 0)
-                # a mixed queue: one note's item the person already answered stays as it was
-                q, _items = self._items()
-                answered = next(i for i in q.items(None, ("open",))
-                                if i["autopilot"] == "teams_reply" and not any(
-                                    a in json.dumps(i) for a in self.ASKS))
-                with q.conn:
-                    q.settle_item(answered["item_id"], "done", "owner_replied",
-                                  "2026-11-21T11:00:00Z")
-                model = StubTriage({a: ("reply", "") for a in self.ASKS})
-                q, got = recheck(model)
-                self.assertEqual(got, {"read": made - 1, "closed": notes - 1})
-                kept = q.item(answered["item_id"])
-                self.assertEqual((kept["state"], kept["done_reason"]), ("done", "owner_replied"))
-                items = q.items(None, ("open", "done", "settled", "dismissed"))
-                reasons = Counter(i["done_reason"] for i in items
-                                  if i["autopilot"] == "teams_reply")
-                self.assertEqual(reasons["triaged_fyi"], notes - 1)
-                self.assertEqual(sum(1 for i in items if i["autopilot"] == "teams_reply"
-                                     and i["state"] == "open"), len(self.ASKS))
-                again = StubTriage({})
-                self.assertEqual(recheck(again)[1], {"read": 0, "closed": 0})
-                self.assertEqual(again.batches, [])     # read already: no second call
-        self.setUp()
-        _texts, guard = self.asks_world(3)
-        Replay.replay(self, role=f"person:{OURS}", guard=guard)
-        for fail in ("raise", "none"):
-            _q, got = recheck(StubAsks(fail=fail))
-            self.assertEqual(got["closed"], 0)
-        _q, items = self._items()
-        self.assertFalse([i for i in items if str(i["done_reason"]).startswith("triaged")])
-
-    def test_any_model_failure_keeps_every_message_and_nothing_is_cached(self):
-        """A timeout, an error, a reply that does not parse or skips a message: the
-        message is kept (shown), never dropped, and asked again on a later cycle."""
-        from operating import chat_ask_model as cam
-        for fail in ("raise", "none", "short"):
-            with self.subTest(fail=fail):
-                self.setUp()
-                _t, guard = self.asks_world(3)
-                model = StubAsks(yes=(), fail=fail)        # read: no ask anywhere
-                out = Replay.replay(self, role=f"person:{OURS}", guard=guard,
-                                    ask_judge=cam.Judge(model))
-                sent = [t for batch in model.batches for t in batch]
-                self.assertGreater(len(sent), len(self.ASKS))
-                kept = out["prepared_by_autopilot"].get("teams_reply", 0)
-                q, _items = self._items()
-                cached = q.conn.execute("SELECT count(*) FROM chat_asks").fetchone()[0]
-                if fail == "short":         # the one verdict missing: that message kept
-                    self.assertEqual((kept, cached), (len(model.batches), len(sent) - kept))
-                else:
-                    self.assertEqual((kept, cached), (len(sent), 0))
-
-    def test_excluded_and_pay_messages_never_reach_the_model(self):
-        """The people exclusion bars a chat, and
-        pay or HR matter is never read: none of them is in any batch the model is sent."""
-        from operating import chat_ask_model as cam
-        extra = ("can you check the gross pay, net pay and YTD on my pay stub")
-        _texts, guard = self.asks_world(2, extra=extra,
-                                        barred=("need the signed form from you today",))
-        model = StubAsks(yes=self.ASKS)
-        Replay.replay(self, role=f"person:{OURS}", guard=guard, ask_judge=cam.Judge(model))
-        sent = [t for b in model.batches for t in b]
-        self.assertTrue(sent)
-        for text in (*extra, "need the signed form from you today"):
-            self.assertNotIn(text, sent)
-
-    def test_a_cached_verdict_is_read_once_per_message(self):
-        """The model reads a message once: the same message judged again (a later cycle,
-        the text-read pass) gets the queue's cached verdict, no call."""
-        from operating import chat_ask_model as cam
-        _texts, guard = self.asks_world(4)
-        first = StubAsks(yes=self.ASKS)
-        Replay.replay(self, role=f"person:{OURS}", guard=guard, ask_judge=cam.Judge(first))
-        sent = [t for batch in first.batches for t in batch]
-        q, _items = self._items()
-        cached = q.conn.execute("SELECT count(*), sum(asks) FROM chat_asks").fetchone()
-        self.assertEqual(tuple(cached), (len(sent), len(self.ASKS)))
-        events = [json.loads(b) for (b,) in q.conn.execute(
-            "SELECT body FROM events WHERE body LIKE '%\"ask_check\": \"model\"%'")]
-        self.assertEqual(len(events), len(sent))
-        again = StubAsks(yes=())
-        judge = cam.Judge(again)
-        got = judge.ask(q, [(e["event_id"], e, e["mailbox"], "Ops") for e in events],
-                        guard, "2026-10-21T12:00:00Z")
-        self.assertEqual(again.batches, [])
-        self.assertEqual(judge.stats["cached"], len(events))
-        self.assertEqual(sum(got.values()), len(self.ASKS))
-
-    def test_an_item_prepared_before_its_text_was_read_closes_when_it_asks_nothing(self):
-        """A Teams message typed before the store's text index held its body has no text:
-        its ask is unknown, so it is prepared (never lost); the cycle that reads the text
-        closes the item when the model reads that it asks nothing (done, "no_ask") and keeps
-        one that asks; a model failure keeps it. An autopilot whose rule needs no ask is
-        left as it was."""
-        from operating import chat_ask_model as cam
-        self.chat("c1", OURS_OID, 9, "Morning, can you check the run sheet?", day=-1)
-        self.chat("c2", OURS_OID, 9, "Morning, can you check the run sheet?", day=-1)
-        self.chat("c4", OURS_OID, 9, "Morning, can you check the run sheet?", day=-1)
-        noted = self.chat("c1", APPROVER_OID, 10, "")
-        asked = self.chat("c2", APPROVER_OID, 10, "")
-        unknown = self.chat("c4", APPROVER_OID, 10, "")
-        _texts, guard = self.asks_world(0, more=("c1", "c2", "c4"), asks=())
-        st = pe._Store(self.dir / "s.sqlite", threads=1)
-        self.addCleanup(st.close)
-        Replay.replay(self, role=f"person:{OURS}", guard=guard)
-        q, items = self._items()
-        by_chat = {i["audiences"][0]: i for i in items if i["autopilot"] == "teams_reply"}
-        self.assertEqual(set(by_chat), {"teams:chat:c1", "teams:chat:c2", "teams:chat:c4"})
-        self.texts({noted: "Yeah send a note too just so people are aware",
-                    asked: "need the COA by Friday", unknown: "the label on batch 7"})
-        with q.conn:
-            q.conn.execute("UPDATE items SET state = 'open', done_reason = NULL")
-        stamp = "2026-10-21T12:00:00Z"
-        model = StubAsks(yes=("need the COA by Friday",),
-                         no=("Yeah send a note too just so people are aware",))
-        # a rule that needs no ask: named, never closed, nothing read by the model
-        self.assertEqual(ap.name_teams_items(st, q, {}, ask_rules=(), now=stamp,
-                                             judge=cam.Judge(model), people=guard), 3)
-        self.assertEqual({i["state"] for i in q.items(None, ("open", "done"))}, {"open"})
-        self.assertEqual(model.batches, [])
-        with q.conn:
-            q.conn.execute("UPDATE items SET body = json_remove(body, '$.happened.snippet', "
-                           "'$.happened.snippet_missing')")
-        skipped = Counter()
-        self.assertEqual(ap.name_teams_items(st, q, {}, ask_rules={"teams_reply"}, now=stamp,
-                                             skipped=skipped, judge=cam.Judge(model),
-                                             people=guard), 3)
-        got = {i["audiences"][0]: (i["state"], i["done_reason"])
-               for i in q.items(None, ("open", "done"))}
-        self.assertEqual(got, {"teams:chat:c1": ("done", "no_ask"),
-                               "teams:chat:c2": ("open", None),
-                               "teams:chat:c4": ("open", None)})      # not known: kept
-        self.assertEqual(skipped["teams_item_no_ask"], 1)
-
 class GroupChats(TeamsChats):
     """A group chat's message is addressed only to each member it @mentions; the other
     members get it as not addressed to them, which only a turn rule answers."""
@@ -797,41 +613,6 @@ class TeamsSenderAnswered(World):
                                  {self.FAST, self.SLOW, self.FEW})
                 self.assertFalse([i for i in items if "teams:chat:g" in json.dumps(i)])
 
-    def test_an_unreadable_answer_window_prepares_nothing(self):
-        """Fail closed: without the judged window the sender record is unknown, so no chat
-        passes a rule needing ``answers_sender`` (never a guess at the window)."""
-        reg = json.loads(SHIPPED_REGISTRY.read_text(encoding="utf-8"))
-        entry = next(a for a in reg["autopilots"] if a["id"] == "teams_reply")
-        entry["when"]["answers_sender"] = [3, 0.9]
-        path = self.dir / "registry-sender-record.json"
-        path.write_text(json.dumps(reg))
-        guard = people()
-        self.history(guard, self.FAST, (-12, -11, -10), 2)
-        guard.chat_members["w0"] = [OURS_OID, self.FAST]
-        self.chat("w0", OURS_OID, 8, "Morning", day=-1)
-        self.chat("w0", self.FAST, 9, "Did batch 1 pass?")
-        self.store()
-        with mock.patch.object(ap, "REGISTRY_FILE", path):
-            out = Replay.replay(self, role=f"person:{OURS}", guard=guard)
-        self.assertEqual(out["prepared_by_autopilot"], {"teams_reply": 1})
-        broken = self.dir / "replay-broken.json"
-        broken.write_text("{not json")
-        with mock.patch.object(ap, "REPLAY_CONFIG_FILE", broken), \
-                mock.patch.object(ap, "REGISTRY_FILE", path):
-            self.assertIsNone(ap.answer_window_hours())
-            self.setUp()
-            self.history(guard, self.FAST, (-12, -11, -10), 2)
-            self.chat("w0", OURS_OID, 8, "Morning", day=-1)
-            self.chat("w0", self.FAST, 9, "Did batch 1 pass?")
-            self.store()
-            out = Replay.replay(self, role=f"person:{OURS}", guard=guard)
-        self.assertEqual(out["prepared_by_autopilot"], {})
-        for bad in ({"horizon_hours": 0}, {"horizon_hours": True}, {"horizon_hours": "24"},
-                    {"horizon_hours": 24 * 15}, []):
-            broken.write_text(json.dumps(bad))
-            with mock.patch.object(ap, "REPLAY_CONFIG_FILE", broken):
-                self.assertIsNone(ap.answer_window_hours(), bad)
-
     def test_the_record_counts_working_hours_not_the_weekend(self):
         """A Friday afternoon message answered on Monday morning is answered within 24
         working hours; the same answer a day later is not."""
@@ -848,6 +629,12 @@ class TeamsSenderAnswered(World):
         self.assertEqual(q.reply_history(OURS_OID, "s", later, horizon_hours=24,
                                          working=True), (3, 2))
         self.assertEqual(q.reply_history(OURS_OID, "s", later, horizon_hours=24), (3, 0))
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

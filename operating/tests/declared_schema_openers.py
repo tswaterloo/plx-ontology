@@ -200,13 +200,6 @@ def _mention_cache(d: Path) -> Path:
     return d / "me.sqlite"
 
 
-def _briefs(d: Path) -> Path:
-    from operating.briefs import WeeklyArchive
-    a = WeeklyArchive(d / "b.sqlite")
-    a._conn().close()
-    return d / "b.sqlite"
-
-
 def _replay_progress(d: Path) -> Path:
     from operating.autopilot_replay import Progress
     Progress(d / "r.sqlite").conn.close()
@@ -302,7 +295,7 @@ OPENERS: dict[str, Callable[[Path], Path]] = {
     "watchlists": _watchlists, "feedback": _feedback, "notebook": _notebook, "work_log": _work_log, "ask_queries": _ask_queries, "page_store": _page_store,
     "page_counts": _page_counts, "captured_text": _captured_text,
     "kept_members": _kept_members, "document_fields": _kept_fields,
-    "mention_memo": _memo, "mention_cache": _mention_cache, "learning": _learning, "briefs": _briefs, "autopilot_replay": _replay_progress,
+    "mention_memo": _memo, "mention_cache": _mention_cache, "learning": _learning, "autopilot_replay": _replay_progress,
     "autopilot_queue": _autopilot, "delta_state": _delta, "delta_held": _delta_held, "project_objects": _project_objects,
     "session_replay": _replay_guard, "session_journal": _journal,
     "confirmation_forms": _confirmation_forms, "kind_confirmation": _kind_confirmation,

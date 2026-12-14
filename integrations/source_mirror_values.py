@@ -5,6 +5,7 @@ name)."""
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import functools
 from decimal import Decimal, InvalidOperation, localcontext
 from hashlib import sha256
@@ -348,8 +349,16 @@ MAX_SYNC_WORKERS = 4      # wb_api allows 5 connections; one stays free for othe
 # inside a budget and its rollback repeated it every cycle.
 MERGE_BATCH_ROWS = 20_000
 # A relation whose last capture or in-progress traversal holds at least this many rows is
-# synced after every smaller one (``sync``), so it never starves them.
+# synced after every smaller one (``sync``), so it never starves them, unless its content
+# is older than ``REFRESH_BOUND_SECONDS``.
 LARGE_RELATION_ROWS = 1_000_000
+# Every mirrored relation's content is read again at least this often: ``sync`` reads one
+# past it before every other, whatever its size, and ``operating.ops_alarms_portal`` alarms a
+# person when one is older. 12-09: the seven relations of 1M rows or more were 100-119 h
+# old (serial reads of the ~620 small relations read whole every cycle filled the hour and
+# the large ones always came last); with MAX_SYNC_WORKERS readers a cycle's reads take
+# about a quarter of the hour (the 12-08 day: 92,775 s of reads over ~24 cycles).
+REFRESH_BOUND_SECONDS = 6 * 3600
 _FAILURE_CLASSES = {"sync_budget_exhausted": "budget", "paging_defect": "paging_defect",
                     "row_bound": "row_bound", "source_defect": "source_defect",
                     "statement_timeout": "source_defect", "source_throttled": "throttled",
@@ -584,3 +593,15 @@ def _candidate_identity(relation: str, column: str, value: Any,
 def _order_value(value: Any) -> tuple[int, Any]:
     number = _number(value)
     return (0, number) if number is not None else (1, _text(value))
+
+
+# A relation in a sync waits at most LOCK_WAIT_ALLOWANCE_SECONDS in all for another
+# connection's write lock; the run's shared credit over all its relations is this (defined
+# here, not in ``source_mirror``: the absence scans read it, and an import of
+# ``source_mirror`` from them made ``python -m integrations.source_mirror`` fail on a
+# circular import, 12-09: the Portal capture was down from 1:47 AM ET).
+LOCK_WAIT_RUN_CAP_SECONDS = 600.0
+
+
+def _iso(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")

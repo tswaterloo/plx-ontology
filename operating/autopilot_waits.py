@@ -73,7 +73,7 @@ def note(queue: Any, outbound: Iterable[Mapping[str, Any]], people: Any,
                 any(SYSTEM.match(a.split("@")[0]) for a in to):
             continue
         try:
-            if not all(people.identity_clear(a) for a in to):
+            if not all(people.participant_clear(a) for a in to):
                 continue
         except Exception:  # noqa: BLE001 - undecidable: never kept (fail closed)
             continue
@@ -226,7 +226,9 @@ def event_of(owner: str, r: Mapping[str, Any], due: datetime) -> dict[str, Any]:
 
 
 def h_chase(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
-    """The follow-up the model's reading said is owed (module doc)."""
+    """A follow-up on the person's own message that got no answer: who has not answered, on
+    what, since when, and a drafted follow-up to them in the thread. Nothing is sent (module
+    doc)."""
     from . import autopilot_engine
     from .autopilot_work import draft
     owed = " ".join(str(event.get("triage_work") or "").split())[:120]

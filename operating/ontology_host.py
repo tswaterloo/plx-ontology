@@ -139,7 +139,8 @@ def table_tool_names() -> frozenset[str]:
     over them (``CaseHostTools.register_tool``)."""
     from . import (meeting_agenda, ontology_query, ontology_tools_changes, page_reads,
                    ontology_tools_business, ontology_tools_investigate, ontology_tools_packages,
-                   ontology_tools_process, ontology_tools_sql, ontology_tools_table, ontology_tools_traverse)
+                   ontology_tools_process, ontology_tools_sql, ontology_tools_table, ontology_tools_traverse,
+                   source_live, source_rows)
     return (frozenset(TOOL_NAMES) | frozenset(ontology_tools_traverse.TOOL_NAMES)
             | frozenset(ontology_tools_process.TOOL_NAMES) | frozenset(ontology_tools_investigate.TOOL_NAMES)
             | frozenset(meeting_agenda.TOOL_NAMES) | frozenset(ontology_tools_changes.TOOL_NAMES)
@@ -147,7 +148,8 @@ def table_tool_names() -> frozenset[str]:
             | frozenset(ontology_tools_business.TOOL_NAMES) | frozenset(ontology_tools_sql.TOOL_NAMES)
             | frozenset(ontology_tools_packages.TOOL_NAMES) | frozenset({
                 page_reads.TOOL_NAME, ontology_tools_sql.COMMS_SEARCH,
-                ontology_tools_sql.COMMS_OPEN, ontology_tools_sql.RECORDS_SEARCH}))
+                ontology_tools_sql.COMMS_OPEN, ontology_tools_sql.RECORDS_SEARCH,
+                source_rows.TOOL_NAME, source_live.TOOL_NAME}))
 
 
 class _LazyProcess:
@@ -215,19 +217,8 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
                                    schema=schema if schema is not None else tools.schema)
     # plx.agenda: a meeting's agenda read through this same table (operating/meeting_agenda.py).
     from . import meeting_agenda
-    # its brief option reads the meeting prep brief / weekly review as the caller
-    answers: list[Any] = []
-
-    def aggregate(arguments: Any, actor: Any) -> Mapping[str, Any]:
-        # plx.aggregate is served beside the table (as plx.query reads it), over the same
-        # OntologyTools and the policy the host set on it for this call
-        from .ontology_tools_aggregate import AggregateTools
-        if not answers:
-            answers.append(AggregateTools(tools))
-        return answers[0].call("plx.aggregate", arguments, actor)
     meeting_agenda.register(table, schema if schema is not None else tools.schema,
                             held_markings=lambda actor: tools.policy.held_markings(actor),
-                            aggregate=aggregate,
                             follow_ups=getattr(runtime, "state_dir", None)
                             if isinstance(getattr(runtime, "state_dir", None), (str, Path))
                             else None)
@@ -245,10 +236,16 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
     ontology_tools_business.register(table, tools)
     # plx.sql: read-only SELECT over reader-scoped business views; package tools: one-shot bundles.
     from . import ontology_tools_packages, ontology_tools_sql
-    ontology_tools_sql.register(table, tools)
+    sql_tool = ontology_tools_sql.register(table, tools, runtime)
     ontology_tools_packages.register(table, tools)
     from . import page_reads   # plx.page: a page's named reads through plx.sql's door (API only)
-    page_reads.register(table, tools)
+    page_reads.register(table, tools, sql_tool)
+    # plx.source: the captured source rows themselves, through the person's door (internal:
+    # the Ask workspace's broker calls it, ``operating.ask_shell``)
+    from . import source_live, source_rows
+    source_rows.register(table, tools, runtime)
+    # plx.live: a source read now, GET-only, through the same doors (the broker only)
+    source_live.register(table, tools, runtime)
     return table
 
 
@@ -621,7 +618,12 @@ def case_host_policy(runtime: Any, actor: Any, schema: Any, *,
             except Exception:  # noqa: BLE001 - an undecidable audience grants nothing
                 allowed = False
             if allowed and kind is not TASK_KIND:
-                allowed = (is_object_id(owner) and not people_excluded(guard, [owner])
+                # an excluded person's calendar is theirs (owner-only); the transcripts of a
+                # meeting they organised are not (owner 2026-12-13)
+                # (an unusable guard still grants neither: fail closed)
+                usable = guard is not None and not getattr(guard, "unavailable", True)
+                allowed = (is_object_id(owner) and usable
+                           and (kind is TRANSCRIPT_KIND or not people_excluded(guard, [owner]))
                            and (owner.lower() in own or every_mailbox))
             grants[unit] = principals if allowed else frozenset()
     # BC is decided unit by unit as mail and SharePoint are: every BC unit the store holds
@@ -711,9 +713,14 @@ def _full_reader_policy(runtime: Any, actor: Any, principals: frozenset[str],
                 continue
         else:
             continue
-        # a person's mailbox, calendar or transcripts: an excluded person's, the owner's alone
+        # a person's mailbox or calendar: an excluded person's, the owner's alone; the
+        # transcripts of a meeting they organised are read like any (owner 2026-12-13)
+        # (an unusable guard grants an organizer unit to nobody but the owner: fail closed)
+        theirs = not (key.startswith(_MEETINGS) and part == "organizer")
+        unusable = guard is None or getattr(guard, "unavailable", True)
         grants[key] = frozenset() if not is_object_id(owner.strip().lower()) \
-            or (people_excluded(guard, [owner]) and not is_owner) else principals
+            or ((people_excluded(guard, [owner]) if theirs else unusable) and not is_owner) \
+            else principals
     units: dict[str, tuple[str, ...]] = {}
     if bc_units:
         units["bc"] = tuple(sorted(bc_units))

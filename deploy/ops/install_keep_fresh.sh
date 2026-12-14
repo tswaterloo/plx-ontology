@@ -24,6 +24,8 @@
 #                                company (Templates), decided per reader at read; capture read-only
 #     plx-link-marks.timer       10 min after the last run: ontology.link_marks rebuilt when stale
 #                                (the delta units and the API start no build of their own)
+#     plx-raw-sources.timer      30 min after the last run: the source mirror's relations copied
+#                                into Postgres (portal, filemaker, sage) for the Ask
 #     plx-pg-upkeep.timer        Wed, Sun 03:20 ET bloated btree indexes rebuilt concurrently, autovacuum tuning, bloat repack
 #     plx-storage-hygiene.timer  daily 04:15 ET   usage log zstd compression, source-mirror row_version prune, stale scratch prune
 #     plx-qbank-refresh.timer    daily 02:35 ET   Ask question bank: every item's truth re-read from the served
@@ -58,10 +60,10 @@ dry=0; [ "${1:-}" = "--dry-run" ] && dry=1
 render=$here/../render.py
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 MOVED_USER_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph"
-SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-business-comms-recheck plx-mail-exclusion-purge plx-own-issued plx-people-excluded plx-answer-bank plx-business-views plx-alerts plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-workflows plx-assist-routines plx-assist-precedents plx-assist-plan plx-assist-prepared plx-assist-score plx-source-coverage plx-numbers-check plx-qbank-refresh plx-quality-watch plx-link-marks plx-pg-upkeep plx-storage-hygiene"
+SYS_UNITS="plx-sheet-readings plx-system-activity plx-team-activity plx-work-graph plx-proactive-whole plx-backup plx-restore-test plx-ops-health plx-ops-memory plx-expiry plx-autopilot-follow plx-reply-drafts plx-labour plx-doc-style plx-learning plx-write-readiness plx-spark-health plx-ask-canary plx-exclusion-leak plx-bare-mentions plx-business-comms-recheck plx-document-readings plx-people-excluded plx-source-checked plx-answer-bank plx-business-views plx-generic-records plx-comm-text plx-assist-readings plx-assist-worker plx-assist-job plx-assist-workflows plx-assist-routines plx-assist-precedents plx-assist-plan plx-assist-prepared plx-assist-score plx-source-coverage plx-numbers-check plx-qbank-refresh plx-quality-watch plx-link-marks plx-raw-sources plx-pg-upkeep plx-storage-hygiene plx-claude-login-probe plx-claude-cred-sync"
 SYS_SLICES="plx-bg"
 SYS_PATHS="plx-autopilot-follow plx-assist-readings-fresh"                 # also started by a .path unit
-RETIRED_SYS_UNITS="plx-autopilot-fast plx-comms-findings"               # no longer shipped: stopped and removed
+RETIRED_SYS_UNITS="plx-autopilot-fast plx-comms-findings plx-alerts plx-own-issued" # no longer shipped: stopped and removed (plx-alerts: the fixed alert rules, retired 12-09; the model's plx-alert-judge replaces them)
 SYS_DAEMONS="plx-autopilot-fast-serve"                 # a service that runs continuously
 SYS_AFTER="plx-comms-indexes plx-daily-changes"                                           # started only by another unit (OnSuccess=)
 

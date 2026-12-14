@@ -336,3 +336,25 @@ class LiveSystemOfRecordTests(unittest.TestCase):
         got = finder("Customer", [self.BC2])
         self.assertEqual(got, {self.BC2: ("bc,filemaker,portal,sage", "A1TEXT11")})
         self.assertTrue(any("party_handles" in q for q, _ in pg.queries))
+
+
+class WholeResultMarkTests(unittest.TestCase):
+    """Live 12-09: "- Sage AP invoice: sql://<id>" lost its ref and read "Sage AP invoice:"."""
+
+    def test_a_bare_result_ref_is_a_mark_to_the_whole_result(self):
+        from operator_api import ask_refs
+        events = [_sql(RID, PO_ROWS, COLS, "purchase_orders")]
+        text = f"Sources:\n- Sage AP invoice: {RID}\n- PO lines {RID}."
+        shown = ask_refs.render(text, events).text
+        self.assertNotIn("sql://", shown)
+        self.assertIn("- Sage AP invoice:", shown)
+        got = _items(events, ask_refs.canonical(text, events), shown)
+        self.assertEqual(len(got), 3)
+        self.assertTrue(all("Sage AP invoice:" in i["why"] for i in got))
+
+    def test_a_result_the_session_never_read_is_left_out(self):
+        from operator_api import ask_refs
+        events = [_sql(RID, PO_ROWS, COLS, "purchase_orders")]
+        text = "- Other: sql://" + "f" * 20
+        got = _items(events, ask_refs.canonical(text, events), "Other")
+        self.assertFalse(any("Other" in str(i.get("why")) for i in got))

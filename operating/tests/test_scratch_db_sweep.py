@@ -70,8 +70,9 @@ class TestCluster(unittest.TestCase):
         routed = re.compile(r"use_test_cluster\(|import pg_testdb|import search_fixture|"
                             r"search_fixture import")
         unrouted = []
-        # test_scratch_db_sweep tests this rule; test_spark_restore only mocks remote bash strings
-        exempt = {"test_scratch_db_sweep.py", "test_spark_restore.py"}
+        # test_scratch_db_sweep tests this rule; test_spark_restore only mocks remote bash
+        # strings; test_handover_switch's "createdb" is a role attribute in a faked psql answer
+        exempt = {"test_scratch_db_sweep.py", "test_spark_restore.py", "test_handover_switch.py"}
         for folder in ("operating/tests", "operator_api/tests", "tests", "evals/tests",
                        "integrations/tests", "tools/tests"):
             for path in sorted((root / folder).glob("*.py")):

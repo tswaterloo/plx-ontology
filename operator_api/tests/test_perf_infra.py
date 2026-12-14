@@ -1,6 +1,5 @@
 """Unit tests for operator_api performance infrastructure:
 - Streaming-safe GZip middleware (compresses JSON >= 512 B, never buffers SSE/NDJSON)
-- SharePoint folders TTL cache in InstructMixin
 - Parallel & canonical-slice late_list in ScreensMixin
 - Non-blocking cached sidebar counts (home_decisions, assist_ready)
 """
@@ -15,7 +14,6 @@ from fastapi.testclient import TestClient
 from operator_api.app import _fast_core_from_held, create_app
 from operator_api.auth import DevAuth, fixture_identity
 from operator_api.backend_screens import ScreensMixin
-from operator_api.instruct_api import InstructMixin
 from operator_api.mock import MockBackend
 from operator_api import models as m
 
@@ -53,42 +51,6 @@ class StreamingSafeGZipTests(unittest.TestCase):
         self.assertIsNone(res.headers.get("content-encoding"))
 
 
-class SharePointFoldersCacheTests(unittest.TestCase):
-    def test_sharepoint_folders_cached_within_ttl(self) -> None:
-        calls = {"count": 0}
-
-        class _FakePg:
-            def execute(self, *_a, **_kw):
-                calls["count"] += 1
-                return SimpleNamespace(fetchall=lambda: [
-                    ("Shared Documents/Operations", 12, "sharepoint://drive1/file.xlsx"),
-                    ("Shared Documents/Finance", 5, "sharepoint://drive1/fin.xlsx"),
-                ])
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *_a):
-                return False
-
-        class _FakeBackend(InstructMixin):
-            def __init__(self) -> None:
-                self.pool = SimpleNamespace(connection=lambda: _FakePg())
-                self.sharepoint_capture_dir = None
-
-            def _sharepoint_scope_drives(self):
-                return [{"drive_id": "drive1"}]
-
-        backend = _FakeBackend()
-        reader = SimpleNamespace(key="r1", mode="dev")
-        first = backend.sharepoint_folders(reader, limit=10)
-        second = backend.sharepoint_folders(reader, limit=2)
-        self.assertEqual(calls["count"], 1)
-        self.assertGreaterEqual(len(first), 2)
-        self.assertEqual(len(second), 2)
-        self.assertEqual(second[0]["path"], "Shared Documents/Operations")
-
-
 class SidebarCachedCountsTests(unittest.TestCase):
     def test_cached_sidebar_counts_reads_only_warm_memory(self) -> None:
         needs = SimpleNamespace(items=[
@@ -122,7 +84,8 @@ class SidebarCachedCountsTests(unittest.TestCase):
 
         reader = SimpleNamespace(key="r1", mode="dev")
         home_dec, assist_rdy = _FakeScreens()._cached_sidebar_counts(reader)
-        # one rule with the app (isDecision): replies and tasks; holds and pricing alerts are their own sections
+        # one rule with the restored app (isDecision): replies and tasks; holds, alerts and
+        # notices are their own Home sections
         self.assertEqual(home_dec, 2)
         # 1 prepared undecided job + the reply and your-call items in the inbox (the app's Assist badge)
         self.assertEqual(assist_rdy, 3)
@@ -344,7 +307,10 @@ class ColdSpeedSwrAndInvalidationTests(unittest.TestCase):
     def test_proxied_zstd_bypasses_python_gzip_and_keeps_etag_304(self) -> None:
         from operator_api.app import _HotReadCache
         self.assertGreater(_HotReadCache.ttl_for("/api/ask/optionality"), 0.0)
-        self.assertGreater(_HotReadCache.ttl_for("/api/brief/Customer/C-100"), 0.0)
+        self.assertGreater(_HotReadCache.ttl_for("/api/object/Customer/C-100"), 0.0)
+        # opening a review or brief asks it: never answered from a kept response
+        self.assertEqual(_HotReadCache.ttl_for("/api/brief/Customer/C-100"), 0.0)
+        self.assertEqual(_HotReadCache.ttl_for("/api/brief/weekly"), 0.0)
 
         identity = fixture_identity("plx", ["staff:demo"])
         app = create_app(MockBackend(step_delay=0.0), DevAuth(identity, mode="mock"),

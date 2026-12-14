@@ -784,6 +784,9 @@ def _orders_of_customer(ctx: Any, orders: Sequence[str], number: str) -> list[st
 
 
 def h_order_entry(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A customer's purchase order in a message: the sales order drafted for Business
+    Central from the PO's own lines (its number, items, quantities, the customer's record),
+    with a reply confirming it. Nothing is entered or sent before the person confirms."""
     subject = event.get("subject") or ""
     body = body_text(ctx, event)
     unread: list[dict[str, str]] = []
@@ -1129,7 +1132,7 @@ def po_due_events(st: Any, registry: Mapping[str, Any], as_of: date, domains: Se
             owner = owner if ok(owner) else None
         seen_numbers.add(number.upper())
         out.append({"event_id": ap._digest("record.due", "po_followup", oid),
-                    "event_type": "record.due", "object_id": oid,
+                    "event_type": "record.due", "due_for": "po_followup", "object_id": oid,
                     "object_type": "PurchaseOrder", "at": autopilot_records._v(row, "order_date"),
                     "status": autopilot_records._v(row, "status"), "owner_hint": owner, "supplier_to": to,
                     "audience": autopilot_records._types(st, [oid]).get(oid, ("", ""))[1],
@@ -1184,6 +1187,9 @@ def _supplier_contact(ctx: Any, po: str) -> str | None:
 
 
 def h_po_followup(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A chase to the supplier of one of our open purchase orders: a drafted message asking
+    them to confirm the PO and send its ship date, citing its number, date and lines.
+    Nothing is sent."""
     po = event["object_id"]
     head = ctx.read([po], PO_HEAD).get(po) or {}
     if not _po_open(head):
@@ -1286,6 +1292,9 @@ def _impacted(ctx: Any, po: str, by: date) -> list[dict[str, Any]]:
 
 
 def h_supplier_eta(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A supplier states a ship or arrival date for one of our purchase orders: the PO's
+    expected date change it implies (from, to, how many days) and what it delays, to update.
+    Nothing is written."""
     subject = event.get("subject") or ""
     text = body_text(ctx, event)
     own = text.split("\nFrom:")[0]
@@ -1396,6 +1405,9 @@ def _po_currency(row: Mapping[str, Any] | None) -> str | None:
 
 
 def h_desk(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """An answer for the owner to a message asking them something: what was asked, the
+    orders, POs and amounts it names with their current state, and a drafted reply. Nothing
+    is sent."""
     from . import proactive_threads as pt
     subject = event.get("subject") or ""
     text = body_text(ctx, event)
@@ -1676,7 +1688,7 @@ def invoice_due_events(st: Any, registry: Mapping[str, Any], as_of: date,
         sent = _outbound(st, mails[-60:], domains, directory, cutoff)
         owner, to = (sent[-1][1], sent[-1][2][0]) if sent else (None, None)
         out.append({"event_id": ap._digest("record.due", "invoice_send", oid),
-                    "event_type": "record.due", "object_id": oid,
+                    "event_type": "record.due", "due_for": "invoice_send", "object_id": oid,
                     "object_type": "SalesInvoice", "at": autopilot_records._v(row, "invoice_date"),
                     "status": "invoiced", "owner_hint": owner, "customer_to": to,
                     "audience": autopilot_records._types(st, [oid]).get(oid, ("", ""))[1],
@@ -1794,7 +1806,7 @@ def routine_due_events(st: Any, queue: Any, registry: Mapping[str, Any], as_of: 
             for a in autopilot_records._addresses(autopilot_records._v(m, "to_addresses")) + autopilot_records._addresses(
                     autopilot_records._v(m, "cc_addresses")):
                 named[ap._digest("party", a.lower())] = a.lower()
-        if set(counts) - set(named) or not all(people.identity_clear(named[d])
+        if set(counts) - set(named) or not all(people.participant_clear(named[d])
                                                for d in counts):
             continue                                   # a colleague unknown or not cleared
         to = sorted(named[d] for d, n in counts.items() if n * 2 >= len(rows))
@@ -1804,7 +1816,8 @@ def routine_due_events(st: Any, queue: Any, registry: Mapping[str, Any], as_of: 
             continue
         out.append({"event_id": ap._digest("record.due", "routine_update", owner, key,
                                            as_of.isoformat()),
-                    "event_type": "record.due", "object_id": last["message"],
+                    "event_type": "record.due", "due_for": "routine_update",
+                    "object_id": last["message"],
                     "object_type": "Email", "at": ap._iso(start), "status": cadence,
                     "owner_hint": owner, "series": key, "match_hours": 24,
                     "audience": f"mail:{owner}",
@@ -1890,7 +1903,8 @@ def rd_due_events(st: Any, registry: Mapping[str, Any], as_of: date, people: Any
         t = latest["t"]
         out.append({"event_id": ap._digest("record.due", "rd_status_update", key,
                                            t.ident(latest["last"])),
-                    "event_type": "record.due", "object_id": latest["last"],
+                    "event_type": "record.due", "due_for": "rd_status_update",
+                    "object_id": latest["last"],
                     "object_type": "Email", "at": ap._iso(start), "status": latest["state"],
                     "owner_hint": owner, "conversation_id": latest["conversation"],
                     "audience": pop["audience"].get(latest["last"]),

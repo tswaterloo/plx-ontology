@@ -201,14 +201,16 @@ from ontology.core import LEVELS, Actor
 from .http import SourceUnavailable
 from .workbench_read_api import PagingDefect, RelationUnavailable, catalog_revision
 from .capture_store import bound_wal, checkpoint
-from . import mirror_records
+from . import drain, mirror_records
 from operating.declared_schema.source_mirror import _DDL, _CHANGE_DDL
 from .source_mirror_values import (
     attach_scoped, _BASE_CAVEATS, _candidate_identity, _canonical, CATALOG_OUTAGE_HOLD_SECONDS,
     DEFAULT_IDENTIFIERS, failure_class, _FINAL_DATABASE_CODES, _FINAL_PAGE_CODES, _GROW_PAGE_CODES,
-    IDENTIFIER_NOTES, _identifier_value, LARGE_RELATION_ROWS, _load_strict_json, _LockCredit,
+    IDENTIFIER_NOTES, _identifier_value, _iso, LARGE_RELATION_ROWS, _load_strict_json,
+    LOCK_WAIT_RUN_CAP_SECONDS, _LockCredit,
     MAX_PAGE_SIZE, MAX_SYNC_WORKERS, MERGE_BATCH_ROWS, MirrorError, _norm_identifier, _number,
-    _order_value, PERSISTED_FALLBACK_META, portal_trim_text, ROW_STRENGTH_RULES, _sha, _SINCE_MODES,
+    _order_value, PERSISTED_FALLBACK_META, portal_trim_text, REFRESH_BOUND_SECONDS,
+    ROW_STRENGTH_RULES, _sha, _SINCE_MODES,
     _STRENGTHS, _TIMESTAMP, _WHERE_OPS, _YYYYMMDD)
 from .source_mirror_rules import (
     AMBIGUOUS_REPLACEMENT, CHANGE_EPOCH, CHANGE_TRIGGERS, _DDL_OBJECTS, DEFAULT_INGEST_PATH,
@@ -244,7 +246,10 @@ _GENERATION = re.compile(r"^[0-9a-f]{16}$")
 # the run's time budget while the run's shared credit (LOCK_WAIT_RUN_CAP_SECONDS over
 # all its relations) lasts; past it the wait counts against the budget.
 LOCK_WAIT_ALLOWANCE_SECONDS = 120.0
-LOCK_WAIT_RUN_CAP_SECONDS = 600.0
+# A wait for the write lock is taken in slices this long, the drain request checked between
+# them: SQLite's busy wait cannot see a SIGTERM, and a 120 s wait outlasted the host's 60 s
+# drain bound (the run was then killed and never recorded).
+LOCK_WAIT_SLICE_SECONDS = 5.0
 # A failed refresh's ``refresh_failure`` write waits at most this long for the write
 # lock; a record it cannot write is reported (``record_error``), never waited out.
 FAILURE_RECORD_WAIT_SECONDS = 5.0
@@ -415,10 +420,6 @@ def _parse_handle(handle: Any) -> tuple[str, str, dict[str, Any], int, str | Non
 
 
 # ---------------------------------------------------------------- helpers
-
-
-def _iso(moment: datetime) -> str:
-    return moment.astimezone(_UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _parse_instant(text: Any) -> datetime | None:
@@ -645,6 +646,9 @@ _ADDED_COLUMNS = {
     # The latest full traversal that saw every row of the relation then present, and
     # when it finished: a row it saw unchanged is not written (``_sighting_sql``).
     "relation_state": ("seen_through_capture INTEGER", "seen_through_at TEXT"),
+    # A key scan's close in progress (``_finish_scan``): the last key range closed, the
+    # mark time and the counts so far.
+    "absence_scan": ("finish_json TEXT",),
 }
 _ADDED_COLUMNS["row_current"] += (
     # The ``seen_through_capture`` in force when a key scan lifted the row's absence:
@@ -652,7 +656,11 @@ _ADDED_COLUMNS["row_current"] += (
     "sighting_floor INTEGER",)
 
 
-class SourceMirror:
+from .source_mirror_absence import (  # noqa: E402 - its methods read this module
+    SCAN_FINISH_KEYS, AbsenceScans, presence_confirmed)
+
+
+class SourceMirror(AbsenceScans):
     """SQLite mirror of approved Workbench API relations with enforced audiences.
 
     ``client`` is a ``WorkbenchReadApiClient`` (or ``None`` for an offline
@@ -975,9 +983,20 @@ class SourceMirror:
             if bound < timeout:
                 timeout, code = bound, "sync_budget_exhausted"
         started = self._monotonic()
-        self._db.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
         try:
-            self._db.execute("BEGIN IMMEDIATE")
+            while True:
+                left = timeout - (self._monotonic() - started)
+                if drain.requested():
+                    # asked to drain: the run ends here as a spent budget ends it
+                    code, left = "sync_budget_exhausted", 0.0
+                self._db.execute(
+                    f"PRAGMA busy_timeout = {int(max(0.0, min(left, LOCK_WAIT_SLICE_SECONDS)) * 1000)}")
+                try:
+                    self._db.execute("BEGIN IMMEDIATE")
+                    break
+                except sqlite3.OperationalError as exc:
+                    if "locked" not in str(exc) or left <= LOCK_WAIT_SLICE_SECONDS:
+                        raise
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc):
                 raise
@@ -999,12 +1018,32 @@ class SourceMirror:
     def _past(self, deadline: float | None) -> bool:
         """Whether the time budget has ended for the current relation: the uncharged
         part of its wait for the mirror file's write lock does not count."""
-        return deadline is not None and self._monotonic() - self._lock_credit >= deadline
+        return drain.requested() or (
+            deadline is not None and self._monotonic() - self._lock_credit >= deadline)
 
     def _meta(self, name: str) -> str | None:
         row = self._db.execute("SELECT value FROM mirror_meta WHERE name = ?",
                                (name,)).fetchone()
         return None if row is None else row["value"]
+
+    def _count_mark(self, name: str) -> str | None:
+        """A row-count checkpoint (``count_mark``: outside the change counters, so a
+        refresh that changed nothing moves no relation's mark)."""
+        row = self._db.execute("SELECT value FROM count_mark WHERE name = ?",
+                               (name,)).fetchone()
+        return None if row is None else row["value"]
+
+    def _counts_current(self, state: sqlite3.Row) -> bool:
+        """Counts verified by a completed capture or its subsequent key scans."""
+        present, absent = state["row_count"], state["absent_count"]
+        expected = _canonical([state["last_capture_id"], present, absent])
+        return (min(present, absent) >= 0 and
+                self._count_mark(f"row-count-v1:{state['relation']}") == expected)
+
+    def _save_counts(self, relation: str, capture: int, present: int, absent: int) -> None:
+        """Checkpoint in the same writer transaction as the relation counts."""
+        self._db.execute("INSERT OR REPLACE INTO count_mark VALUES (?, ?)",
+                         (f"row-count-v1:{relation}", _canonical([capture, present, absent])))
 
     def _drop_stale_replacements(self, relation: str | None = None) -> None:
         """Clear the replacement labels :func:`replacement_key` no longer infers (a
@@ -1039,6 +1078,16 @@ class SourceMirror:
         if removals_new:
             self._start_removals("absent_since_capture IS NOT NULL AND "
                                  "missing_from_source_since IS NOT NULL", (), None)
+        # Row-count checkpoints a file kept in mirror_meta (12-12 code) move to count_mark
+        # once, verified ones staying verified: no relation recounts because of the move.
+        if self._db.execute("SELECT 1 FROM mirror_meta WHERE name LIKE 'row-count-v1:%' "
+                            "OR name LIKE 'row-recount-v1:%' LIMIT 1").fetchone():
+            self._db.executescript(
+                "BEGIN IMMEDIATE;"
+                "INSERT OR IGNORE INTO count_mark SELECT name, value FROM mirror_meta "
+                "WHERE name LIKE 'row-count-v1:%' OR name LIKE 'row-recount-v1:%';"
+                "DELETE FROM mirror_meta WHERE name LIKE 'row-count-v1:%' "
+                "OR name LIKE 'row-recount-v1:%';COMMIT;")
 
     def _pinnable_tenant(self) -> str | None:
         """Tenant of the audience in force, or None while an audience file is unusable."""
@@ -1459,18 +1508,20 @@ class SourceMirror:
         if merging or same_shape and (progress["mode"] != "incremental" or
                                       mode == "incremental"):
             self._health()  # the replica must be ready before reading on
-            # Take the traversal over by compare-and-swap on its owner: the
-            # writer that held it (crashed or still reading) fails with
+            # A batch can commit during the health check without changing
+            # owner or pages. Compare its cursor and totals too, before taking
+            # over. The writer that held it (crashed or still reading) fails with
             # capture_superseded at its next page or finish.
             owner = secrets.token_hex(8)
             with self._write():
                 taken = self._db.execute(
                     """UPDATE sync_progress SET owner = ?, resumed = resumed + 1
                        WHERE relation = ? AND capture_id = ? AND owner IS ? AND pages = ?
+                       AND merge_json IS ?
                        AND EXISTS (SELECT 1 FROM capture_state s WHERE s.capture_id = ?
                                    AND s.state = 'in_progress')""",
                     (owner, relation, progress["capture_id"], progress["owner"],
-                     progress["pages"], progress["capture_id"])).rowcount
+                     progress["pages"], progress["merge_json"], progress["capture_id"])).rowcount
             if taken != 1:
                 # Nothing read or written yet: the swap is this refresh's first write.
                 raise MirrorError("capture_superseded",
@@ -1944,7 +1995,8 @@ class SourceMirror:
                      since: Mapping[str, str] | None = None,
                      bound: tuple[str | None, str, str] | None = None,
                      clean_only: bool = False,
-                     merged: list[str] | None = None) -> dict[str, int]:
+                     merged: list[str] | None = None,
+                     row_counts: dict[str, int] | None = None) -> dict[str, int]:
         """Upsert a completed traversal's staged rows by key (inside ``_finish``, or a
         batch of ``_merge_batches``: ``bound`` limits it to a range of staged keys, and
         ``merged`` collects the keys it wrote); a returned key closes its absence interval,
@@ -1975,6 +2027,14 @@ class SourceMirror:
                         old["absent"] or old["deleted"] is not None or
                         old["digests"] == digests)):
                     continue   # its labels change: only the final transaction writes it
+                if row_counts is not None:
+                    # An incremental refresh replaces the whole run. Absence belongs
+                    # to the key, so every old row leaves the same bucket. A source
+                    # soft delete is still present, as in the full recount.
+                    if old is not None:
+                        bucket = "absent" if old["absent"] else "present"
+                        row_counts[bucket] -= len(old["digests"])
+                    row_counts["present"] += len(run)
                 if merged is not None:
                     merged.append(key_json)
                 if old is not None and old["absent"]:
@@ -2243,6 +2303,76 @@ class SourceMirror:
             checkpoint(self._db)
         return dropped
 
+    def _count_generation(self, relation: str) -> list[Any]:
+        # Key scans move rows between buckets without advancing last_capture_id.
+        # Their missing_from_source_since writes advance the relation counter.
+        row = self._db.execute(
+            "SELECT value, (SELECT n FROM relation_change WHERE relation = ?) "
+            "FROM mirror_meta WHERE name = ?", (relation, CHANGE_EPOCH)).fetchone()
+        if not row or not row[0]:
+            raise MirrorError("missing_change_epoch", "cannot fence the row recount")
+        return list(row)
+
+    def _prepare_counts(self, relation: str, progress: Mapping[str, Any],
+                        tenant: str, deadline: float | None) -> None:
+        """Bootstrap an unverified incremental baseline without a file-wide write
+        lock or a long-lived WAL snapshot. A range is read in rowid order from
+        the covering key index. Only the completed recount can become a baseline.
+        A competing refresh fences this traversal; a key scan invalidates all
+        earlier ranges, even if its net change in row counts was zero.
+        """
+        state = self._state(relation)
+        if state is None or self._counts_current(state):
+            return
+        marker = f"row-recount-v1:{relation}"
+        saved = json.loads(self._count_mark(marker) or "{}")
+        while True:
+            if self._past(deadline):
+                raise MirrorError("sync_budget_exhausted",
+                                  "time budget ended while recounting the prior capture")
+            generation = [progress["capture_id"], state["last_capture_id"],
+                          *self._count_generation(relation)]
+            if saved.get("generation") != generation:
+                saved = {"generation": generation, "present": 0, "absent": 0}
+            where, args = "relation = ?", [relation]
+            if "after" in saved:
+                where += " AND (key_json, run_index) > (?, ?)"
+                args.extend(saved["after"])
+            end = self._db.execute(
+                f"SELECT key_json, run_index FROM row_current WHERE {where} "
+                "ORDER BY key_json, run_index LIMIT 1 OFFSET ?",
+                (*args, self._merge_batch_rows - 1)).fetchone()
+            if end is not None:
+                where += " AND (key_json, run_index) <= (?, ?)"
+                args.extend(end)
+            present, absent = self._db.execute(
+                f"""WITH ids AS MATERIALIZED (
+                       SELECT rowid AS id FROM row_current WHERE {where} ORDER BY rowid)
+                    SELECT COALESCE(SUM(absent_since_capture IS NULL), 0),
+                           COALESCE(SUM(absent_since_capture IS NOT NULL), 0)
+                    FROM ids CROSS JOIN row_current r ON r.rowid = ids.id""", args).fetchone()
+            with self._write():
+                self._pin_binding(tenant)
+                self._check_owner(progress)
+                current = self._state(relation)
+                if current is None or current["last_capture_id"] != state["last_capture_id"]:
+                    raise MirrorError("capture_superseded", "recount lost its baseline")
+                if self._count_generation(relation) != generation[2:]:
+                    continue
+                saved["present"] += present
+                saved["absent"] += absent
+                if end is None:
+                    self._db.execute(
+                        "UPDATE relation_state SET row_count = ?, absent_count = ? "
+                        "WHERE relation = ?", (saved["present"], saved["absent"], relation))
+                    self._save_counts(relation, current["last_capture_id"],
+                                      saved["present"], saved["absent"])
+                    self._db.execute("DELETE FROM count_mark WHERE name = ?", (marker,))
+                    return
+                saved["after"] = list(end)
+                self._db.execute("INSERT OR REPLACE INTO count_mark VALUES (?, ?)",
+                                 (marker, _canonical(saved)))
+
     def _finish(self, relation: str, entry: Mapping[str, Any], progress: dict[str, Any],
                 health_after: Mapping[str, Any], tenant: str, *,
                 deadline: float | None = None) -> int:
@@ -2255,9 +2385,10 @@ class SourceMirror:
         batches (``_drop_stage_seen``)."""
         capture_id = progress["capture_id"]
         full = progress["mode"] != "incremental"
-        prior = self._state(relation)
         merge = (self._merge_batches(relation, entry, progress, health_after, tenant, deadline)
                  if full else None)
+        if not full:
+            self._prepare_counts(relation, progress, tenant, deadline)
         first_fill = merge is not None and merge["kind"] == "first_fill"
         if merge is not None:   # the entry and replica time the merge began under
             entry, health_after = merge["entry"], merge["health_after"]
@@ -2267,15 +2398,34 @@ class SourceMirror:
         replica_time = health_after.get("generated_at") or health_before.get("generated_at")
         now = self._now()
         now_iso = _iso(now)
-        # Keep the index consistent with the columns it was built from; a config
-        # change is applied by a whole-relation rebuild (_sync_identifier_index).
-        identifier_columns = (json.loads(prior["identifier_columns_json"]) if prior else
-                              self._identifier_columns(relation,
-                                                       json.loads(progress["columns_json"])))
         columns = json.loads(progress["columns_json"])
         with self._write():
             self._pin_binding(tenant)
             self._check_owner(progress)
+            # A drain can arrive during the final recount range or writer wait.
+            # The baseline and all fetched pages are durable. Yield before the
+            # one transaction that must merge every incremental row or none.
+            if not full and drain.requested():
+                raise MirrorError("sync_budget_exhausted",
+                                  "draining before the incremental merge")
+            prior = self._state(relation)
+            # Keep the index consistent with the columns it was built from; a config
+            # change is applied by a whole-relation rebuild (_sync_identifier_index).
+            identifier_columns = (json.loads(prior["identifier_columns_json"]) if prior else
+                                  self._identifier_columns(relation, columns))
+            row_counts = None
+            if not full:
+                # A key scan can have committed since _finish started. Take the
+                # baseline under the same writer lock as the incremental merge.
+                # Only full traversals merge in batches or infer new absences.
+                if prior is None:
+                    raise MirrorError("capture_superseded",
+                                      "incremental refresh lost its completed baseline")
+                # Older writers may have published a partial batch total. Only
+                # apply deltas to counts checkpointed with that completed capture.
+                # Missing/stale markers fall through to the physical recount once.
+                if self._counts_current(prior):
+                    row_counts = {"present": prior["row_count"], "absent": prior["absent_count"]}
             lineage_res = self._sync_lineage(relation, in_transaction=True, defer_capture=True)
             self._sync_soft_deletes(relation, columns, in_transaction=True)
             remaining = (self._db.execute("SELECT COUNT(*) FROM stage_row WHERE capture_id = ?",
@@ -2286,7 +2436,7 @@ class SourceMirror:
             counts = self._merge_stage(
                 relation, capture_id, identifier_columns, now_iso,
                 soft_delete_columns(self._soft_delete_rules, relation, columns),
-                entry.get("since"))
+                entry.get("since"), row_counts=row_counts)
             if merge is not None:   # the batches merged before this one
                 if merge["watermark_raw"] is not None:
                     top, top_raw = _later_watermark(
@@ -2313,17 +2463,19 @@ class SourceMirror:
                 absent = self._db.execute(
                     f"SELECT COUNT(DISTINCT key_json) FROM row_current WHERE {missing}",
                     params).fetchone()[0]
-                self._start_removals(missing, params, now_iso)
-                if absent and prior is not None and prior["last_full_capture_id"]:
-                    self._label_replacements(relation, prior["last_full_capture_id"],
-                                             columns, missing, capture_id)
-                # Their last sighting is stored first: once absent, the relation's
-                # seen_through no longer stands for it.
-                self._db.execute(
-                    f"UPDATE row_current SET last_seen_capture = {_SEEN_CAPTURE}, "
-                    f"last_seen_at = {_SEEN_AT}, absent_since_capture = ?, "
-                    f"missing_from_source_since = ?, missing_basis = ? WHERE {missing}",
-                    (capture_id, now_iso, f"full_traversal:{capture_id}", *params))
+                # Both writes use this exact predicate inside the same transaction.
+                if absent:
+                    self._start_removals(missing, params, now_iso)
+                    if prior is not None and prior["last_full_capture_id"]:
+                        self._label_replacements(relation, prior["last_full_capture_id"],
+                                                 columns, missing, capture_id)
+                    # Their last sighting is stored first: once absent, the relation's
+                    # seen_through no longer stands for it.
+                    self._db.execute(
+                        f"UPDATE row_current SET last_seen_capture = {_SEEN_CAPTURE}, "
+                        f"last_seen_at = {_SEEN_AT}, absent_since_capture = ?, "
+                        f"missing_from_source_since = ?, missing_basis = ? WHERE {missing}",
+                        (capture_id, now_iso, f"full_traversal:{capture_id}", *params))
             self._db.execute("DELETE FROM stage_row WHERE capture_id = ?", (capture_id,))
             seen_left = self._db.execute(
                 "SELECT 1 FROM stage_seen WHERE capture_id = ? LIMIT 1 OFFSET ?",
@@ -2351,13 +2503,18 @@ class SourceMirror:
                 previous = _parse_instant(prior["watermark"])
                 if watermark is None or previous >= watermark:
                     watermark, watermark_raw = previous, prior["watermark_raw"]
-            if not first_fill:
+            if row_counts is not None and min(row_counts.values()) >= 0:
+                present, absent_count = row_counts["present"], row_counts["absent"]
+            elif not first_fill or merge["rows_merged"] + remaining != progress["rows_received"]:
+                # Also distrust an interrupted legacy first fill whose committed
+                # batch count disagrees with the number of staged source rows.
                 present, absent_count = self._db.execute(
                     """SELECT COALESCE(SUM(absent_since_capture IS NULL), 0),
                        COALESCE(SUM(absent_since_capture IS NOT NULL), 0)
                        FROM row_current WHERE relation = ?""", (relation,)).fetchone()
             else:
                 present, absent_count = merge["rows_merged"] + remaining, 0
+            self._save_counts(relation, capture_id, present, absent_count)
             since_entry = entry.get("since") or {}
             runs_unique = progress["max_run_length"] <= 1
             key_unique = runs_unique if full else bool(prior["key_unique"]) and runs_unique
@@ -2835,183 +2992,6 @@ class SourceMirror:
             "SELECT DISTINCT relation, key_json, ?, COALESCE(?, missing_from_source_since) "
             f"FROM row_current WHERE {where}", (MISSING_FROM_SOURCE, now_iso, *params))
 
-    # -- absence scans -------------------------------------------------------
-
-    @contextmanager
-    def _scan_owner(self, relation: str) -> Iterator[None]:
-        """The one owner of ``relation``'s absence scan (CAPTURE-004): an exclusive
-        ``flock`` on a per-relation file beside the mirror, taken without waiting and
-        released with the process. A second scan of the relation (a manual CLI run beside
-        the ingest cycle, which would resume the same ``in_progress`` row and interleave
-        its pages and cursor) fails as ``absence_scan_busy``; the owner's scan stands."""
-        import fcntl
-        locks = self._path.parent / f"{self._path.name}.scan-locks"
-        locks.mkdir(parents=True, exist_ok=True)
-        name = sha256(relation.encode("utf-8")).hexdigest()[:24]
-        with open(locks / f"{name}.lock", "a+b") as handle:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                raise MirrorError("absence_scan_busy",
-                                  f"another run is scanning {relation} for absences") from None
-            try:
-                yield
-            finally:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-
-    def _scan_absence(self, relation: str, tenant: str, *,
-                      catalog: Mapping[str, Any] | None = None,
-                      deadline: float | None = None) -> dict[str, Any]:
-        """Key-only traversal marking mirrored rows the source no longer returns, by the
-        scan's one owner (``_scan_owner``)."""
-        if self._client is None:
-            raise MirrorError("source_unavailable", "no Workbench API client is configured")
-        with self._scan_owner(relation):
-            return self._scan_absence_owned(relation, tenant, catalog=catalog,
-                                            deadline=deadline)
-
-    def _scan_absence_owned(self, relation: str, tenant: str, *,
-                            catalog: Mapping[str, Any] | None,
-                            deadline: float | None) -> dict[str, Any]:
-        state = self._state(relation)
-        if state is None:
-            raise MirrorError("not_mirrored", f"{relation} has no completed capture to compare")
-        if catalog is None:
-            catalog, _, error = self._catalog(force=True)
-            if error:
-                raise MirrorError("source_unavailable", error)
-        entry = self._served_entry(relation, catalog)
-        key_columns = list(entry["key"])
-        if json.loads(state["key_columns_json"]) != key_columns:
-            raise MirrorError("full_traversal_required",
-                              f"the catalog key of {relation} changed; a full traversal "
-                              "replaces the key scan")
-        revision = catalog_revision(entry)
-        for attempt in range(2):
-            scan = self._absence_scan_progress(relation, revision)
-            try:
-                while not (scan["pages"] and scan["cursor"] is None):
-                    page = self._read_page(relation, entry, key_columns, scan, deadline)
-                    with self._write():
-                        self._pin_binding(tenant)
-                        before = self._db.total_changes
-                        self._db.executemany(
-                            "INSERT OR IGNORE INTO absence_seen VALUES (?, ?)",
-                            [(scan["scan_id"], _canonical({c: row.get(c) for c in key_columns}))
-                             for row in page["rows"]])
-                        added = self._db.total_changes - before
-                        self._db.execute(
-                            """UPDATE absence_scan SET cursor = ?, page_size = ?,
-                               pages = pages + 1, keys_seen = keys_seen + ?
-                               WHERE scan_id = ?""",
-                            (page["next_cursor"], scan["page_size"], added, scan["scan_id"]))
-                    scan.update(cursor=page["next_cursor"], pages=scan["pages"] + 1)
-                break
-            except MirrorError as exc:
-                if exc.code != "cursor_rejected" or attempt:
-                    raise
-                self._end_scan(scan["scan_id"], "abandoned")
-        health_after = self._health()
-        scan_id, started = scan["scan_id"], scan["started_at"]
-        now_iso = _iso(self._now())
-        unseen = ("NOT EXISTS (SELECT 1 FROM absence_seen s WHERE s.scan_id = ? "
-                  "AND s.key_json = row_current.key_json)")
-        with self._write():
-            self._pin_binding(tenant)
-            # Rows a content capture saw after the scan started are present.
-            missing = (f"relation = ? AND absent_since_capture IS NULL AND {_SEEN_AT} < ? "
-                       f"AND {unseen}")
-            keys_missing = self._db.execute(
-                f"SELECT COUNT(DISTINCT key_json) FROM row_current WHERE {missing}",
-                (relation, started, scan_id)).fetchone()[0]
-            self._start_removals(missing, (relation, started, scan_id), now_iso)
-            self._db.execute(
-                f"UPDATE row_current SET last_seen_capture = {_SEEN_CAPTURE}, "
-                f"last_seen_at = {_SEEN_AT}, absent_since_capture = ?, "
-                f"missing_from_source_since = ?, missing_basis = ? WHERE {missing}",
-                (state["last_capture_id"], now_iso, f"key_scan:{scan_id}",
-                 relation, started, scan_id))
-            # Only a mark made before this scan started is lifted by it.
-            returned = (f"relation = ? AND absent_since_capture IS NOT NULL AND "
-                        f"COALESCE(missing_from_source_since, '') < ? AND NOT {unseen}")
-            keys_returned = self._db.execute(
-                f"SELECT COUNT(DISTINCT key_json) FROM row_current WHERE {returned}",
-                (relation, started, scan_id)).fetchone()[0]
-            self._db.execute(
-                "UPDATE row_removal SET until = MAX(since, ?), until_basis = ? WHERE "
-                "relation = ? AND basis = ? AND until IS NULL AND key_json IN "
-                f"(SELECT key_json FROM row_current WHERE {returned})",
-                (now_iso, UNTIL_OBSERVED, relation, MISSING_FROM_SOURCE, relation, started,
-                 scan_id))
-            # The key scan saw the key, not its content: the full traversal in force
-            # did not see the row, so only a later one counts as its sighting.
-            self._db.execute(
-                "UPDATE row_current SET absent_since_capture = NULL, "
-                "missing_from_source_since = NULL, missing_basis = NULL, sighting_floor = "
-                "(SELECT seen_through_capture FROM relation_state s WHERE s.relation = "
-                f"row_current.relation) WHERE {returned}",
-                (relation, started, scan_id))
-            unmirrored = self._db.execute(
-                """SELECT COUNT(*) FROM absence_seen s WHERE s.scan_id = ? AND NOT EXISTS
-                   (SELECT 1 FROM row_current r
-                    WHERE r.relation = ? AND r.key_json = s.key_json)""",
-                (scan_id, relation)).fetchone()[0]
-            self._db.execute(
-                """UPDATE absence_scan SET state = 'complete', finished_at = ?,
-                   keys_missing = ?, keys_returned = ?, keys_unmirrored = ?,
-                   health_after_json = ? WHERE scan_id = ?""",
-                (now_iso, keys_missing, keys_returned, unmirrored,
-                 _canonical(health_after), scan_id))
-            self._db.execute("DELETE FROM absence_seen WHERE scan_id = ?", (scan_id,))
-            self._db.execute(
-                """UPDATE relation_state SET
-                   row_count = (SELECT COUNT(*) FROM row_current WHERE relation = ?
-                                AND absent_since_capture IS NULL),
-                   absent_count = (SELECT COUNT(*) FROM row_current WHERE relation = ?
-                                   AND absent_since_capture IS NOT NULL)
-                   WHERE relation = ?""", (relation, relation, relation))
-        return self._scan_dict(self._db.execute("SELECT * FROM absence_scan WHERE scan_id = ?",
-                                                (scan_id,)).fetchone())
-
-    def _absence_scan_progress(self, relation: str, revision: str) -> dict[str, Any]:
-        row = self._db.execute(
-            """SELECT * FROM absence_scan WHERE relation = ? AND state = 'in_progress'
-               ORDER BY scan_id DESC LIMIT 1""", (relation,)).fetchone()
-        if row is not None and row["catalog_revision"] == revision:
-            self._health()
-            self._db.execute("UPDATE absence_scan SET resumed = resumed + 1 WHERE scan_id = ?",
-                             (row["scan_id"],))
-            return dict(row)
-        if row is not None:
-            self._end_scan(row["scan_id"], "abandoned")
-        health = self._health()
-        with self._write():
-            scan_id = self._db.execute(
-                """INSERT INTO absence_scan (relation, state, started_at, catalog_revision,
-                   page_size, pages, keys_seen, resumed, health_before_json)
-                   VALUES (?, 'in_progress', ?, ?, ?, 0, 0, 0, ?)""",
-                (relation, _iso(self._now()), revision, self._page_size,
-                 _canonical(health))).lastrowid
-        return dict(self._db.execute("SELECT * FROM absence_scan WHERE scan_id = ?",
-                                     (scan_id,)).fetchone())
-
-    def _end_scan(self, scan_id: int, state: str) -> None:
-        with self._write():
-            self._db.execute("UPDATE absence_scan SET state = ?, finished_at = ? "
-                             "WHERE scan_id = ?", (state, _iso(self._now()), scan_id))
-            self._db.execute("DELETE FROM absence_seen WHERE scan_id = ?", (scan_id,))
-
-    @staticmethod
-    def _scan_dict(row: sqlite3.Row | None) -> dict[str, Any] | None:
-        if row is None:
-            return None
-        return {"scan_id": row["scan_id"], "state": row["state"],
-                "started_at": row["started_at"], "finished_at": row["finished_at"],
-                "pages": row["pages"], "keys_seen": row["keys_seen"],
-                "keys_missing": row["keys_missing"], "keys_returned": row["keys_returned"],
-                "keys_unmirrored": row["keys_unmirrored"], "resumed": row["resumed"],
-                "columns": "key_only"}
-
     # -- identifier index -------------------------------------------------
 
     def _identifier_columns(self, relation: str, columns: Sequence[str]) -> list[str]:
@@ -3265,7 +3245,8 @@ class SourceMirror:
              order: Sequence[str] | None = None, workers: int = 1,
              relation_budget_seconds: float | None = None,
              coverage: bool = True,
-             full_below_rows: int | None = None) -> dict[str, Any]:
+             full_below_rows: int | None = None,
+             absence_rotation_seconds: float | None = None) -> dict[str, Any]:
         """Capture every served catalog relation visible to ``actor`` (``relations``:
         only those; none given: the served set, the audience's denials excluded, and a
         catalog relation not served and never held listed in ``not_served``).
@@ -3287,13 +3268,24 @@ class SourceMirror:
         abandoned and starts over. ``order`` names relations to capture first, in
         that order, inside the same budget; the rest follow stalest first (never
         captured, then by their last finished capture, then by name; a name not in the
-        catalog, not visible or not selected is skipped), except that a
+        catalog, not visible or not selected is skipped), except that a relation whose
+        content is older than ``REFRESH_BOUND_SECONDS`` goes before them all (the oldest
+        first, whatever its size) and a
         large relation (``large_relation_rows`` or more in its last capture or its
         in-progress traversal) follows every other, smallest first, so a huge fill
         never starves the relations after it. ``relation_budget_seconds`` is each
         relation's time slice in the first pass; once every relation had its slice,
         the ones it stopped continue, in the same order, with what is left of the
         budget (``slices`` 2 on their run).
+
+        ``absence_rotation_seconds``: after the refreshes, key-only absence scans of the
+        mirrored relations whose presence was confirmed longest ago (``_absence_rotation``),
+        in this many seconds reserved from ``budget_seconds`` (the refreshes end that much
+        earlier; time they leave unused goes to the rotation too). A scan its time stops
+        keeps its committed pages and resumes first on the next call, so every relation is
+        confirmed in turn however large: the period is the sum of the scans' times over
+        the seconds each call gives them, and ``absence_rotation.oldest_confirmed_at``
+        reports where the rotation stands.
 
         ``workers`` (1..4) relations are read at the same time, each by its own
         connection to this mirror file and its own fenced traversal; pages of one
@@ -3332,6 +3324,15 @@ class SourceMirror:
         deadline = self._deadline(budget_seconds)
         if relation_budget_seconds is not None:
             self._deadline(relation_budget_seconds)   # the same bounds as the budget
+        rotation_deadline = None
+        if absence_rotation_seconds is not None:
+            self._deadline(absence_rotation_seconds)   # the same bounds as the budget
+            if budget_seconds is not None:
+                if absence_rotation_seconds >= budget_seconds:
+                    raise MirrorError("invalid_budget", "absence_rotation_seconds must be "
+                                      "less than budget_seconds")
+                # the refreshes end early by the rotation's share; it runs to the end
+                rotation_deadline, deadline = deadline, deadline - absence_rotation_seconds
         if full_below_rows is not None and (
                 isinstance(full_below_rows, bool) or not isinstance(full_below_rows, int)
                 or not 1 <= full_below_rows <= MAX_ROWS_PER_RELATION_CAP):
@@ -3367,16 +3368,22 @@ class SourceMirror:
         sizes = self._known_sizes()
         last = self._last_captured()
         large = self._large_relation_rows
+        overdue = self._overdue()
 
         def place(name: str) -> tuple[Any, ...]:
             size = sizes.get(name, 0)
             if name in rank:
                 return (0, rank[name], 0, 0, name)
+            # Content older than REFRESH_BOUND_SECONDS: before every other, the oldest
+            # first, whatever its size (12-09: the large ones, always last, were 4-5 days
+            # old while the small ones filled every cycle).
+            if name in overdue:
+                return (1, 0, -overdue[name], 0, name)
             # Stalest first: never captured (-1), then the earliest last capture (capture
             # ids only grow), so a cycle its budget cuts is followed by one that starts
             # where it stopped.
-            return ((2, 0, size, 0, name) if size >= large
-                    else (1, 0, 0, last.get(name, -1), name))
+            return ((3, 0, size, 0, name) if size >= large
+                    else (2, 0, 0, last.get(name, -1), name))
 
         names.sort(key=place)
         waits_before = len(self.throttle_waits)
@@ -3401,7 +3408,7 @@ class SourceMirror:
         for index, run in enumerate(runs):
             if not run.pop("sliced", False):
                 continue
-            if deadline is not None and self._monotonic() >= deadline:
+            if drain.requested() or (deadline is not None and self._monotonic() >= deadline):
                 break
             try:
                 again = self._sync_one(run["relation"], **step)
@@ -3412,6 +3419,12 @@ class SourceMirror:
             runs[index] = again
         for run in runs:
             run.pop("sliced", None)
+        rotation = None
+        if absence_rotation_seconds is not None:
+            if budget_seconds is None:   # no budget: its seconds start after the refreshes
+                rotation_deadline = self._deadline(absence_rotation_seconds)
+            rotation = self._absence_rotation(audience.tenant, names, catalog,
+                                              rotation_deadline, absence_rotation_seconds)
         waits = self.throttle_waits[waits_before:]
         for run in runs:
             if "record_error" not in run:
@@ -3440,6 +3453,7 @@ class SourceMirror:
                 "absence_scan": absence_scan, "runs": runs, "workers": workers,
                 "not_served": not_served,
                 "full_below_rows": full_below_rows, "read_whole": len(whole),
+                "absence_rotation": rotation,
                 "throttle_waits": {"count": len(waits), "seconds": round(sum(waits), 3)},
                 "coverage": self._coverage(actor, audience, catalog, fetched_at, None)
                 if coverage else None}
@@ -3450,6 +3464,20 @@ class SourceMirror:
         return {row[0]: int(row[1]) for row in self._db.execute(
             "SELECT relation, MAX(capture_id) FROM capture WHERE finished_at IS NOT NULL "
             "GROUP BY relation")}
+
+    def _overdue(self) -> dict[str, float]:
+        """relation -> seconds its content is older than ``REFRESH_BOUND_SECONDS`` (its
+        last refresh), for each mirrored relation past it; one whose time does not parse
+        counts as never refreshed (overdue, oldest)."""
+        now = self._now()
+        out: dict[str, float] = {}
+        for relation, refreshed in self._db.execute(
+                "SELECT relation, last_refresh_at FROM relation_state"):
+            moment = _parse_instant(refreshed)
+            age = (now - moment).total_seconds() if moment is not None else float("inf")
+            if age > REFRESH_BOUND_SECONDS:
+                out[relation] = age
+        return out
 
     def _known_sizes(self) -> dict[str, int]:
         """relation -> its size as far as the mirror knows: the rows of its in-progress
@@ -3474,7 +3502,8 @@ class SourceMirror:
         entry = catalog[name]
         if entry.get("unavailable") or not entry.get("key"):
             return {"relation": name, "outcome": "unavailable"}
-        if deadline is not None and self._monotonic() >= deadline:
+        if drain.requested() or (deadline is not None and self._monotonic() >= deadline):
+            # a drain (the ingest restarting) ends the run here as a spent budget does
             return {"relation": name, "outcome": "budget_exhausted",
                     "failure_class": "budget"}
         sync_deadline = deadline
@@ -3541,6 +3570,7 @@ class SourceMirror:
             if "record_error" in info:
                 failed["record_error"] = info["record_error"]
             if (code == "sync_budget_exhausted" and deadline != sync_deadline and
+                    not drain.requested() and
                     (sync_deadline is None or self._monotonic() < sync_deadline)):
                 failed["sliced"] = True
             return failed
@@ -3585,6 +3615,10 @@ class SourceMirror:
         stands)."""
         if wait_ms is None:
             wait_ms = int(FAILURE_RECORD_WAIT_SECONDS * 1000)
+        if drain.requested():
+            # draining: never wait for the lock (the host's bound is short); an unwritten
+            # record is said in the run (``record_error``), the committed pages stand
+            wait_ms = 0
         self._db.execute(f"PRAGMA busy_timeout = {int(wait_ms)}")
         try:
             self._db.execute("INSERT OR REPLACE INTO refresh_failure VALUES (?, ?, ?)",
@@ -5248,12 +5282,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     sync.add_argument("--full-below-rows", type=int,
                       help="read a mirrored relation of at most this many rows whole")
     sync.add_argument("--budget-seconds", type=float)
+    sync.add_argument("--workers", type=int, default=1,
+                      help=f"relations read at once (1..{MAX_SYNC_WORKERS})")
     sync.add_argument("--relation-budget-seconds", type=float,
                       help="each relation's first-pass time slice; the rest of the budget "
                            "then goes to the relations it stopped")
+    sync.add_argument("--absence-rotation-seconds", type=float,
+                      help="seconds of the budget kept for key scans of the relations "
+                           "confirmed longest ago (the rotation)")
     sync.add_argument("--no-coverage", action="store_true",
                       help="report the runs only (coverage: the coverage command)")
     commands.add_parser("coverage", help="per-relation completeness counts")
+    rotate = commands.add_parser("rotate-absence", help="key-only absence scans of the "
+                                 "relations confirmed longest ago, no refresh")
+    rotate.add_argument("--budget-seconds", type=float, required=True)
     scan = commands.add_parser("scan-absence", help="key-only absence scan of one relation")
     scan.add_argument("relation")
     scan.add_argument("--budget-seconds", type=float)
@@ -5361,12 +5403,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                            if line.strip()]
                 result = mirror.resolve_citations(handles, actor)
             elif args.command == "sync":
+                # SIGTERM from the ingest host (a restart, a deploy) ends the run at its next
+                # safe point as a spent budget does, the report printed with ``drained``:
+                # killed, the run was never recorded and Portal freshness stood still
+                # through a day of deploys
+                drain.install()
                 result = mirror.sync(actor, relations=args.relation, full=args.full,
                                      absence_scan=args.absence_scan,
                                      budget_seconds=args.budget_seconds,
+                                     workers=args.workers,
                                      relation_budget_seconds=args.relation_budget_seconds,
                                      coverage=not args.no_coverage,
-                                     full_below_rows=args.full_below_rows)
+                                     full_below_rows=args.full_below_rows,
+                                     absence_rotation_seconds=args.absence_rotation_seconds)
+            elif args.command == "rotate-absence":
+                result = mirror.absence_rotation(actor, budget_seconds=args.budget_seconds)
             elif args.command == "coverage":
                 result = mirror.coverage(actor)
             else:
@@ -5378,11 +5429,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ValueError, OSError) as exc:
         print(json.dumps({"error": "invalid_request", "message": str(exc)}), file=sys.stderr)
         return 2
+    if isinstance(result, dict) and drain.requested():
+        result["drained"] = True
     print(json.dumps(result, indent=1, sort_keys=True, ensure_ascii=False))
     return 0
 
 
-__all__ = ["AUDIENCE_SCHEMA", "AudienceMap", "DEFAULT_IDENTIFIERS", "IDENTIFIER_NOTES",
+__all__ = ["AUDIENCE_SCHEMA", "AudienceMap", "presence_confirmed", "DEFAULT_IDENTIFIERS", "IDENTIFIER_NOTES",
            "INGEST_SCHEMA", "LINEAGES", "MAX_BATCH_HANDLES", "classify_lineage",
            "enable_incremental_vacuum", "full_coverage_probe", "load_ingest_config",
            "mirror_options", "prune_history", "scan_freshness",

@@ -58,8 +58,8 @@ from operating import ontology_tools_evidence
 from operating.case_tools_host import CaptureCaseHostTools, CaseCaptures
 from operating.case_tools_host_rules import LIVE_READ_GETS, REREAD_GETS
 from operating.employee_permissions import (EmployeePermissionPolicy,
-                                           EmployeePermissionResolver, EntraDirectoryRead,
-                                           PORTAL_DEPARTMENT_CODES)
+                                           EmployeePermissionResolver, EntraDirectoryRead)
+from operating.tests import portal_departments_fixture
 from operating.mcp_server import MCPServer
 from operating.mcp_server_evidence import EVIDENCE_META_KEY
 from operating import host as host_module
@@ -190,6 +190,71 @@ class SharePointHostCase(unittest.TestCase):
     def labels(answer: dict, reason: str = "as_of_capture") -> dict[str, dict]:
         return {gap["subject"]: gap for gap in answer.get("gaps", ())
                 if gap["reason"] == reason}
+
+
+class CaptureReaderThreadTests(SharePointHostCase):
+    scanned = False
+
+    def reader(self):
+        store = self.tools._sharepoint()
+        self.assertIs(store, self.tools._sharepoint())
+        self.assertTrue(store._read_only)
+        self.assertEqual(store.db.execute("SELECT 1").fetchone()[0], 1)
+        return store.db
+
+    def assert_closed(self, db):
+        with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+            db.execute("SELECT 1")
+
+    def test_search_worker_first_then_main_thread_read_and_session_close(self):
+        from concurrent.futures import ThreadPoolExecutor
+        server = self.server(EMPLOYEE, warm_sharepoint=False)
+        with ThreadPoolExecutor(1) as worker:
+            first = worker.submit(self.reader).result()
+            current = self.reader()
+            self.assertIsNot(first, current)
+            self.assertIs(first, worker.submit(self.reader).result())
+            # The permission-stamp cache must also follow connection identity.
+            stamps = worker.submit(self.tools._capture_grant_stamps).result()
+            self.assertEqual(stamps, self.tools._capture_grant_stamps())
+            self.assertIs(self.tools._grant_stamps_kept["sharepoint"][0], current)
+            server.close()
+            self.assert_closed(first)
+            self.assert_closed(current)
+            server.close()
+
+    def test_short_lived_workers_release_connections_before_host_shutdown(self):
+        from concurrent.futures import ThreadPoolExecutor
+        self.server(EMPLOYEE, warm_sharepoint=False)
+        for _ in range(3):
+            with ThreadPoolExecutor(1) as worker:
+                db = worker.submit(self.reader).result()
+            self.assert_closed(db)
+        self.reader()
+
+    def test_generation_swap_does_not_close_a_reader_mid_call(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        self.server(EMPLOYEE, warm_sharepoint=False)
+        ready, proceed = threading.Event(), threading.Event()
+
+        def reading():
+            store = self.tools._sharepoint()
+            ready.set()
+            proceed.wait()
+            self.assertEqual(store.db.execute("SELECT 1").fetchone()[0], 1)
+            return store.db
+
+        with ThreadPoolExecutor(1) as worker:
+            active = worker.submit(reading)
+            try:
+                self.assertTrue(ready.wait(10))
+                self.tools.close()
+            finally:
+                proceed.set()
+            old = active.result()
+            self.assert_closed(old)
+            self.assertIsNot(worker.submit(self.reader).result(), old)
 
 
 class DocumentQuestionTests(SharePointHostCase):
@@ -2760,7 +2825,7 @@ class FileClearanceTests(SharePointHostCase):
         """``portal_codes``: the reader's Portal memberships (default: the Portal confirms
         the department Entra names)."""
         if portal_codes is None:
-            code = PORTAL_DEPARTMENT_CODES.get((department or "").casefold())
+            code = portal_departments_fixture.CATALOGUE.resolve(department).code
             portal_codes = frozenset({code} if code else ())
         directory = None if department is None else (
             lambda principal: EntraDirectoryRead(
@@ -2772,7 +2837,7 @@ class FileClearanceTests(SharePointHostCase):
                 "staff:quality": POLICY["principals"]["staff:quality"]}}),
             Calls(portal_user(role, email=SALES, user_id=user_id,
                               clearance_departments=portal_codes)), directory=directory,
-            **groups)
+            departments=portal_departments_fixture.provider, **groups)
         grants = ["staff:quality"]
         audience = LiveSourceAudience(
             {f"sharepoint:{DRIVE}:{QUALITY_FOLDER}": grants,
@@ -3062,7 +3127,7 @@ class FullReadStalePeopleExclusionTests(SharePointHostCase):
                 return ent
         return _StaticResolver(), Actor("plx", frozenset({f"employee:{self.GRANTEE_OID}"}))
 
-    def test_stale_full_read_rejects_excluded_modifier_and_onedrive_and_serves_cleared(self):
+    def test_stale_full_read_rejects_an_excluded_onedrive_and_serves_the_rest(self):
         from operator_api.workspace.session_journal import SessionJournal
         resolver, actor = self._full_read_resolver_and_actor()
         # Ensure captured rows carry the exact last_modified_by / original_url fields
@@ -3091,12 +3156,11 @@ class FullReadStalePeopleExclusionTests(SharePointHostCase):
             tenant="plx", default_classification="internal",
         )
         server = self.server(actor, resolver=resolver, audience=audience, clock=LATER)
-        # 1. Stale file with excluded last_modified_by MUST be strictly refused.
+        # 1. Stale file last changed by an excluded person: served (who changed a file
+        #    decides nothing).
         excl_mod_read = self.ok(server, "plx.read", {"citation": self.handle(self.EXCL_MOD)})
-        self.assertNotEqual(excl_mod_read["status"], "resolved")
-        self.assertEqual(self.tools.refusals().get(self.handle(self.EXCL_MOD)),
-                         "sharepoint_item_refused")
-        self.assertNotIn("TOPSECRET_EXCLUDED_MODIFIER_PAYLOAD", json.dumps(excl_mod_read))
+        self.assertEqual(excl_mod_read["status"], "resolved", excl_mod_read)
+        self.assertIn("TOPSECRET_EXCLUDED_MODIFIER_PAYLOAD", json.dumps(excl_mod_read))
 
         # 2. Stale file in /personal/<excluded> OneDrive MUST be strictly refused.
         excl_od_read = self.ok(server, "plx.read", {"citation": self.handle(self.EXCL_OD)})

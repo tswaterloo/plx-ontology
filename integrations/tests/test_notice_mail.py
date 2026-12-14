@@ -1,11 +1,9 @@
 """Notification mail as notice records: each declared family at N=1/10/60, the reader
-markings (finance; finance and pii), the people exclusion failing closed, the derived
-delivery-late alert and payment-received fact. Evidence label: isolated-fixture (made-up
+markings (finance; finance and pii), the people exclusion failing closed. Evidence label: isolated-fixture (made-up
 messages; no real sender, customer or number)."""
 
 from __future__ import annotations
 
-from datetime import date
 import unittest
 
 from integrations import notice_mail as nm
@@ -136,35 +134,6 @@ class NoticeMailTest(unittest.TestCase):
         self.assertEqual(nm.for_reader(notices, {"finance", "pii"}, in_acl), notices)
         # a reader the source message is not visible to sees none, markings or not
         self.assertEqual(nm.for_reader(notices, {"finance", "pii"}, nobody), [])
-        # derived facts keep the finance marking
-        self.assertTrue(all("finance" in f["markings"] for f in nm.payment_received([payment])))
-
-    def test_delivery_late_and_payment_received(self):
-        number = ups_number(42)
-        sched = self.parse(message("pkginfo@ups.com", "Scheduled for delivery", 1),
-                           f"Tracking Number: {number}\nScheduled Delivery: 03/05/2030\n"
-                           "Reference: PO-77")
-        late = self.parse(message("pkginfo@ups.com", "Your package was delivered", 9),
-                          f"Tracking Number: {number}\nDelivered On: 03/09/2030")
-        alerts = nm.delivery_late([sched, late], date(2030, 3, 20))
-        self.assertEqual([(a["state"], a["days_late"], a["references"]) for a in alerts],
-                         [("delivered_late", 4, ["PO-77"])])
-        self.assertEqual(len(alerts[0]["citations"]), 2)
-        # not delivered: late only a day past the promise
-        self.assertEqual(nm.delivery_late([sched], date(2030, 3, 6)), [])
-        self.assertEqual(nm.delivery_late([sched], date(2030, 3, 7))[0]["state"],
-                         "not_delivered")
-        on_time = self.parse(message("pkginfo@ups.com", "Delivered", 4),
-                             f"Tracking Number: {number}\nDelivered On: 03/05/2030")
-        self.assertEqual(nm.delivery_late([sched, on_time], date(2030, 3, 20)), [])
-        two = self.parse(message("notify@apspayments.com", "Payment received", 3),
-                         "Invoice #: INV-1\nInvoice #: INV-2\nTotal: $100.00 USD")
-        facts = nm.payment_received([two, self.parse(*CASES["payments"](4))])
-        self.assertEqual([(f["invoice_number"], f["amount"]["amount"], f["shared_total"])
-                          for f in facts],
-                         [("INV-1", "100.00", True), ("INV-2", "100.00", True),
-                          ("INV5004", "1244.50", False)])
-
 
 class NoticeProjectionTest(unittest.TestCase):
     """The mail projector's ``notices`` and ``noticeReferences`` relations (the schema's

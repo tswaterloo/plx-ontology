@@ -67,7 +67,7 @@ class CurrencyAuditTests(unittest.TestCase):
         self.assertEqual(report.ytd.invoice_count, 3)
         self.assertEqual(report.ytd.line_count, 3)
 
-    def test_pilot_rows_strictly_excluded_and_missing_rate_never_guessed(self):
+    def test_pilot_rows_counted_unless_excluded_and_missing_rate_never_guessed(self):
         rows = [
             {
                 "invoice_date": date(2026, 3, 1),
@@ -116,10 +116,15 @@ class CurrencyAuditTests(unittest.TestCase):
                 "pilot": False,
             },
         ]
-        report = ca.compute_currency_audit(
+        # pilot rows are counted by default (exclude_pilot=False is the named choice)
+        counted = ca.compute_currency_audit(
             rows, year=2026, since="2026-01-01", until="2027-01-01"
         )
-        # Pilot rows completely omitted; missing-rate USD rows NOT converted into functional_cad
+        self.assertGreater(counted.ytd.usd_amount, 500.0)
+        report = ca.compute_currency_audit(
+            rows, year=2026, since="2026-01-01", until="2027-01-01", exclude_pilot=True
+        )
+        # Pilot rows omitted on request; missing-rate USD rows NOT converted into functional_cad
         self.assertEqual(report.ytd.usd_amount, 500.0)
         self.assertEqual(report.ytd.cad_amount, 250.0)
         self.assertEqual(report.ytd.functional_cad, 250.0)

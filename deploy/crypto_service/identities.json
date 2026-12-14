@@ -1,0 +1,15 @@
+{
+  "about": "The published scope table of the crypto service's named identities (FINAL-PLAN L2). Each opens only its classes through its named paths; rows_per_day is the budget (measured baseline goes in baseline_rows_per_day once a week has run); an identity past alarm_ratio x its budget alarms once a day. builder is the owner's agents (evals, debugging, tests), full read, every read logged, ON while the owner works and REMOVED at handover (service config builder: removed). capture writes only.",
+  "identities": {
+    "pipeline": {"uids": [], "classes": ["comms", "identity", "search"], "people": "all",
+                 "paths": ["chunking", "embedding", "readings", "assist-prep", "index-build"],
+                 "rows_per_day": null, "baseline_rows_per_day": null, "alarm_ratio": 2.0,
+                 "note": "inside the crypto trust zone: reads every class for every person"},
+    "builder": {"uids": [], "classes": ["comms", "identity", "search"], "people": "all",
+                "paths": ["eval", "debug", "test"], "rows_per_day": null,
+                "baseline_rows_per_day": null, "alarm_ratio": 2.0,
+                "note": "owner 12-10: on until handover, then removed entirely"},
+    "capture": {"uids": [], "encrypt_only": true, "classes": ["comms", "identity", "restricted"],
+                "paths": [], "note": "GenerateDataKey / public-key wrap only: no Decrypt"}
+  }
+}

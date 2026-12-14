@@ -2064,9 +2064,22 @@ def follow(state_dir: str | Path, dsn: str, *, reload: bool = True, workers: int
     if body.get("base_digest") != digest:
         return {**report, "state": "delta_of_another_generation"}
     stores = [item["store"] for item in body.get("layers") or []]   # newest first
-    report["layers"] = apply_listed(
-        stores, dsn, log=log, yield_check=lambda: _upkeep_or_window_yield(state_dir),
-    )
+    try:
+        report["layers"] = apply_listed(
+            stores, dsn, log=log, yield_check=lambda: _upkeep_or_window_yield(state_dir),
+        )
+    except psycopg.errors.LockNotAvailable:
+        # The delta cycle (plx-delta: ontology.delta run) applies these same listed layers
+        # under the same lock. 12-13: 15 of 16 follower failures were its 60 s lock wait
+        # running out while that cycle held the lock applying them. Another applier holding
+        # it now is that, not a failure: this pass ends "busy" (the pg_follow check still
+        # alarms when layers stay unapplied). Anything else that timed out is raised.
+        holder = delta_lock_holder(dsn)
+        if holder is None:
+            raise
+        print(json.dumps({"busy": f"delta lock held by {holder}: it applies these layers"}),
+              file=log or sys.stderr, flush=True)
+        return {**report, "state": "busy", "lock_holder": holder}
     _keep_facts(dsn, report, projection / "ontology.sqlite", log,
                 layers=pointer.parent if pointer.parent.is_dir() else None)
     # after the facts: the bare mentions of the records the cycle changed (bounded)
@@ -2077,6 +2090,25 @@ def follow(state_dir: str | Path, dsn: str, *, reload: bool = True, workers: int
     report["state"] = "stalled" if report["layers"].get("stalled") else "current"
     _reclaim_memory()
     return report
+
+
+def delta_lock_holder(dsn: str) -> str | None:
+    """The ``application_name`` (or ``pid N``) of another session holding the delta
+    appliers' advisory lock (``hashtext('ontology_delta')``) now; None when nobody else
+    holds it or it cannot be read."""
+    import psycopg
+    try:
+        with psycopg.connect(dsn, **FOLLOW_LIMITS) as pg:
+            row = pg.execute(
+                "SELECT coalesce(nullif(a.application_name, ''), 'pid ' || l.pid) "
+                "FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE l.locktype = 'advisory' AND l.granted AND l.pid <> pg_backend_pid() "
+                "AND l.classid = ((hashtext('ontology_delta')::bigint >> 32) & 4294967295)::oid "
+                "AND l.objid = (hashtext('ontology_delta')::bigint & 4294967295)::oid "
+                "AND l.objsubid = 1 LIMIT 1").fetchone()
+    except psycopg.Error:
+        return None
+    return str(row[0]) if row else None
 
 
 def purge_exclusion_journal(state_dir: str | Path, dsn: str) -> dict[str, Any]:

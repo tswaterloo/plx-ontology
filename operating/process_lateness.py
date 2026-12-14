@@ -100,8 +100,7 @@ _RANKED = frozenset({"no_due_date", "due_dates_disagree"})
 
 # The lateness entry's ``governing`` for each due-date basis (``po_status.BASES``): a basis
 # not listed fails loudly, never read as a requested-by date.
-GOVERNING = {"requested": "expected", "vendor_eta": "vendor_promise",
-             "lead_time": "lead_time", "supplier_lead_time": "supplier_lead_time"}
+GOVERNING = {"requested": "expected", "vendor_eta": "vendor_promise"}
 
 def closed_short_note(lines: Sequence[Mapping[str, Any]]) -> str | None:
     """``closed short: N of M <unit> received`` over the lines with an outstanding quantity

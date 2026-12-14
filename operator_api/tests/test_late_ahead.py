@@ -28,7 +28,7 @@ class Ahead(unittest.TestCase):
         cls = next(c for c in vars(bs).values() if isinstance(c, type) and "_late_trails_ahead" in vars(c))
         with mock.patch.object(page_sql, "alerts_on", return_value=True), \
                 mock.patch.object(page_sql, "open_po_ids", return_value=list(opens)), \
-                mock.patch.object(page_sql, "alert_late_pos",
+                mock.patch.object(page_sql, "late_pos",
                                   return_value=(len(orders), orders, None)):
             got = cls._late_trails_ahead(me, object())
         return got, calls
@@ -61,7 +61,7 @@ class Ahead(unittest.TestCase):
         cls = next(c for c in vars(bs).values() if isinstance(c, type) and "_late_trails_ahead" in vars(c))
         with mock.patch.object(page_sql, "alerts_on", return_value=True), \
                 mock.patch.object(page_sql, "open_po_ids", side_effect=RuntimeError("busy")), \
-                mock.patch.object(page_sql, "alert_late_pos", return_value=(1, [late(1)], None)):
+                mock.patch.object(page_sql, "late_pos", return_value=(1, [late(1)], None)):
             self.assertEqual(cls._late_trails_ahead(me, object()), 1)
         self.assertEqual(len(calls), 4)
 

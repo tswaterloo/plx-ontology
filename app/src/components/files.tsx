@@ -1,12 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Download, ExternalLink } from "@/lib/icons";
 import { fileOriginal, recordFiles } from "@/lib/api";
 import { ApiError, plainError } from "@/lib/errors";
 import { formatPersonName, safeHref, sourceHref } from "@/lib/format";
-import type { FileHit, FileList } from "@/lib/types";
+import type { FileHit, FileList, SourceView } from "@/lib/types";
 
 export type FileHitWithContext = FileHit & {
   can_open?: boolean | null;
@@ -24,6 +24,11 @@ export type FileHitWithContext = FileHit & {
 export function isFileHandle(handle: string | null | undefined): boolean {
   if (!handle) return false;
   return (handle.startsWith("graph-mail://") && handle.includes("#attachment=")) || handle.startsWith("sharepoint://");
+}
+
+/** A link can restrict the original, but cannot override the source metadata. */
+export function isTextOnlySource(view: SourceView, original?: string | null): boolean {
+  return original?.trim() === "text_only" || view.fields?.original === "text_only" || view.fields?.can_open === "false";
 }
 
 /** Parent email handle for a mail attachment handle (`graph-mail://...#attachment=...`), or null. */
@@ -114,7 +119,7 @@ export function sortFilesNewestFirst<T extends Pick<FileHit, "at">>(files: reado
 
 type Shown =
   | { state: "loading" }
-  | { state: "ready"; url: string; type: string }
+  | { state: "ready"; url: string; type: string; empty: boolean }
   | { state: "text_only" }
   | { state: "gone"; message: string };
 
@@ -134,15 +139,19 @@ export function FileViewer({
   handle,
   name,
   height = 720,
+  fitPdfWidth = false,
   original,
   canOpen,
   parentHref,
   parentLabel,
   textBelow = false,
+  preview,
 }: {
   handle: string;
   name?: string | null;
   height?: number;
+  /** Ask uses the available width. Native PDF viewers can ignore the view hint. */
+  fitPdfWidth?: boolean;
   original?: FileHit["original"] | string | null;
   canOpen?: boolean | null;
   parentHref?: string | null;
@@ -150,6 +159,8 @@ export function FileViewer({
   /** The page below shows what was read from the file: a failed open of the original then
    * says so, never "couldn't find that" over a page that opened. */
   textBelow?: boolean;
+  /** An inline view for other formats, only after the original opened successfully. */
+  preview?: ReactNode;
 }) {
   const isTextOnly = original === "text_only" || canOpen === false;
   const [shown, setShown] = useState<Shown>(() => (isTextOnly ? { state: "text_only" } : { state: "loading" }));
@@ -163,8 +174,9 @@ export function FileViewer({
     setShown({ state: "loading" });
     fileOriginal(handle, c.signal)
       .then((blob) => {
+        if (c.signal.aborted) return;
         url = URL.createObjectURL(blob);
-        setShown({ state: "ready", url, type: (blob.type || "").toLowerCase() });
+        setShown({ state: "ready", url, type: (blob.type || "").toLowerCase(), empty: blob.size === 0 });
       })
       .catch((e) => {
         if (c.signal.aborted) return;
@@ -212,19 +224,29 @@ export function FileViewer({
             <a href={safeReadyUrl} download={label} className="inline-flex items-center gap-1 font-medium text-accent hover:underline" data-testid="file-download">
               <Download className="size-3.5" aria-hidden /> Download
             </a>
-            {(shown.type === "application/pdf" || shown.type.startsWith("image/")) && (
+            {!shown.empty && (shown.type === "application/pdf" || shown.type.startsWith("image/")) && (
               <a href={safeReadyUrl} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-muted hover:text-fg hover:underline">
                 <ExternalLink className="size-3.5" aria-hidden /> Open in a new tab
               </a>
             )}
           </div>
-          {shown.type === "application/pdf" ? (
-            <iframe title={label} src={safeReadyUrl} className="w-full rounded-md border border-border/70 bg-bg-subtle" style={{ height }} data-testid="file-pdf" />
+          {shown.empty ? (
+            <p role="status" className="text-[13px] text-muted" data-testid="file-empty">
+              The original file is empty (0 bytes).
+            </p>
+          ) : shown.type === "application/pdf" ? (
+            <iframe
+              title={label}
+              src={fitPdfWidth ? `${safeReadyUrl}#navpanes=0&view=FitH` : safeReadyUrl}
+              className="w-full rounded-md border border-border/70 bg-bg-subtle"
+              style={{ height }}
+              data-testid="file-pdf"
+            />
           ) : shown.type.startsWith("image/") ? (
             // eslint-disable-next-line @next/next/no-img-element
             <img src={safeReadyUrl} alt={label} className="max-h-[720px] max-w-full rounded-md border border-border/70" data-testid="file-image" />
           ) : (
-            <p className="text-[13px] text-muted">This kind of file isn&apos;t shown in the page. Download it to open it.</p>
+            preview ?? <p className="text-[13px] text-muted">This kind of file isn&apos;t shown in the page. Download it to open it.</p>
           )}
         </>
       )}

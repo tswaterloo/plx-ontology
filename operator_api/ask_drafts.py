@@ -194,7 +194,12 @@ class AskDraftsMixin:
     def ask_withheld(self, reader: Any, handles: list[str], *,
                      answer: Optional[Mapping[str, Any]] = None,
                      rechecked: Optional[list[str]] = None,
-                     budget: Any = None) -> Optional[str]:
+                     budget: Any = None,
+                     shared_owner_key: Optional[str] = None) -> Optional[str]:
+        """The real backend's contract (``backend_ask.ask_withheld``, which takes a shared
+        thread's owner since c3eff168e8); the fixture backend withholds nothing. Without
+        the argument every shared or admin-opened turn raised TypeError and was withheld
+        as undecided (12-13 suite)."""
         return None
 
     def kept_answer(self, reader: Any, answer_id: str) -> Optional[dict[str, Any]]:

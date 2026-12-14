@@ -32,12 +32,15 @@ Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 # the chat ask reader (operating.chat_ask_model): claude -p on the user's own login
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 # bound glibc per-thread malloc arenas (matches plx-api.service)
 Environment=MALLOC_ARENA_MAX=4
 Environment=PLX_CHAT_ASK_MODEL=haiku
+# the model decides which events get work (operating.autopilot_propose): haiku reads first, opus what it is not sure of
+Environment=PLX_AUTOPILOT_PROPOSE_MODEL=haiku
+Environment=PLX_AUTOPILOT_PROPOSE_STRONG_MODEL=opus
 # reply drafts for the people who switched them on (operating/autopilot_drafter.py)
 Environment=PLX_AUTOPILOT_DRAFT_MODEL=opus
 # Reply drafts look facts up with the Simple Ask's tools as the person they are drafted for
@@ -45,7 +48,7 @@ Environment=PLX_AUTOPILOT_DRAFT_MODEL=opus
 # signed with, and the readers file (autopilot-readers.json, mode 600: each opted-in
 # person's id -> their four identity claims). Either absent: no lookup, the plain draft.
 # Only replies whose every reader is the company's own look anything up.
-EnvironmentFile=-@PLX_HOME@/.config/plx/workbench-session.env
+EnvironmentFile=-@PLX_SECRETS@/workbench-session.env
 Environment=PLX_AUTOPILOT_READERS_FILE=@PLX_HOME@/.config/plx/autopilot-readers.json
 Environment=PLX_AUTOPILOT_HOST_CONFIG=@PLX_HOME@/.config/plx/workbench-host-vince/host.json
 Environment=PLX_AUTOPILOT_HOST_STATE=/data/plx-state
@@ -58,7 +61,7 @@ Environment=PLX_AUTOPILOT_EVQ=1
 # the served Postgres, and from plx.env only the allowlisted names (autopilot_context.
 # ENV_ALLOWED: the Graph read app for the excluded people's names, the exclusion); no other
 # name of plx.env reaches this process, and a name this unit or proactive.env set wins.
-Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_HOME@/.config/plx/plx.env
+Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_SECRETS@/plx.env
 Environment=PLX_AUTOPILOT_MEMORY_DSN=postgresql:///plx
 ExecStart=/data/venv/bin/python3 -m operator_api.autopilot_context follow --state-dir /data/plx-state
 # Measured 2026-11-13 on Postgres (loaded box), peak 0.27 GB: a cycle after the store changed

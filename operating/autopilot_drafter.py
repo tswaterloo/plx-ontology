@@ -543,10 +543,12 @@ def thread_screen(people: Any, text: str) -> Optional[str]:
                 # quotes and a domain ('@plx.example' in a looked-up query's text): no
                 # address names anyone
                 continue
-            if not people.identity_clear(address):
+            if not people.participant_clear(address):
                 return "excluded_in_thread"
     except Exception:  # noqa: BLE001 - undecidable: never read (fail closed)
         return "excluded_in_thread"
+    if not getattr(people, "participants_decide", True):
+        return None   # who wrote, sent or was named decides nothing when serving
     words = _excluded_words(people)
     if words is None:
         return "excluded_in_thread"
@@ -660,28 +662,39 @@ class Writer:
         got, why = self._plain(prompt)
         return got, why, []
 
-    def _plain(self, prompt: str) -> tuple[Optional[dict[str, Any]], str]:
+    def _plain(self, prompt: str, read: Optional[Callable[[Any], Optional[dict[str, Any]]]] = None
+               ) -> tuple[Optional[dict[str, Any]], str]:
         """One call, and one more when it failed (a crashed or timed-out call, an
         unreadable answer: ASSIST plan piece 2, 3 of 17 held-out drafts were lost to a
         crashed session); a second failure is the typed ``draft_failed`` the cycle counts
-        and tries again later, never an empty "prepared nothing"."""
-        got, why = self._plain_once(prompt)
+        and tries again later, never an empty "prepared nothing". ``read``: how the
+        answer's text is parsed (default ``parse``: a reply)."""
+        got, why = self._plain_once(prompt, read)
         if got is None and why == "draft_failed":
             self.retried += 1
-            got, why = self._plain_once(prompt)
+            got, why = self._plain_once(prompt, read)
         return got, why
 
-    def _plain_once(self, prompt: str) -> tuple[Optional[dict[str, Any]], str]:
+    def ask_json(self, prompt: str, read: Callable[[Any], Optional[dict[str, Any]]]
+                 ) -> tuple[Optional[dict[str, Any]], str]:
+        """One plain call (no tools) on this writer's model and config home, its answer read
+        by ``read`` (None: unreadable): (answer, "") or (None, ``draft_failed``). The
+        caller screens the prompt first (``thread_screen``) and checks what comes back."""
+        self.calls += 1
+        return self._plain(prompt, read)
+
+    def _plain_once(self, prompt: str, read: Optional[Callable[[Any], Optional[dict[str, Any]]]] = None
+                    ) -> tuple[Optional[dict[str, Any]], str]:
         from . import model_ledger
         from .agent_environment import agent_environment
         argv = [self.binary, "-p", "--setting-sources", "", "--tools", "",
                 "--no-session-persistence", "--max-turns", "1", "--output-format", "json",
                 "--model", self.model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = self.home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = self.home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
             done = self.run(argv, input=prompt, capture_output=True, text=True,
                             timeout=self.seconds, env=env, start_new_session=True)
             reply = json.loads(done.stdout or "{}")
@@ -694,7 +707,7 @@ class Writer:
         turns, tokens = model_ledger.usage_of(reply)
         model_ledger.record(FEATURE, prompt=prompt, ok=good, turns=turns, tokens=tokens,
                             seconds=time.monotonic() - started)
-        got = parse(reply.get("result")) if good else None
+        got = (read or parse)(reply.get("result")) if good else None
         return (got, "") if got is not None else (None, "draft_failed")
 
     def _screen(self, event: Mapping[str, Any], people: Any, owner: str, prompt: str,

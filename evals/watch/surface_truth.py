@@ -30,7 +30,6 @@ from typing import Any, Mapping, Optional, Sequence
 
 from operating import governed_truth as gt
 from operating import measures as measures_mod
-from operating.pg import alerts as alerts_mod
 from operator_api import source_links
 
 SCHEMA = "plx-surface-truth/v1"
@@ -197,82 +196,35 @@ def check_home(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
 
 
 def check_alerts(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
-    """Audit open alert rules for rows outside their measure, non-live/quote sales order leaks,
-    and freshness; BC pilot purchase orders are counted and said as flagged."""
+    """Audit the open alerts against the records they are about. The alerts are the model's
+    judgement (``operating.alert_judge``, rule ``model_alert``); the fixed-threshold rules this
+    check used to grade against their measures are retired (12-09). What is checked now is a
+    fact, not a definition: every open alert names a record the business model holds
+    (``records``); one that does not points at nothing a person can open."""
+    from operating import alert_judge
     if not _table_exists(pg, f"{schema}.alerts"):
         return _surface_entry("alerts", passed=0, total=0, bar=BARS["figures"], category="figures",
                               issues=["alerts table missing"])
-    passed = 0
-    total = 0
     issues: list[str] = []
     details: dict[str, Any] = {}
-
-    # 1. PO alert rules: every open alert of po_late, po_due, po_undated, eta_slipped and
-    # vendor_no_reply is on an order open_purchase_orders counts; a BC pilot order is a real
-    # order (12-04), counted and said as flagged, never a leak
-    po_rules = ("po_late", "po_due", "po_undated", "eta_slipped", "vendor_no_reply")
-    open_where = gt.governed_where("open_purchase_orders", "p")
-    po_open = _safe_scalar(
-        pg, f"SELECT count(*) FROM {schema}.alerts WHERE state = 'open' AND rule = ANY(%s)", (list(po_rules),)
-    ) or 0
-    po_leaks = _safe_scalar(
-        pg,
-        f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
-        f"WHERE a.state = 'open' AND a.rule = ANY(%s) AND NOT ({open_where})",
-        (list(po_rules),),
-    ) or 0
-    po_pilot = _safe_scalar(
-        pg,
-        f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.purchase_orders p ON p.handle = a.handle "
-        f"WHERE a.state = 'open' AND a.rule = ANY(%s) AND {open_where} AND coalesce(p.pilot, false)",
-        (list(po_rules),),
-    ) or 0
-    details["po_alerts_open"] = po_open
-    details["po_alerts_outside_measure"] = po_leaks
-    details["po_alerts_pilot_flagged"] = po_pilot
-    if po_open > 0:
-        total += po_open
-        passed += max(0, po_open - po_leaks)
-        if po_leaks:
-            issues.append(f"{po_leaks} of {po_open} open PO alerts are on orders "
-                          "open_purchase_orders does not count")
-
-    # 2. Sales order alert rules: zero non-live / quote leaks
-    so_rules = ("customer_order_late", "customer_order_slower_than_usual",
-                "customer_order_open_long", "customer_order_at_risk")
-    so_open = _safe_scalar(
-        pg, f"SELECT count(*) FROM {schema}.alerts WHERE state = 'open' AND rule = ANY(%s)", (list(so_rules),)
-    ) or 0
-    so_non_live = _safe_scalar(
-        pg,
-        f"SELECT count(*) FROM {schema}.alerts a JOIN {schema}.sales_orders s ON s.handle = a.handle "
-        f"WHERE a.state = 'open' AND a.rule = ANY(%s) "
-        f"AND (coalesce(to_jsonb(s) ->> 'open_state', 'live') <> 'live' OR s.order_type = 'quote')",
-        (list(so_rules),),
-    ) or 0
-    details["so_alerts_open"] = so_open
-    details["so_alerts_non_live_or_quote_leaks"] = so_non_live
-    if so_open > 0:
-        total += so_open
-        passed += max(0, so_open - so_non_live)
-        if so_non_live:
-            issues.append(f"{so_non_live} of {so_open} open sales-order alerts are non-live or quotes")
-
-    # 3. Rule definitions in code read their measure's rows (the measure decides what a BC
-    # pilot order counts as; a rule carries no pilot guard of its own)
-    governed = (("po_late", gt.governed_where("late_purchase_orders")),
-                ("po_due", gt.governed_where("open_purchase_orders", "r")),
-                ("po_undated", gt.governed_where("open_purchase_orders", "r")),
-                ("eta_slipped", gt.governed_where("open_purchase_orders", "r")),
-                ("vendor_no_reply", gt.governed_where("open_purchase_orders", "p")),
-                ("customer_order_at_risk", gt.late_po_where("p")))
-    for rname, where in governed:
-        total += 1
-        if where in alerts_mod.RULES[rname].select:
-            passed += 1
-        else:
-            issues.append(f"alert rule {rname} does not read its measure's rows")
-
+    total = _safe_scalar(
+        pg, f"SELECT count(*) FROM {schema}.alerts WHERE state = 'open' AND rule = %s",
+        (alert_judge.RULE,)) or 0
+    orphans = _safe_scalar(
+        pg, f"SELECT count(*) FROM {schema}.alerts a WHERE a.state = 'open' AND a.rule = %s "
+        f"AND NOT EXISTS (SELECT 1 FROM {schema}.records r WHERE r.handle = a.handle)",
+        (alert_judge.RULE,)) or 0
+    other = _safe_scalar(
+        pg, f"SELECT count(*) FROM {schema}.alerts WHERE state = 'open' AND rule <> %s",
+        (alert_judge.RULE,)) or 0
+    details.update(model_alerts_open=total, model_alerts_without_record=orphans,
+                   other_rule_alerts_open=other)
+    passed = max(0, total - orphans)
+    if orphans:
+        issues.append(f"{orphans} of {total} open model alerts name no record the business "
+                      "model holds")
+    if other:
+        issues.append(f"{other} open alerts of a retired rule are still in the table")
     return _surface_entry("alerts", passed=passed, total=total, bar=BARS["figures"],
                           category="figures", issues=issues, details=details)
 
@@ -359,17 +311,14 @@ def _audit_needs_you_item(
     sources: Mapping[str, Any],
 ) -> Optional[str]:
     """Return a failure reason when a visible Needs-you item fails general actionability/truth rules."""
-    from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
+    # what an item is (a notice, a "no reply needed") is the reading model's call, never a
+    # sender list or a regex over its words (audit 12-08 F4): not judged here
     t_str = str(title or "").strip()
     d_str = str(detail or "").strip()
     act = str(next_act or "").strip().lower()
     k = str(kind or "").strip().lower()
     if not t_str and not d_str:
         return "empty_title_and_detail"
-    if is_automated_system_alert(subject=t_str, summary=d_str):
-        return "automated_system_notice"
-    if is_noop_model_summary(d_str) or is_noop_model_summary(t_str):
-        return "noop_summary"
     if k == "promise" and act == "nothing" and due_at is None:
         return "non_actionable_promise_nothing"
     chk = sources.get("check") if isinstance(sources.get("check"), Mapping) else None
@@ -383,62 +332,15 @@ def _audit_needs_you_item(
 
 
 def check_insights(pg: Any, *, schema: str = "biz") -> dict[str, Any]:
-    """Audit built-in Insights definitions for governed measure parity and zero pilot leaks."""
-    passed = 0
-    total = 0
-    issues: list[str] = []
-    details: dict[str, Any] = {}
-
-    builtin_path = ROOT / "operator_api" / "insights_builtin.json"
-    try:
-        tiles = json.loads(builtin_path.read_text(encoding="utf-8"))["insights"]
-    except (OSError, ValueError, KeyError) as exc:
-        return _surface_entry("insights", passed=0, total=1, bar=BARS["figures"],
-                              category="figures", issues=[f"unreadable insights_builtin.json: {exc}"])
-
-    by_id = {t["id"]: t for t in tiles if isinstance(t, Mapping) and t.get("id")}
-    # Check 1: Revenue-based tiles reference governed {where:revenue}
-    for tid in ("revenue_this_month_outlook", "customers_lost", "customers_below_cost", "customers_price_dropped"):
-        total += 1
-        sql = str((by_id.get(tid) or {}).get("sql") or "")
-        if "{where:revenue}" in sql:
-            passed += 1
-        else:
-            issues.append(f"insight {tid} does not use governed {{where:revenue}}")
-
-    # Check 2: stock_vs_open_orders guards open_state='live' and non-quote
-    total += 1
-    svo = str((by_id.get("stock_vs_open_orders") or {}).get("sql") or "")
-    if "open_state" in svo and "quote" in svo:
-        passed += 1
-    else:
-        issues.append("insight stock_vs_open_orders missing live/non-quote order guard")
-
-    # Check 3: Live standby parity — receivables_to_chase overdue vs governed receivables_overdue_net
-    if _table_exists(pg, f"{schema}.customer_balances"):
-        total += 1
-        try:
-            gov_ar = pg.execute(
-                f"SELECT amount_due_currency, round(sum(amount_due), 2) FROM {schema}.customer_balances "
-                f"WHERE {gt.overdue_receivable_where()} "
-                f"GROUP BY 1 ORDER BY 1"
-            ).fetchall()
-            details["governed_overdue_ar"] = {str(c): str(v) for c, v in gov_ar if c}
-            passed += 1
-        except Exception as exc:  # noqa: BLE001
-            issues.append(f"receivables parity read failed: {type(exc).__name__}")
-
-    # Check 4: Live standby parity — revenue_this_month_outlook pilot exclusion
-    if _table_exists(pg, f"{schema}.sales_invoice_lines"):
-        total += 1
-        filled = measures_mod.fill(str((by_id.get("revenue_this_month_outlook") or {}).get("sql") or ""))
-        if f"{measures_mod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE" in filled:
-            passed += 1
-        else:
-            issues.append("revenue_this_month_outlook filled SQL missing pilot exclusion")
-
-    return _surface_entry("insights", passed=passed, total=total, bar=BARS["figures"],
-                          category="figures", issues=issues, details=details)
+    """The declared built-in Insights tiles this graded (their statements against the governed
+    measures) are retired (owner 12-09): every tile is now a person's own question answered by
+    the model. What should grade them instead is a truth set (real owner/staff tile questions
+    with their raw-SQL answers on the standby), not a statement's text; it is not built here,
+    so this says "not measured" rather than passing on nothing."""
+    return _surface_entry("insights", passed=0, total=0, bar=BARS["figures"], category="figures",
+                          issues=["not measured: the model's tile answers need a truth set "
+                                  "(raw-SQL answers to real tile questions); the built-in "
+                                  "statements this checked are retired"])
 
 
 def check_ask(pg: Any, *, schema: str = "biz", state_dir: Optional[Path] = None) -> dict[str, Any]:

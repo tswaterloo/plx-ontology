@@ -141,6 +141,20 @@ class MirrorSoftDeleteTests(unittest.TestCase):
         self.assertEqual([r["row"]["deleted_at"] for r in ledger], ["2026-09-01T00:00:00"])
         self.assertNotIn("deleted_in_source", ledger[0])
 
+    def test_incremental_tombstone_still_counts_as_a_present_source_row(self):
+        fake, clock = workbench([customer("c1")]), Clock()
+        mirror = open_mirror(self, self.root / "soft.sqlite", fake, clock)
+        mirror.refresh(OPS, CUSTOMERS)
+        fake.update(CUSTOMERS, "c1", deleted_at="2026-09-29T10:20:00",
+                    updated_at="2026-09-29T10:25:00")
+        for deleted, shown in ((True, 0), (False, 1)):
+            if not deleted:
+                fake.update(CUSTOMERS, "c1", deleted_at=None, updated_at="2026-09-29T10:40:00")
+            self.assertEqual(mirror.refresh(OPS, CUSTOMERS)["refreshed_now"], "incremental")
+            state = mirror._state(CUSTOMERS)
+            self.assertEqual((state["row_count"], state["absent_count"]), (1, 0))
+            self.assertEqual(len(mirror.rows(OPS, CUSTOMERS)["rows"]), shown)
+
     def test_a_mirror_from_before_soft_deletes_is_labelled_and_keeps_open_absences(self):
         fake, clock = workbench([customer("c1", deleted_at="2026-09-28T08:00:00"),
                                  customer("c2")]), Clock()

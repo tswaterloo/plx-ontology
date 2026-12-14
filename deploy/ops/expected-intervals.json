@@ -79,6 +79,14 @@
     "apport-autoreport.timer": {
      "watch": false,
      "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
+    },
+    "plx-mc-dispatcher-live.timer": {
+     "late_h": 1,
+     "why": "every 2 min after the last run: the MC dispatcher LIVE for place workbench-box-uat only (starts claude-cli sessions for BKT-UAT tasks above the place's cutoff; enabled 12-10 2:51 PM ET after the PLX_MC liveStart merge); hand-installed, its unit has no source in deploy/ yet"
+    },
+    "plx-svc-config-drift.timer": {
+     "late_h": 1,
+     "why": "every 15 min (*:3/15): service settings vs the agent's copies (deploy/ops/host/svc_config_drift.py); a drift fails the unit and alarms"
     }
    },
    "user": {
@@ -144,7 +152,11 @@
     },
     "plx-claude-cred-sync.timer": {
      "late_h": 1,
-     "why": "every 5 min: the app's model token"
+     "why": "every 5 min: the model token of autopilot, alerts and readings"
+    },
+    "plx-claude-login-probe.timer": {
+     "late_h": 3,
+     "why": "hourly: one live model call on the jobs' login"
     },
     "plx-spark-health.timer": {
      "late_h": 1,
@@ -153,6 +165,10 @@
     "plx-graph-subscriptions.timer": {
      "late_h": 1,
      "why": "every 10 min: renews mail and Teams push"
+    },
+    "plx-source-checked.timer": {
+     "late_h": 1,
+     "why": "every 10 min: when each source last confirmed its records"
     },
     "plx-people-excluded.timer": {
      "late_h": 1,
@@ -198,11 +214,6 @@
      "skip_h": 1,
      "why": "hourly at :08 (no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)"
     },
-    "plx-alerts.timer": {
-     "late_h": 2,
-     "skip_h": 1,
-     "why": "every 15 min"
-    },
     "plx-alert-judge.timer": {
      "late_h": 7,
      "skip_h": 4,
@@ -225,10 +236,10 @@
      "late_h": 2,
      "why": "every 20 min"
     },
-    "plx-own-issued.timer": {
-     "late_h": 3,
-     "skip_h": 1,
-     "why": "every 15 min"
+    "plx-document-readings.timer": {
+     "late_h": 7,
+     "skip_h": 4,
+     "why": "every 3 h"
     },
     "plx-answer-bank.timer": {
      "late_h": 3,
@@ -245,10 +256,15 @@
      "skip_h": 1,
      "why": "hourly at :38 (no-op prepares_on_open unless PLX_ASSIST_PREPARE_AHEAD=1)"
     },
+    "plx-generic-records.timer": {
+     "late_h": 3,
+     "skip_h": 1,
+     "why": "every 30 min at :22/:52; a run with five days of changes takes hours (12-11), the next start waits for it (one writer)"
+    },
     "plx-business-views.timer": {
      "late_h": 3,
      "skip_h": 1,
-     "why": "every 30 min; skipped while load > 12 (at most 45 min, deploy/ops/guards/load_gate.py) or /data < 50 GB"
+     "why": "every 30 min; skipped while load > 12 only when the next start keeps it within 45 min of its last run (deploy/ops/guards/load_gate.py), or /data < 50 GB"
     },
     "plx-exclusion-leak.timer": {
      "late_h": 3,
@@ -276,6 +292,11 @@
      "skip_h": 2,
      "why": "30 min after the last run"
     },
+    "plx-raw-sources.timer": {
+     "late_h": 6,
+     "skip_h": 2,
+     "why": "30 min after the last run; the first copy runs for hours; exit 75 = not started"
+    },
     "plx-link-marks.timer": {
      "late_h": 24,
      "skip_h": 6,
@@ -297,8 +318,14 @@
      "late_h": 14,
      "why": "every 6 h: the sign-in keys"
     },
+    "plx-plaintext-meter.timer": {
+     "late_h": 26,
+     "skip_h": 24,
+     "why": "nightly"
+    },
     "plx-source-coverage.timer": {
      "late_h": 14,
+     "findings_report": "source-coverage",
      "why": "every 6 h"
     },
     "plx-quality-watch.timer": {
@@ -307,6 +334,7 @@
     },
     "plx-numbers-check.timer": {
      "late_h": 30,
+     "findings_report": "numbers-check",
      "why": "nightly: the numbers people are shown against the database"
     },
     "plx-offbox-restore-test.timer": {
@@ -333,6 +361,10 @@
      "late_h": 28,
      "why": "daily"
     },
+    "plx-search-words-build.timer": {
+     "late_h": 28,
+     "why": "daily 03:50 ET: fresh words-only search index, process restarted onto it"
+    },
     "plx-assist-routines.timer": {
      "late_h": 28,
      "why": "daily"
@@ -350,10 +382,6 @@
      "why": "daily"
     },
     "plx-backup.timer": {
-     "late_h": 28,
-     "why": "daily"
-    },
-    "plx-mail-exclusion-purge.timer": {
      "late_h": 28,
      "why": "daily"
     },
@@ -420,6 +448,14 @@
     "plx-people-map.timer": {
      "late_h": 26,
      "why": "nightly (03:47 ET); a person whose model call failed is read again the next night"
+    },
+    "plx-notebook-recheck.timer": {
+     "late_h": 26,
+     "why": "nightly (04:17 ET); a fact whose check cannot run fails the unit"
+    },
+    "plx-mc-dispatcher.timer": {
+     "late_h": 1,
+     "why": "every 2 min after the last run: the MC per-place dispatcher in DRY RUN (logs picks to /data/plx-state/mc-dispatcher/dry-run.jsonl, starts nothing); hand-installed, its unit has no source in deploy/ yet"
     }
    },
    "user": {
@@ -474,6 +510,10 @@
     "plx-host-drift.timer": {
      "late_h": 3,
      "why": "hourly at :41"
+    },
+    "plx-supervisor-1211-hourly.timer": {
+     "late_h": 3,
+     "why": ""
     },
     "plx-worktree-prune.timer": {
      "late_h": 28,

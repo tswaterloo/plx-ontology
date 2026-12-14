@@ -217,14 +217,11 @@ class AutopilotMemoryAndAssistPlanTests(unittest.TestCase):
                 return SimpleNamespace(fetchall=lambda: [])
 
         pg = _FakePg()
-        got = apm._query_pg_memory_items(
-            pg,
-            owner_oid,
-            "sales",
-            people_guard=guard,
-            excluded_names=["Excluded Person Name"],
-        )
-        self.assertEqual([r["id"] for r in got], [1])
+        got = apm._query_pg_memory_items(pg, owner_oid, "sales", people_guard=guard)
+        # the row involving the excluded person (its people) is dropped; the row that merely
+        # names one is the owner's own words and kept
+        self.assertEqual([r["id"] for r in got], [1, 4])
+        self.assertFalse(any("biz.staff" in q for q in pg.queries))
         self.assertTrue(any("NOT (kind = 'fact' AND source = 'ask')" in q for q in pg.queries))
 
         # Unavailable exclusion guard MUST fail closed to empty list
@@ -240,37 +237,6 @@ class AutopilotMemoryAndAssistPlanTests(unittest.TestCase):
                 apm._query_pg_memory_items(pg, owner_oid, "sales", state_dir=Path("/tmp")),
                 [],
             )
-
-        # Savepoint isolation on transactional (autocommit=False) PG connections:
-        # privilege error on biz.staff must roll back only its savepoint, never poison outer tx.
-        tx_state = {"entered": 0, "aborted": False}
-
-        class _TxPg:
-            autocommit = False
-
-            def transaction(self):
-                class _Savepoint:
-                    def __enter__(self_sp):
-                        tx_state["entered"] += 1
-                        return self_sp
-
-                    def __exit__(self_sp, exc_type, exc, tb):
-                        return False
-
-                return _Savepoint()
-
-            def execute(self, sql, params=None):
-                if "biz.staff" in sql:
-                    raise PermissionError("permission denied for biz.staff")
-                if "to_regclass('memory.item')" in sql:
-                    return SimpleNamespace(fetchone=lambda: ("memory.item",))
-                if "FROM memory.item" in sql:
-                    return SimpleNamespace(fetchall=lambda: rows[:1])
-                return SimpleNamespace(fetchall=lambda: [])
-
-        got_tx = apm._query_pg_memory_items(_TxPg(), owner_oid, "sales", people_guard=guard)
-        self.assertEqual([r["id"] for r in got_tx], [1])
-        self.assertGreaterEqual(tx_state["entered"], 1)
 
     def test_run_plans_shares_cycle_held_dict_so_learning_sqlite_opens_once(self) -> None:
         now = dt.datetime(2026, 12, 3, 12, 0, tzinfo=dt.timezone.utc)

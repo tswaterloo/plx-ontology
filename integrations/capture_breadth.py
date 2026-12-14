@@ -422,8 +422,11 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
     mail_scope = capture_mail.CaptureScope.from_file(args.mail_scope)
     sharepoint_scope = capture_sharepoint.CaptureScope.from_file(args.sharepoint_scope)
     audience = LiveSourceAudience.from_file(args.live_audience)
+    # the mail half is a mail capture (``people_capture.capture_guard``); the SharePoint half
+    # reads with the same api, whose including guard still refuses every OneDrive
     api, transport = build_graph(environ, sender=sender,
-                                 retry=BoundedBackoff(sleep=sleep, budget_seconds=60))
+                                 retry=BoundedBackoff(sleep=sleep, budget_seconds=60),
+                                 capture="mail")
     host = sharepoint_host_from_env(environ)
     readers: dict[str, Any] = {}
 

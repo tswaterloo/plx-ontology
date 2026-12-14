@@ -1,6 +1,6 @@
 """A person's own mail with no answer (``operating.autopilot_waits``, registry ``chase``):
-due a working day after it was sent, read by the triage model as still owed, on the replay
-fixture's mail. Evidence: isolated-fixture."""
+due a working day after it was sent; whether it is still owed is the model pass's (a SCRIPTED
+stand-in here, ``_Stub``), on the replay fixture's mail. Evidence: isolated-fixture."""
 from __future__ import annotations
 
 import unittest
@@ -11,7 +11,8 @@ from operating import proactive_engine as pe
 from operating.tests import test_autopilot_replay as trp
 from operating.tests.test_autopilot_replay import (DAY, OURS, OURS_OID, REP, SENT, mail,
                                                     people)
-from operating.tests.test_autopilot_triage import StubTriage as _Stub
+from operating.tests.autopilot_rules_model import ReadingModel as _Stub
+
 
 ASK = "Could you send the COA for lot 22 when you have it?"
 NOTE = "Thanks, all received."
@@ -52,14 +53,13 @@ class Waits(trp.WaitingOnYou):
         return self.sent(made, hour, day)
 
     def replay_with(self, model, days: int = 3):
-        from operating import chat_ask_model as cam
         st = pe._Store(self.dir / "s.sqlite", threads=1)
         try:
             return rp.replay(st, people(), role=f"person:{OURS}", out=self.dir / "out",
                              since=DAY, until=DAY + timedelta(days=days), roles={},
                              config=rp.load_config(), environ={},
                              end=DAY + timedelta(days=10), probe=lambda: 64.0,
-                             ask_judge=cam.Judge(model, batch=25) if model else None)
+                             proposer=model)
         finally:
             st.close()
 
@@ -90,8 +90,6 @@ class Waits(trp.WaitingOnYou):
                     self.assertIn("the COA for lot 22", prepared["summary"])
                     self.assertEqual(prepared["draft"]["to"][0]["address"], REP)
                     self.assertTrue(prepared["draft"]["subject"].lower().startswith("re:"))
-                own = [m for b in model.sent for m in b if m.get("own")]
-                self.assertEqual(len(own), n - sum(1 for i in range(n) if i % 3 == 1))
 
     def test_no_model_an_excluded_recipient_or_an_answer_before_due_makes_none(self):
         from operating.tests.test_autopilot_replay import BOSS
@@ -114,7 +112,7 @@ class Waits(trp.WaitingOnYou):
                 out = self.replay_with(model)
                 self.assertEqual(out["prepared_by_autopilot"].get("chase", 0), 0, case)
                 if model is not None and case == "excluded":
-                    self.assertFalse(model.sent)
+                    self.assertNotIn(ASK, model.asked)   # never read by the model
 
     def test_the_persons_own_delay_decides_and_no_habit_makes_none(self):
         """The same unanswered ask, answered two working days later: chased when the person

@@ -1,0 +1,43 @@
+{
+ "note": "operating.session_breaker: per agent and signal, the most a measured normal session reached (normal_max), how many sessions were measured and where. A session freezes only past TRIP_FACTOR (10) times normal_max. A signal without an integer normal_max is not armed (the run lists it as unarmed). Re-measure: python3 -m operating.session_breaker baseline <state>/agent-sessions/session-counts.jsonl [more files].",
+ "agents": {
+  "plx.agent.ask": {
+   "reads": {
+    "normal_max": 62,
+    "sessions": 341,
+    "source": "the most of: the live Ask log's tool_calls per uncached Ask (journalctl -u plx-api, every Ask the log still holds, 2026-12-10 9:19 AM ET to 2026-12-11 11:55 AM ET: 149 sessions, max 62, p95 24, p99 57) and the breaker's own session counts since its deploy (12-11 3:42 AM to 11:46 AM ET: 191 sessions, max 43, p95 11), plus the 12-11 workbook Ask frozen at 58 reads (a legitimate session)",
+    "measured_at": "2026-12-11"
+   },
+   "rows": {
+    "normal_max": 747,
+    "sessions": 192,
+    "source": "the breaker's session counts since its deploy (12-11 3:42 AM to 11:46 AM ET: 191 sessions, max 747, p95 72) and the frozen 12-11 workbook Ask (300 rows)",
+    "measured_at": "2026-12-11"
+   },
+   "blocked": {
+    "normal_max": null,
+    "sessions": 191,
+    "source": "measured: 0 gate refusals in 191 normal sessions (12-11); ten times 0 would freeze at the first refusal, so it stays unarmed until a normal session shows one"
+   },
+   "decrypts": {
+    "normal_max": null,
+    "sessions": 0,
+    "source": "no signal: nothing decrypting reports to the tool gate on this tree"
+   }
+  },
+  "plx.agent.investigate": {
+   "reads": {
+    "normal_max": 6,
+    "sessions": 12,
+    "source": "the breaker's session counts since its deploy (12-11 3:42 AM to 11:46 AM ET)",
+    "measured_at": "2026-12-11"
+   },
+   "rows": {
+    "normal_max": 76,
+    "sessions": 12,
+    "source": "the breaker's session counts since its deploy (12-11 3:42 AM to 11:46 AM ET)",
+    "measured_at": "2026-12-11"
+   }
+  }
+ }
+}

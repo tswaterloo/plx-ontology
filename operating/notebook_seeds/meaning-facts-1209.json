@@ -1,0 +1,38 @@
+[
+ {
+  "key": "meaning-1209-sage-order-of-record",
+  "text": "Sage holds the sales order of record. A sales order with a Sage copy is the order of record (sales_orders.of_record); one held only in FileMaker order entry, the Portal or Business Central has no Sage order, and a FileMaker order-entry form is the customer's PO as it was taken in, whose order is its Sage order (order_entry_form).",
+  "status": "unconfirmed",
+  "markings": null,
+  "evidence": [
+   {
+    "kind": "check",
+    "query": "SELECT bool_and(of_record IS NOT DISTINCT FROM (coalesce(source_systems, '') LIKE '%sage%')) AND count(*) FILTER (WHERE order_entry_form AND coalesce(source_systems, '') <> 'filemaker') = 0 AS holds, format('%s orders of record, %s with no Sage order, %s order-entry forms', count(*) FILTER (WHERE of_record), count(*) FILTER (WHERE of_record IS NOT TRUE), count(*) FILTER (WHERE order_entry_form)) AS found FROM sales_orders"
+   }
+  ]
+ },
+ {
+  "key": "meaning-1209-bc-pilot",
+  "text": "Business Central is in a pilot: a record Business Central issued and no other system did is marked pilot (record_class 'pilot'). Where a record is held is its source_systems, which may also name a Portal copy.",
+  "status": "unconfirmed",
+  "markings": null,
+  "evidence": [
+   {
+    "kind": "check",
+    "query": "SELECT count(*) FILTER (WHERE record_class = 'pilot') > 0 AND count(*) FILTER (WHERE record_class = 'pilot' AND coalesce(source_systems, '') NOT LIKE '%bc%') = 0 AS holds, format('%s pilot purchase orders, every one held in Business Central', count(*) FILTER (WHERE record_class = 'pilot')) AS found FROM purchase_orders"
+   }
+  ]
+ },
+ {
+  "key": "meaning-1209-record-class",
+  "text": "Every business record carries one record_class: real, pilot, test or unknown. A test record is a trial or placeholder (a name or number marked trial, UAT, demo or placeholder, the Portal's UAT- prefix, or a record on a named test list); a record is never called a test because it looks odd.",
+  "status": "unconfirmed",
+  "markings": null,
+  "evidence": [
+   {
+    "kind": "check",
+    "query": "SELECT coalesce(bool_and(record_class IN ('real', 'pilot', 'test', 'unknown')), false) AS holds, format('%s real, %s pilot, %s test, %s unknown sales orders', count(*) FILTER (WHERE record_class = 'real'), count(*) FILTER (WHERE record_class = 'pilot'), count(*) FILTER (WHERE record_class = 'test'), count(*) FILTER (WHERE record_class = 'unknown')) AS found FROM sales_orders"
+   }
+  ]
+ }
+]

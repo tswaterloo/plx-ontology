@@ -11,24 +11,33 @@
 # the comms tables, ontology.text_*, chunk_words or search.chunks (maintenance.REINDEX_SKIP:
 # the trains rebuild those). Exit 3 (stopped resumable) and 75 (a window holds it) are not
 # failures; a failed rebuild (exit 1) alarms through OnFailure and names any invalid copy it
-# could not drop (the next run drops it first).
+# could not drop (the next run drops it first). A table or index a session holds past its
+# wait is skipped (the run goes on with the rest, and a reindex that ended 3 still lets the
+# bloat repack run); skipped on 2+ runs it raises ops alarm pg_upkeep_blocked:<name>,
+# naming the holder (a skipped pg_repack was once recorded as done, and an exit 3 kept
+# the unit green while the same table stopped every run).
 [Unit]
 Description=PLX twice-weekly Postgres index, autovacuum & bloat upkeep
-After=postgresql.service
+# After the nightly backup (03:15 ET + up to 5 min): its pg_dump holds one snapshot for
+# ~25 min, and REINDEX CONCURRENTLY waits for every older snapshot. Started at 03:20 ET
+# beside it, the first rebuild hit its lock wait 4 times and failed the whole run, twice in
+# one week (biz.measure_values_read; the dump ran 08:17-08:41 UTC). A start while the backup
+# runs now waits for it to finish.
+After=postgresql.service plx-backup.service
 
 [Service]
 Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
 # Reads no business system: the credentials that can send, write or reach one are dropped
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PLX_ONTOLOGY_PG=only
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 SuccessExitStatus=3 75
-ExecStart=/data/venv/bin/python3 -m ontology.window_lock guard-exec --exit-code pg-upkeep -- /bin/bash -c 'set -u; py=/data/venv/bin/python3; $py -m operating.pg.chunked run operating.pg.maintenance:autovacuum_tuning --workers 1 --disk-floor-gb 0 --budget-minutes 10 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; $py -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 210 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; exec $py -m operating.pg.chunked run operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60 --disk-path /data --yield-to pg-upkeep'
+ExecStart=/data/venv/bin/python3 -m ontology.window_lock guard-exec --exit-code pg-upkeep -- /bin/bash -c 'set -u; py=/data/venv/bin/python3; $py -m operating.pg.chunked run operating.pg.maintenance:autovacuum_tuning --workers 1 --disk-floor-gb 0 --budget-minutes 10 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; $py -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 210 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 3 ] || exit $rc; first=$rc; $py -m operating.pg.chunked run operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60 --disk-path /data --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] && [ $first -eq 3 ] && rc=3; exit $rc'
 Slice=plx-bg.slice
 Nice=10
 CPUWeight=20

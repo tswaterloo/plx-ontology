@@ -16,7 +16,7 @@ import { viewingAs } from "./view-as";
 
 // `shown` is false for a value read ahead (a link hovered) that no page has shown yet: the
 // page then shows it without reading it again, since it was read a moment ago.
-const kept = new Map<string, { value: unknown; at: number; shown: boolean; bytes: number }>();
+const kept = new Map<string, { value: unknown; at: number; shown: boolean; bytes: number; sseEpoch: number; writeEpoch: number }>();
 const ahead = new Map<string, Promise<unknown>>();
 // Reads a mounted page can revalidate when the server's event stream says data moved.
 // Keys are the page's own API paths (not the view-as-prefixed hot-tier keys).
@@ -33,6 +33,34 @@ export function noteBytes(key: string, n: number): void {
 let door: string | null = null; // the server's door value the kept reads were read under
 /** How long a value read ahead counts as current for the page it was read for. */
 export const AHEAD_FRESH_MS = 15_000;
+/** How long a kept read stays current without re-fetching while the SSE push stream is healthy
+ *  and has delivered no invalidation (`cycle`/`mine`/`door`) and no own write occurred. */
+export const SSE_FRESH_MS = 60_000;
+let sseHealthy = false;
+let sseEpoch = 0;
+const sseInvalidationListeners = new Set<() => void>();
+/** True while `/api/events` SSE push stream is connected and delivering heartbeats. */
+export const isSseHealthy = (): boolean => sseHealthy;
+/** Monotonic invalidation epoch bumped on server `cycle`/`mine`/`door` pushes and reconnect gaps. */
+export const sseInvalidationEpoch = (): number => sseEpoch;
+export function setSseHealthy(healthy: boolean): void {
+  sseHealthy = healthy;
+}
+export function onSseInvalidation(fn: () => void): () => void {
+  sseInvalidationListeners.add(fn);
+  return () => void sseInvalidationListeners.delete(fn);
+}
+export function bumpSseInvalidation(): void {
+  sseEpoch += 1;
+  ahead.clear();
+  for (const fn of [...sseInvalidationListeners]) {
+    try {
+      fn();
+    } catch {
+      // never break event dispatch
+    }
+  }
+}
 /** Optional synchronous fallback into api.ts's principal-scoped fresh/session cache so useRead
  * paints on frame 0 even when another component or prefetcher populated the cache first. */
 export type FreshSeed = { value: unknown; at: number; fresh?: boolean };
@@ -47,6 +75,8 @@ onSessionReset(() => {
   keptBytes = 0;
   door = null;
   sizes.clear();
+  sseHealthy = false;
+  sseEpoch += 1;
 });
 
 /** The door value the kept reads belong to (null: none known). */
@@ -74,6 +104,8 @@ export function forgetKeptReads(): void {
   ahead.clear();
   keptBytes = 0;
   door = null;
+  sseHealthy = false;
+  sseEpoch += 1;
 }
 
 function keyOf(key: string): string {
@@ -122,13 +154,13 @@ export function keptAt(key: string): number | null {
 }
 
 /** Keep what `key` read, the newest last (the oldest go past MOST_KEPT_BYTES). `bytes`: its length when known. */
-export function keepRead(key: string, value: unknown, shown = true, bytes?: number, at = Date.now()): void {
+export function keepRead(key: string, value: unknown, shown = true, bytes?: number, at = Date.now(), sseEpochOverride?: number): void {
   bytes = bytes ?? sizes.get(key) ?? DEFAULT_BYTES;
   const k = keyOf(key);
   const had = kept.get(k);
   if (had) keptBytes -= had.bytes;
   kept.delete(k);
-  kept.set(k, { value, at, shown, bytes });
+  kept.set(k, { value, at, shown, bytes, sseEpoch: sseEpochOverride ?? sseEpoch, writeEpoch: epoch });
   keptBytes += bytes;
   while (keptBytes > MOST_KEPT_BYTES && kept.size > 1) {
     const oldest = kept.keys().next().value as string;
@@ -143,7 +175,7 @@ export function hydrateRead(key: string, value: unknown, at: number, bytes: numb
   if (viewingAs()) return;
   const have = kept.get(keyOf(key));
   if (have && have.at >= at) return;
-  keepRead(key, value, true, bytes, at);
+  keepRead(key, value, true, bytes, at, -1);
 }
 
 /** Read `key` ahead (a link to its page is hovered or focused), once: nothing when it was
@@ -151,7 +183,7 @@ export function hydrateRead(key: string, value: unknown, at: number, bytes: numb
 export function readAhead(key: string, load: (signal: AbortSignal) => Promise<unknown>, force = false): void {
   const k = keyOf(key);
   const have = kept.get(k);
-  if (ahead.has(k) || (!force && have && Date.now() - have.at < AHEAD_FRESH_MS)) return;
+  if (ahead.has(k) || (!force && have && have.sseEpoch === sseEpoch && Date.now() - have.at < AHEAD_FRESH_MS)) return;
   const began = epoch;
   let read: Promise<unknown>;
   try {
@@ -160,7 +192,7 @@ export function readAhead(key: string, load: (signal: AbortSignal) => Promise<un
     return;
   }
   const p = read.then((v) => {
-    if (ahead.get(k) === p && began === epoch) keepRead(key, v, false); // not an answer read before a change of yours
+    if (ahead.get(k) === p && began === epoch && keyOf(key) === k) keepRead(key, v, false); // not an answer read before a change of yours
     return v;
   });
   ahead.set(k, p);
@@ -170,12 +202,18 @@ export function readAhead(key: string, load: (signal: AbortSignal) => Promise<un
   p.then(gone, gone);
 }
 
+function isKeptFresh(have: { at: number; shown: boolean; sseEpoch: number; writeEpoch: number }): boolean {
+  if (have.sseEpoch !== sseEpoch || have.writeEpoch !== epoch) return false;
+  const age = Date.now() - have.at;
+  return (!have.shown && age < AHEAD_FRESH_MS) || (sseHealthy && age < SSE_FRESH_MS);
+}
+
 function initialRead<T>(key: string): { data: T | null; at: number | null } {
   const k = keyOf(key);
   const have = kept.get(k);
   if (have !== undefined) {
-    const freshAhead = !have.shown && Date.now() - have.at < AHEAD_FRESH_MS;
-    return { data: have.value as T, at: freshAhead ? null : have.at };
+    const freshNow = isKeptFresh(have);
+    return { data: have.value as T, at: freshNow ? null : have.at };
   }
   const seed = freshPeeker?.(key, { allowSessionStorage: false });
   if (seed) {
@@ -216,9 +254,10 @@ export function useRead<T>(key: string, load: (signal: AbortSignal) => Promise<T
     setError(null);
     const k = keyOf(key);
     let have = kept.get(k);
-    if (round === 0 && have && !have.shown && Date.now() - have.at < AHEAD_FRESH_MS) {
-      // read ahead a moment ago and not shown yet: it is current, no second request
+    if (round === 0 && have && isKeptFresh(have)) {
+      // read ahead a moment ago, or validated by a live healthy SSE stream with no invalidations: zero-wire hit
       have.shown = true;
+      shownAt.current = have.at;
       return;
     }
     if (round === 0 && !have) {
@@ -235,6 +274,7 @@ export function useRead<T>(key: string, load: (signal: AbortSignal) => Promise<T
     }
     if (have) have.shown = true;
     const began = epoch;
+    const beganSse = sseEpoch;
     const pending = round === 0 ? ahead.get(k) : undefined;
     running.current = true;
     ((pending as Promise<T> | undefined) ?? (have ? quietly(() => loadRef.current(ctl.signal)) : loadRef.current(ctl.signal))).then(
@@ -246,8 +286,8 @@ export function useRead<T>(key: string, load: (signal: AbortSignal) => Promise<T
           setRound((n) => n + 1);   // that answer may predate the server's change; never show it as current
           return;
         }
-        if (began !== epoch) {
-          // a change of yours was sent after this read started: its answer may be the older one; read again
+        if (began !== epoch || beganSse !== sseEpoch || k !== keyOf(key)) {
+          // This read predates a write, server event or reader change.
           setRound((n) => n + 1);
           return;
         }

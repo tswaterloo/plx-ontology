@@ -40,7 +40,7 @@ export function InsightNewsList({ most = 5 }: { most?: number }) {
         {items.slice(0, most).map((n) => (
           <li key={n.run_id} className="flex items-baseline gap-3 py-1" data-testid="insight-news-row">
             <p className="min-w-0 flex-1 text-[13px] leading-5">
-              <Link href={`/insights#insight-${n.insight_id}`} className="font-medium hover:underline">{n.title}</Link>
+              <Link prefetch={false} href={`/insights#insight-${n.insight_id}`} className="font-medium hover:underline">{n.title}</Link>
               <span className="ml-2 text-muted">{n.said}</span>
               <span className="ml-2 text-[12px] text-muted">{formatDateTime(n.ran_at)}</span>
             </p>

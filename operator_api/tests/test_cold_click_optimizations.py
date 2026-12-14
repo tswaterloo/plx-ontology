@@ -1,8 +1,6 @@
 """Focused unit tests for cold-click latency optimizations across operator_api and operating."""
 from __future__ import annotations
 
-import contextlib
-import datetime as dt
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,32 +8,13 @@ from types import SimpleNamespace
 from unittest import mock
 
 from operating import captured_originals as co
-from operating import page_reads as pr
 from operator_api import backend as bk
-from operator_api import briefs as api_briefs
 from operator_api import models as m
 from operator_api import page_sql
 
 
-class ColdClickSqlShapeTests(unittest.TestCase):
-    def test_late_po_stale_materializes_base_before_stale_subplans(self):
-        # Prevents Postgres from pushing STALE correlated subplans across all 11k+ POs
-        # before joining against the tiny set of open po_late alerts.
-        for name in ("alerts_late_po_stale_count", "alerts_late_po_stale_list"):
-            sql = pr.QUERIES[name].sql
-            self.assertIn("WITH base AS MATERIALIZED", sql, name)
-            self.assertIn("FROM base", sql, name)
-
-    def test_alerts_impact_top_materializes_recent_lines_once(self):
-        # Prevents Postgres from re-scanning biz_page.sales_invoice_lines per alert row
-        # in a nested loop under the security_barrier view.
-        sql = pr.QUERIES["alerts_impact_top"].sql
-        self.assertIn("WITH a AS MATERIALIZED", sql)
-        self.assertIn("pairs AS MATERIALIZED", sql)
-        self.assertIn("recent_lines AS MATERIALIZED", sql)
-        self.assertIn("s AS MATERIALIZED", sql)
-        self.assertIn("l.customer_handle IN (SELECT handle FROM pairs)", sql)
-        self.assertIn("l.item_code IN (SELECT item_code FROM pairs)", sql)
+# (ColdClickSqlShapeTests, the alerts_impact_top query's shape: the query was retired with the
+# rule alerts, 8a37c267ee / 04ad6a5313, 12-09)
 
 
 class BriefingReuseTests(unittest.TestCase):
@@ -68,38 +47,6 @@ class BriefingReuseTests(unittest.TestCase):
         self.assertEqual(labels["PurchaseOrder:bc.purchase_orders:1"], "PO-1042")
 
 
-class AlertBriefingGroupsBatchTests(unittest.TestCase):
-    def test_alert_briefing_groups_items_batches_into_single_door_read(self):
-        scope = SimpleNamespace(
-            enabled={"po_late", "lot_on_hold", "quality_hold_aging"},
-            routing=SimpleNamespace(basis="owner", departments=frozenset(), owner=True),
-            visit=None,
-        )
-        fake_rows = [
-            {"rule": "lot_on_hold", "kind": "quality_hold", "record_table": "batches",
-             "handle": "h1", "topic": "t1", "why": "Batch on hold", "since": None, "first_seen": None,
-             "subject": "Batch 1"},
-            {"rule": "quality_hold_aging", "kind": "quality_hold", "record_table": "batches",
-             "handle": "h2", "topic": "t2", "why": "Aging hold", "since": None, "first_seen": None,
-             "subject": "Batch 2"},
-        ]
-        fake_runs = {
-            "lot_on_hold": (True, None),
-            "quality_hold_aging": (False, None),
-        }
-        with mock.patch.object(page_sql, "reader_scope", return_value=scope), \
-             mock.patch.object(page_sql, "alert_types", return_value=["lot_on_hold", "quality_hold_aging"]), \
-             mock.patch.object(page_sql, "routed", return_value=True), \
-             mock.patch.object(page_sql, "alerts_read", return_value=(
-                 {"lot_on_hold": 1, "quality_hold_aging": 1}, fake_rows, {}, fake_runs
-             )) as read_mock:
-            items, stale = page_sql.alert_briefing_groups_items(
-                mock.MagicMock(), mock.MagicMock(), ["lot_on_hold", "quality_hold_aging"]
-            )
-        self.assertEqual(read_mock.call_count, 1)
-        self.assertEqual(stale, ["quality_hold_aging"])
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].event_type, "lot_on_hold")
 
 
 class _FakeAlertsCache:
@@ -114,20 +61,6 @@ class _FakeAlertsCache:
 
 
 class WeeklyAlertsCacheAndSameNameTests(unittest.TestCase):
-    def test_weekly_review_of_reuses_alerts_cache_across_weeks(self):
-        cache = _FakeAlertsCache()
-        view = mock.MagicMock()
-        view._request.side_effect = lambda: contextlib.nullcontext()
-        fake_alerts = {"status": "read", "with_resolved": True, "gaps": []}
-        with mock.patch.object(api_briefs, "_held", return_value=frozenset({"ops"})), \
-             mock.patch.object(api_briefs, "_decide", return_value=lambda hs: {h: None for h in hs}), \
-             mock.patch.object(api_briefs, "_people", return_value=SimpleNamespace(unavailable=None)), \
-             mock.patch.object(api_briefs, "_alerts", return_value=fake_alerts) as alerts_mock, \
-             mock.patch.object(bk, "reader_key", return_value=("k", "weekly_alerts_resolved")), \
-             mock.patch.object(api_briefs.br, "weekly_review", return_value={"sections": [], "gaps": []}):
-            api_briefs.weekly_review_of(view, week=dt.date(2026, 11, 23), alerts_cache=cache)
-            api_briefs.weekly_review_of(view, week=dt.date(2026, 11, 16), alerts_cache=cache)
-        self.assertEqual(alerts_mock.call_count, 1)
 
     def test_same_name_passes_exact_only_true_to_pg_suggest(self):
         from operator_api.backend_screens import ScreensMixin

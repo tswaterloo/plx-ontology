@@ -11,7 +11,7 @@ import { desktopStore } from "./desktop";
 import { noteAnswerHeaders } from "./read-store";
 import { onSessionReset } from "./session-cache";
 import { SseParser } from "./sse";
-import { activeReadKeys, keptKeys, readAhead, rereadActive } from "./use-read";
+import { activeReadKeys, bumpSseInvalidation, keptKeys, readAhead, rereadActive, setSseHealthy } from "./use-read";
 import { viewingAs } from "./view-as";
 
 const FIRST_BACKOFF_MS = 1000;
@@ -134,10 +134,12 @@ export function refreshStoredReads(spread = false): void {
 export function handlePageEvent(name: string, data: unknown): void {
   const body = (data ?? {}) as Record<string, unknown>;
   if (name === "cycle" || name === "mine") {
+    bumpSseInvalidation();
     refreshStoredReads(false);
     return;
   }
   if (name === "door" && typeof body.door === "string") {
+    bumpSseInvalidation();
     // The same fail-closed door rule as every API answer: a moved door wipes before use.
     noteAnswerHeaders(new Headers({ "X-PLX-Door": body.door }));
     rereadActive();
@@ -164,8 +166,10 @@ async function oneStream(onHealthy: () => void): Promise<void> {
   }
   if (!response.ok || !response.body) throw new Error(`events ${response.status}`);
   onHealthy();
+  setSseHealthy(true);
   if (missed) {
     missed = false;
+    bumpSseInvalidation();
     refreshStoredReads(true);   // a network/server gap: catch up over a minute
   }
   const reader = response.body.getReader();
@@ -182,6 +186,7 @@ async function oneStream(onHealthy: () => void): Promise<void> {
     const { value, done } = chunk;
     if (done) break;
     onHealthy();
+    setSseHealthy(true);
     for (const event of parser.push(decoder.decode(value, { stream: true }))) {
       try {
         handlePageEvent(event.event, JSON.parse(event.data));
@@ -203,6 +208,7 @@ async function loop(): Promise<void> {
     } catch {
       missed = true;
     } finally {
+      setSseHealthy(false);
       current = null;
     }
     if (stopped) break;
@@ -223,6 +229,7 @@ export function startEvents(): void {
 /** End it (sign-out/session reset); no stream or catch-up read outlives the session. */
 export function stopEvents(): void {
   stopped = true;
+  setSseHealthy(false);
   current?.abort();
   for (const t of timers) clearTimeout(t);
   timers.clear();

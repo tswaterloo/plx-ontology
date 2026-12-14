@@ -32,9 +32,15 @@ NAMED = 6              # check ids named in the line; the count covers all
 
 
 def _status(state: Path) -> Optional[Mapping[str, Any]]:
+    """The last run's status; None only when no run wrote one. A file that exists but cannot
+    be read is said as such (12-10: an unreadable file read as "has not run")."""
     try:
         value = json.loads((state / "numbers-check" / "status.json").read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        return {"unreadable_status": type(exc).__name__}
+    except ValueError:
         return None
     return value if isinstance(value, dict) else None
 
@@ -73,6 +79,11 @@ def numbers_check(state: Path, now: datetime, installed: bool) -> Optional[Check
             return None
         check = _check(NAME, None, 0, True, "numbers", "installed but has not run: nobody "
                        "checks the numbers people are shown against the database")
+        check["level"] = "high"
+        return check
+    if status.get("unreadable_status"):
+        check = _check(NAME, None, 0, True, "numbers", "the number check's status cannot be "
+                       f"read here ({status['unreadable_status']}): its result is not known")
         check["level"] = "high"
         return check
     seen = _parse(status.get("checked_at"))

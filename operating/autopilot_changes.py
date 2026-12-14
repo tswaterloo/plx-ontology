@@ -66,8 +66,8 @@ KEY_CHARS = 120             # a free-text key (a task's title) as the line carri
 @dataclass(frozen=True)
 class Habit:
     """Who did the step before: ``column`` of the stage's row on the records whose ``events``
-    fell in the days (``view`` set), or ``who`` of the ``entry`` rows of ``biz.records``
-    keyed on those days (``day``: a Sage date, YYYYMMDD)."""
+    fell in the days (``view`` set), or ``who`` of the ``entry`` type's source rows
+    (``rel_rows``) keyed on those days (``day``: a Sage date, YYYYMMDD)."""
     column: str = ""
     events: tuple[str, ...] = ()
     entry: str = ""
@@ -77,7 +77,7 @@ class Habit:
 
 @dataclass(frozen=True)
 class Entry:
-    """A ``biz.records`` row of ``type`` naming the record's key in ``key`` that shows the step
+    """A row of the ``Rel*`` ``type``'s source table (``rel_rows``) naming the record's key in ``key`` that shows the step
     done once keyed: on ``day`` (a Sage date) at ``clock`` (a Sage time, HHMMSScc, US
     Eastern)."""
     type: str
@@ -202,20 +202,39 @@ def _sage_clock(at: datetime) -> tuple[str, int]:
     return local.strftime("%Y%m%d"), ((local.hour * 100 + local.minute) * 100 + local.second) * 100
 
 
+def _raw(type_id: str, *props: str) -> tuple[str, list[str]]:
+    """The source view a ``Rel*`` type's records are rows of and the columns of ``props``
+    (``rel_rows``: its records are read from the raw rows, never ``records``' copies)."""
+    from operating import rel_rows
+    b = rel_rows.catalog().binding_of(type_id)
+    if b is None:
+        raise LookupError(f"{type_id}: no source table its records are rows of")
+    cols = dict((name, column) for name, column, _t, _m in b.props)
+    missing = [p for p in props if p not in cols]
+    if missing:
+        raise LookupError(f"{type_id}: no column for {', '.join(missing)}")
+    return b.view, ['"' + cols[p].replace('"', '""') + '"' for p in props]
+
+
+# a row the source still holds (the records' rule: a row marked missing or deleted is none)
+_LIVE = "_missing_from_source_since IS NULL AND _deleted_in_source IS NULL"
+
+
 def _entered(pg: Any, entry: Entry, keys: Sequence[str], at: datetime) -> dict[str, str]:
     """Per key an ``entry`` row names, the newest day (YYYYMMDD) one was keyed by ``at``. Any
-    row counts (it only hides a record, never shows one)."""
+    row counts (it only hides a record, never shows one): the source table's rows read whole
+    (``raw_sources.service_read``, the people rule's rows too)."""
     if not keys:
         return {}
+    from operating.pg import raw_sources
+    view, (key, d, clock_col) = _raw(entry.type, entry.key, entry.day, entry.clock)
     day, clock = _sage_clock(at)
+    raw_sources.service_read(pg, [view], owner=True)
     rows = pg.execute(
-        "SELECT trim(fields->>%(key)s), max(fields->>%(day)s) FROM biz.records "
-        "WHERE type = %(type)s AND trim(fields->>%(key)s) = ANY(%(keys)s) "
-        "AND (fields->>%(day)s < %(today)s OR (fields->>%(day)s = %(today)s "
-        "AND fields->>%(clock)s ~ '^[0-9]+$' AND (fields->>%(clock)s)::bigint <= %(now)s)) "
-        "GROUP BY 1",
-        {"key": entry.key, "type": entry.type, "keys": list(keys), "day": entry.day,
-         "today": day, "clock": entry.clock, "now": clock}).fetchall()
+        f"SELECT trim({key}), max({d}) FROM {view} WHERE {_LIVE} "
+        f"AND trim({key}) = ANY(%(keys)s) AND ({d} < %(today)s OR ({d} = %(today)s "
+        f"AND {clock_col} ~ '^[0-9]+$' AND ({clock_col})::bigint <= %(now)s)) GROUP BY 1",
+        {"keys": list(keys), "today": day, "now": clock}).fetchall()
     return {r[0]: str(r[1] or "") for r in rows}
 
 
@@ -267,13 +286,15 @@ def _habit_counts(pg: Any, stage: Stage, at: datetime) -> list[tuple[str, int]]:
     with pg.transaction():
         pg.execute("SET LOCAL statement_timeout = %s" % int(STATEMENT_MS))
         if habit.entry:
+            # the entries the AI may read: the source table's rows as a full reader reads
+            # them under the people rule (``raw_sources.service_read``)
+            from operating.pg import raw_sources
+            view, (who, d) = _raw(habit.entry, habit.who, habit.day)
+            raw_sources.service_read(pg, [view], owner=False)
             return list(pg.execute(
-                "SELECT trim(r.fields->>%(who)s), count(*) FROM biz.records r "
-                "JOIN biz.access_classes a ON a.id = r.access_class "
-                "WHERE r.type = %(type)s AND r.ai_ok AND NOT a.blocked "
-                "AND r.fields->>%(day)s >= %(lo)s AND r.fields->>%(day)s < %(hi)s GROUP BY 1",
-                {"who": habit.who, "type": habit.entry, "day": habit.day,
-                 "lo": start.strftime("%Y%m%d"), "hi": end.strftime("%Y%m%d")}).fetchall())
+                f"SELECT trim({who}), count(*) FROM {view} WHERE {_LIVE} "
+                f"AND {d} >= %(lo)s AND {d} < %(hi)s GROUP BY 1",
+                {"lo": start.strftime("%Y%m%d"), "hi": end.strftime("%Y%m%d")}).fetchall())
         return list(pg.execute(f"""
             WITH ev AS MATERIALIZED (
               SELECT DISTINCT eo.object_id FROM ontology.events e

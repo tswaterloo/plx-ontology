@@ -39,8 +39,16 @@ class _FakePG:
         stale_po_chase: bool = False,
         unactionable_promise: bool = False,
         pilot_flagged: int = 0,
+        model_alerts: int = 3,
+        model_alert_orphans: int = 0,
+        retired_rule_alerts: int = 0,
     ) -> None:
         self.pilot_flagged = pilot_flagged
+        # the open alerts as the model judged them (rule model_alert, 12-09): how many, how
+        # many name no record the business model holds, and open rows of a retired rule
+        self.model_alerts = model_alerts
+        self.model_alert_orphans = model_alert_orphans
+        self.retired_rule_alerts = retired_rule_alerts
         self.late_pos = late_pos
         self.po_late_alerts = po_late_alerts
         self.po_pilot_leaks = po_pilot_leaks
@@ -53,6 +61,12 @@ class _FakePG:
         s = " ".join(sql.split())
         if s.startswith("SELECT to_regclass"):
             return _FakeCursor([(True,)])
+        if "FROM biz.alerts a WHERE a.state = 'open' AND a.rule = %s AND NOT EXISTS" in s:
+            return _FakeCursor([(self.model_alert_orphans,)])
+        if s.endswith("FROM biz.alerts WHERE state = 'open' AND rule = %s"):
+            return _FakeCursor([(self.model_alerts,)])
+        if s.endswith("FROM biz.alerts WHERE state = 'open' AND rule <> %s"):
+            return _FakeCursor([(self.retired_rule_alerts,)])
         if "SELECT count(DISTINCT p.handle) FROM biz.purchase_orders" in s:
             return _FakeCursor([(self.late_pos,)])
         if "SELECT count(DISTINCT handle) FROM biz.alerts WHERE rule = 'po_late'" in s:
@@ -151,7 +165,12 @@ class SurfaceTruthTests(unittest.TestCase):
         self.assertTrue(report["overall"]["all_ok"], report["below_bar"])
         home, alerts = report["surfaces"]["home"], report["surfaces"]["alerts"]
         self.assertEqual(home["details"]["home_po_late_pilot_flagged"], 1)
-        self.assertEqual(alerts["details"]["po_alerts_pilot_flagged"], 1)
+        # alerts are the model's judgement since 12-09 (8a37c267ee): checked by whether each
+        # names a record the business model holds, not against the retired PO rules
+        self.assertEqual({k: alerts["details"][k] for k in (
+            "model_alerts_open", "model_alerts_without_record", "other_rule_alerts_open")},
+            {"model_alerts_open": 3, "model_alerts_without_record": 0,
+             "other_rule_alerts_open": 0})
         self.assertEqual(alerts["issues"], [])
 
     def test_clean_run_passes_all_seven_surfaces_and_formats_score_row(self) -> None:
@@ -175,8 +194,14 @@ class SurfaceTruthTests(unittest.TestCase):
             so_non_live_leaks=3,
             stale_po_chase=True,
             unactionable_promise=True,
+            model_alert_orphans=2,
+            retired_rule_alerts=1,
         )
         report = st.run(pg, pilots=("vince@petrasoap.com",))
+        issues = report["surfaces"]["alerts"]["issues"]
+        self.assertIn("2 of 3 open model alerts name no record the business model holds",
+                      issues)
+        self.assertIn("1 open alerts of a retired rule are still in the table", issues)
         self.assertTrue(report["page_alert"])
         self.assertFalse(report["overall"]["all_ok"])
         flagged = {b["surface"] for b in report["below_bar"]}

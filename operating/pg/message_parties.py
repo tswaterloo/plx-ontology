@@ -4,29 +4,26 @@ links: the mail addresses on a message, and the party names its text spells.
 ``biz.emails.customers`` / ``suppliers`` held only the ontology's own links (the sender
 step's, a record number's). A customer's mail from a colleague's address, a reply copying a
 supplier, and a Teams message naming a customer were linked to nothing, so a roll-up from a
-customer to everything said about it missed them. This module adds two rules, both
-general (read from the party rows, no name or domain is written here) and conservative:
+customer to everything said about it missed them. Two kinds of key can link a message:
 
-* **Domain** (mail): a participant address (sender, to, cc) whose registrable domain is
-  held by exactly one party (a customer's or supplier's stored ``email`` or ``website``;
-  same-name rows are one party) links the message to that party. Never a shared mail
-  provider (``ontology.mentions.shared_mail_domain``), one of our own domains (the staff
-  table's), a domain two different parties hold, or a message with more than
-  ``MAX_DOMAINS`` participant domains (a broadcast tells nothing of one party).
-* **Name** (mail subject, Teams text): the party's whole normalized name
-  (``identity_scoring.normalize_name``) as a run of words. Never a name of generic words
-  only, a one-word name under ``MIN_SINGLE`` letters or that starts another party's name
-  (``Sunrise`` of ``Sunrise Foods``), a name that is one of ours, or a name spelled in more
-  than ``MAX_NAME_HITS`` messages (a bound above the busiest customer's mail), or a name
-  spelled in mail from ``MAX_SPREAD`` or more different sender domains (a common word that
-  names a placeholder customer is written by everyone; a customer's name by its own
-  correspondents). The spread is read from the mail table's header words
-  (``common_names``) and applies to Teams
-  too: Teams has no senders of its own to tell by.
+* **Domain** (mail): a participant address (sender, to, cc) on a registrable domain that
+  party rows hold (a customer's or supplier's stored ``email`` or ``website``, a BC contact
+  related to it); never one of our own domains (the staff table's).
+* **Name** (mail subject, Teams text): a party's whole normalized name
+  (``identity_scoring.normalize_name``) as a run of words; a name inside a longer name also
+  spelled there is part of that name.
 
-Run by ``fill`` and ``refresh_changed`` on the rows they write, and as ``python3 -m
+WHO DECIDES: the model. A key links a message to a party row only where
+``operating.pg.link_judge`` judged that key a link to that row (``biz.link_judgements``,
+read once per run); a key judged not_link or cannot_tell, or not judged yet, links nothing
+and is counted by why (``held``; the unjudged keys are kept in the table's marks and alarmed
+by ``ops_alarms`` until the judge reads them). No word list, letter count, message count or
+sender spread decides: those are evidence the model reads.
+
+Run by ``fill`` and ``refresh_changed`` on the rows they write, by ``link_judge apply`` on the
+rows a changed judgement bears on (``redecide``), and as ``python3 -m
 operating.pg.message_parties`` (``measure`` counts and writes nothing; ``apply`` writes the
-union of the stored links and these rules). Stdlib plus psycopg."""
+union of the stored links and the judged keys). Stdlib plus psycopg."""
 from __future__ import annotations
 
 import json
@@ -38,22 +35,16 @@ from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from operating.crypto import identity
 
-MAX_DOMAINS = 8
-MIN_SINGLE = 6
-MAX_NAME_HITS = 40000
-MAX_WORDS = 6
-MAX_SPREAD = 50
-SPREAD_TTL = 6 * 3600
 BATCH = 20000
-RULES = {"max_domains": MAX_DOMAINS, "min_single": MIN_SINGLE, "max_name_hits": MAX_NAME_HITS,
-         "max_words": MAX_WORDS, "max_spread": MAX_SPREAD}
+# the rule's version (``business_comms.links_rule``): the judgements' reading version
+RULES = {"judged_by": "operating.pg.link_judge"}
 _ADDR = re.compile(r"[A-Za-z0-9._%+'-]+@([A-Za-z0-9.-]+\.[A-Za-z]{2,})")
 _KINDS = ("customer", "supplier")
 _TABLES = {"customer": "customers", "supplier": "suppliers"}
 
 
-# English function words: a name made mostly of them ("For and Against", "No Pong"'s "no")
-# is a phrase people write, not one party
+# English function words: evidence for the link judge (``link_judge.name_candidates``) and
+# ``party_keys``; never a verdict here
 FUNCTION_WORDS = frozenset(
     "a an and are as at be but by can do dont for from had has have he her his i if in is it "
     "its me my no not of on one or our she so that the their them there they this to up us "
@@ -63,61 +54,28 @@ FUNCTION_WORDS = frozenset(
 
 
 class PartyIndex:
-    """What the party rows say: domain -> parties, normalized name -> parties."""
+    """Every domain and name a party row holds (``link_judge.keys``) and, per key, the rows the
+    model judged it a link to (``judged``: (kind, key, party kind, handle) -> verdict)."""
 
-    def __init__(self, parties: Iterable[Mapping[str, Any]], own_domains: Iterable[str] = ()):
-        from ontology import mentions, sender_parties as sp
+    def __init__(self, parties: Iterable[Mapping[str, Any]], own_domains: Iterable[str] = (),
+                 judged: Mapping[tuple, str] | None = None):
         from ontology.identity_scoring import normalize_name
+        from operating.pg import link_judge
         self._norm = normalize_name
-        self.own = {mentions.registrable_domain(d.lower()) for d in own_domains if d}
-        by_domain: dict[str, dict[str, set]] = defaultdict(lambda: defaultdict(set))
-        by_name: dict[str, set] = defaultdict(set)
-        parties = list(parties)
-        staff = {normalize_name(n) for p in parties for n in p.get("people", ())}
-        for p in parties:
-            if "people" in p:
-                continue
-            entity = normalize_name(p.get("name")) or p["handle"]
-            held = set()
-            for text in (p.get("email"), ):
-                held.update(m.group(1).lower() for m in _ADDR.finditer(text or ""))
-            site = mentions.website_domain(p.get("website"))
-            if site:
-                held.add(site)
-            regs = {mentions.registrable_domain(d) for d in held}
-            for reg in regs:
-                if reg and not mentions.shared_mail_domain(reg) and reg not in self.own:
-                    by_domain[reg][entity].add((p["kind"], p["handle"]))
-            # a row kept under a staff address (a person's own customer row, a test row)
-            # names nobody outside the company
-            if entity != p["handle"] and p.get("active", True) and not regs & self.own:
-                by_name[entity].add((p["kind"], p["handle"]))
-        # one party per domain: every row of it carries the same normalized name
-        self.domains: dict[str, tuple] = {d: tuple(sorted(next(iter(e.values()))))
-                                          for d, e in by_domain.items() if len(e) == 1}
-        self.ambiguous_domains = sum(1 for e in by_domain.values() if len(e) > 1)
-        firsts: dict[str, set] = defaultdict(set)
-        for name in by_name:
-            firsts[name.split(" ")[0]].add(name)
-        generic = sp._GENERIC
-        own_labels = {d.split(".")[0] for d in self.own}
-        self.names: dict[str, tuple] = {}
-        for name, holders in by_name.items():
-            words = name.split(" ")
-            if len(words) > MAX_WORDS or name in staff or any(len(w) < 2 for w in words) \
-                    or sum(w in generic or w in FUNCTION_WORDS for w in words) * 2 >= len(words):
-                continue
-            if len(words) == 1 and (len(name) < MIN_SINGLE or len(firsts[name]) > 1):
-                continue
-            if any(len(w) >= 4 and w in label for label in own_labels for w in words):
-                continue
-            self.names[name] = tuple(sorted(holders))
-        self.max_len = max((len(n.split(" ")) for n in self.names), default=1)
+        by_domain, by_name, _ = link_judge.keys(list(parties), own_domains)
+        judged = judged or {}
+        self.state: dict[tuple[str, str], str] = {}
 
-    def drop(self, names: Iterable[str]) -> None:
-        """Remove names (the common ones) from the usable set."""
-        for n in names:
-            self.names.pop(n, None)
+        def served(kind: str, key: str, holders: Sequence[Mapping[str, Any]]) -> tuple:
+            verdicts = [judged.get((kind, key, h["kind"], h["handle"])) for h in holders]
+            linked = tuple(sorted({(h["kind"], h["handle"]) for h, v in zip(holders, verdicts)
+                                   if v == "link"}))
+            self.state[(kind, key)] = ("link" if linked else "unjudged" if None in verdicts
+                                       else "not_link" if "not_link" in verdicts
+                                       else "cannot_tell")
+            return linked
+        self.domains = {d: served("comm_domain", d, hs) for d, hs in by_domain.items()}
+        self.names = {n: served("comm_name", n, hs) for n, hs in by_name.items()}
         self.max_len = max((len(n.split(" ")) for n in self.names), default=1)
 
     def parties_of_domains(self, domains: Iterable[str]) -> set:
@@ -140,6 +98,20 @@ class PartyIndex:
         # ("Express Car Wash" inside "Royal Coach Express Car Wash"): the longest stays
         return {run for a, b, run in spans
                 if not any(c <= a and b <= d and (d - c) > (b - a) for c, d, _ in spans)}
+
+
+def _held(index: PartyIndex, kind: str, hits: Mapping[str, int]) -> dict[str, Any]:
+    """Keys a pass found in messages that link nothing, by why (counts; the unjudged keys
+    themselves, for the judge and the alarm)."""
+    out: dict[str, Any] = {"not_link": 0, "cannot_tell": 0, "unjudged": []}
+    for key in hits:
+        state = index.state.get((kind, key), "unjudged")
+        if state == "unjudged":
+            out["unjudged"].append(key)
+        elif state != "link":
+            out[state] += 1
+    out["unjudged"].sort()
+    return out
 
 
 ACTIVE = {"customer": ("sales_orders", "sales_invoices", "customer_balances"),
@@ -189,59 +161,38 @@ def load_parties(conn: Any) -> tuple[list[dict], list[str]]:
     return rows, own
 
 
-_SPREAD: dict[str, Any] = {"at": 0.0, "key": None, "common": frozenset()}
-
-
-def common_names(conn: Any, names: Iterable[str]) -> frozenset:
-    """The names written in mail from ``MAX_SPREAD`` or more different sender domains
-    (the mail table's header words, one phrase probe per name by its index). Kept
-    ``SPREAD_TTL`` seconds per process and name set: a refresh decides a few rows and must
-    not read this each time. Nothing is common while ``biz.emails`` is not built."""
-    import time
-    names = sorted(set(names))
-    key = hash(tuple(names))
-    now = time.monotonic()
-    if _SPREAD["key"] == key and now - _SPREAD["at"] < SPREAD_TTL:
-        return _SPREAD["common"]
-    if conn.execute("SELECT to_regclass('biz.emails') IS NULL").fetchone()[0]:
-        return frozenset()
-    rows = conn.execute(
-        "SELECT n FROM unnest(%s::text[]) n WHERE (SELECT count(DISTINCT sender_domain) FROM "
-        "(SELECT sender_domain FROM biz.emails WHERE words @@ phraseto_tsquery('simple', n)) "
-        "x) >= %s", (names, MAX_SPREAD)).fetchall()
-    _SPREAD.update(at=now, key=key, common=frozenset(r[0] for r in rows))
-    return _SPREAD["common"]
-
-
 def _chunks(seq: Sequence, n: int) -> Iterator[Sequence]:
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
 
 
-def domain_hits(conn: Any, index: PartyIndex, table: str, where: str) -> dict[str, set]:
-    """object id -> parties of its participant domains (mail), read from the table's own
-    ``domains`` column."""
+def domain_hits(conn: Any, index: PartyIndex, table: str, where: str
+                ) -> tuple[dict[str, set], dict[str, int]]:
+    """(object id -> parties of its participant domains judged links, registrable domain ->
+    messages for every party domain found), read from the table's own ``domains`` column."""
     from ontology import mentions
-    seen: dict[str, tuple] = {}
+    seen: dict[str, str] = {}
     for (d,) in conn.execute(f"SELECT DISTINCT unnest(t.domains) FROM {table} t WHERE {where}"):
         reg = mentions.registrable_domain(d.lower())
         if reg in index.domains:
-            seen[d] = index.domains[reg]
+            seen[d] = reg
     out: dict[str, set] = {}
+    found: dict[str, int] = defaultdict(int)
     if not seen:
-        return out
+        return out, dict(found)
     conn.execute("CREATE TEMP TABLE IF NOT EXISTS mp_seen (domain text PRIMARY KEY)")
     conn.execute("TRUNCATE mp_seen")
     with conn.cursor().copy("COPY mp_seen (domain) FROM STDIN") as cp:
         for d in seen:
             cp.write_row((d,))
     for oid, doms in conn.execute(
-            f"SELECT object_ids[1], domains FROM {table} t WHERE {where} AND cardinality(domains) "
-            f"<= {int(MAX_DOMAINS)} AND domains && ARRAY(SELECT domain FROM mp_seen)"):
-        for d in doms:
-            for party in seen.get(d, ()):
+            f"SELECT object_ids[1], domains FROM {table} t WHERE {where} AND "
+            "domains && ARRAY(SELECT domain FROM mp_seen)"):
+        for reg in {seen[d] for d in doms if d in seen}:
+            found[reg] += 1
+            for party in index.domains[reg]:
                 out.setdefault(oid, set()).add(party)
-    return out
+    return out, dict(found)
 
 
 def _has_col(conn: Any, table: str, col: str) -> bool:
@@ -309,62 +260,62 @@ def own_text(text: str) -> str:
 
 def name_hits(conn: Any, index: PartyIndex, view: str, table: str, where: str
               ) -> tuple[dict[str, set], dict[str, int]]:
-    """object id -> parties its text names; names spelled in more than ``MAX_NAME_HITS``
-    messages are dropped (and counted in the second result)."""
-    per_name: dict[str, list] = defaultdict(list)
+    """(object id -> parties of the names its text spells judged links, name -> messages
+    spelling it, for every party name found)."""
+    out: dict[str, set] = {}
+    found: dict[str, int] = defaultdict(int)
     for oid, text in _texts(conn, view, table, where):
         for name in index.names_in(text):
-            per_name[name].append(oid)
-    out: dict[str, set] = {}
-    dropped: dict[str, int] = {}
-    for name, oids in per_name.items():
-        if len(oids) > MAX_NAME_HITS:
-            dropped[name] = len(oids)
-            continue
-        for oid in oids:
-            out.setdefault(oid, set()).update(index.names[name])
-    return out, dropped
+            found[name] += 1
+            if index.names[name]:
+                out.setdefault(oid, set()).update(index.names[name])
+    return out, dict(found)
 
 
-def infer(conn: Any, view: str, table: str, where: str = "true", index: PartyIndex | None = None,
-          drop_names: Iterable[str] = ()) -> tuple[dict[str, set], dict[str, Any]]:
-    """The parties each row of ``table`` (where ``where``) is with or about. ``drop_names``:
-    names a full pass found in more than ``MAX_NAME_HITS`` messages (kept in the table's
-    marks): a few new rows cannot show that count, so the pass's verdict stands."""
-    common: Sequence[str] = ()
-    if index is None:
-        parties, own = load_parties(conn)
-        index = PartyIndex(parties, own)
-        common = sorted(common_names(conn, index.names))
-        index.drop(common)
-        index.drop(drop_names)
+def judged_index(conn: Any) -> PartyIndex:
+    """The index over the party rows now and the model's judgements now."""
+    from operating.pg import link_judge
+    parties, own = load_parties(conn)
+    return PartyIndex(parties, own, link_judge.verdicts(conn))
+
+
+def infer(conn: Any, view: str, table: str, where: str = "true",
+          index: PartyIndex | None = None) -> tuple[dict[str, set], dict[str, Any]]:
+    """The parties each row of ``table`` (where ``where``) is with or about: the judged keys
+    it carries, then ``comm_links``' own rules. ``held``: the keys found that link nothing, by
+    why."""
+    index = index or judged_index(conn)
     row_where = (
         f"({where}) AND NOT (t.message_type = 'unknownFutureValue' "
         "AND coalesce(btrim(t.said), '') = '' AND coalesce(btrim(t.subject), '') = '')"
         if (view == "teams_messages" and _has_col(conn, table, "message_type")
             and _has_col(conn, table, "said")) else where)
-    got = (domain_hits(conn, index, table, row_where)
-           if (view == "emails" or (view == "teams_messages" and _has_col(conn, table, "domains")))
-           else {})
-    by_name, dropped = name_hits(conn, index, view, table, row_where)
+    got, doms = (domain_hits(conn, index, table, row_where)
+                 if (view == "emails" or (view == "teams_messages"
+                                          and _has_col(conn, table, "domains")))
+                 else ({}, {}))
+    by_name, names = name_hits(conn, index, view, table, row_where)
     n_dom = len(got)
     basis: dict[tuple, tuple] = {}
     for via, found in (("domain", got), ("name", by_name)):
         for oid, ps in found.items():
             for k, h in ps:
-                basis.setdefault((oid, k, h), (via, "medium"))
+                basis.setdefault((oid, k, h), (via, "model"))
     for oid, parties_ in by_name.items():
         got.setdefault(oid, set()).update(parties_)
     from operating.pg import comm_links
     comm = comm_links.infer(conn, view, table, row_where, got, basis)
-    return got, {"basis": basis, "comm_links": comm, "by_domain": n_dom, "by_name": len(by_name), "union": len(got),
-                 "names_dropped": dropped, "common_names": list(common), "usable_names": len(index.names),
-                 "usable_domains": len(index.domains),
-                 "ambiguous_domains": index.ambiguous_domains}
+    held = {"domain": _held(index, "comm_domain", doms), "name": _held(index, "comm_name", names)}
+    return got, {"basis": basis, "comm_links": comm, "by_domain": n_dom,
+                 "by_name": len(by_name), "union": len(got), "held": held,
+                 "unjudged": sorted({*(f"domain:{k}" for k in held["domain"]["unjudged"]),
+                                     *(f"name:{k}" for k in held["name"]["unjudged"])}),
+                 "linking_names": sum(1 for v in index.names.values() if v),
+                 "linking_domains": sum(1 for v in index.domains.values() if v)}
 
 
 def apply(conn: Any, view: str, table: str, where: str = "true", *, write: bool = True,
-          index: PartyIndex | None = None, drop_names: Iterable[str] = ()) -> dict[str, Any]:
+          index: PartyIndex | None = None) -> dict[str, Any]:
     """Union the inferred parties into the rows' ``customers`` / ``suppliers`` (never removes
     a stored link). ``write`` False: count only."""
     needed = ["biz.staff", *(f"biz.{t}" for k in _KINDS for t in
@@ -372,8 +323,8 @@ def apply(conn: Any, view: str, table: str, where: str = "true", *, write: bool 
     missing = [r for r in needed if index is None and conn.execute(
         "SELECT to_regclass(%s) IS NULL", (r,)).fetchone()[0]]
     if missing:   # the party tables are not built yet (a first build): nothing is claimed
-        return {"skipped": f"no {', '.join(missing)}", "rows_updated": 0}
-    got, stats = infer(conn, view, table, where, index, drop_names)
+        return {"skipped": f"no {', '.join(missing)}", "rows_updated": 0, "unjudged": []}
+    got, stats = infer(conn, view, table, where, index)
     changed = 0
     if got:
         conn.execute("DROP TABLE IF EXISTS pg_temp.mp_add")
@@ -403,7 +354,7 @@ def apply(conn: Any, view: str, table: str, where: str = "true", *, write: bool 
     return stats
 
 
-def _stage_links(write: Any, view: str) -> None:
+def _stage_links(write: Any, view: str, where: str = "true") -> None:
     """Temp tables ``mp_r`` (the objects with a link of the table's types or a value held)
     and ``mp_lk`` (their links by ``business_comms._links_sql``, the build's own rule)."""
     from operating.pg import business_comms as bc
@@ -413,11 +364,13 @@ def _stage_links(write: Any, view: str) -> None:
     write.execute("SET LOCAL search_path = ontology, public")
     types = ", ".join(bc.bv_lit(x) for x in spec.types)
     write.execute("DROP TABLE IF EXISTS pg_temp.mp_r")
+    scoped = "" if where == "true" else (
+        f" AND l.from_object IN (SELECT t.object_ids[1] FROM {t} t WHERE {where})")
     write.execute("CREATE TEMP TABLE mp_r AS SELECT DISTINCT l.from_object AS object_id "
                   "FROM links l JOIN objects o ON o.object_id = l.from_object WHERE "
-                  f"l.superseded_at IS NULL AND o.object_type IN ({types}) UNION SELECT "
-                  f"t.object_ids[1] FROM {t} t WHERE t.customers <> '{{}}' OR "
-                  "t.suppliers <> '{}' OR t.records <> '{}'")
+                  f"l.superseded_at IS NULL AND o.object_type IN ({types}){scoped} UNION SELECT "
+                  f"t.object_ids[1] FROM {t} t WHERE ({where}) AND (t.customers <> '{{}}' OR "
+                  "t.suppliers <> '{}' OR t.records <> '{}')")
     write.execute("CREATE INDEX ON mp_r (object_id)")
     write.execute("ANALYZE mp_r")
     write.execute("DROP TABLE IF EXISTS pg_temp.mp_lk")
@@ -426,7 +379,7 @@ def _stage_links(write: Any, view: str) -> None:
     write.execute("ANALYZE mp_lk")
 
 
-def relink(write: Any, view: str, *, dry: bool = False) -> dict[str, Any]:
+def relink(write: Any, view: str, *, dry: bool = False, where: str = "true") -> dict[str, Any]:
     """Set the rows' stored-link columns (``customers``, ``suppliers``, ``records``) to what
     the ontology's links say now (``business_comms._links_sql``, the build's own rule), for
     every row with a link of its type or a value held; only rows that differ are written.
@@ -437,7 +390,7 @@ def relink(write: Any, view: str, *, dry: bool = False) -> dict[str, Any]:
     spec = bc.SPECS[view]
     t = f"{bc.bv.SCHEMA}.{view}"
     with write.transaction():
-        _stage_links(write, view)
+        _stage_links(write, view, where)
         change = ("FROM mp_r r LEFT JOIN mp_lk k ON k.oid = r.object_id WHERE t.object_ids[1] "
                   "= r.object_id AND (t.customers, t.suppliers, t.records) IS DISTINCT FROM "
                   "(coalesce(k.customers, '{}'), coalesce(k.suppliers, '{}'), "
@@ -451,6 +404,22 @@ def relink(write: Any, view: str, *, dry: bool = False) -> dict[str, Any]:
             f"coalesce(k.suppliers, '{{}}'), records = coalesce(k.records, '{{}}') "
             + change).rowcount
     return {"relinked_rows": n}
+
+
+def redecide(write: Any, view: str, where: str) -> dict[str, Any]:
+    """Decide again the party links of the rows ``where`` selects (the rows a changed
+    judgement bears on): their stored links (``relink``), then the judged keys (``apply``),
+    one transaction: readers see the old links or the new, never half."""
+    from operating.pg import business_comms as bc
+    t = f"{bc.bv.SCHEMA}.{view}"
+    with write.transaction():
+        out = relink(write, view, where=where)
+        if view == "teams_messages":   # its own links, as ``redo``
+            from operating.pg import teams_links
+            out["teams_links"] = teams_links.apply(write, t, where)
+        out.update(apply(write, view, t, where))
+    out.pop("basis", None)
+    return out
 
 
 def redo(write: Any, view: str) -> dict[str, Any]:
@@ -467,22 +436,27 @@ def redo(write: Any, view: str) -> dict[str, Any]:
             out["teams_links"] = teams_links.apply(write, t)
         out.update(apply(write, view, t))
         write.execute(f"UPDATE {bc.bv.SCHEMA}.state SET notes = jsonb_set(jsonb_set(notes, "
-                      "'{marks,links}', to_jsonb(%s::text)), '{marks,dropped}', %s::jsonb) "
-                      "WHERE view = %s", (bc.links_rule(spec), json.dumps(sorted(
-                          out.get("names_dropped", {}))), view))
+                      "'{marks,links}', to_jsonb(%s::text)), '{marks,unjudged}', %s::jsonb) "
+                      "WHERE view = %s", (bc.links_rule(spec), json.dumps(
+                          out.get("unjudged", [])), view))
     return out
 
 
 def redo_batched(write: Any, view: str, *, batch: int = 20000, min_free_gb: float | None = None,
-                 path: str = "/data", log: Any = None) -> dict[str, Any]:
+                 path: str = "/data", log: Any = None, budget: Any = None) -> dict[str, Any]:
     """``redo`` for a hand run over the whole table: the decision is staged in temp tables
     (the stored links by the build's rule, the rule-inferred parties; nothing written), then
     the rows that differ are rewritten ``batch`` rows per short transaction, the free space on
     ``path`` read before each (below ``min_free_gb`` it stops, nothing stamped, and the run
     can be repeated: a row already at its target is skipped). The stamp is written last, so a
     refresh never repeats it. ``write`` must be on an autocommit connection (temp tables
-    live across the batches)."""
+    live across the batches). Before each batch it waits on the WAL budget
+    (``wal_budget.Budget``: paused while the standby is too far behind; a rewrite of the
+    emails table's changed rows is GBs of WAL)."""
     import shutil
+    from operating.pg import wal_budget
+    if budget is None:
+        budget = wal_budget.Budget.for_conn(write, job=f"message_parties redo {view}")
     from operating import disk_budget
     from operating.pg import business_comms as bc
     if min_free_gb is None:   # the one disk floor
@@ -519,6 +493,7 @@ def redo_batched(write: Any, view: str, *, batch: int = 20000, min_free_gb: floa
         total = write.execute("SELECT count(*) FROM mp_todo").fetchone()[0]
     done, lo = 0, 1
     while lo <= total:
+        budget.wait()   # between transactions: a paused run holds no lock
         free = shutil.disk_usage(path).free / 1e9
         if free < min_free_gb:
             say(f"stopped: {free:.1f} GB free < {min_free_gb}")
@@ -532,9 +507,8 @@ def redo_batched(write: Any, view: str, *, batch: int = 20000, min_free_gb: floa
         lo += batch
         say(f"{min(lo - 1, total)}/{total} rows, {free:.1f} GB free")
     write.execute(f"UPDATE {bc.bv.SCHEMA}.state SET notes = jsonb_set(jsonb_set(notes, "
-                  "'{marks,links}', to_jsonb(%s::text)), '{marks,dropped}', %s::jsonb) "
-                  "WHERE view = %s", (bc.links_rule(spec), json.dumps(sorted(
-                      stats["names_dropped"])), view))
+                  "'{marks,links}', to_jsonb(%s::text)), '{marks,unjudged}', %s::jsonb) "
+                  "WHERE view = %s", (bc.links_rule(spec), json.dumps(stats["unjudged"]), view))
     return {"rows_updated": done, "rows_to_update": total, "stats": stats}
 
 
@@ -604,8 +578,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"<> '{{}}'), count(*) FROM {table}").fetchone()
         if args.mode == "apply":
             conn.commit()
-        stats["names_dropped"] = dict(sorted(stats["names_dropped"].items(),
-                                             key=lambda kv: -kv[1])[:30])
         print(json.dumps({"view": args.view, "rows": before[3], "customers_before": before[0],
                           "suppliers_before": before[1], "either_before": before[2],
                           "customers_after": after[0], "suppliers_after": after[1],

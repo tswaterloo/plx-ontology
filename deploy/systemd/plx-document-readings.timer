@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX document readings, every 3 hours (reads only the documents no reading covers)
+
+[Timer]
+OnBootSec=20min
+OnCalendar=00/3:41
+Persistent=true
+RandomizedDelaySec=120
+
+[Install]
+WantedBy=timers.target

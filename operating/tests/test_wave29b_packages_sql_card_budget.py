@@ -273,7 +273,7 @@ class Wave29BUnitTests(unittest.TestCase):
             }
             for i in range(220)
         ]
-        # Simulate a wide compare:true measure payload whose post-firewall JSON blows the small window (CLIENT_SHOWN_CHARS)
+        # Simulate a wide comparison payload whose post-firewall JSON blows the small window (CLIENT_SHOWN_CHARS)
         oversized = {
             "result": result_id,
             "scope": "sales_invoice_lines: 220 rows shown",
@@ -283,14 +283,6 @@ class Wave29BUnitTests(unittest.TestCase):
             "profile": {"rows": 220, "exact": True, "shown": 220},
             "truncated": False,
             "views": ["sales_invoice_lines"],
-            "measure": {
-                "id": "sales_revenue",
-                "name": "Sales revenue",
-                "compare": True,
-                "description": "Wide comparative sales revenue breakdown " * 20,
-            },
-            "default_filters": ["is_test = false", "pilot = false"],
-            "excluded": [{"parameter": "pilot", "says": "BC pilot rows", "n": 14, "value": "12345.00"}],
         }
         pre_fw = json.dumps(msr._firewall(oversized, "plx.sql"), ensure_ascii=False, separators=(",", ":"))
         self.assertGreater(len(pre_fw), mse.CLIENT_SHOWN_CHARS)
@@ -347,7 +339,7 @@ class Wave29BUnitTests(unittest.TestCase):
             "jsonrpc": "2.0",
             "id": 7,
             "method": "tools/call",
-            "params": {"name": "plx.sql", "arguments": {"measure": "sales_revenue", "compare": True}},
+            "params": {"name": "plx.sql", "arguments": {"sql": "SELECT customer, revenue FROM sales_invoice_lines"}},
         })
         res = resp["result"]
         self.assertFalse(res["isError"], res)
@@ -665,34 +657,6 @@ class Wave29BUnitTests(unittest.TestCase):
         self.assertIn("emails", fitted["truncated_sections"])
         self.assertIn("lines", fitted["truncated_sections"])
 
-    def test_comms_widened_bot_noise_filter(self):
-        # Row shape: (view, handle, title, sender, at, sender_domain, addresses, body, start, sclass)
-        bot_rows = [
-            ("emails", "graph-mail://b/1", "Daily briefing", "no-reply@outlook.mail.microsoft",
-             dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc), "outlook.mail.microsoft", [], "digest", 0, "external"),
-            ("emails", "graph-mail://b/2", "[org/repo] Issue #1", "notifications@github.com",
-             dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc), "github.com", [], "ci update", 0, "external"),
-            ("emails", "graph-mail://b/3", "Viva Digest", "viva-noreply@microsoft.com",
-             dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc), "microsoft.com", [], "summary", 0, "external"),
-        ]
-        human_row = (
-            "emails", "graph-mail://b/4", "PO-100 update", "ops@northwind.example",
-            dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc), "northwind.example", [], "shipped", 0, "external",
-        )
-        teams_row = (
-            "teams_messages", "teams-chat://c/1", None, "notifications@github.com",
-            dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc), None, [], "msg", 0, "internal",
-        )
-        for br in bot_rows:
-            self.assertTrue(sqlt._is_widened_bot_noise(br, words=("shipment", "delay")), br[3])
-        self.assertFalse(sqlt._is_widened_bot_noise(human_row, words=("shipment", "delay")))
-        self.assertFalse(sqlt._is_widened_bot_noise(teams_row, words=("shipment", "delay")))
-        # Explicitly searching for github or filtering by participant preserves the sender
-        self.assertFalse(sqlt._is_widened_bot_noise(bot_rows[1], words=("github", "issue")))
-        self.assertFalse(
-            sqlt._is_widened_bot_noise(bot_rows[1], words=("issue",), who=cs.Party("address", "notifications@github.com"))
-        )
-
     def test_sql_catalog_annotations_for_source_systems_and_customer_balances(self):
         self.assertIn("NOT text[]", sql_cat.RULES)
         self.assertIn("source_systems", sql_cat.RULES)
@@ -706,6 +670,8 @@ class Wave29BUnitTests(unittest.TestCase):
         for vname, vdoc in d.items():
             cols = vdoc.get("columns") or {}
             if "source_systems" in cols:
+                if vname in ("other_records", "po_value_snapshots"):   # views with their own wording
+                    continue
                 checked += 1
                 self.assertIn("NOT text[]", cols["source_systems"], f"{vname}.source_systems")
                 self.assertIn("LIKE '%bc%'", cols["source_systems"], f"{vname}.source_systems")
@@ -719,7 +685,7 @@ class Wave29BUnitTests(unittest.TestCase):
                 for k in node.keys:
                     if k is None:
                         continue
-                    val = ast.literal_eval(k)
+                    val = ast.literal_eval(k) if isinstance(k, ast.Constant) else ast.unparse(k)
                     self.assertNotIn(val, seen, f"Duplicate dict key {val!r} at line {k.lineno}")
                     seen.add(val)
 
@@ -873,11 +839,15 @@ class Wave29BRealPGTests(unittest.TestCase):
                 so_vals.append(
                     f"('api://so/live-{i}', 'api://c/crest', 'SO-L{i}', 'open', 'live', true, 'order', 100.00, 'CAD', 0, 0, true)"
                 )
-            # 2 inactive (stale / nothing_outstanding) of_record open orders ($200 each -> $400)
+            # 2 of_record open orders owing nothing ($200 each -> $400): the stated fact left out
             for i in range(2):
                 so_vals.append(
-                    f"('api://so/inact-{i}', 'api://c/crest', 'SO-I{i}', 'open', 'stale', true, 'order', 200.00, 'CAD', 0, 0, true)"
+                    f"('api://so/inact-{i}', 'api://c/crest', 'SO-I{i}', 'open', 'nothing_outstanding', true, 'order', 200.00, 'CAD', 0, 0, true)"
                 )
+            # 1 quiet order (stale on a table built before 12-08): still owed, counted ($10)
+            so_vals.append(
+                "('api://so/quiet', 'api://c/crest', 'SO-Q1', 'open', 'stale', true, 'order', 10.00, 'CAD', 0, 0, true)"
+            )
             # 2 non-of-record open orders ($50 each -> $100)
             for i in range(2):
                 so_vals.append(
@@ -900,15 +870,16 @@ class Wave29BRealPGTests(unittest.TestCase):
         out = tool.call(pkg.PARTY_BRIEF, {"party": "Crestline", "include_contact": False}, actor=None)
         self.assertTrue(out["ok"], out)
         oso = out["customers"][0]["open_sales_orders"]
-        # the count is open_orders' (live, not quotes, not copies), the rest said beside it
-        self.assertEqual(oso["count"], 9)
+        # the count is open_orders' (owed, not quotes, not copies; quiet ones too), the rest
+        # said beside it
+        self.assertEqual(oso["count"], 10)
         said = oso["counted_as"]["count"]
         self.assertEqual(said["measure"], "open_orders")
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
-                         {"copy_of_record": 2, "order_entry_forms": 0, "not_live": 2,
-                          "test_records": 0, "bc_pilot": 0})
-        self.assertEqual(oso["total_by_currency"], {"CAD": "900.00"})
-        self.assertEqual(len(oso["orders"]), 9)
+                         {"copy_of_record": 2, "order_entry_forms": 0, "nothing_outstanding": 2,
+                          "test_records": 0})   # pilot orders are counted, not left out
+        self.assertEqual(oso["total_by_currency"], {"CAD": "910.00"})
+        self.assertEqual(len(oso["orders"]), 10)
 
     def test_shipment_cost_package_order_only_emails_and_sales_invoices_with_42703_fallback(self):
         views = (

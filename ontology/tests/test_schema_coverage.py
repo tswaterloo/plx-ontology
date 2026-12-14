@@ -428,8 +428,10 @@ class UnservedRelations(unittest.TestCase):
         self.assertEqual(set(declared) & set(catalog.served()), set())
         self.assertEqual({rel: declared[rel]["object_type"] for rel in targets}, targets)
         self.assertEqual({rel: declared[rel]["declared_by"] for rel in pending}, pending)
-        self.assertEqual(declared["public.app_inventory_lot"]["object_type"], "InventoryLot")
-        self.assertNotIn("public.app_user", declared)   # served now: no not_served declaration
+        # served now (app_user since 2026-10-26; the lot and warehouse relations bound as
+        # generated types 12-06): no not_served declaration
+        for now_served in ("public.app_user", "public.app_inventory_lot", "public.app_warehouse"):
+            self.assertNotIn(now_served, declared)
         types = {entry["object_type"] for entry in declared.values()}
         self.assertEqual(len(types), len(declared))   # one declaration per relation
         for tid in types:
@@ -610,24 +612,24 @@ class PendingPeopleAndLots(unittest.TestCase):
                              ("not_served", []))
         self.assertEqual(self.served.object_types["PortalUser"]["markings"], ["pii"])
 
-    def test_a_lot_is_found_by_its_number_and_linked_to_item_batch_and_ao(self):
-        actor = Actor("plx", frozenset({"ops"}))
-        found = self.tools.call("plx.find", {"query": "25123-1@A-01", "object_type": "InventoryLot"}, actor)
-        self.assertEqual(found["status"], "found", found)
-        (candidate,) = found["candidates"]
-        self.assertEqual(candidate["object"]["object_id"], self.LOT)
-        self.assertTrue(candidate["matched"]["raw"]["origin"]["citation"].startswith(
-            "api://public.app_inventory_lot/"))
+    def test_a_lot_is_the_served_generated_record_linked_to_its_product(self):
+        # The pending InventoryLot binding is retired (12-10): public.app_inventory_lot is
+        # served and bound as the generated RelPublicAppInventoryLot (12-06), which keeps the
+        # lot row once, with its product link, even with the pending files loaded. A curated
+        # InventoryLot (lot-number identity, batch and assembly links) over the served relation
+        # is a schema change for a migration.
+        gen = 'RelPublicAppInventoryLot:gen.public.app_inventory_lot:{"id":"fm-wlp-9"}'
+        held = [r[0] for r in self.conn.execute(
+            "SELECT object_id FROM objects WHERE object_id LIKE '%app_inventory_lot%'")]
+        self.assertEqual(held, [gen])
+        self.assertIsNone(self.conn.execute(
+            "SELECT 1 FROM objects WHERE object_id = ?", (self.LOT,)).fetchone())
         linked = dict(self.conn.execute(
-            "SELECT link_type, to_object FROM links WHERE from_object = ?", (self.LOT,)))
+            "SELECT link_type, to_object FROM links WHERE from_object = ?", (gen,)))
         self.assertEqual(linked, {
-            "InventoryLot.of_item": 'Product:portal.app_product:{"id":"p-1"}',
-            "InventoryLot.from_assembly_order": 'AssemblyOrder:portal.fm_assembly_order:{"id":777}'})
-        lineage, role = self.conn.execute(
-            "SELECT v.lineage, o.quantity_role FROM object_versions v JOIN object_values o "
-            "ON o.object_id = v.object_id WHERE v.object_id = ? AND o.property = "
-            "'quantity_reserved'", (self.LOT,)).fetchone()
-        self.assertEqual((lineage, role), ("gold_etl_from_fm", "committed"))
+            "RelPublicAppInventoryLot.product": 'Product:portal.app_product:{"id":"p-1"}'})
+        read = self.tools.call("plx.object", {"object_id": gen}, self.OPS_READER)
+        self.assertNotIn("error", read, read)
 
     def test_a_person_is_pii_marked_and_withheld_without_the_marking(self):
         # public.app_user is served live since 2026-10-26 (a reduced column set), so the

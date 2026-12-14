@@ -437,6 +437,26 @@ class AlarmPassTest(unittest.TestCase):
                       lines["unit:plx-web.service"])
         self.assertIn("still starting after 3 h", lines["unit:plx-delta.service"])
 
+    def test_a_job_within_its_own_start_timeout_is_not_still_starting(self) -> None:
+        """12-11: the rate-limited off-box copy (TimeoutStartSec 22 h, 439 KiB/s) read "still
+        starting after 7 h" while it uploaded the day's dump. A unit is starting too long
+        past its own longer start timeout only; one without a longer one keeps the generic
+        bound."""
+        system = healthy_units()[:3] + [
+            unit("plx-offbox-restic.service", "activating", "start", Type="oneshot",
+                 TimeoutStartUSec="22h", StateChangeTimestamp=f"@{STAMP - 7 * 3600}"),
+            unit("plx-copy-late.service", "activating", "start", Type="oneshot",
+                 TimeoutStartUSec="22h", StateChangeTimestamp=f"@{STAMP - 23 * 3600}"),
+            unit("plx-plain.service", "activating", "start", Type="oneshot",
+                 TimeoutStartUSec="45min", StateChangeTimestamp=f"@{STAMP - 7 * 3600}"),
+            unit("plx-unbounded.service", "activating", "start", Type="oneshot",
+                 TimeoutStartUSec="infinity", StateChangeTimestamp=f"@{STAMP - 7 * 3600}")]
+        lines = {i["key"]: i["line"] for i in self.run_at(Fake(system=system))["open"]}
+        self.assertNotIn("unit:plx-offbox-restic.service", lines)
+        self.assertIn("still starting after 23 h", lines["unit:plx-copy-late.service"])
+        self.assertIn("still starting after 7 h", lines["unit:plx-plain.service"])
+        self.assertIn("still starting after 7 h", lines["unit:plx-unbounded.service"])
+
     def test_the_capture_service_says_it_stopped_and_why(self) -> None:
         """Capture ended on low disk (exit 0): one incident naming the reason, the free
         space and who restarts it, never a second one for its unit; switched off on
@@ -507,6 +527,38 @@ class AlarmPassTest(unittest.TestCase):
         self.assertEqual(found["backup"]["state"], "breach")
         self.assertEqual(found["restore_test"]["state"], "unknown")   # none since boot
         self.assertEqual(ops_alarms.backup_checks([], NOW, t)[0]["detail"], "not installed")
+
+    def test_model_spend_is_read_only_from_the_usage_directory_the_probes_name(self) -> None:
+        """12-11: every fixture pass read the host's live usage meter (the default directory,
+        a 3.6 GB day file) and a live spend spike opened ``model_spend`` in a fixture test.
+        A pass reads model spend from ``Probes.usage_dir`` alone; ``main`` names the meter's."""
+        from operating import usage_report
+        from operating.tests.test_ops_alarms_spend import line
+        usage = Path(self.tmp.name) / "usage"
+        usage.mkdir()
+        (usage / f"usage-{NOW:%Y%m%d}.jsonl").write_text(
+            line("plx-new-thing", NOW - timedelta(minutes=30), 23.55))
+        fake = Fake()
+        with mock.patch.object(usage_report, "DEFAULT_DIR", str(usage)):   # the "host" meter
+            status = self.run_at(fake)
+            self.assertNotIn("model_spend", [c["name"] for c in status["checks"]])
+            probes = fake.probes()
+            probes.usage_dir = usage
+            with no_send():
+                status = ops_alarms.run_pass(self.root, now=NOW, environ={}, probes=probes,
+                                             dsn="dbname=x")
+            spend = [c for c in status["checks"] if c["name"] == "model_spend"]
+            self.assertEqual([c["state"] for c in spend], ["breach"])
+            self.assertIn("model_spend", [i["key"] for i in status["open"]])
+            for env, want in (({}, usage), ({"PLX_USAGE_DIR": "/elsewhere"}, Path("/elsewhere"))):
+                probes = fake.probes()
+                with mock.patch.object(ops_alarms, "Probes", lambda: probes), \
+                        mock.patch.object(ops_alarms, "run_pass", return_value={"skipped": "x"}), \
+                        mock.patch.dict(os.environ, env), redirect_stdout(io.StringIO()):
+                    if not env:
+                        os.environ.pop("PLX_USAGE_DIR", None)
+                    self.assertEqual(ops_alarms.main(["run", "--state-dir", str(self.root)]), 0)
+                self.assertEqual(probes.usage_dir, want)
 
     def test_the_command_exits_zero_on_a_breach_and_two_without_a_state_dir(self) -> None:
         fake = Fake(system=healthy_units() + [
@@ -924,16 +976,17 @@ class InvoiceLinesAlarmTest(unittest.TestCase):
         held: dict = {}
         first = inv.invoice_line_checks("x", NOW, t, held, reader=lambda _d: (100, short))[0]
         self.assertEqual((first["state"], first["value"]), ("ok", 0))
-        self.assertIn("3 disagreeing for under 30 min", first["detail"])
+        self.assertIn("within the 30-minute grace period (3)", first["detail"])
         later = inv.invoice_line_checks("x", NOW + timedelta(minutes=31), t, held,
                                         reader=lambda _d: (100, short))[0]
         self.assertEqual((later["state"], later["value"], later["level"]),
                          ("breach", 3, "high"))
         # the gap per currency, to the cent: CAD 155,314.74 + 300.00, USD 6,201.00
-        self.assertIn("CAD 155,614.74, USD 6,201.00 not in the lines: IN1, IN2, IN3",
+        self.assertIn("CAD 155,614.74, USD 6,201.00). Examples include IN1, IN2, IN3",
                       later["detail"])
-        self.assertIn("2 lines short, 1 no lines", later["detail"])
+        self.assertIn("line total below subtotal (2), no lines (1)", later["detail"])
         # through the pass: the persisted state keeps when each was first seen
+        self.assertTrue(ops_alarms.line(later).startswith("3 invoices need review: "))
         self.assertIn(inv.HELD_KEY, ops_alarms.SLOW_KEYS)
         fixed = inv.invoice_line_checks("x", NOW + timedelta(minutes=40), t, held,
                                         reader=lambda _d: (100, []))[0]
@@ -946,6 +999,52 @@ class InvoiceLinesAlarmTest(unittest.TestCase):
             self.assertIn(said, got["detail"])
 
 
+    def test_missing_header_currency_observes_grace_and_clears_on_recovery(self):
+        from operating import ops_alarms_invoices as inv
+        rows = [dict(self.row("A", "10", "10"), currency=None)]
+        held = {}
+        for minutes, state in ((0, "ok"), (30, "ok"), (31, "breach")):
+            got = inv.invoice_line_checks(None, NOW + timedelta(minutes=minutes),
+                                          ops_health.targets({}), held,
+                                          reader=lambda _: (1, rows))[0]
+            self.assertEqual(got["state"], state)
+        self.assertIn("unknown invoice currency", got["detail"])
+        self.assertIn("No reliable difference can be calculated", got["detail"])
+        self.assertNotIn("CAD", got["detail"])
+        recovered = inv.invoice_line_checks(None, NOW + timedelta(minutes=32),
+                                            ops_health.targets({}), held,
+                                            reader=lambda _: (1, []))[0]
+        self.assertEqual(recovered["state"], "ok")
+        self.assertEqual(held[inv.HELD_KEY], {})
+
+    def test_no_comparable_subtotals_is_unknown(self):
+        from operating import ops_alarms_invoices as inv
+        rows = [dict(self.row("U", "0", "0"), subtotal=None)]
+        held = {}
+        got = inv.invoice_line_checks(None, NOW, ops_health.targets({}), held,
+                                      reader=lambda _: (1, rows))[0]
+        self.assertEqual((got["state"], got["value"]), ("unknown", None))
+        self.assertNotIn("all 0", got["detail"])
+        self.assertTrue(ops_alarms.line(got).startswith("Invoice totals could not be checked: "))
+        self.assertEqual(held[inv.HELD_KEY], {})
+
+    def test_incomplete_amounts_still_breach_without_fabricating_gaps(self):
+        from operating import ops_alarms_invoices as inv
+        rows = [dict(self.row("A", "100", "10", lines=2), priced=1),
+                dict(self.row("B", "200", "150"), lines_currency="USD"),
+                dict(self.row("C", "300", "240", lines=2), currencies=2),
+                dict(self.row("D", "400", "400"), lines_currency=None),
+                self.row("E", "-12", "-10")]
+        held = {}
+        for minutes, state in ((0, "ok"), (31, "breach")):
+            got = inv.invoice_line_checks(None, NOW + timedelta(minutes=minutes),
+                                          ops_health.targets({}), held,
+                                          reader=lambda _: (len(rows), rows))[0]
+            self.assertEqual(got["state"], state)
+        self.assertEqual(got["value"], len(rows))
+        self.assertIn("Subtotal minus line total for 1 of 5 affected invoices (CAD -2.00)", got["detail"])
+        self.assertIn("unknown line currency", got["detail"])
+
     def test_an_invoice_of_unknown_subtotal_is_said_not_compared_never_alarmed(self):
         # a BC invoice can carry no subtotal (NULL): its lines have nothing to agree with
         from operating import ops_alarms_invoices as inv
@@ -957,12 +1056,13 @@ class InvoiceLinesAlarmTest(unittest.TestCase):
         got = inv.invoice_line_checks("x", NOW + timedelta(minutes=31), t, held,
                                       reader=lambda _d: (100, rows))[0]
         self.assertEqual((got["state"], got["value"]), ("breach", 1))   # IN3 only
-        self.assertIn("1 of unknown subtotal, not compared: BC-7 (BC)", got["detail"])
+        self.assertIn("Skipped 1 without a subtotal, including BC-7 (BC)", got["detail"])
+        self.assertTrue(ops_alarms.line(got).startswith("1 invoice needs review: "))
         self.assertNotIn("h-BC-7", held[inv.HELD_KEY])
         alone = inv.invoice_line_checks("x", NOW + timedelta(minutes=40), t, held,
                                         reader=lambda _d: (100, [unknown]))[0]
         self.assertEqual(alone["state"], "ok")
-        self.assertIn("all 99 invoices' lines sum to their subtotal", alone["detail"])
+        self.assertIn("Line totals matched the subtotals on 99 of 100 invoices", alone["detail"])
 
 
 class DeltaAwaitedAlarmTest(unittest.TestCase):

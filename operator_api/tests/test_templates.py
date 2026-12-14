@@ -1,6 +1,6 @@
 """Saved templates (``operator_api.templates``) over a scratch Postgres, through the API:
 private by default, shared only with a role of the owner's, the people exclusion fail-closed
-on write and read, pay and finance never kept, unknown placeholders refused, placeholders
+on write and read (a text merely naming an excluded person kept), pay and finance never kept, unknown placeholders refused, placeholders
 filled from the records with citations and everything else marked check (never invented),
 a draft turned into a template, suggestions when a document of that type is started, the
 one-box's "use my ... template for ...", and N=1/10/60 cardinality."""
@@ -126,7 +126,6 @@ class Store(unittest.TestCase):
             conn.execute("DELETE FROM templates.template")
         self.guard = Guard()
         self.memory.guard = lambda: self.guard
-        self.memory.names = lambda: frozenset({"quinn harrow", "quinn", "harrow"})
         self.store = tp.TemplateStore(self.memory.pool.connection, self.memory)
         from operator_api.app import create_app
         from operator_api.auth import DevAuth, fixture_identity
@@ -231,7 +230,7 @@ class Store(unittest.TestCase):
             self.store.save(ben, name="Chase", doc_type="supplier_email", body="x",
                             template_id=row["id"])
         self.assertEqual(caught.exception.code, "not_found")
-        # an excluded person or a name the exclusion keeps out: refused, nothing kept
+        # an excluded person: refused, nothing kept
         for who in (f"person:{EXCLUDED}", "person:quinn@plx.example"):
             self.guard.is_excluded = (lambda v, w=who[7:]: str(v).lower() in (OID, EXCLUDED, w))
             with self.assertRaises(tp.TemplateRefused) as caught:
@@ -316,21 +315,26 @@ class Store(unittest.TestCase):
                                               json={}).status_code, 404)
         self.assertIsNone(self.store.purge_excluded())
         self.guard.unavailable = None
-        # a text naming an excluded person (address, object id, name): refused
-        for body in (f"Copy {EXCLUDED} on this {{{{po_number}}}}", f"Ask {OID}",
-                     "Check with Quinn Harrow first"):
-            self.assertEqual(self.save("ana", name="X", body=body).status_code, 422, body)
+        # a text naming an excluded person (address, object id, name) is the writer's own
+        # words: kept
+        for n, body in enumerate((f"Copy {EXCLUDED} on this {{{{po_number}}}}", f"Ask {OID}",
+                                  "Check with Quinn Harrow first")):
+            got = self.save("ana", name=f"Named {n}", body=body)
+            self.assertEqual(got.status_code, 200, got.text)
+            listed = self.as_("ana").get("/api/templates").json()["templates"]
+            self.assertIn(body, [t["body"] for t in listed])
+            self.assertEqual(self.as_("ana").delete(f"/api/templates/{got.json()['id']}")
+                             .status_code, 200)
         # an excluded person saves nothing
         x = mem.KeyReader(f"employee:{OID}")
         with self.assertRaises(tp.TemplateRefused):
             self.store.save(x, name="Mine", doc_type="other", body="Hello")
-        # excluded since: hidden at once, purged
+        # a person named in it excluded since: still shown, never purged for the mention
         self.save("ana", name="Later", body="Copy later@plx.example please")
-        self.assertEqual(len(self.as_("ana").get("/api/templates").json()["templates"]), 2)
         self.guard.is_excluded = lambda v: str(v).lower() in (OID, EXCLUDED, "later@plx.example")
         names = [t["name"] for t in self.as_("ana").get("/api/templates").json()["templates"]]
-        self.assertEqual(names, ["Order confirmation"])
-        self.assertEqual(self.store.purge_excluded(), 1)
+        self.assertEqual(sorted(names), ["Later", "Order confirmation"])
+        self.assertEqual(self.store.purge_excluded(), 0)
         # a view-as session reads and writes nothing
         viewing = reader("ana")
         viewing.session.view_as = True

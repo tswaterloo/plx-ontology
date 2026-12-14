@@ -4,6 +4,7 @@ import { Download } from "@/lib/icons";
 import { useState } from "react";
 import { saveExcel } from "@/components/charts/export";
 import { plainError } from "@/lib/errors";
+import { useLater } from "@/lib/use-later";
 import type { ExportXlsxRequest } from "@/lib/types";
 
 /** One-click Excel (.xlsx) download of any chart, table or answer. */
@@ -22,6 +23,7 @@ export function ExcelExportButton({
   const [problem, setProblem] = useState("");
   // 12-01 walk: "Export Excel gives no feedback": say the file was saved
   const [saved, setSaved] = useState(false);
+  const later = useLater();
   const run = async () => {
     setBusy(true);
     setProblem("");
@@ -30,7 +32,7 @@ export function ExcelExportButton({
       const payload = typeof req === "function" ? req() : req;
       await saveExcel(payload, title);
       setSaved(true);
-      setTimeout(() => setSaved(false), 4000);
+      later(() => setSaved(false), 4000);
     } catch (err) {
       setProblem(plainError(err));
     } finally {

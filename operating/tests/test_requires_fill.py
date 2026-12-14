@@ -92,11 +92,12 @@ class FillContract(unittest.TestCase):
         tables = {
             "purchase_orders": (
                 "handle text, supplier text, supplier_handle text, purchaser text, status text, "
-                "verdict text, order_date date, total numeric, total_currency text, "
-                "header_lines_differ boolean, record_class text DEFAULT 'real'",
+                "verdict text, order_date date, lines_total numeric, lines_total_currency text, "
+                "lines_basis text, source_systems text, record_class text DEFAULT 'real'",
                 "INSERT INTO purchase_orders VALUES (%s, 'S', 'sh', 'P', 'open', 'on_time', "
-                "current_date - 1, %s, 'CAD', NULL)",
-                (("a", "10.50"), ("b", "4.00"), ("c", None), ("d", None)), "total", 2, Decimal("14.50")),
+                "current_date - 1, %s, 'CAD', 'verified', 'filemaker,portal')",
+                (("a", "10.50"), ("b", "4.00"), ("c", None), ("d", None)), "lines_total", 2,
+                Decimal("14.50")),
             "stock": (
                 "handle text, name text, item_code text, item_type text, category text, "
                 "on_hand numeric, on_hand_unit text, status text, "
@@ -143,7 +144,7 @@ class FillContract(unittest.TestCase):
         with psycopg.connect(dsn, autocommit=True) as pg:
             pg.execute("CREATE TABLE stock (handle text, name text, item_code text, "
                        "item_type text, category text, on_hand numeric, on_hand_unit text, "
-                       "status text)")
+                       "status text, record_class text DEFAULT 'real')")   # every view has it
             for h, qty, unit, status in (("a", "10", "KG", "stated"), ("b", "-2", "KG", "negative"),
                                          ("c", "7", "EA", "stated"),
                                          ("d", None, "mixed: EA, KG", "mixed_units")) + tuple(
@@ -158,13 +159,16 @@ class FillContract(unittest.TestCase):
                               if r["value"] is not None}, {"KG": 8, "EA": 7})
             self.assertNotIn(None, figure)            # no blank-unit group holds the unstated
             self.assertEqual(int(figure["mixed: EA, KG"]["unread_cells"]), 1)   # said, not 0
-            (excl,) = M.excluded_statements("stock_on_hand")
-            p, left_sql = excl
-            cur = pg.execute(left_sql)
-            cols = [d.name for d in cur.description]
-            said = M.excluded_of(p, cols, [list(r) for r in cur.fetchall()])
-            self.assertEqual((said["parameter"], said["n"]), ("not_stated", 5))
-            self.assertIn("no quantity on hand", said["says"])
+            # each stated exclusion is counted (the test records one joined 12-09: none here)
+            said = {}
+            for p, left_sql in M.excluded_statements("stock_on_hand"):
+                cur = pg.execute(left_sql)
+                cols = [d.name for d in cur.description]
+                got = M.excluded_of(p, cols, [list(r) for r in cur.fetchall()])
+                said[got["parameter"]] = got
+            self.assertEqual({k: v["n"] for k, v in said.items()},
+                             {"not_stated": 5, "test_records": 0})
+            self.assertIn("no quantity on hand", said["not_stated"]["says"])
 
     def test_health_that_cannot_be_read_says_so_and_the_read_goes_on(self):
         from unittest import mock

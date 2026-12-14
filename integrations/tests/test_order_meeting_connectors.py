@@ -618,7 +618,7 @@ class CaptureStoreWrites(unittest.TestCase):
             self.assertEqual(len(rows), len({r["citation"] for r in out["records"]}), n)
             self.assertEqual(seen(store, NOBODY, "shopify_record", "shopify:synthetic-shop"), [])
 
-    def test_granola_saves_only_admitted_notes_under_their_owner(self):
+    def test_granola_saves_every_note_under_its_owner_whoever_took_part(self):
         store = capture_store(self)
         pat_out = {**GRANOLA_NOTE, "id": "not_2d3tmYTlCICgjy"}
         t, _ = transport(gr_route([GRANOLA_NOTE, pat_out]))
@@ -626,15 +626,12 @@ class CaptureStoreWrites(unittest.TestCase):
                                      store=store)
         self.assertEqual((blocked["blocked"], blocked["requests_sent"]),
                          ("people_exclusion_unavailable", 0))
-        out = granola_read.sweep(GR_ENV, state_path=tmp_state(self), transport=t, now=NOW,
-                                 store=store, people=People(excluded={"pat@example.test"}))
-        # Pat is in both notes: neither is saved, both are counted
-        self.assertEqual(out["capture"]["saved"], 0)
-        self.assertEqual(out["capture"]["withheld"], {"excluded_person": 2})
-        t2, _ = transport(gr_route([GRANOLA_NOTE, pat_out]))
-        ok = granola_read.sweep(GR_ENV, state_path=tmp_state(self), transport=t2, now=NOW,
-                                store=store, people=People())
+        ok = granola_read.sweep(GR_ENV, state_path=tmp_state(self), transport=t, now=NOW,
+                                store=store, people=People(excluded={"pat@example.test"}))
+        # Pat (on the exclusion list) is in both notes: both are saved (owner 2026-12-13;
+        # until 2026-12-14 neither was)
         self.assertEqual(ok["capture"]["saved"], 2)
+        self.assertFalse(ok["capture"].get("withheld"), ok["capture"])
         self.assertEqual(self.units(store, "granola_note"), ["granola:olive@example.test"])
         self.assertEqual(len(seen(store, OLIVE, "granola_note", "granola:olive@example.test")), 2)
         self.assertEqual(seen(store, ORDERS, "granola_note", "granola:olive@example.test"), [])

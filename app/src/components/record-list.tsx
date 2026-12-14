@@ -864,7 +864,7 @@ export function RecordList({
                   </button>
                   <button type="button" className="rl-act" disabled={handing === "busy"} onClick={async () => { if (!window.confirm(ASSIST_JOB_CONFIRM)) return; setHanding("busy"); try { await requestAssistJob(`Look at these records and prepare what needs doing: ${target.map(label).filter(Boolean).slice(0, 40).join(", ")}`); setHanding("done"); } catch { setHanding("failed"); } }}><Workflow className="size-4" aria-hidden />{handing === "busy" ? "Handing over..." : handing === "done" ? "Assist is on it" : handing === "failed" ? "Try again" : "Hand to Assist"}</button>
                   {handing === "done" && (
-                    <Link href="/assist?tab=working" className="ml-1 text-[12px] font-medium text-accent hover:underline">
+                    <Link prefetch={false} href="/assist?tab=working" className="ml-1 text-[12px] font-medium text-accent hover:underline">
                       Open Assist
                     </Link>
                   )}

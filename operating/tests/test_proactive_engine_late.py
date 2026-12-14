@@ -197,6 +197,13 @@ class PoLatenessTest(_pe.Engine):
         self.assertIn("past the supplier's confirmed date 3 Oct", gaps[bare]["summary"])
         self.assertNotIn("2026-", gaps[bare]["summary"])
         self.assertEqual(gaps[bare]["follow_up"]["due_basis"], "vendor_eta")
+        # the day the summary says without its year is carried whole, as a cited fact
+        # (proactive_suggestions reads it there, never from the words)
+        for oid, day, basis in ((dated, "2026-10-02", "requested"),
+                                (bare, "2026-10-03", "vendor_eta")):
+            event = gaps[oid]["event"]
+            self.assertEqual((event["due_date"], event["due_basis"]), (day, basis), oid)
+            self.assertIn(event["due_cite"], gaps[oid]["citations"], oid)
         self.assertNotIn("late_or_unconfirmed_po", summary["not_evaluated"])
         self.assertEqual(summary["po_lateness"]["evaluated"], 2)
 
@@ -1249,6 +1256,10 @@ class PostgresStoreTest(_pe.Engine):
         lite = self.run_engine(world, ids["coverage"])
         expected = sorted((g["kind"], g["object_id"]) for g in self.read()["gaps"])
         dsn = self.postgres(world)
+        # the cash detectors read the receivable/payable business views (b480e124c0), which this
+        # throwaway store does not hold: the fixture stand-in states what the records hold
+        from operating.tests import cash_world
+        cash_world.patch(self)
         self.inbox = self.dir / "pg-inbox.sqlite"
         opened: list = []
 

@@ -914,12 +914,18 @@ def replay(st: Any, people: Any, *, role: str, out: Path, since: datetime, until
            registry: Mapping[str, Any] | None = None, environ: Mapping[str, str] | None = None,
            floor_gb: float = 0.0, wait_s: float = 0.0,
            probe: Callable[[], float] = available_gb, end: datetime | None = None,
-           held_out_days: float = 0.0, ask_judge: Any = None) -> dict[str, Any]:
+           held_out_days: float = 0.0, proposer: Any = None) -> dict[str, Any]:
+    """Replay a role's days through the live cycle. ``proposer``: the model's per-person
+    pass (``autopilot_propose``) that decides which events get work, as live; None: no event
+    gets work (the result says ``propose_model: off``)."""
     environ = os.environ if environ is None else environ
     registry = registry or ap.load_registry()
     if people is None or getattr(people, "unavailable", None):
         return {"schema": SCHEMA, "role": role, "status": "blocked",
                 "reason": "people_exclusion_unavailable"}
+    # a replay is evaluation: the live engines it runs skip an item whose participants the
+    # exclusion does not clear, as ``tuning_barred`` does (business rule 2026-11-21)
+    people = people.for_tuning()
     # a derived role reads the 90 days before the window (no evidence from the days judged)
     who = set(members(st, people, role, roles, until=ap._iso(since)))
     if not who:
@@ -982,15 +988,13 @@ def replay(st: Any, people: Any, *, role: str, out: Path, since: datetime, until
                                        settle_items=False, only_owners=who,
                                        rate_by_event_hour=True,
                                        feed_lag=config.get("feed_lag") or {},
-                                       ask_judge=ask_judge)
+                                       proposer=proposer)
                 if summary.get("status") in ("off", "blocked"):
                     status = summary["status"]
                     break
-                # the day's further cycles read with the same triage model: live, every
-                # cycle has it (an event left past a cycle's time limit is triaged by the
-                # next one, never handled on the rules alone)
+                # the day's further cycles decided by the same model pass, as live
                 summary["drained"] = ap._drain(st, queue, people, registry, nxt,
-                                               only_owners=who, ask_judge=ask_judge)
+                                               only_owners=who, proposer=proposer)
                 progress.finish(key, summary)
             day = nxt
         closes = answer_end(until, config["horizon"])
@@ -1110,10 +1114,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "generation); default: as PLX_ONTOLOGY_PG says")
     p.add_argument("--print-data-end", action="store_true",
                    help="print the store's last received mail (ISO) and its source; no run")
-    p.add_argument("--triage-model", default="off",
-                   help="the small model that triages every message as live does "
-                        "(``chat_ask_model``, e.g. haiku; its screens run before any call); "
-                        "off (default): the cheap rules alone, no model call")
+    p.add_argument("--propose-model", default="haiku",
+                   help="the model pass's first read, as live (``autopilot_propose``); "
+                        "off: no event gets work (nothing else decides)")
+    p.add_argument("--propose-strong-model", default="opus",
+                   help="the model that reads what the first read was not sure of")
     a = p.parse_args(argv)
     if not a.print_data_end and not (a.role and a.out):
         p.error("--role and --out are required")
@@ -1145,7 +1150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if a.capture_state and (Path(a.capture_state) / "mc-capture" / "capture.sqlite").exists():
         from . import autopilot_work as aw
         st.autopilot_mc = aw.MCQuestions(a.capture_state)
-    if a.capture_state:     # the chats' earlier messages the triage reads (``earlier_for``)
+    if a.capture_state:     # the chats' earlier messages the strong read gets (``earlier_for``)
         st.autopilot_state = Path(a.capture_state)
     try:
         until = ap._instant(a.until) if a.until else data_end(
@@ -1153,14 +1158,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         since = until - timedelta(days=a.days)
         roles = ap._roles({autopilot_queue.ROLES_ENV: a.roles_file} if a.roles_file else {},
                           Path(a.out))
-        from .chat_ask_model import MODEL_ENV, from_environ
-        judge = from_environ({MODEL_ENV: a.triage_model})
+        from . import autopilot_propose as pp
+        proposer = pp.from_environ({pp.MODEL_ENV: a.propose_model,
+                                    pp.STRONG_ENV: a.propose_strong_model},
+                                   state_dir=a.capture_state)
         result = replay(st, people, role=a.role, out=Path(a.out), since=since, until=until,
                         roles=roles, config=config, floor_gb=a.min_available_gb,
                         wait_s=a.wait_minutes * 60, held_out_days=a.held_out_days,
-                        ask_judge=judge)
-        # a model-on run says so: its coverage is never read as the rules' alone
-        result["triage_model"] = judge.model if judge is not None else "off"
+                        proposer=proposer)
+        # which models decided, and what the pass cost (``propose_note``)
+        result["propose_model"] = proposer.model if proposer is not None else "off"
     finally:
         st.close()
     print(json.dumps(result, indent=1, sort_keys=True))

@@ -12,7 +12,7 @@ Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 # names its Postgres sessions after the unit (ARCH T2: pg_stat_activity, slow-query log)
 Environment=PGAPPNAME=%N

@@ -22,6 +22,14 @@ class ConfirmationsMigrationTests(unittest.TestCase):
     def setUp(self):
         import psycopg
         os.environ.pop("PLX_WORKBENCH_API_KEY", None)
+        # a usable people exclusion (a synthetic id): the with_formula_lines step writes
+        # nothing without one and the step run refuses that (step_exclusion_unavailable); a
+        # host without PLX_EXCLUDED_PEOPLE_OIDS (the Sparks) has none
+        from unittest import mock
+        env = mock.patch.dict(os.environ, {
+            "PLX_EXCLUDED_PEOPLE_OIDS": "00000000-0000-4000-8000-00000000e0e0"})
+        env.start()
+        self.addCleanup(env.stop)
         self.name, self.dsn = pg_testdb.create_db()
         self.addCleanup(pg_testdb.drop_db, self.name)
         with psycopg.connect(self.dsn, autocommit=True) as pg:

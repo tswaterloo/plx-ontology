@@ -23,6 +23,7 @@ so the answer gate binds its counts and sums the same way."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 from decimal import Decimal
 from pathlib import Path
@@ -47,19 +48,24 @@ STATEMENT_SECONDS = 20.0
 ITEM_VIEWS = {"emails": "Email", "teams_messages": "TeamsMessage",
               "meetings": "CalendarEvent",
               "meeting_transcripts": "MeetingTranscript"}
-PILOT = "pilot"
-OF_RECORD = "of_record"
 # rows a view holds outside the system of record are left out unless the request filters
-# or groups on the column: (column, the value kept, gap reason, gap note)
+# or groups on the column: (column, the value kept, gap reason, gap note). BC pilot rows are
+# NOT among them: every row is read, ``record_class`` and ``pilot`` are columns the reader (the
+# model) sees and decides on. An order no Sage record carries (sales_orders.of_record = false: held in FileMaker, the Portal or BC) is
+# read with every other order; only an exact copy of an order of record (the same order,
+# held twice) is left out, so a count or sum counts each order once.
 DEFAULT_FILTERS = (
-    (PILOT, False, "pilot_rows_left_out",
-     "BC pilot rows (pilot = true) are left out: Sage is the system of record; filter or "
-     "group on pilot to read them"),
-    (OF_RECORD, True, "not_of_record_rows_left_out",
-     "rows no Sage record carries (of_record = false: held only in FileMaker, the Portal or "
-     "BC) are left out: Sage is the system of record; filter or group on of_record to read "
-     "them"),
+    (bv.COPY_OF_RECORD, False, "copies_of_orders_of_record_left_out",
+     "copies of an order of record are left out (copy_of_record = true: an order held only "
+     "outside Sage that is the same order as one Sage order, same customer and customer "
+     "PO), so each order counts once; filter or group on copy_of_record to read them"),
+    (bv.ORDER_ENTRY_FORM, False, "order_entry_forms_left_out",
+     "FileMaker order-entry forms are left out (order_entry_form = true: the customer's PO "
+     "as it was taken in, no order number, date or value; the order is its Sage order); "
+     "filter or group on order_entry_form to read them"),
 )
+
+log = logging.getLogger(__name__)
 
 _CONTRACT = json.loads((Path(__file__).with_name("ontology_tool_contracts.json"))
                        .read_text(encoding="utf-8"))["tools"][TOOL_NAME]
@@ -128,7 +134,7 @@ class BusinessTool:
                             " (describe: true lists their columns)")
         conn, scope, docs = self._reader(actor)
         view = bv.VIEWS[name]
-        plan = _plan(view, args)
+        plan = _plan(view, args, live=_live_columns(conn, view))
         sql, params = _compile(view, plan, scope, docs)
         got = self._run(conn, sql, params)
         return _answer(view, plan, got)
@@ -159,7 +165,7 @@ class BusinessTool:
         sections, gaps, partial = [], [], False
         for section, request in overview_requests(text.strip(), today):
             view = bv.VIEWS[request["view"]]
-            plan = _plan(view, request, internal=True)
+            plan = _plan(view, request, internal=True, live=_live_columns(conn, view))
             sql, params = _compile(view, plan, scope, docs)
             answer = _answer(view, plan, self._run(conn, sql, params))
             partial = partial or bool(answer.get("partial"))
@@ -266,7 +272,39 @@ def _col(view: bv.View, name: Any) -> bv.Col:
     return col
 
 
-def _plan(view: bv.View, args: Mapping[str, Any], *, internal: bool = False
+# the default filters' columns each built view holds (a view built before a filter's column
+# was added lacks it until its rebuild): read once per view and process once all are there
+_LIVE_HAS: dict[str, frozenset[str]] = {}
+
+
+def _live_columns(conn: Any, view: bv.View) -> frozenset[str] | None:
+    """The DEFAULT_FILTERS columns the built ``view`` holds; None when they cannot be read
+    (every filter then applies as declared, and a missing column fails the query loudly)."""
+    wanted = frozenset(n for n, *_ in DEFAULT_FILTERS if view.col(n) is not None)
+    if not wanted or _LIVE_HAS.get(view.name) == wanted:
+        return wanted
+    try:
+        with conn._lock:
+            rows = conn._pg.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s "
+                "AND table_name = %s AND column_name = ANY(%s)",
+                (bv.SCHEMA, view.name, sorted(wanted)), prepare=False).fetchall()
+    except Exception:   # guard-ok: unreadable catalogue: filters apply as declared (loud)
+        log.warning("plx.business: the columns of %s.%s could not be read", bv.SCHEMA,
+                    view.name, exc_info=True)
+        return None
+    has = frozenset(r[0] for r in rows)
+    if has == wanted:
+        _LIVE_HAS[view.name] = has
+    else:
+        log.warning("plx.business: %s.%s lacks default-filter column(s) %s until its "
+                    "rebuild: not applied, said in the answer's gaps", bv.SCHEMA, view.name,
+                    ", ".join(sorted(wanted - has)))
+    return has
+
+
+def _plan(view: bv.View, args: Mapping[str, Any], *, internal: bool = False,
+          live: frozenset[str] | None = None
           ) -> dict[str, Any]:
     where = []
     extra_used = set()
@@ -297,15 +335,17 @@ def _plan(view: bv.View, args: Mapping[str, Any], *, internal: bool = False
             if op in ("contains", "starts_with") and col.kind not in ("text", "currency"):
                 raise _bad(f"{op} applies to text columns")
         where.append((col, op, value))
-    # rows outside the system of record (BC pilot data, orders no Sage record carries) are
-    # left out unless the request asks about them
+    # the default filters below (not pilot rows: those are read)
     grouped_on = {item if isinstance(item, str) else (item or {}).get("field")
                   for item in args.get("group_by") or () if isinstance(item, (str, Mapping))}
-    left_out = []
+    left_out, not_applied = [], []
     for name, kept, _reason, _note in DEFAULT_FILTERS:
         col = view.col(name)
         if col is not None and all(c.name != name for c, _, _ in where) \
                 and name not in grouped_on:
+            if live is not None and name not in live:
+                not_applied.append(name)   # the built view predates the column
+                continue
             where.append((col, "=", kept))
             left_out.append(name)
     groups = []
@@ -367,7 +407,7 @@ def _plan(view: bv.View, args: Mapping[str, Any], *, internal: bool = False
         {n for n, _ in order if view.col(n) is not None}
     return {"where": where, "groups": groups, "measures": measures, "select": select,
             "order": order, "limit": limit, "used": sorted(used),
-            "left_out": left_out}
+            "left_out": left_out, "not_applied": not_applied}
 
 
 def _scalar(col: bv.Col, value: Any) -> Any:
@@ -551,6 +591,9 @@ def _shown(col: bv.Col, value: Any, cite: Mapping[str, str] | None = None) -> An
         return None
     if col.kind in NUMERIC:
         return _num(value)
+    if isinstance(value, (dict, list)):
+        # a jsonb column (value_copies, value_disputes): its JSON text, never a Python repr
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
     if isinstance(value, bool) or col.kind in ("date", "boolean", "currency") or not cite \
             or (col.name.endswith("_unit") and UNIT_TOKEN.fullmatch(str(value))):
         # a unit of measure (EA, KG, L) is a code like a currency: bare, so sums by unit
@@ -643,6 +686,12 @@ def _answer(view: bv.View, plan: Mapping[str, Any], got: Mapping[str, Any]) -> d
     for name, _kept, reason, note in DEFAULT_FILTERS:
         if name in plan.get("left_out", ()):
             gaps.append(_gap("excluded", reason, view.name, note))
+        elif name in plan.get("not_applied", ()):
+            gaps.append(_gap("unknown", "default_filter_not_applied", view.name,
+                             f"the built {view.name} has no {name} column yet (built before "
+                             f"it was added; its rebuild adds it), so these rows are NOT left "
+                             f"out here: {note.split(' (')[0]}; counts and sums may include "
+                             "them until the rebuild"))
     if capped:
         gaps.append(_gap("unknown", "citations_capped", view.name,
                          f"a group has more than {MAX_CITED} inputs: the first {MAX_CITED} "

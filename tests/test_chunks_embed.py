@@ -59,10 +59,14 @@ STAFF = "0f0f0f0f-0000-4000-8000-0000000000a1"
 
 
 def exclusion(*, excluded=(EXCLUDED,), directory=None, drives=None, chats=None,
-              domains=("example-plx.com",)) -> Exclusion:
-    return Exclusion(PeopleExclusion(list(excluded)), directory=directory or {},
+              domains=("example-plx.com",), tuning=False) -> Exclusion:
+    """The exclusion a serving build applies (who took part decides nothing); ``tuning``:
+    as a tuning, eval or learning run applies it (a participant it does not clear bars the
+    item), business rule 2026-11-21."""
+    made = Exclusion(PeopleExclusion(list(excluded)), directory=directory or {},
                      internal_domains=domains, drive_owners=drives or {},
                      chat_members=chats or {})
+    return made.for_tuning() if tuning else made
 
 
 # --------------------------------------------------------------------------- real store
@@ -74,13 +78,17 @@ class MeetingsUnitTests(unittest.TestCase):
         for unit, clear in ((f"meetings:calendar:{STAFF}", True),
                             (f"meetings:organizer:{STAFF}", True),
                             (f"meetings:calendar:{EXCLUDED}", False),
-                            (f"meetings:organizer:{EXCLUDED}", False),
+                            (f"meetings:organizer:{EXCLUDED}", True),   # 12-13: attendees'
+                            ("meetings:organizer:not-an-oid", False),
                             ("meetings:plan:PlanOne", True), ("meetings:other:x", False)):
             with self.subTest(unit):
                 self.assertTrue(valid_key(unit))
                 self.assertEqual(excl.unit_clear(unit), clear)
         self.assertEqual(unit_row(f"meetings:calendar:{STAFF}", excl)["people"], [STAFF])
         self.assertFalse(exclusion(excluded=()).unit_clear(f"meetings:calendar:{STAFF}"))
+        # a tuning run still decides the organizer: an excluded one's transcripts stay out
+        self.assertFalse(exclusion(tuning=True).unit_clear(f"meetings:organizer:{EXCLUDED}"))
+        self.assertFalse(exclusion(excluded=()).unit_clear(f"meetings:organizer:{STAFF}"))
 
 
 class MailStoreTests(unittest.TestCase):
@@ -358,7 +366,7 @@ class FixtureChunkerTests(unittest.TestCase):
         other = "19:chat-unknown@thread.v2"
         self.teams_message(other, "9", "2026-10-01T10:00:00Z",
                            "A chat whose members the capture never recorded.", STAFF)
-        excl = exclusion(chats={chat: (STAFF,)})
+        excl = exclusion(chats={chat: (STAFF,)}, tuning=True)
         chunks, counts = self.run_chunker(excl)
         self.assertEqual(len(chunks), 2)
         first = [c for c in chunks if "PO5280" in c.body][0]
@@ -437,7 +445,7 @@ class FixtureChunkerTests(unittest.TestCase):
                             "attendees": (json.dumps([{"address": "buyer@customer-example.com",
                                                        "name": "A"}]), "[]")})
         excl = exclusion(directory={staff: "0e0e0e0e-0000-4000-8000-0000000000aa",
-                                    "gone@example-plx.com": EXCLUDED})
+                                    "gone@example-plx.com": EXCLUDED}, tuning=True)
         chunks, counts = self.run_chunker(excl)
         m3 = [c for c in chunks if c.object_id == "Meeting:m3"]
         self.assertNotIn("organised by", m3[0].header)
@@ -639,7 +647,10 @@ class FixtureChunkerTests(unittest.TestCase):
         conn = open_ro(self.path)
         self.addCleanup(conn.close)
         excl = exclusion(directory={staff: STAFF, "gone@example-plx.com": EXCLUDED},
-                         chats={chat: (STAFF,)})
+                         chats={chat: (STAFF,)}, tuning=True)
+        with mock.patch("operating.chunking.entities.organisations") as lookup:
+            self.assertEqual(list(participants(conn, Counts(), excl, objects={"Customer:9"})), [])
+            lookup.assert_not_called()
         found = {(e.audience_key, e.alias[0] if e.alias else e.name): e
                  for e in participants(conn, Counts(), excl)}
         jane = found[(f"mail:{box}", "jane.roe@maplesuds.example")]
@@ -750,7 +761,7 @@ class FixtureChunkerTests(unittest.TestCase):
         conn = open_ro(self.path)
         self.addCleanup(conn.close)
         counts = Counts()
-        excl = exclusion(directory={"gone@example-plx.com": EXCLUDED})
+        excl = exclusion(directory={"gone@example-plx.com": EXCLUDED}, tuning=True)
         found = {e.object_id: e for e in entities(conn, counts, exclusion=excl)}
         self.assertEqual((found["TeamsChannel:1"].type, found["TeamsChannel:1"].name),
                          ("channel", "Babassu launch"))
@@ -919,14 +930,21 @@ class FixtureChunkerTests(unittest.TestCase):
                     values={"name": ("x.pdf", "[]")})
         self.fx.link("Attachment:A1", "Email:ex", "Attachment.attached_to")
         excl = exclusion(directory={"gone@example-plx.com": EXCLUDED})
-        chunks, counts = self.run_chunker(excl)
-        self.assertEqual(chunks, [])
-        self.assertEqual(counts.skipped["people_exclusion:sender"], 1)
-        self.assertEqual(counts.skipped["people_exclusion:attachment_sender"], 1)
         from operating.chunking.projection import withheld_messages
+        # serving: who sent a message decides nothing (business rule 2026-11-21)
+        chunks, counts = self.run_chunker(excl)
+        self.assertEqual({c.object_id for c in chunks}, {"Email:ex", "Attachment:A1"})
         conn = open_ro(self.path)
         self.addCleanup(conn.close)
-        self.assertEqual(withheld_messages(conn, excl), {"Email:ex", "Attachment:A1"})
+        self.assertEqual(withheld_messages(conn, excl), set())
+        # a tuning, eval or learning run skips the excluded sender's message and attachment
+        self.assertEqual(withheld_messages(conn, excl.for_tuning()),
+                         {"Email:ex", "Attachment:A1"})
+        from operating.chunking.projection import ProjectionChunker
+        again = Counts()
+        self.assertEqual(list(ProjectionChunker(conn, excl.for_tuning(), again).chunks(None)), [])
+        self.assertEqual(again.skipped["people_exclusion:sender"], 1)
+        self.assertEqual(again.skipped["people_exclusion:attachment_sender"], 1)
 
     def test_withheld_senders_scale_linearly_and_two_disagreeing_senders_withhold(self):
         from operating.chunking.projection import withheld_messages
@@ -948,7 +966,8 @@ class FixtureChunkerTests(unittest.TestCase):
         self.fx.done()
         conn = open_ro(self.path)
         self.addCleanup(conn.close)
-        got = withheld_messages(conn, exclusion(directory=directory))
+        self.assertEqual(withheld_messages(conn, exclusion(directory=directory)), set())
+        got = withheld_messages(conn, exclusion(directory=directory).for_tuning())
         odd = {n for n in range(60) if n % 2} | {0}
         self.assertEqual(got, {f"Email:m{n}" for n in odd} | {f"Attachment:A{n}" for n in odd})
 
@@ -1082,9 +1101,10 @@ class PgSourceParityTests(unittest.TestCase):
         history, skipped = self.chunks(pg, since="2026-05-10", until="2026-10-06")
         self.assertEqual({c[1] for c in history}, {"Email:jun", "Attachment:A1"}, skipped)
         self.assertEqual(skipped.get("after_window"), 1)   # November, left to the window
-        # the excluded sender's message and attachment are withheld on Postgres too
+        # the excluded sender's message and attachment are chunked on Postgres too: who sent
+        # a message decides nothing (business rule 2026-11-21)
         _all, _ = self.chunks(pg)
-        self.assertFalse({"Email:ex", "Attachment:A2"} & {c[1] for c in _all})
+        self.assertTrue({"Email:ex", "Attachment:A2"} <= {c[1] for c in _all})
         # only the kinds asked are read
         both, _ = self.chunks(pg, kinds=["mail", "attachment"])
         mail, _ = self.chunks(pg, kinds=["mail"])
@@ -1519,6 +1539,204 @@ CREATE TABLE search.entities (entity_id text PRIMARY KEY, object_id text, type t
 """
 
 
+class ChunkPurgeLayoutTests(unittest.TestCase):
+    def setUp(self):
+        from operating.embed import store
+        from operating.tests import pg_testdb
+
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        self.conn = store.connect(dsn)
+        self.addCleanup(self.conn.close)
+        self.conn.execute(CONTRACT_DDL)
+        self.conn.execute((ROOT / "operating/pg/migrations/0052_chunk_vectors.sql").read_text())
+        self.conn.commit()
+
+    def test_narrow_writers_serialize_with_each_purge_page(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from time import monotonic, sleep
+        from unittest.mock import patch
+        from psycopg.errors import LockNotAvailable
+        from operating.chunking import content_sha
+        from operating.embed import card_purge, store
+        from operating.pg import chunk_vectors
+
+        c = self.conn
+        body = "4" + "1" * 15
+        sha = content_sha("header", body)
+        c.execute("INSERT INTO search.chunks (chunk_id,source_handle,kind,header,body,"
+                  "content_sha,audience_key,authority,updated_at) SELECT id,'fixture','mail',"
+                  "'header',%s,%s,'mail:test',1,now() FROM (VALUES ('a'), ('b')) t(id)", (body, sha))
+        c.commit()
+        writer = store.connect(c.info.dsn)
+        self.addCleanup(writer.close)
+        writer.execute("SET statement_timeout = '10s'")
+        writer.execute("INSERT INTO search.chunk_vectors SELECT DISTINCT kind, content_sha, "
+                       "'one','[1,0,0,0,0,0,0,0]'::halfvec(8) FROM search.chunks")
+        # The old writer has inserted but not committed. Dry runs may read,
+        # apply must time out rather than miss the uncommitted vector.
+        self.assertEqual(card_purge.purge_chunks(c, False)["with_card"], 2)
+        with self.assertRaises(LockNotAvailable):
+            card_purge.purge_chunks(c, True)
+        c.rollback()
+        writer.commit()
+        self.assertEqual(c.execute("SELECT count(*) FROM search.chunks WHERE content_sha=%s",
+                                   (sha,)).fetchone(), (2,))
+
+        mask = card_purge.mask_row
+        pending = []
+        writer_pid = writer.info.backend_pid
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            def during_page(fields):
+                # A real writer queued behind the first page may still insert
+                # for the remaining reference. After the last it must see none.
+                pending.append(pool.submit(chunk_vectors.store, writer, str(len(pending)),
+                                           8, [sha], ["[1,0,0,0,0,0,0,0]"]))
+                deadline = monotonic() + 5
+                while not c.execute("SELECT pg_backend_pid() = ANY(pg_blocking_pids(%s))",
+                                    (writer_pid,)).fetchone()[0]:
+                    if pending[-1].done() or monotonic() >= deadline:
+                        self.fail("writer did not wait for the purge transaction")
+                    sleep(0.01)
+                return mask(fields)
+
+            try:
+                with patch.object(card_purge, "BATCH", 1), patch.object(card_purge, "mask_row", during_page):
+                    report = card_purge.purge_chunks(c, True)
+            finally:
+                c.rollback()
+            self.assertEqual([job.result() for job in pending], [1, 0])
+        self.assertEqual(report["embeddings_dropped"], 2)
+        self.assertEqual(c.execute("SELECT count(*) FROM search.chunk_vectors").fetchone(), (0,))
+
+    def test_vector_delete_failure_rolls_back_only_the_last_reference_page(self):
+        from unittest.mock import patch
+        from psycopg.errors import ForeignKeyViolation
+        from operating.chunking import content_sha
+        from operating.embed import card_purge
+
+        c = self.conn
+        body = "4" + "1" * 15
+        sha = content_sha("header", body)
+        c.execute("INSERT INTO search.chunks (chunk_id,source_handle,kind,header,body,"
+                  "content_sha,audience_key,authority,updated_at) SELECT id,'fixture','mail',"
+                  "'header',%s,%s,'mail:test',1,now() FROM (VALUES ('a'), ('b')) t(id)", (body, sha))
+        c.execute("INSERT INTO search.chunk_vectors VALUES ('mail',%s,'one','[1,0,0,0,0,0,0,0]')",
+                  (sha,))
+        # A fixture-only FK refuses the last page's delete. A premature delete on
+        # the first page would roll back both references instead of just the last.
+        c.execute("CREATE TABLE hold_vector (kind text, digest text, model text, "
+                  "FOREIGN KEY (kind,digest,model) REFERENCES search.chunk_vectors)")
+        c.execute("INSERT INTO hold_vector VALUES ('mail',%s,'one')", (sha,))
+        c.commit()
+        with patch.object(card_purge, "BATCH", 1), self.assertRaises(ForeignKeyViolation):
+            card_purge.purge_chunks(c, True)
+        c.rollback()
+        self.assertEqual(c.execute("SELECT chunk_id FROM search.chunks WHERE content_sha=%s",
+                                   (sha,)).fetchall(), [("b",)])
+        self.assertEqual(c.execute("SELECT count(*) FROM search.chunk_vectors").fetchone(), (1,))
+        c.execute("DELETE FROM hold_vector")
+        self.assertEqual(card_purge.purge_chunks(c, True)["embeddings_dropped"], 1)
+
+    def test_purge_shared_hashes_across_pages_and_restored_columns(self):
+        from unittest.mock import patch
+        from operating.chunking import content_sha
+        from operating.embed import card_purge
+
+        c = self.conn
+        body = "4" + "1" * 15  # synthetic Luhn fixture
+        sha = content_sha("header", body)
+        clean = content_sha("header", "normal")
+        vec = "[1,0,0,0,0,0,0,0]"
+        for layout in ("inline", "both", "narrow", "restored"):
+            with self.subTest(layout=layout), patch.object(card_purge, "BATCH", 1):
+                c.execute("TRUNCATE search.chunks, search.chunk_vectors")
+                if layout == "inline":
+                    c.execute("ALTER TABLE search.chunk_vectors RENAME TO parked")
+                if layout == "narrow":
+                    c.execute("ALTER TABLE search.chunks DROP COLUMN embedding, DROP COLUMN embed_model")
+                if layout == "restored":
+                    c.execute("ALTER TABLE search.chunks ADD COLUMN embedding halfvec(8), "
+                              "ADD COLUMN embed_model text")
+                for key, title, text, digest in (("a", "", body, sha), ("b", "", body, sha),
+                                                 ("c", body, "normal", clean), ("d", "", "normal", clean)):
+                    c.execute("INSERT INTO search.chunks (chunk_id,source_handle,kind,title,header,"
+                              "body,content_sha,audience_key,authority,updated_at) VALUES "
+                              "(%s,'fixture','mail',%s,'header',%s,%s,'mail:test',1,now())",
+                              (key, title, text, digest))
+                if layout != "narrow":
+                    c.execute("UPDATE search.chunks SET embedding=%s, embed_model='test'", (vec,))
+                if layout != "inline":
+                    for kind, digest, model in (("mail", sha, "one"), ("mail", sha, "two"),
+                                                ("other", sha, "one"), ("mail", clean, "one")):
+                        c.execute("INSERT INTO search.chunk_vectors VALUES (%s,%s,%s,%s)",
+                                  (kind, digest, model, vec))
+                c.commit()
+                expected = (0 if layout == "narrow" else 3) + (0 if layout == "inline" else 2)
+                c.execute("SET TRANSACTION READ ONLY")
+                preview = card_purge.purge_chunks(c, False)
+                self.assertEqual(preview["embeddings_to_drop"], expected)
+                c.rollback()
+                report = card_purge.purge_chunks(c, True)
+                self.assertEqual(report["embeddings_dropped"], expected)
+                self.assertEqual(report["with_card"], 3)
+                self.assertEqual(c.execute("SELECT count(*) FROM search.chunks WHERE "
+                                           "content_sha=%s", (sha,)).fetchone(), (0,))
+                if layout != "inline":
+                    self.assertEqual(c.execute("SELECT kind, content_sha FROM search.chunk_vectors "
+                                               "ORDER BY kind").fetchall(), [("mail", clean), ("other", sha)])
+                if layout != "narrow":
+                    self.assertEqual(c.execute("SELECT chunk_id FROM search.chunks WHERE embedding "
+                                               "IS NOT NULL OR embed_model IS NOT NULL").fetchall(), [("d",)])
+                self.assertEqual(card_purge.purge_chunks(c, True)["embeddings_dropped"], 0)
+                if layout == "inline":
+                    c.execute("ALTER TABLE search.parked RENAME TO chunk_vectors")
+                    c.commit()
+
+
+class ChunkWriterLayoutTests(unittest.TestCase):
+    def test_narrow_then_restored_columns_on_the_same_writer(self):
+        from operating.chunking import make_chunk
+        from operating.embed import store
+        from operating.tests import pg_testdb
+
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        conn = store.connect(dsn)
+        self.addCleanup(conn.close)
+        conn.execute(CONTRACT_DDL)
+        conn.execute("ALTER TABLE search.chunks DROP COLUMN embedding, DROP COLUMN embed_model")
+        writer = store.ChunkWriter(conn)
+        chunk = make_chunk(kind="mail", parts=("box", "a"), source_handle="fx://a",
+                           object_id=None, title="test", author_role=None, occurred_at=None,
+                           header="Title: test", body="original", linked_ids=[],
+                           audience_key="mail:box", markings=())
+        writer.write([chunk])
+        for layout in ("narrow", "model", "wide"):
+            with self.subTest(layout=layout):
+                if layout == "model":
+                    conn.execute("ALTER TABLE search.chunks ADD COLUMN embed_model text")
+                if layout == "wide":
+                    conn.execute("ALTER TABLE search.chunks ADD COLUMN embedding halfvec(8)")
+                conn.execute("UPDATE search.chunks SET dup_group='group1'")
+                if layout != "narrow":
+                    conn.execute("UPDATE search.chunks SET embed_model='fake'")
+                if layout == "wide":
+                    conn.execute("UPDATE search.chunks SET embedding='[1,0,0,0,0,0,0,0]'")
+                chunk = dataclasses.replace(chunk, title=layout)
+                writer.write([chunk])
+                query = ("SELECT dup_group, to_jsonb(c)->>'embed_model', "
+                         "to_jsonb(c)->>'embedding' IS NOT NULL FROM search.chunks c")
+                self.assertEqual(conn.execute(query).fetchone(),
+                                 ("group1", None if layout == "narrow" else "fake",
+                                  layout == "wide"))
+                writer.write([chunk])
+                chunk = dataclasses.replace(chunk, body=layout)
+                writer.write([chunk])
+                self.assertEqual(conn.execute(query).fetchone(), (None, None, False))
+        self.assertEqual((writer.inserted, writer.updated, writer.unchanged), (1, 6, 3))
+
+
 @unittest.skipUnless(_pg_available(), "no local Postgres")
 class PostgresTests(unittest.TestCase):
     @classmethod
@@ -1770,17 +1988,18 @@ class PostgresTests(unittest.TestCase):
                       self.chunk(4, "A stage of the receiving process map document.",
                                  audience="sharepoint:d", kind="map_stage")])
         report = self.st.purge_excluded(self.conn, excl)
-        self.assertEqual(report, {"units": 2, "rows": 2})
+        # an excluded person's own mailbox leaves the index; a chat they are a member of stays
+        self.assertEqual(report, {"units": 1, "rows": 1})
         left = {r[0] for r in self.conn.execute("SELECT audience_key FROM search.chunks")}
-        self.assertEqual(left, {f"mail:{STAFF}", "sharepoint:d"})
+        self.assertEqual(left, {f"mail:{STAFF}", "sharepoint:d", "teams:chat:19:x@thread.v2"})
         order = self.st.pending(self.conn, "fake-4", order="priority")
         kinds = [self.conn.execute("SELECT kind FROM search.chunks WHERE content_sha = %s",
                                    (sha,)).fetchone()[0] for sha in order]
-        self.assertEqual(kinds, ["map_stage", "mail"])
+        self.assertEqual(kinds, ["map_stage", "teams", "mail"])
         fake, _ = self.embedder()
         result = embed(self.conn, {}, kinds=None, limit=None, embedder=fake,
                        order="priority", bulk=True)
-        self.assertEqual(result["texts_embedded"], 2)
+        self.assertEqual(result["texts_embedded"], 3)
         self.assertIsNotNone(result["bulk_index_rebuild_seconds"])
         self.assertTrue(bulk.vector_index_present(self.conn))
 
@@ -2286,11 +2505,11 @@ class PostgresTests(unittest.TestCase):
                     got = rp.record_pass(store, self.conn, excl, ["Meeting"])
                 done = got["types"]["Meeting"]
                 self.assertEqual((done["objects"], done["already_indexed"],
-                                  done["chunked_objects"]), (n + 2, 1, n))
-                self.assertEqual(got["skipped"].get("people_exclusion:meeting_person"), 1)
+                                  done["chunked_objects"]), (n + 2, 1, n + 1))
+                self.assertIsNone(got["skipped"].get("people_exclusion:meeting_person"))
                 rows = {r[0]: (r[1], sorted(r[2]), r[3]) for r in self.conn.execute(
                     "SELECT object_id, kind, markings, body FROM search.chunks")}
-                self.assertEqual(sorted(rows), sorted(plain + ["Meeting:pay"]))
+                self.assertEqual(sorted(rows), sorted(plain + ["Meeting:pay", "Meeting:gone"]))
                 self.assertEqual({k for k, _, _ in rows.values()}, {"meeting"})
                 self.assertEqual(rows["Meeting:pay"][1], ["finance", "pii"])
                 self.assertEqual(rows["Meeting:m000"][2],

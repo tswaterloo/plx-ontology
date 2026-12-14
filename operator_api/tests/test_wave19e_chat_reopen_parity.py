@@ -318,6 +318,9 @@ class HomeAssistParityTests(unittest.TestCase):
                 "requested date of Mar 22, 2026."
             ),
             "days": 256,
+            "facts": {
+                "due_date": {"value": "2026-03-22", "basis": "requested", "citation": handle},
+            },
             "citations": [handle],
             "next_action": {"text": "Ask the supplier for a confirmed date.", "rule": "po_late"},
         }

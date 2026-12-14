@@ -1,7 +1,7 @@
 """Every business view a reader filters by record class carries ``record_class``.
 
 ``measures.record_class_sql`` reads the stored column plain, so a view a reader applies it to
-(through ``pilot_or_test_sql``, ``bc_pilot_sql`` or ``record_class_sql``) must be registered
+(through ``test_record_sql``, ``bc_pilot_sql`` or ``record_class_sql``) must be registered
 ``classed``; otherwise the reader's SQL fails on the missing column. Two reads of the same
 rule: the source of every non-test reader (a call naming a view, or an alias its FROM/JOIN
 binds to one), and the SQL the stated-figure readers build."""
@@ -18,7 +18,7 @@ from operating.pg import business_views as bv
 from operating.pg import cash_reads, po_line_reads, po_price_reads, receivable_reads, stock_reads
 
 ROOT = Path(__file__).resolve().parents[2]
-CALL = re.compile(r"\b(?:\w+\.)?(?:pilot_or_test_sql|bc_pilot_sql|record_class_sql|_pilot_or_test)"
+CALL = re.compile(r"\b(?:\w+\.)?(?:test_record_sql|bc_pilot_sql|record_class_sql|_test_record)"
                   r"\(\s*['\"](\w+)['\"]\s*\)")
 RELATION = r"(?:FROM|JOIN)\s+(?:[\w{}]+\.)?(\w+)\s+(?:AS\s+)?ALIAS\b"
 
@@ -72,7 +72,8 @@ class ClassReadersClassed(unittest.TestCase):
         for sql in (po_line_reads._SQL, po_line_reads._HEADER):
             self.assertIn("record_class", sql)
             self.assertEqual(unclassed_reads(sql, views), [])
-        for sql in (*receivable_reads._SQL, *cash_reads._SQL):
+        # receivable_reads._SQL holds (view, statement) pairs (dfa81b6877), cash_reads' statements
+        for sql in (*(q[1] for q in receivable_reads._SQL), *cash_reads._SQL):
             self.assertIn("record_class", sql)
             self.assertEqual(unclassed_reads(sql, views), [])
 

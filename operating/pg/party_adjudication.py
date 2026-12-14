@@ -191,9 +191,15 @@ def parse(text: str, size: int) -> list[Any]:
 
 
 def claude_read(model: str, *, seconds: float = SECONDS,
-                call: Optional[Callable[..., Any]] = None) -> Callable[[Sequence[Mapping[str, Any]]], Optional[list[Any]]]:
+                call: Optional[Callable[..., Any]] = None,
+                prompt: Callable[[Sequence[Mapping[str, Any]]], str] | None = None,
+                feature: str = FEATURE, costs: Optional[list[float]] = None,
+                ) -> Callable[[Sequence[Mapping[str, Any]]], Optional[list[Any]]]:
     """One ``claude -p`` turn per batch (no tools, the Workbench's own access-token config,
-    prompt masked, every call in the model ledger), as ``assist_readings.claude_read``."""
+    prompt masked, every call in the model ledger), as ``assist_readings.claude_read``.
+    ``prompt``/``feature``: another judge's prompt and ledger name (``link_judge``); ``costs``
+    gets each answered call's stated ``total_cost_usd`` (a reply stating none adds nothing)."""
+    prompt_fn = prompt or prompt_of
     from operating import chat_ask_model as cam
     run = call or subprocess.run
 
@@ -204,28 +210,31 @@ def claude_read(model: str, *, seconds: float = SECONDS,
         exe = os.environ.get(cam.BINARY_ENV) or cam.BINARY
         home = os.environ.get(cam.HOME_ENV) or cam.CLAUDE_HOME
         if not cam.credential_path_safe(exe, home):
-            log.error("party adjudication: the model's config is not safe; nothing called")
+            log.error("%s: the model's config is not safe; nothing called", feature)
             return None
-        prompt = mask_served(prompt_of(batch))
+        text = mask_served(prompt_fn(batch))
         argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
                 "--max-turns", "1", "--output-format", "json", "--model", model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
         started = time.monotonic()
         try:
-            done = run(argv, input=prompt, capture_output=True, text=True, timeout=seconds,
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
+            done = run(argv, input=text, capture_output=True, text=True, timeout=seconds,
                        env=env, start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-            model_ledger.record(FEATURE, prompt=prompt, ok=False,
+            model_ledger.record(feature, prompt=text, ok=False,
                                 seconds=time.monotonic() - started, reason=type(exc).__name__)
             return None
         good = isinstance(reply, dict) and not reply.get("is_error") \
             and isinstance(reply.get("result"), str)
         turns, tokens = model_ledger.usage_of(reply)
-        model_ledger.record(FEATURE, prompt=prompt, ok=good, turns=turns, tokens=tokens,
+        model_ledger.record(feature, prompt=text, ok=good, turns=turns, tokens=tokens,
                             seconds=time.monotonic() - started)
+        cost = reply.get("total_cost_usd") if isinstance(reply, dict) else None
+        if good and costs is not None and isinstance(cost, (int, float)):
+            costs.append(float(cost))
         return parse(reply["result"], len(batch)) if good else None
     return read
 

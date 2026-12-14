@@ -175,7 +175,9 @@ class Reopened(unittest.TestCase):
                                lambda *_a, **_k: withheld), \
                 mock.patch("operator_api.insights.read_sql", side_effect=NOT_READ), \
                 mock.patch("operator_api.record_summary.summary", side_effect=NOT_READ):
-            return self.ana.get(thread).json()["resume"]["turns"][0]
+            got = self.ana.get(thread)
+            self.assertIn("resume", got.json(), (got.status_code, got.text[:3000]))
+            return got.json()["resume"]["turns"][0]
 
     def test_a_reopen_prints_with_the_current_code_from_the_kept_rows(self):
         # the host of then printed a table referenced mid-sentence where it stood, splitting
@@ -235,6 +237,14 @@ class ReopenedUnit(unittest.TestCase):
         answer = {**payload.model_dump(mode="json"), rr.KEY: rr.checked(kept, payload)}
         self.assertIsNotNone(answer[rr.KEY])
         return answer, payload
+
+    def test_reopening_keeps_the_authored_identifier_beside_a_printed_count(self):
+        answer, payload = self.kept("SIGNAL_BAND: {{count(sql://cccccc)}} rows.", [ROWS])
+        self.assertEqual(payload.direct_answer, "SIGNAL_BAND: 2 rows.")
+        answer["direct_answer"] = "old print"  # a fallback must not pass this check
+        rr.reopened(answer)
+        self.assertEqual(answer["direct_answer"], "SIGNAL_BAND: 2 rows.")
+        self.assertNotIn(rr.KEY, answer)
 
     def test_a_reference_that_no_longer_resolves_or_a_broken_record_falls_back(self):
         answer, payload = self.kept("{{count(sql://cccccc)}} lines.", [ROWS])

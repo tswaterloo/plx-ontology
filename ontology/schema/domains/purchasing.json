@@ -923,6 +923,87 @@
           ]
         },
         {
+          "name": "amount_before_tax",
+          "value_type": "money",
+          "description": "The order's amount before tax as its system states it (Portal subtotal, FileMaker subtotal_c, BC totalAmountExcludingTax). Its total_cost adds tax and charges to it.",
+          "markings": [
+            "purchasing_prices"
+          ],
+          "sources": [
+            {
+              "binding": "portal.app_purchase_order",
+              "path": "subtotal",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "excl_tax"
+            },
+            {
+              "binding": "portal.fm_generated_purchase_order",
+              "path": "subtotal_c",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "excl_tax"
+            },
+            {
+              "binding": "bc.purchase_orders",
+              "path": "totalAmountExcludingTax",
+              "parser": "decimal_text",
+              "currency_from": "currencyCode",
+              "tax_basis": "excl_tax"
+            }
+          ],
+          "evidence": [
+            {
+              "kind": "ref",
+              "id": "data.source_values_1210"
+            }
+          ]
+        },
+        {
+          "name": "tax_amount",
+          "value_type": "money",
+          "description": "The order's tax as its system states it (Portal tax_amount, FileMaker tax_c, Sage taxamount on the outstanding amount, BC totalTaxAmount).",
+          "markings": [
+            "purchasing_prices"
+          ],
+          "sources": [
+            {
+              "binding": "portal.app_purchase_order",
+              "path": "tax_amount",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "tax_only"
+            },
+            {
+              "binding": "portal.fm_generated_purchase_order",
+              "path": "tax_c",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "tax_only"
+            },
+            {
+              "binding": "portal.sage_po_header",
+              "path": "taxamount",
+              "parser": "decimal_text",
+              "currency_from": "currency",
+              "tax_basis": "tax_only"
+            },
+            {
+              "binding": "bc.purchase_orders",
+              "path": "totalTaxAmount",
+              "parser": "decimal_text",
+              "currency_from": "currencyCode",
+              "tax_basis": "tax_only"
+            }
+          ],
+          "evidence": [
+            {
+              "kind": "ref",
+              "id": "data.source_values_1210"
+            }
+          ]
+        },
+        {
           "name": "outstanding_cost",
           "value_type": "money",
           "description": "Sage's extended cost still outstanding on the order, before tax: the sum of its lines' outstanding_cost (doctotal is this plus tax). 0 once the order is complete.",
@@ -8517,6 +8598,11 @@
       "kind": "data_profile",
       "ref": "source-mirror sage.po_detail, sage.po_header, sage.po_receipt_header (2026-12-07)",
       "note": "Counts over the source mirror's current rows: sage.po_detail serves no unit cost column; its extended is 0 on all 10,912 completed lines and set on 153 of 159 open ones (the outstanding quantity's cost). sage.po_header extended equals the sum of its lines' extended on 5,329 of 5,329 orders and doctotal = extended + taxamount on all; extreceive is set on 5,068 of 5,249 completed orders and equals the sum of the order's receipts' extended on 4,825 of the 5,120 with receipts."
+    },
+    "data.source_values_1210": {
+      "kind": "data_profile",
+      "ref": "source-mirror public.app_purchase_order, public.generated_purchase_order, sage.po_header, public.app_product, public.raw_material, public.packaging, public.finished_product (2026-12-10)",
+      "note": "Counts over the source mirror's current rows: app_purchase_order states subtotal on 4,805 of 6,057 orders and tax_amount on 4,428; of the 4,844 with a non-zero total_cost, total_cost = subtotal + tax_amount on 3,769 and = subtotal + tax_amount + shipping/duties on 583 more. generated_purchase_order (FileMaker) states subtotal_c on 5,058 of 5,701 and tax_c on 5,060; costtotal_c = subtotal_c + tax_c on 3,769 of 4,830 and + its charges on 459 more: both systems' totals include tax. sage.po_header states taxamount on 59 of 5,332 (open orders). FileMaker lead time lt_c: raw_material 982 of 1,607, finished_product 1,595 of 1,651, packaging 131 of 2,392; mininventory: finished_product 1,331 of 1,651, packaging 2,070 of 2,392; raw_material reorderraw_c ('Reorder') 162 of 1,607; app_product reorder_point 1,623 of 12,924, lead_time and min_inventory 0 of 12,924."
     }
   }
 }

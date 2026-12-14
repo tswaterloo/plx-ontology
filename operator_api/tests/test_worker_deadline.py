@@ -179,6 +179,68 @@ class SessionSlotsTests(unittest.TestCase):
         serving.submit(Jobs(), threading.Event(), None, lambda view: None, 0, 123.0)
         self.assertEqual(seen, [123.0])
 
+    def test_slot_wait_counts_only_the_first_blocker_per_poll(self):
+        import json
+        from unittest import mock
+        from operator_api import serving
+
+        now = [0.0]
+        free = mock.Mock(side_effect=[0.0, None, None, None])
+        box = mock.Mock()
+        box.take.side_effect = [False, False, True]
+        slots = be.SessionSlots(2, available=free, box=box)
+        slots._queue.append(object())   # earlier ticket, then capacity, then memory
+        slots.held = 2
+        polls = []
+
+        def wake(seconds):
+            polls.append(seconds)
+            now[0] += 0.25
+            if len(polls) == 1:
+                slots._queue.pop(0)
+            elif len(polls) == 2:
+                slots.held = 1
+
+        with mock.patch.object(serving, "time", monotonic=lambda: now[0]), \
+                mock.patch.object(slots._cond, "wait", side_effect=wake), \
+                self.assertLogs("operator_api.ask", level="INFO") as logs:
+            self.assertTrue(slots.acquire(timeout=5))  # no report callback
+        self.assertEqual(polls, [slots.POLL_SECONDS] * 5)
+        self.assertEqual((free.call_count, box.take.call_count), (4, 3))
+        box.waited.assert_called_once_with(1.25)
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(json.loads(logs.records[0].getMessage()), {
+            "ask_slot_wait_ms": {"fifo": 250, "local_capacity": 250,
+                                 "memory": 250, "shared_slot": 500}})
+        slots.release()
+
+    def test_slot_wait_timeout_and_immediate_calls_are_separate(self):
+        import json
+        from unittest import mock
+        from operator_api import serving
+
+        now = [0.0]
+        slots = be.SessionSlots(1, available=lambda: None)
+        told = []
+
+        def wake(seconds):
+            now[0] += seconds
+
+        with mock.patch.object(serving, "time", monotonic=lambda: now[0]), \
+                mock.patch.object(slots._cond, "wait", side_effect=wake), \
+                self.assertLogs("operator_api.ask", level="INFO") as logs:
+            self.assertTrue(slots.acquire())
+            self.assertFalse(slots.acquire(blocking=False))
+            self.assertFalse(slots.acquire(timeout=0.5, report=lambda *a: told.append(a)))
+            slots.release()
+            self.assertTrue(slots.acquire())
+            slots.release()
+        self.assertEqual(told, [(0, 0.0)])
+        self.assertEqual((slots.waiting(), slots.held), (0, 0))
+        self.assertEqual(len(logs.records), 1)
+        self.assertEqual(json.loads(logs.records[0].getMessage()),
+                         {"ask_slot_wait_ms": {"local_capacity": 500}})
+
     def test_waiting_questions_queue_in_order_and_are_told_their_place(self):
         """2026-11-08 graded run: asks waiting for a session were refused as busy after
         their wait. They queue first come, first served, each told how many are ahead,
@@ -209,6 +271,81 @@ class SessionSlotsTests(unittest.TestCase):
         slots.release()
         second.join(5)
         self.assertEqual(order, ["first", "second"])
+
+
+    def test_the_boxs_slots_hold_across_api_processes_and_a_long_wait_is_alarmed(self):
+        """12-09: each API process admitted 8 sessions on its own (16 during a warm
+        switch) and 20 Asks at once saturated the box. The slots are the box's: a second
+        process waits for one the first holds (told its place), gets it when it ends, a
+        killed holder frees its slot, and a wait past the alarm bound breaches
+        ``ask_slot_wait``."""
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        from datetime import datetime, timezone
+        from unittest import mock
+        from operating import ask_slots
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.dict(os.environ, {ask_slots.WAIT_ALARM_ENV: "0.05"}):
+            state = Path(tmp)
+            # the slots are a host setting; an unreadable one keeps the measured default
+            self.assertEqual([ask_slots.slot_count({ask_slots.SLOTS_ENV: v})
+                              for v in ("3", "zero", "0", "")], [3, 8, 8, 8])
+            one = be.SessionSlots(4, available=lambda: 64.0,
+                                  box=ask_slots.BoxSlots.for_state(state, 2))
+            two = be.SessionSlots(4, available=lambda: 64.0,
+                                  box=ask_slots.BoxSlots.for_state(state, 2))
+            two.POLL_SECONDS = 0.02
+            # nothing is checked until an API has written its slots' status
+            self.assertEqual(ask_slots.alarm_checks(state, datetime.now(timezone.utc)), [])
+            done = threading.Event()
+            held = threading.Thread(target=lambda: (one.acquire(blocking=False),
+                                                    one.acquire(blocking=False), done.wait(10),
+                                                    one.release(), one.release()))
+            held.start()
+            while one.held < 2:
+                time.sleep(0.01)
+            self.assertFalse(two.acquire(blocking=False))
+            told = []
+            got = []
+            waiter = threading.Thread(target=lambda: got.append(two.acquire(
+                timeout=10, report=lambda ahead, waited: told.append(ahead))))
+            waiter.start()
+            time.sleep(0.2)
+            self.assertEqual((got, told), ([], [0]))
+            done.set()
+            waiter.join(5)
+            held.join(5)
+            self.assertEqual(got, [True])
+            two.release()
+            wait = ask_slots.alarm_checks(state, datetime.now(timezone.utc))[0]
+            self.assertEqual((wait["name"], wait["state"], wait["level"]),
+                             ("ask_slot_wait", "breach", "high"))
+            # a process killed holding slots frees them (the kernel drops its locks)
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import sys, time; from operating.ask_slots import "
+                 "BoxSlots; b = BoxSlots(sys.argv[1], 2); b.take(); b.take(); "
+                 "print('held', flush=True); time.sleep(60)",
+                 str(state / ask_slots.DIR_NAME)], stdout=subprocess.PIPE, text=True,
+                cwd=str(Path(__file__).resolve().parents[2]))
+            try:
+                self.assertEqual(holder.stdout.readline().strip(), "held")
+                self.assertFalse(two.acquire(blocking=False))
+            finally:
+                holder.kill()
+                holder.wait(5)
+            self.assertTrue(two.acquire(blocking=False))
+            two.release()
+            # a slot directory the alarm cannot read is an error it reports, never "no wait"
+            folder = state / ask_slots.DIR_NAME
+            folder.chmod(0)
+            try:
+                if not os.access(folder, os.R_OK):   # (root reads it anyway)
+                    with self.assertRaises(PermissionError):
+                        ask_slots.alarm_checks(state, datetime.now(timezone.utc))
+            finally:
+                folder.chmod(0o700)
 
 
 class AskDrainCancelTests(unittest.TestCase):

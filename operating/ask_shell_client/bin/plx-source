@@ -1,0 +1,3 @@
+#!/bin/sh
+# plx-source inside the Ask workspace: captured source rows through the broker, as the person (operating/ask_shell.py)
+exec python3 -m plx source "$@"

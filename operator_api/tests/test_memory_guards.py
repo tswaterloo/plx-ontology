@@ -1,6 +1,7 @@
 """Guards of each person's memory (``operator_api.memory``) without Postgres: pay and
-finance never kept, the people exclusion (ids, addresses and the excluded people's names in
-any case or spacing) failing closed on write and read, per-person isolation and view-as,
+finance never kept, the people exclusion (their own rows, rows involving them, citations of
+their mail; a text merely naming them is kept) failing closed on write and read,
+per-person isolation and view-as,
 the plx.memory tool's arguments and its never being evidence, errors that never fail or
 leak, the turn's time wall, the held decisions and core memory under concurrency, working
 context compaction, and the learning hand-off (``operator_api.learning_memory``).
@@ -274,13 +275,12 @@ class StoreCase(unittest.TestCase):
     def setUp(self):
         self.db = FakeDB()
         self.guard = Guard()
-        self.names = frozenset()
         self.store = self.make()
 
     def make(self, **options):
         options.setdefault("sync", True)
         return mem.Memory(self.db.connect, guard=lambda: self.guard,
-                          names=lambda: self.names, clock=lambda: NOW, **options)
+                          clock=lambda: NOW, **options)
 
     def everything_read(self, store, who, query="lot K-15", conversation="c1"):
         """Every read path's output for ``who`` as one string (and the tool's)."""
@@ -338,93 +338,10 @@ class FinanceText(unittest.TestCase):
             self.assertFalse(mem.finance_text("Lot K-1 waits."))   # short: not asked
 
 
-# ---- the excluded people's names ---------------------------------------------------------------
-
-class ExcludedNamePattern(unittest.TestCase):
-    def test_a_name_matches_in_any_case_or_spacing_and_never_inside_a_word(self):
-        pattern = mem._name_pattern(frozenset({"quinn harrow", "q", " "}))
-        for said in ("QUINN HARROW approved it", "quinn   harrow", "Quinn\nHarrow",
-                     "Ask Quinn Harrow's team", "(quinn harrow)"):
-            with self.subTest(said):
-                self.assertTrue(pattern.search(said))
-        for said in ("Quinn approved it", "Quinn Harrowgate", "aquinn harrow", "q depot"):
-            with self.subTest(said):
-                self.assertFalse(pattern.search(said))
-        self.assertIsNone(mem._name_pattern(frozenset({"x", ""})))
-
-    def test_names_one_reads_strings_only_and_no_pattern_names_nobody(self):
-        named = mem._Named(Guard(), mem._name_pattern(frozenset({"ola berg"})))
-        self.assertTrue(named.names_one(None, 5, "met Ola Berg"))
-        self.assertFalse(named.names_one(None, ["Ola Berg"], "Bergen"))
-        self.assertTrue(named.is_excluded(OID))   # the guard answers the rest
-        self.assertFalse(mem._Named(Guard(), None).names_one("Ola Berg"))
-
-
 def _join(prefix):
     for thread in threading.enumerate():
         if thread.name.startswith(prefix):
             thread.join(5)
-
-
-class ExcludedNamesHeld(unittest.TestCase):
-    def test_closed_until_read_and_closed_again_when_a_read_fails(self):
-        reads = iter([frozenset({"ola berg"}), RuntimeError("directory down")])
-
-        def read():
-            got = next(reads)
-            if isinstance(got, Exception):
-                raise got
-            return got
-        names = mem.ExcludedNames(read, seconds=3600)
-        self.assertEqual(names.refresh(), frozenset({"ola berg"}))
-        self.assertEqual(names(), frozenset({"ola berg"}))
-        self.assertIsNone(names.refresh())   # never the names read before
-        self.assertIsNone(names())
-
-    def test_callers_never_wait_and_start_one_read_between_them(self):
-        release, calls = threading.Event(), []
-
-        def read():
-            calls.append(1)
-            release.wait(5)
-            return frozenset({"ola berg"})
-        names = mem.ExcludedNames(read, seconds=3600)
-        seen = []
-        callers = [threading.Thread(target=lambda: seen.append(names())) for _ in range(12)]
-        for t in callers:
-            t.start()
-        for t in callers:
-            t.join(5)
-        self.assertEqual(seen, [None] * 12)   # before the first read: closed, no wait
-        release.set()
-        _join("plx-memory-names")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(names(), frozenset({"ola berg"}))
-
-
-class ListedNames(unittest.TestCase):
-    class Api:
-        def __init__(self, users):
-            self.users = users
-
-        def get_all_pages(self, url, **kw):
-            return self.get_pages(url, **kw)
-
-        def get_pages(self, url, **_):
-            return self.users, {"complete": True}
-
-    def test_one_letter_names_are_no_names(self):
-        them = {"id": OID, "displayName": "  Quinn Harrow ", "givenName": "Q", "surname": " "}
-        self.assertEqual(mem.listed_names(self.Api([them]), Guard()),
-                         frozenset({"quinn harrow"}))
-        initials = {"id": OID, "displayName": "Q", "givenName": "Q", "surname": "H"}
-        self.assertIsNone(mem.listed_names(self.Api([initials]), Guard()))
-
-    def test_every_excluded_person_must_be_named(self):
-        guard = Guard()
-        guard.count = 2
-        them = {"id": OID, "displayName": "Quinn Harrow"}
-        self.assertIsNone(mem.listed_names(self.Api([them]), guard))
 
 
 # ---- the exclusion fails closed ----------------------------------------------------------------
@@ -446,17 +363,11 @@ class FailClosed(StoreCase):
         unavailable = Guard()
         unavailable.unavailable = "excluded_people_oids_absent"
 
-        def boom():
-            raise RuntimeError("names unreadable")
-        for label, guard, names in (("no guard", None, frozenset()),
-                                    ("unavailable", unavailable, frozenset()),
-                                    ("no state", NoState(), frozenset()),
-                                    ("names unknown", Guard(), None),
-                                    ("names raise", Guard(), boom)):
+        for label, guard in (("no guard", None), ("unavailable", unavailable),
+                             ("no state", NoState())):
             with self.subTest(label):
                 before = len(self.db.log) + len(self.db.item)
                 store = mem.Memory(self.db.connect, guard=lambda g=guard: g,
-                                   names=names if callable(names) else (lambda n=names: n),
                                    clock=lambda: NOW, sync=True)
                 self.db.statements.clear()
                 self.assertEqual(store.from_answer(ana, answer(
@@ -475,66 +386,32 @@ class FailClosed(StoreCase):
 
         def boom():
             raise RuntimeError("exclusion unreadable")
-        store = mem.Memory(self.db.connect, guard=boom, names=lambda: frozenset(),
-                           clock=lambda: NOW, sync=False)
+        store = mem.Memory(self.db.connect, guard=boom, clock=lambda: NOW, sync=False)
         store.observe("answer", ana, answer(2, "Where is lot K-16?", "Lot K-16 waits."))
         store.flush(5)
         self.assertNotIn("K-16", self.db.texts())
         self.assertEqual(store.context(ana, "lot K-15", conversation="c1"), "")
 
 
-class ExcludedByName(StoreCase):
-    def test_a_text_naming_them_in_any_case_or_spacing_is_never_kept(self):
-        ana = reader("ana")
-        self.names = frozenset({"quinn harrow"})
-        for n, said in enumerate(("QUINN HARROW approved lot K-11.",
-                                  "quinn   harrow approved lot K-12.",
-                                  "Sent to Quinn\nHarrow for lot K-13.",
-                                  "Ask Quinn Harrow's team about lot K-14.")):
-            with self.subTest(said):
-                self.assertIsNone(self.store.log_event(ana, kind="note", text=said))
-                self.store.from_answer(ana, answer(n, f"Where is lot K-1{n}?", said))
-        # in the subject alone, the choice of a question asked back, an action's title
-        self.assertIsNone(self.store.remember(ana, kind="preference", source="learn",
-                                              subject="quinn harrow | hold notices",
-                                              text="Copy them on hold notices."))
-        self.assertEqual(self.store.from_clarify(ana, "Which lot?", "Which one?",
-                                                 "The one Quinn Harrow holds", "a9"), [])
-        self.assertEqual(self.store.from_action(ana, "send_email", "sent",
-                                                "Lot K-19 for QUINN HARROW", [], [], "r1"), [])
-        self.assertNotRegex(self.db.texts().lower(), r"quinn|harrow")
-        self.assertFalse([i for i in self.db.item if "harrow" in str(i["subject"]).lower()])
-        # the questions themselves were kept (only what names them is not)
-        self.assertIn("Where is lot K-10?", self.db.texts())
+class NamedInText(StoreCase):
+    """A text that merely names an excluded person (by name,
+    address or object id) is the person's own words, kept and read back like any other."""
 
-    def test_a_label_naming_them_is_blanked_and_a_word_containing_a_name_is_kept(self):
+    def test_a_text_or_label_naming_them_is_kept_and_read_back(self):
         ana = reader("ana")
-        self.names = frozenset({"quinn harrow", "berg"})
-        got = self.store.from_answer(ana, answer(
-            1, "Where is lot K-21?", "At the Bergen depot.",
-            facts=[("Lot K-21 is at the Bergen depot.", "api://lot/K-21#row.site",
-                    "Mail from Quinn Harrow")]))
-        self.assertTrue(got)
-        self.assertIn("Bergen depot", self.db.texts())
-        labels = [c["label"] for r in self.db.log + self.db.item for c in r["citations"]]
-        self.assertTrue(labels)
-        self.assertEqual(set(labels), {""})
-
-    def test_someone_named_after_the_write_is_hidden_from_every_read(self):
-        ana = reader("ana")
-        self.store.from_answer(ana, answer(1, "Where is lot K-15?", "With Ola Berg.",
-                                           facts=[("Ola Berg holds lot K-15.",
-                                                   "api://lot/K-15#row.holder")]))
-        self.store.remember(ana, kind="preference", source="learn", text="Lot K-15 first.",
-                            subject="ola berg | lots")
-        self.assertIn("Ola Berg", self.everything_read(self.store, ana))
-        self.names = frozenset({"OLA BERG"})   # the listing's case is not the text's
-        self.store._cores.clear()
-        said = self.everything_read(self.store, ana, query="lot K-15 Ola Berg")
-        self.assertNotIn("Berg", said)
-        self.assertNotIn("Lot K-15 first", said)
-        # the question that never named them still is
-        self.assertIn("Where is lot K-15?", said)
+        self.assertIsNotNone(self.store.log_event(ana, kind="note",
+                                                  text=f"Lot K-11: ask {EXCLUDED} first."))
+        self.assertIsNotNone(self.store.log_event(ana, kind="note", text=f"lot K-12 for {OID}"))
+        self.assertTrue(self.store.from_answer(ana, answer(
+            1, "Where is lot K-13?", f"With {EXCLUDED}.",
+            facts=[("Lot K-13 is at the depot.", "api://lot/K-13#row.site",
+                    f"Mail from {EXCLUDED}")])))
+        said = self.everything_read(self.store, ana, query="lot K-13")
+        self.assertIn(f"With {EXCLUDED}.", said)
+        self.assertIn(f"Mail from {EXCLUDED}", said)
+        self.assertIn(f"ask {EXCLUDED} first", self.db.texts())
+        self.assertIn(f"lot K-12 for {OID}", self.db.texts())
+        self.assertEqual(self.store.purge_excluded(), {"log": 0, "item": 0})
 
 
 class ExcludedActor(StoreCase):
@@ -557,7 +434,8 @@ class ExcludedActor(StoreCase):
                                                people=[EXCLUDED.upper()]))
         self.assertIsNone(self.store.log_event(ana, kind="note", text="lot K-3", citations=[
             {"handle": "graph-mail://excluded.person%40plx.example/m1"}]))
-        self.assertIsNone(self.store.log_event(ana, kind="note", text=f"lot K-5 for {OID}"))
+        self.assertIsNone(self.store.log_event(ana, kind="note", text="lot K-5",
+                                               people=[OID]))
         self.assertEqual(self.db.log, [])
 
 
@@ -640,14 +518,17 @@ class Purge(StoreCase):
     def test_purge_deletes_what_a_later_exclusion_covers_and_nothing_else(self):
         ana = reader("ana")
         self.store.log_event(ana, kind="note", text="Lot K-1 waits.")
-        self.store.log_event(ana, kind="note", text="Ola Berg has lot K-2.")
         self.store.log_event(ana, kind="action", text="Sent lot K-3", people=["later@plx.example"])
-        self.store.remember(ana, kind="fact", source="learn", text="OLA  BERG owns lot K-4.")
+        self.store.log_event(ana, kind="note", text="Lot K-4", citations=[
+            {"handle": "graph-mail://later%40plx.example/m4"}])
+        self.store.remember(ana, kind="fact", source="learn",
+                            text="later@plx.example owns lot K-6.")
         self.db.add("log", reader=f"plx:staff:x,entra:{OID}", kind="note", text="Lot K-5.")
-        self.names = frozenset({"ola berg"})
         self.guard.excluded.add("later@plx.example")
-        self.assertEqual(self.store.purge_excluded(), {"log": 3, "item": 1})
-        self.assertEqual(self.db.texts(), "Lot K-1 waits.")
+        # their own row, the row involving them and the one citing their mail go; the
+        # rows that merely name them stay
+        self.assertEqual(self.store.purge_excluded(), {"log": 3, "item": 0})
+        self.assertEqual(self.db.texts(), "Lot K-1 waits. later@plx.example owns lot K-6.")
 
 
 # ---- pay and finance through the store ---------------------------------------------------------

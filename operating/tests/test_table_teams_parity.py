@@ -8,8 +8,8 @@ Freightcom, and 60 more. For a narrow reader (granted Teams, member of nothing; 
 not granted at all), a mid reader (vince: only the messages from his history on) and the
 owner-equivalent reader (cos: every message): every TeamsChatMessage the table counts is
 one the item gate (``item_gate_from_case_runtime``) serves, and every one the gate serves
-is counted, except the Freightcom message, which is counted as withheld. A member excluded
-after the capture withholds the whole chat from everyone, in the table as in the gate.
+is counted. A member excluded after the capture changes nothing, in the table as in the
+gate.
 
 Evidence label: injected-transport (no network, made-up ids and addresses)."""
 from __future__ import annotations
@@ -116,18 +116,23 @@ class TableTeamsParity(TeamsHostCase):
         self.assertEqual(sum(int(v) for v in got.values()), len(gate))
         self.assertEqual(set(got), {"2026-09-30", "2026-10-01"}, got)
 
-    def test_a_member_excluded_after_the_capture_withholds_the_chat_from_everyone(self):
+    def test_a_member_excluded_after_the_capture_changes_nothing(self):
+        # The business-view subclass gates channels too. listed() asks for chats only.
+        chats = {row[0] for row in self.sqlite.execute(
+            "SELECT object_id FROM objects WHERE object_type = 'TeamsChatMessage'")}
+        self.assertEqual(len(chats), 63)
+        before = {tuple(sorted(a.principals)): self.gated(a) for a in READERS}
         self.runtime.people_exclusion = PeopleExclusion.from_env(
             {**tct.ENV, "PLX_EXCLUDED_PEOPLE_OIDS":
              tct.ENV["PLX_EXCLUDED_PEOPLE_OIDS"] + "," + tct.U_OTHER})
         tool = self.tool()
         for actor in READERS:
             with self.subTest(actor=sorted(actor.principals)):
-                self.assertEqual(self.gated(actor), set())
+                gate = self.gated(actor)
+                self.assertEqual(gate, before[tuple(sorted(actor.principals))])
                 out, table = self.listed(tool, actor)
-                self.assertEqual(table, set())
+                self.assertEqual(table, gate & chats)
                 self.assertEqual((out.get("withheld") or {}).get("objects", 0), 0, out)
-                self.assertNotIn(tct.SECRET_TEXT, json.dumps(out))
 
     def test_past_the_cap_or_the_time_undecided_messages_are_withheld_never_counted(self):
         from operating import ontology_tools_table_items as items

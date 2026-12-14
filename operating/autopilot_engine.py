@@ -46,8 +46,8 @@ def discover(st: Any, ids: Iterable[str], registry: Mapping[str, Any], people: A
     typed = _types(st, ids)
     by_type: dict[str, list[str]] = defaultdict(list)
     skipped: Counter = Counter()
-    from operating.pg.own_issued import hidden_ids
-    own = hidden_ids()   # PLX's own sales documents held as supplier documents: no AP event
+    from operating.pg.own_issued import supplier_excluded_ids
+    own = supplier_excluded_ids()   # PLX's own sales documents held as supplier documents: no AP event
     for oid, (otype, _aud) in typed.items():
         if otype in sources and oid not in own:
             by_type[otype].append(oid)
@@ -551,9 +551,9 @@ class SwitchGate:
 
 def item_roles(ap: Mapping[str, Any]) -> frozenset[str]:
     """The roles an autopilot's item reaches its owner through: its business rule's role
-    (``role:<x>``; ``buyer`` is purchasing, ``approvers`` the owner role) and the mailbox
-    role it requires; none for an item of the owner's own."""
-    rule, when = str(ap.get("owner") or ""), ap.get("when") or {}
+    (``role:<x>``; ``buyer`` is purchasing, ``approvers`` the owner role) and the role whose
+    mailboxes it is offered to (``offered_to_role``); none for an item of the owner's own."""
+    rule = str(ap.get("owner") or "")
     out = set()
     if rule.startswith("role:"):
         out.add(rule[len("role:"):])
@@ -561,8 +561,8 @@ def item_roles(ap: Mapping[str, Any]) -> frozenset[str]:
         out.add("purchasing")
     elif rule == "approvers":
         out.add("owner")
-    if when.get("mailbox_role"):
-        out.add(str(when["mailbox_role"]))
+    if ap.get("offered_to_role"):
+        out.add(str(ap["offered_to_role"]))
     return frozenset(out)
 
 

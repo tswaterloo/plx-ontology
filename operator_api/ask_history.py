@@ -55,6 +55,13 @@ PROMPT_LINE = ("plx.history finds earlier answers to questions like this one (th
                "chats and saved tiles; the owner's: everyone's), each with when it was asked, "
                "what it said, the figures worked out and the queries behind them.")
 
+# what an earlier answer is, said with every page of them (live 12-14: two late-orders runs
+# opened "I'm re-running yesterday's check" and ran only that answer's query again): a
+# dated finding of the reads it made, never the way to answer now
+WHAT_THESE_ARE = ("Each earlier answer is what its own reads found when it was asked, from "
+                  "the tables and files those queries read; it says nothing of what they did "
+                  "not read, and the data may have changed since.")
+
 SPEC = {
     "name": NAME,
     "description": (
@@ -165,6 +172,10 @@ def _shown(entry: Mapping[str, Any], guard: Any, rechecked: bool, whole: bool = 
            "data_as_of": (answer.get("freshness") or {}).get("as_of")
            if isinstance(answer.get("freshness"), Mapping) else None,
            "queries": queries}
+    if answer.get("_untrusted_by"):
+        # the session that answered read outside text: reading it taints this one too
+        from operating import taint
+        out[taint.CARRIED] = [str(s) for s in answer["_untrusted_by"]]
     if whole:
         out["figures"] = figures
     else:
@@ -232,7 +243,7 @@ def earlier(backend: Any, reader: Any, query: Any = None, offset: Any = 0,
         shown += 1
     more = at < len(found)
     return {"ok": True, "query": str(query or ""), "offset": start,
-            "earlier": page, "matched": len(found),
+            "what_these_are": WHAT_THESE_ARE, "earlier": page, "matched": len(found),
             "withheld": [{"why": k, "count": v} for k, v in withheld.items()],
             "next_offset": shown if more else None,
             "not_read": unread,

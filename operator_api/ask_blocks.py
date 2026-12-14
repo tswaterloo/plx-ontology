@@ -34,18 +34,18 @@ label and the link that opens it (``/source?handle=``); a ref no result showed i
 linked (the item stays, with no link). A block that is not that JSON shape stays in the
 text unchanged, so nothing is lost; no count or length is limited.
 
-A gap goes into the answer's ``not_found`` (its outcome ``not_found`` when nothing else was
-answered); the answer, as every answer, is kept in the reader's work log, which is the gap
-log (``work_log.Notes.ask``): who asked what that no record holds, readable per reader."""
+A gap goes into the answer's ``not_found``, the model's own list of what it could not find;
+it never decides the answer's outcome (owner 12-08: no classifier). The answer, as every
+answer, is kept in the reader's work log, which is the gap log (``work_log.Notes.ask``): who
+asked what that no record holds, readable per reader."""
 from __future__ import annotations
 
 import json
+import logging
 import re
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
-MAX_QUESTION = 300
-MAX_OPTION = 120
-MAX_GAP = 300
+MAX_QUESTION = MAX_OPTION = MAX_GAP = 20000  # abuse guard: over it the block is refused, never cut
 
 _ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
 _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
@@ -55,7 +55,24 @@ _BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", 
 # block a model still writes is read as before (``take``), never lost
 PROMPT_LINE = (
     "- Something the records lack: one ```gap block per missing piece, ```gap "
-    "{\"missing\":\"...\",\"would_live\":\"where it belongs or who can fill it in\"} ```.")
+    "{\"missing\":\"...\",\"would_live\":\"where it belongs or who can fill it in\"} ```. "
+    "The person reads each, under one \"Not on record\" label, as your two phrases and "
+    "nothing else: \"<missing>: <would_live>.\". Write each as a short plain phrase in their "
+    "words that reads on its own, no brackets, codes or field names "
+    "(e.g. missing \"the customer's billing address and contact\", would_live \"its "
+    "Sage customer card; sales or AR can fill it in\").")
+
+
+TOO_LONG_NOTE = "This part was too long to show"
+
+
+def _over(value: Any, most: int) -> bool:
+    """Whether ``value`` is text over the abuse guard (logged, so a refusal is never silent)."""
+    over = isinstance(value, str) and len(" ".join(value.split())) > most
+    if over:
+        logging.getLogger("operator_api.ask").warning(
+            "ask block text over the %d-character guard, not shown", most)
+    return over
 
 
 def _text(value: Any, most: int) -> Optional[str]:
@@ -83,7 +100,7 @@ def _gap(raw: Any) -> Optional[dict[str, str]]:
         return None
     missing = _text(raw.get("missing"), MAX_GAP)
     where = raw.get("would_live")
-    where = _text(where, MAX_GAP) if where is not None else "a source the Workbench does not read"
+    where = _text(where, MAX_GAP) if where is not None else ""
     if missing is None or where is None:
         return None
     return {"what": missing, "where_it_would_live": where}
@@ -97,15 +114,39 @@ ASSUMPTIONS_LINE = (
     "answer rests on, in plain words: what a term was taken to mean and why, the period and "
     "time zone, what was included or left out, how currencies were handled, which source "
     "was trusted where sources disagreed, and what could not be verified. Write them as one "
-    "```assumptions [\"...\", \"...\"] ``` block; the host shows them under the answer.")
+    "```assumptions [\"...\", \"...\"] ``` block; the host shows them beside the answer. An "
+    "assumption that changes a figure is also said in the answer's own words, in a short "
+    "clause next to that figure.")
 _ASSUMPTIONS = re.compile(r"```[ \t]*assumptions[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\n?",
                           re.S | re.I)
 
+# why this is the answer (owner 12-09: sources, custody, assumptions and "why this answer" in one
+# place beside the answer): the model's own short reasoning, one ```why block, a JSON list of
+# plain sentences, printed into the answer's existing ``extras.why``
+WHY_LINE = (
+    "- Why: you can explain what evidence decided the answer in your own words. "
+    'The host displays a ```why ["...", "..."] ``` block beside the answer.')
+_WHY = re.compile(r"```[ \t]*why[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
 
-def take_assumptions(text: str) -> tuple[str, list[str]]:
-    """(``text`` without its readable assumptions blocks, the assumptions they list, in
-    order, each once). A block that is not a JSON list of text (or {"assumptions": [...]})
-    stays in the text as written: never lost, never guessed at."""
+
+_FENCE_LINE = re.compile(r"^[ \t]*```", re.M)
+
+
+def unclosed_cut(text: str) -> str:
+    """``text`` as a stream may show it: a fenced block still being written (its closing
+    fence not yet come) held back from its opening fence on, so a reader never sees the raw
+    ```items / ```chart / ```clarify JSON half-written (12-09 owner walk). A closed block is
+    left as it is (the final render takes it); text with no open fence is unchanged."""
+    marks = [m.start() for m in _FENCE_LINE.finditer(text)]
+    if len(marks) % 2 == 0:
+        return text
+    return text[:marks[-1]].rstrip()
+
+
+def _take_list(text: str, block: "re.Pattern[str]", key: str) -> tuple[str, list[str]]:
+    """(``text`` without its readable ``block`` blocks, the sentences they list, in order,
+    each once). A block that is not a JSON list of text (or {key: [...]}) stays in the text
+    as written: never lost, never guessed at."""
     found: list[str] = []
 
     def one(match: "re.Match[str]") -> str:
@@ -113,8 +154,8 @@ def take_assumptions(text: str) -> tuple[str, list[str]]:
             raw = json.loads(match.group(1))
         except ValueError:
             return match.group(0)
-        if isinstance(raw, dict) and set(raw) == {"assumptions"}:
-            raw = raw["assumptions"]
+        if isinstance(raw, dict) and set(raw) == {key}:
+            raw = raw[key]
         if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
             return match.group(0)
         for x in raw:
@@ -122,7 +163,17 @@ def take_assumptions(text: str) -> tuple[str, list[str]]:
             if x and x not in found:
                 found.append(x)
         return ""
-    return _ASSUMPTIONS.sub(one, text or "").strip(), found
+    return block.sub(one, text or "").strip(), found
+
+
+def take_assumptions(text: str) -> tuple[str, list[str]]:
+    """(``text`` without its readable assumptions blocks, the assumptions they list)."""
+    return _take_list(text, _ASSUMPTIONS, "assumptions")
+
+
+def take_why(text: str) -> tuple[str, list[str]]:
+    """(``text`` without its readable why blocks, the reasons they list)."""
+    return _take_list(text, _WHY, "why")
 
 
 def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]]:
@@ -134,6 +185,13 @@ def take(text: str) -> tuple[str, Optional[dict[str, Any]], list[dict[str, str]]
         try:
             raw = json.loads(match.group(2))
         except ValueError:
+            continue
+        if isinstance(raw, dict) and any(_over(v, MAX_GAP) for v in raw.values()) \
+                or isinstance(raw, dict) and any(
+                    _over(o, MAX_GAP) for o in raw.get("options") or () if isinstance(o, str)):
+            note = {"what": TOO_LONG_NOTE, "where_it_would_live": ""}
+            if note not in gaps:
+                gaps.append(note)
             continue
         if match.group(1).lower() == "clarify":
             asked = asked or _clarify(raw)
@@ -236,3 +294,76 @@ def link_items(groups: list[dict[str, Any]], events: Any) -> list[dict[str, Any]
         out.append({"title": g["title"], "items": rows,
                     **({"at": g["at"]} if isinstance(g.get("at"), int) else {})})
     return out
+
+
+# ---------------------------------------------------------------- the email block
+
+# an email the answer drafts (owner 12-09: "Draft email" sent the whole answer to the person
+# themself under the question as its subject): the model writes the email it drafted as one
+# block; the answer carries it in ``email_drafts`` only (never printed in the text again) and
+# the app's card and Draft email open exactly that email for review before any send
+EMAIL_LINE = (
+    "- An email you drafted for the person to send: one ```email {\"to\":[\"name <address>\"],"
+    "\"cc\":[],\"subject\":\"...\",\"body\":\"...\"} ``` per email, with the addresses as the "
+    "records hold them (to may be empty when none is on record: say so). Any words you give "
+    "the person to send (also when asked what to say to someone) go in this block, never as a "
+    "quote in the text; the person opens it from the answer to review it before any send.")
+_EMAIL = re.compile(r"```[ \t]*email[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
+_EMAIL_KEYS = {"to", "cc", "subject", "body"}
+
+
+def _recipients(raw: Any) -> Optional[list[str]]:
+    """Each recipient's address ("Name <address>" or a bare address); None when any entry
+    is not one address (the whole block is then not taken: no recipient dropped)."""
+    from email.utils import parseaddr
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return None
+    out: list[str] = []
+    for entry in raw:
+        if not isinstance(entry, str):
+            return None
+        _name, address = parseaddr(entry.strip())
+        local, at, domain = address.partition("@")
+        if not (local and at and "." in domain) or any(c.isspace() for c in address):
+            return None
+        if address.lower() not in (a.lower() for a in out):
+            out.append(address)
+    return out
+
+
+def _email(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, dict) or set(raw) - _EMAIL_KEYS:
+        return None
+    to, cc = _recipients(raw.get("to")), _recipients(raw.get("cc"))
+    subject = _line(raw.get("subject"))
+    body = raw.get("body")
+    if to is None or cc is None or subject is None or not isinstance(body, str) \
+            or not body.strip():
+        return None
+    cc = [a for a in cc if a.lower() not in {t.lower() for t in to}]
+    return {"to": to, "cc": cc, "subject": subject, "body": body.strip()}
+
+
+def take_emails(text: str) -> tuple[str, list[dict[str, Any]]]:
+    """(``text`` without its readable email blocks, the emails in order). The answer carries
+    each email once, in its ``email_drafts`` (owner 12-09: one source of truth): the app shows
+    it as a card under the answer's opening and Draft email opens it; the text does not print
+    it again. A block that is not one JSON object of that shape (unknown keys, a recipient
+    that is not one address, no subject or body) stays in the text as written: never lost,
+    never guessed at."""
+    found: list[dict[str, Any]] = []
+
+    def one(match: "re.Match[str]") -> str:
+        try:
+            got = _email(json.loads(match.group(1)))
+        except ValueError:
+            return match.group(0)
+        if got is None:
+            return match.group(0)
+        found.append(got)
+        return "\n\n"
+
+    out = _EMAIL.sub(one, text or "")
+    return (re.sub(r"\n{3,}", "\n\n", out).strip() if found else (text or "").strip()), found

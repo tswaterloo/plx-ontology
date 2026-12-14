@@ -88,7 +88,7 @@ CASES = [
      {"method": "DELETE",
       "url": f"{BC_ROOT}/purchaseOrders({DOC})/purchaseOrderLines({{response:id}})",
       "headers": {"If-Match": "{response:@odata.etag}"}, "body": None}),
-    # the Portal's own staff route (TASK-5101), the version as read sent along
+    # the Portal's own staff route (TASK-5405), version checked before sending
     ("portal_po", {"write": {"system": "portal", "operation": "sales-order.update",
                              "target": {"id": "so_abc123"},
                              "payload": {"poReference": "P-778"},
@@ -96,10 +96,7 @@ CASES = [
                                               "prior": {"poReference": None}}}},
      {"method": "PATCH", "url": "/api/mrp/sales-orders/so_abc123",
       "headers": {"Content-Type": "application/json"},
-      "body": {"poReference": "P-778", "expectedUpdatedAt": "2026-11-18T14:00:00+00:00"}},
-     {"method": "PATCH", "url": "/api/mrp/sales-orders/so_abc123",
-      "headers": {"Content-Type": "application/json"},
-      "body": {"poReference": None}, "body_json": '{"poReference":null}'}),
+      "body": {"poReference": "P-778"}}, None),
     ("fm_create", {"write": {"system": "filemaker", "operation": "record_create",
                              "target": {"database": "Plant", "layout": "Batch"},
                              "payload": {"Status": "Ready", "Lot": "L-1"}}},
@@ -312,7 +309,7 @@ class Systems(Base):
                 operation="purchase-order.update", payload={"totalCost": "1"})),
             "portal float quantity": ("portal_po", lambda w: w.update(
                 operation="ship-release.create", target={"order_id": "o1"},
-                payload={"customerLocationId": "loc1", "lines": [{
+                payload={"customerLocationId": "loc1", "releaseImmediately": False, "lines": [{
                     "orderLineRef": "l1", "productId": "p1", "qtyAuthorized": 1.5,
                     "uom": "EA"}]})),
             "portal typed address": ("portal_po", lambda w: w.update(

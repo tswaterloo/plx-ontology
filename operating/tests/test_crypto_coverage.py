@@ -28,6 +28,7 @@ from unittest import mock
 import zlib
 
 from operating.crypto import DataClass, Envelope, Field, KeyRing, MemoryKeyStore, coverage, identity
+from operating.crypto import plaintext_meter
 from operating.crypto.local import LocalDevProvider
 from operating.tests import pg_testdb
 
@@ -139,6 +140,8 @@ class ManifestRatchetTest(unittest.TestCase):
             self.manifest.convert_spec("biz.emails")        # rebuilt by its builder, not converted
         for table in self.manifest.convert_tables():
             self.assertTrue(self.manifest.convert_spec(table)["columns"], table)
+            if psycopg is not None:   # every conversion says its access label (here: null)
+                self.assertIsNone(convert.load_spec(self.manifest.convert_spec(table)).label)
         totals = self.manifest.totals()
         self.assertEqual(sum(t["columns"] for t in totals.values()),
                          len([e for e in self.manifest.entries if e.column]))
@@ -235,6 +238,42 @@ class LiveCheckTest(unittest.TestCase):
                 self.assertEqual(got["biz.emails"]["columns"], ["note"])
                 self.assertEqual(report["unclassified"], {"tables": 1, "columns": 1})
                 self.assertNotIn(f"person0@example.com", json.dumps(report))   # counts only, never values
+
+    def test_the_plaintext_meter_counts_every_value_per_class_at_1_10_60(self):
+        # the meter's report: exact where a table is read whole, an estimate from a sample
+        # above --full-below, each value in its treatment's key class; files of an unreachable
+        # host and unclassified columns make it partial, never a silent 0
+        def failing(paths):
+            raise coverage.CoverageError("ssh: no route")
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                self.setUp()
+                self.plant(n, treated=False, extra_column=True)
+                report = coverage.check(coverage.Db(self.dsn), coverage.load(self.manifest_path),
+                                        sample=5, full_below=1000)
+                box = {"host": "box", "files_checked": 1, "findings": [
+                    {"where": "/data/plx-state/x", "found": "plaintext store", "treatment": "seal"}]}
+                got = plaintext_meter.summarise(report, [box, {"host": "s7d3d", "error": "ssh: no route"}],
+                                                "2026-12-10T05:00:00Z")
+                by = {t["where"]: t for t in got.value["tables"]}
+                self.assertEqual((by["biz.emails.subject"]["values"], by["biz.emails.subject"]["class"],
+                                  by["biz.emails.subject"]["exact"]), (n, "comms", True))
+                self.assertEqual((by["biz.emails.sender"]["values"], by["biz.emails.sender"]["class"]), (n, "identity"))
+                self.assertEqual((by["biz.emails.words"]["values"], by["biz.emails.words"]["class"]), (n, "search"))
+                self.assertEqual(by["ontology.text_chunks.body"]["values"], n)
+                self.assertEqual(got.total, 4 * n)
+                self.assertEqual(got.value["by_class"], {"comms": 2 * n, "identity": n, "search": n})
+                self.assertEqual((got.status, got.value["copies_by_host"]), ("partial", {"box": 1}))
+                self.assertIn("1 content columns the manifest does not classify", got.why)
+                self.assertIn("copies not checked on s7d3d", got.why)
+        # above --full-below the count is the sample's share of the table's rows
+        with psycopg.connect(self.dsn, autocommit=True) as conn:
+            conn.execute("ANALYZE biz.emails")
+        report = coverage.check(coverage.Db(self.dsn), coverage.load(self.manifest_path), sample=5, full_below=10)
+        sampled = {t["where"]: t for t in plaintext_meter.summarise(report, [], "t").value["tables"]}
+        self.assertEqual((sampled["biz.emails.subject"]["values"], sampled["biz.emails.subject"]["exact"]), (60, False))
+        with self.assertRaises(coverage.CoverageError):
+            coverage.check_files(coverage.load(self.manifest_path), "box", failing)
 
     def test_the_treated_state_is_clean_and_one_plaintext_row_is_caught(self):
         self.plant(12, treated=True)

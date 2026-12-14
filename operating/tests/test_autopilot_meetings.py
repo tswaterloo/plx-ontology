@@ -43,23 +43,28 @@ class OutsideOrganizer(Fixture):
         return {r[0] for r in self.queue().conn.execute(
             "SELECT reason FROM events WHERE event_type = 'meeting.ended'")}
 
-    def test_an_excluded_persons_calendar_or_meeting_makes_nothing(self):
-        """A meeting on an excluded person's calendar, written by them, or that they
-        attended is left alone (as a message with them in its thread): no item, draft or
-        session names, addresses or quotes them; the same meeting without them is
-        followed up."""
+    def test_a_partners_own_calendar_makes_nothing_their_taking_part_withholds_nothing(self):
+        """Business rule (11-21, decided again 12-09, ``Exclusion.participant_clear``): the two
+        partners are excluded only as OWNERS of the data read (their own mailbox or
+        calendar: never read, no item names it); someone who merely took part in a meeting is
+        never skipped. A partner attending a meeting on our person's calendar: followed up like
+        any other; a meeting they organized is theirs by the organizer rule, and nobody
+        else's; the same meeting without them is followed up."""
         out = self.cycle([self.meeting(attendees=(OUTSIDE,))], now=NOW)
         self.assertEqual(out["prepared"].get("meeting_followup"), 1, out)
-        for kw in ({"mailbox": EXCLUDED_OID}, {"organizer": BOSS},
-                   {"attendees": (OUTSIDE, BOSS)}):
-            with self.subTest(**kw):
-                self.setUp()
-                out = self.cycle([self.meeting(**kw)], now=NOW)
-                self.assertNotIn("meeting_followup", out["prepared"])
-                self.assertIn("participants_not_cleared", self.reasons())
-                dump = json.dumps(self.queue().items()).lower()
-                self.assertNotIn(BOSS, dump)
-                self.assertNotIn(EXCLUDED_OID, dump)
+        self.setUp()
+        out = self.cycle([self.meeting(mailbox=EXCLUDED_OID)], now=NOW)
+        self.assertNotIn("meeting_followup", out["prepared"])
+        self.assertNotIn(EXCLUDED_OID, json.dumps(self.queue().items()).lower())
+        self.setUp()
+        out = self.cycle([self.meeting(organizer=BOSS)], now=NOW)
+        self.assertNotIn("meeting_followup", out["prepared"])   # the organizer's, not ours
+        self.setUp()
+        out = self.cycle([self.meeting(attendees=(OUTSIDE, BOSS))], now=NOW)
+        self.assertEqual(out["prepared"].get("meeting_followup"), 1, out)
+        (item,) = self.queue().items()
+        self.assertEqual(item["owner"], OURS_OID)
+        self.assertNotIn("participants_not_cleared", self.reasons())
 
     def test_a_calendar_of_no_known_person_makes_nothing(self):
         # a shared or unknown calendar (its id not one of our people's mailboxes)
@@ -67,6 +72,12 @@ class OutsideOrganizer(Fixture):
                          now=NOW)
         self.assertNotIn("meeting_followup", out["prepared"])
         self.assertTrue({r for r in self.reasons() if r and "not_organizer_copy" in r}, out)
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

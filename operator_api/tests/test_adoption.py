@@ -141,6 +141,52 @@ def _client(backend, principal: str) -> TestClient:
 
 
 class AdoptionApiTests(unittest.TestCase):
+    def test_a_slow_adoption_write_never_holds_the_page_or_the_event_loop(self):
+        import asyncio
+        import time
+        from unittest import mock
+        backend = _OwnerMockBackend(owner_key="staff:owner")
+        client = _client(backend, "staff:alice")
+        real = ad.AdoptionLog.record
+        seen = []
+
+        def slow(log, *args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+                seen.append("event loop")
+            except RuntimeError:
+                seen.append("writer thread")
+            time.sleep(0.4)
+            return real(log, *args, **kwargs)
+        with mock.patch.object(ad.AdoptionLog, "record", slow):
+            for _ in range(2):   # an uncached read, then a hot-cache hit
+                started = time.perf_counter()
+                self.assertEqual(client.get("/api/home").status_code, 200)
+                self.assertLess(time.perf_counter() - started, 0.35)
+            people = backend.adoption_log.summary(days=1)["people"]
+        self.assertEqual(seen, ["writer thread", "writer thread"])
+        self.assertEqual(people[0]["pages"], {"home": 2})
+
+    def test_batch_records_each_real_open_once_and_skips_prefetch(self):
+        backend = _OwnerMockBackend(owner_key="staff:owner")
+        client = _client(backend, "staff:alice")
+        params = {"p": ["/api/home", "/api/autopilot", "/api/not-a-page"]}
+        for url, query in (("/api/home", {}), ("/api/batch", params)):
+            response = client.get(url, params=query, headers={"X-PLX-Ahead": "1"})
+            self.assertEqual(response.status_code, 200)
+        self.assertEqual(backend.adoption_log.summary(days=1)["people"], [])
+
+        # Opening the same URLs counts even when served directly from hot cache.
+        response = client.get("/api/batch", params=params)
+        self.assertEqual([item["status"] for item in response.json()["items"]], [200, 200, 404])
+        people = backend.adoption_log.summary(days=1)["people"]
+        self.assertEqual([p["reader_key"] for p in people], ["staff:alice"])
+        self.assertEqual(people[0]["pages"], {"home": 1, "autopilot": 1})
+        cold = client.get("/api/batch", params={"p": ["/api/home?refresh=1"]})
+        self.assertEqual(cold.json()["items"][0]["status"], 200)
+        people = backend.adoption_log.summary(days=1)["people"]
+        self.assertEqual(people[0]["pages"], {"home": 2, "autopilot": 1})
+
     def test_owner_only_and_records_pages_and_questions_without_content(self):
         backend = _OwnerMockBackend(owner_key="staff:owner")
         alice = _client(backend, "staff:alice")

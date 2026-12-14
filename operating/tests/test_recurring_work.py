@@ -18,7 +18,7 @@ import unittest
 from integrations.people_exclusion import PeopleExclusion
 from operating import autopilot as ap
 from operating import recurring_work as rw
-from operating.autopilot_queue import matches
+from operating.autopilot_propose import routes
 
 ME = ("me@plx.example", "aaaaaaaa-0000-4000-8000-000000000001")
 PAL = ("pal@plx.example", "aaaaaaaa-0000-4000-8000-000000000002")
@@ -285,7 +285,7 @@ class DueEvents(unittest.TestCase):
                              (ME[1], f"mail:{ME[1]}", ["h1"]))
             registry = ap.load_registry()
             hit = [a["id"] for a in registry["autopilots"]
-                   if a["on"] == "record.due" and matches(a.get("when") or {}, event)]
+                   if a["on"] == "record.due" and routes({**a, "enabled": True}, event)]
             self.assertEqual(hit, ["job_recurring"])
             from operating import workflows as wf
             self.assertEqual(wf.of_item("job_recurring", {}), "routine_update")

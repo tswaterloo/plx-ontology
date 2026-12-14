@@ -1,10 +1,10 @@
 "use client";
 
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import dynamic from "next/dynamic";
 import { Ellipsis, FileSpreadsheet, FileText, Layers, Loader2, MessageSquare, PanelLeftClose, Pin, Plus, Search, Users, X } from "@/lib/icons";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 import { getAskChats, getSharedAskChats, getWorkThread, peekAskChats, prefetchWorkThread, updateAskChat, type AskSharedChatItem } from "@/lib/api";
 import type { CanvasArtifact } from "@/components/ask-answer-helpers";
 import { compactAge, sentenceChatTitle as cleanChatTitle } from "@/lib/chat-format";
@@ -18,7 +18,7 @@ import { useAskRunning } from "@/lib/thread";
 import { openHref } from "@/lib/api-links";
 import type { Answer, AskChat, AskChats } from "@/lib/types";
 
-const AskShareDialog = dynamic(() =>
+const AskShareDialog = fastLazy(() =>
   import("@/components/ask-share-dialog").then((m) => m.AskShareDialog),
 );
 
@@ -96,7 +96,7 @@ function ChatListSkeleton() {
 export interface AskDrawerFile {
   id: string;
   name: string;
-  kind: "docx" | "xlsx" | "pdf" | "pptx" | "csv" | "txt" | "md";
+  kind: string;   // the file's own kind (any file the Ask can build)
   size: number;
   downloadUrl: string;
   date: string;
@@ -771,6 +771,7 @@ export function AskChatList({
                       )}
                     >
                       <Link
+                        prefetch={false}
                         href={`/ask?c=${encodeURIComponent(sc.conversation_id)}`}
                         className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-[13px] leading-4"
                         aria-current={active ? "page" : undefined}
@@ -910,6 +911,7 @@ function ChatRow({
       )}
     >
       <Link
+        prefetch={false}
         href={`/ask?c=${encodeURIComponent(chat.conversation_id)}`}
         {...(!active && !chat.running
           ? hoverPrefetchProps(`ask-chat:${chat.conversation_id}`, () =>

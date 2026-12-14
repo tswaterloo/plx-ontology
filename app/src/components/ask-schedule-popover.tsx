@@ -119,6 +119,7 @@ export function AskSchedulePopover({
           <Check className="size-3.5 shrink-0" strokeWidth={2.2} aria-hidden />
           <span>Scheduled ({created.cadenceLabel})</span>
           <Link
+            prefetch={false}
             href="/assist?show=workflows"
             className="font-medium underline underline-offset-2 hover:opacity-80"
           >

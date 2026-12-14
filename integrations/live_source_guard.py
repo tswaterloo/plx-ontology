@@ -80,7 +80,7 @@ us read-only. Read-only is enforced only here, before any I/O:
   ``ClientCredentials.from_env`` refuses that prefix, so no read path can use it.
 * Approved writes (``write_action``): off by default. A person-approved write in a
   system the owner opened (``PLX_WRITES_LIVE_SYSTEMS``: planner, calendar, sharepoint,
-  bc) may send one of ``WRITE_SHAPES`` (exact method, host and path; the one upload
+  bc, onlinemeeting) may send one of ``WRITE_SHAPES`` (exact method, host and path; the one upload
   query; closed headers; DELETE without a body); ``_refuse_non_read_send`` re-checks the
   shape and the flag inside the sender (``integrations.write_transports``).
   Who may send what to whom is decided before, in ``operating.card_actions``.
@@ -2033,13 +2033,17 @@ _ATTACHING_PATHS = (r"/v1\.0/users/[^/]+/sendMail", r"/v1\.0/users/[^/]+/message
 # hold ``%20`` for a space, nothing else encoded), the one query an upload carries, and
 # the closed set of request headers. Re-checked by shape and flag inside the sender.
 WRITES_FLAG = "PLX_WRITES_LIVE_SYSTEMS"
-WRITE_SYSTEMS = frozenset({"planner", "calendar", "sharepoint", "bc", "portal"})
+WRITE_SYSTEMS = frozenset({"planner", "calendar", "sharepoint", "bc", "portal", "onlinemeeting"})
 WRITE_HEADERS = frozenset({"content-type", "if-match", "prefer"})
-# The Portal's staff routes a workbench_write key may call (``PORTAL_WRITE_SHAPES``) live on
+# The only properties a write to an online meeting may carry (Graph v1.0 and beta have no
+# transcribe-only switch: ``allowTranscription`` permits it, ``recordAutomatically`` starts it).
+ONLINE_MEETING_KEYS = frozenset({"allowRecording", "allowTranscription", "recordAutomatically"})
+# The Portal's staff routes a workbench_write_as key may call (``PORTAL_WRITE_SHAPES``) live on
 # the host the owner names (``PORTAL_URL_ENV``, https, no port, path or query); each request
 # carries the executor's idempotency key (asked of the Portal to honour on creates).
 PORTAL_URL_ENV = "PORTAL_WRITE_URL"
-PORTAL_HEADERS = WRITE_HEADERS | {"idempotency-key"}
+PORTAL_HEADERS = frozenset({"content-type", "idempotency-key", "x-workbench-confirmed-by",
+                            "x-workbench-confirmed-at", "x-workbench-change-id"})
 MAX_WRITE_BODY_BYTES = 4 * 1024 * 1024 + 1024
 _W_ID = r"[A-Za-z0-9_-]{1,120}"
 _W_EVENT = r"[A-Za-z0-9_=-]{1,400}"
@@ -2066,6 +2070,10 @@ WRITE_SHAPES = (
      re.compile(rf"/v1\.0/users/{_ACTION_USER}/events/{_W_EVENT}"), None),
     ("calendar", "DELETE", GRAPH_HOST,
      re.compile(rf"/v1\.0/users/{_ACTION_USER}/events/{_W_EVENT}"), None),
+    # a Teams meeting's recording and transcription switches (``meeting_autotranscribe``);
+    # its body is held to ``ONLINE_MEETING_KEYS`` (``check_write_request``)
+    ("onlinemeeting", "PATCH", GRAPH_HOST,
+     re.compile(rf"/v1\.0/users/{_ACTION_USER}/onlineMeetings/{_W_EVENT}"), None),
     ("sharepoint", "POST", GRAPH_HOST,
      re.compile(rf"/v1\.0/sites/{_W_SITE}/lists/{_W_ID}/items"), None),
     ("sharepoint", "PATCH", GRAPH_HOST,
@@ -2095,8 +2103,8 @@ WRITE_SHAPES = (
      re.compile(rf"{_W_BC_ROOT}/{_W_BC_DOC}\({_W_GUID}\)/{_W_BC_LINES}\({_W_GUID}\)"), None),
 )
 _W_PID = r"[A-Za-z0-9_-]{1,64}"
-# The Portal's own staff routes a ``workbench_write`` key may call (TASK-5101,
-# portal/src/lib/auth/workbench-write-routes.ts on plx-customer-portal staging a8b4b92),
+# The Portal's own staff routes a ``workbench_write_as`` key may call (TASK-5405,
+# portal/src/lib/auth/workbench-write-routes.ts on plx-customer-portal staging 238e7962),
 # the same ones ``autopilot_write_adapters.PORTAL_ROUTES`` builds: POST/PATCH only (no
 # DELETE, no GET), on the host ``PORTAL_URL_ENV`` names. (route id, method, path)
 PORTAL_WRITE_SHAPES = (
@@ -2220,8 +2228,25 @@ def check_write_request(method: str, url: str, headers: Mapping[str, str],
         named = {k.lower(): v.strip() for k, v in headers.items()}
         if not re.fullmatch(r"[A-Za-z0-9_-]{16,128}", named.get("idempotency-key", "")):
             raise ReadOnlyGuardError("write: a Portal write carries its Idempotency-Key")
-        if "if-match" in named or "prefer" in named:
-            raise ReadOnlyGuardError("write: a Portal route takes no If-Match or Prefer")
+        if len(named) != len(headers) or named.get("x-workbench-change-id") != named["idempotency-key"]:
+            raise ReadOnlyGuardError("write: duplicate header or unmatched Portal change id")
+        who = named.get("x-workbench-confirmed-by", "")
+        if len(who) > 320 or not who.isascii() or not re.fullmatch(
+                r"[A-Za-z0-9_+.'%-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", who):
+            raise ReadOnlyGuardError("write: a Portal change needs a confirmed email")
+        try:
+            datetime.strptime(named.get("x-workbench-confirmed-at", ""), "%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            raise ReadOnlyGuardError("write: a Portal change needs its UTC confirmation time") from None
+    if system == "onlinemeeting":
+        try:
+            sent = json.loads((body or b"").decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            sent = None
+        if not isinstance(sent, dict) or not sent or set(sent) - ONLINE_MEETING_KEYS \
+                or any(not isinstance(v, bool) for v in sent.values()):
+            raise ReadOnlyGuardError("write: an online meeting takes only its recording and "
+                                     "transcription switches, as booleans")
     if method == "DELETE":
         if body:
             raise ReadOnlyGuardError("write: DELETE carries no body")

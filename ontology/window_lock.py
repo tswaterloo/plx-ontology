@@ -27,7 +27,7 @@ proactive (proactive_incremental, vendor_watch), search-follow (operating.embed 
 exclusion-leak (operating.exclusion_leak), pg-upkeep (operating.pg.maintenance:reindex, through
 ``guard-exec``), backup
 (deploy/backup/backup.sh, through ``guard-exec`` so the running lock lives as long as the
-backup). capture-backup runs code outside the repo (/usr/local/lib): it refuses only through
+backup; the raw sources copy's DDL waits on it, ``wait_while_running``). capture-backup runs code outside the repo (/usr/local/lib): it refuses only through
 its systemd ExecCondition drop-in (``check capture-backup``); ``take --wait-idle-min`` still
 waits for its unit.
 
@@ -285,6 +285,35 @@ def job_running(job: str, directory: str | os.PathLike | None = None,
         return False
     finally:
         os.close(fd)
+
+
+def wait_while_running(job: str, *, waiter: str, directory: str | os.PathLike | None = None,
+                       state_dir: str | os.PathLike | None = None,
+                       poll_seconds: float = 30.0, say_every_seconds: float = 3600.0,
+                       log: TextIO | None = None,
+                       sleep: Callable[[float], None] = time.sleep) -> float:
+    """Block while ``job`` holds its running lock; the seconds waited. A step that would
+    break that job yields to it first: DDL (a table swap, drop or view rebuild) waits while
+    the nightly ``backup`` runs, whose pg_dump lists and then locks every table on one
+    snapshot (12-14: a swap between the two failed all three attempts of a night). Said when
+    the wait starts, every ``say_every_seconds`` of it and when it ends; never bounded here
+    (the backup's own unit timeout bounds the backup, the waiter's unit timeout the waiter).
+    ``job_running`` reads a lock it cannot open as not running: fail-open only there."""
+    check_job(job)
+    out = log if log is not None else sys.stderr
+    waited = 0.0
+    said = 0.0
+    while job_running(job, directory, state_dir):
+        if waited == 0.0 or waited - said >= say_every_seconds:
+            said = waited
+            print(json.dumps({"yield": waiter, "to": job, "waited_s": round(waited)}),
+                  file=out, flush=True)
+        sleep(poll_seconds)
+        waited += poll_seconds
+    if waited:
+        print(json.dumps({"yield": waiter, "to": job, "waited_s": round(waited),
+                          "state": "done"}), file=out, flush=True)
+    return waited
 
 
 # --- the job side --------------------------------------------------------------------------

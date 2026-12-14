@@ -27,6 +27,11 @@ class People:
             raise RuntimeError("down")
         return who not in self.excluded and who != "undecided@x.example"
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
 
 def out(to, subject, days=1, cc=()):
     return {"at": (NOW - timedelta(days=days)).isoformat(), "to": list(to), "cc": list(cc),

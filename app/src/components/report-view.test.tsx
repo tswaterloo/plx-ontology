@@ -80,7 +80,7 @@ describe("ReportView", () => {
     expect(within(screen.getByTestId("report-total")).getByText("Total")).toBeInTheDocument();
     expect(within(section).getByRole("link", { name: "PDF" })).toHaveAttribute("href", "https://example.sharepoint.com/a.pdf");
     expect(screen.getByTestId("answer-charts")).toHaveTextContent("Amount by invoice");
-    expect(screen.getByTestId("report-sources")).toHaveTextContent("SELECT 1");
+    expect(screen.getByTestId("report-sources")).not.toHaveTextContent("SELECT 1");
     expect(screen.getByRole("button", { name: "Print or save as PDF" })).toBeInTheDocument();
   });
 

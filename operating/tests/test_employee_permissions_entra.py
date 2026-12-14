@@ -119,11 +119,28 @@ class Clock:
         return self.now
 
 
-def stack(graph=None, *, policy=None, ttl=300, clock=None, role="STAFF"):
+class Later:
+    """The provider's background reads, held until ``run`` (deterministic tests)."""
+
+    def __init__(self):
+        self.jobs = []
+
+    def __call__(self, job):
+        self.jobs.append(job)
+
+    def run(self):
+        jobs, self.jobs = self.jobs, []
+        for job in jobs:
+            job()
+        return len(jobs)
+
+
+def stack(graph=None, *, policy=None, ttl=300, clock=None, role="STAFF", spawn=None):
     graph = graph or FakeGraph()
     api, _transport = build_graph(ENV, sender=graph)
     provider = EntraDirectoryProvider(GraphDirectoryReader(api),
-                                      ttl_seconds=ttl, clock=clock or Clock())
+                                      ttl_seconds=ttl, clock=clock or Clock(),
+                                      spawn=spawn or Later())
     resolver = EmployeePermissionResolver(
         EmployeePermissionPolicy.from_json(policy or DEPARTMENT_POLICY),
         lambda principal: portal_user(role), directory=provider)
@@ -391,6 +408,110 @@ class ExpiryTests(unittest.TestCase):
         self.assertGreater(len(graph.gets()), sent)
 
 
+class RefreshAheadTests(unittest.TestCase):
+    """From 80% of an entry's life the directory is read again off the request (12-10: a
+    Graph read on the request held page reads every 5 minutes); expiry stays as it was."""
+
+    def test_a_valid_entry_is_read_again_off_the_request_once(self):
+        clock, later = Clock(), Later()
+        graph, resolver = stack(clock=clock, ttl=300, spawn=later)
+        self.assertIn("staff:quality", held(resolver.resolve(EMPLOYEE)))
+        sent = len(graph.gets())
+        graph.pages = [[{"id": OTHER_GROUP}]]                 # removed in Entra
+        clock.now += 239
+        resolver.resolve(EMPLOYEE)
+        self.assertEqual(later.jobs, [])                      # fresh: nothing asked
+        clock.now += 1
+        for _ in range(3):   # answered at once from the valid entry; one read asked
+            self.assertIn("staff:quality", held(resolver.resolve(EMPLOYEE)))
+        self.assertEqual((len(graph.gets()), len(later.jobs)), (sent, 1))
+        self.assertEqual(later.run(), 1)
+        self.assertGreater(len(graph.gets()), sent)
+        sent = len(graph.gets())
+        self.assertNotIn("staff:quality", held(resolver.resolve(EMPLOYEE)))   # replaced
+        self.assertEqual(len(graph.gets()), sent)
+
+    def test_a_refusal_read_in_the_background_drops_the_entry_at_once(self):
+        clock, later = Clock(), Later()
+        graph, resolver = stack(clock=clock, ttl=60, spawn=later)
+        resolver.resolve(EMPLOYEE).require_actor()
+        graph.user["accountEnabled"] = False
+        clock.now += 50
+        resolver.resolve(EMPLOYEE).require_actor()            # still valid
+        later.run()                                           # reads the refusal: dropped
+        self.assertEqual(resolver.resolve(EMPLOYEE).denied_reason,
+                         "entra_directory:account_disabled")  # before expiry
+
+    def test_a_failed_background_read_changes_nothing_and_expiry_fails_closed(self):
+        clock, later = Clock(), Later()
+        graph, resolver = stack(clock=clock, ttl=60, spawn=later)
+        resolver.resolve(EMPLOYEE).require_actor()
+        graph.user_status = 500                               # Graph outage
+        clock.now += 50
+        resolver.resolve(EMPLOYEE).require_actor()
+        with self.assertLogs("operating.employee_permissions_entra", "WARNING"):
+            later.run()
+        clock.now += 9
+        resolver.resolve(EMPLOYEE).require_actor()            # 59 s: the entry's life
+        clock.now += 1                                        # expired: read on the request
+        self.assertEqual(resolver.resolve(EMPLOYEE).denied_reason,
+                         "entra_directory:unreadable:http_500")
+        graph.user_status = 200
+        resolver.resolve(EMPLOYEE).require_actor()
+
+
+class StraddlingRefreshTests(unittest.TestCase):
+    """A background read that started before a revocation and finishes after a denial read
+    on the request never puts its older grant back."""
+
+    def test_an_older_grant_finishing_last_never_overwrites_the_denial(self):
+        import copy
+        import threading as th
+
+        class Paused(FakeGraph):
+            """Pauses the first user read once armed, answering it as the user was then."""
+            armed, entered, release = False, th.Event(), th.Event()
+
+            def __call__(self, method, url, headers, body, timeout, max_bytes):
+                if self.armed and f"/users/{OID}" in url.lower() and "member" not in url \
+                        and "joined" not in url.lower():
+                    self.armed = False
+                    then = copy.deepcopy(self.user)
+                    self.entered.set()
+                    self.release.wait(10)
+                    now, self.user = self.user, then
+                    try:
+                        return super().__call__(method, url, headers, body, timeout, max_bytes)
+                    finally:
+                        self.user = now
+                return super().__call__(method, url, headers, body, timeout, max_bytes)
+
+        clock, threads = Clock(), []
+
+        def spawn(job):
+            t = th.Thread(target=job, daemon=True)
+            threads.append(t)
+            t.start()
+        graph = Paused()
+        graph, resolver = stack(graph, clock=clock, ttl=60, spawn=spawn)
+        resolver.resolve(EMPLOYEE).require_actor()
+        graph.armed = True
+        clock.now += 50
+        resolver.resolve(EMPLOYEE).require_actor()        # valid; the refresh starts
+        self.assertTrue(graph.entered.wait(10))           # ... and reads the user as enabled
+        graph.user["accountEnabled"] = False               # revoked meanwhile
+        clock.now += 10                                    # expired: read on the request
+        self.assertEqual(resolver.resolve(EMPLOYEE).denied_reason,
+                         "entra_directory:account_disabled")
+        graph.release.set()                                # the older grant finishes last
+        for t in threads:
+            t.join(10)
+        self.assertEqual(resolver.resolve(EMPLOYEE).denied_reason,
+                         "entra_directory:account_disabled")
+        graph.user["accountEnabled"] = True                # re-enabled: a newer read grants
+        resolver.resolve(EMPLOYEE).require_actor()
+
+
 class GetOnlyTests(unittest.TestCase):
 
     def test_every_request_is_a_guarded_get_of_the_directory_grammar(self):
@@ -459,6 +580,18 @@ class GetOnlyTests(unittest.TestCase):
         self.assertEqual((read.status, read.object_id), ("read", OID))
         graph.user["userPrincipalName"] = "someone.else@petralabx.com"
         self.assertEqual(GraphDirectoryReader(api).read(UPN).reason, "user_mismatch")
+
+
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
 
 
 if __name__ == "__main__":

@@ -318,8 +318,13 @@ class ReplyThreadDedupTests(unittest.TestCase):
                 created_at="2026-12-02T05:03:42Z",
             ),
         ]
-        kept = assist_routes._dedupe_prepared_items(items)
+        # keys only (audit 12-08 F5): one thread's reply drafts collapse to the newest; a
+        # similar subject alone is no thread
+        same = {i: {"thread:s901"} for i in ("ap_old_1", "ap_newest", "ap_old_2")}
+        kept = assist_routes._dedupe_prepared_items(items, item_thread_keys=same)
         self.assertEqual([i.item_id for i in kept], ["ap_newest"])
+        kept = assist_routes._dedupe_prepared_items(items)
+        self.assertEqual([i.item_id for i in kept], ["ap_old_1", "ap_newest", "ap_old_2"])
 
     def test_preserves_distinct_threads_and_unrelated_senders_with_same_subject(self) -> None:
         items = [

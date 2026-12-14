@@ -65,12 +65,13 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-import shutil
 import signal
 import sys
 import threading
 import time
 from typing import Any, Callable, Iterable, Sequence
+
+from operating import disk_budget
 
 PREFIX = "chunked:"
 CHECKPOINT_TABLE = "ontology.load_state"
@@ -90,7 +91,7 @@ Hook = Callable[["Slice", Sequence["Slice"]], "str | None"]
 class Slice:
     """One unit of work. ``sql``: statements (text, params) run in order; or ``fn``: a
     callable ``fn(conn, *args) -> dict | None``. ``weight``: its size (rows, pages; schedule and projection); ``disk_gb``:
-    the most extra disk it takes while it runs; ``statement_seconds``: this slice's own
+    the most extra disk it takes while it runs in GiB; ``statement_seconds``: this slice's own
     statement budget (None: the job's; 0: none, for a ``VACUUM`` that cannot be cut)."""
 
     key: str
@@ -138,6 +139,38 @@ class DeferResumable(RuntimeError):
     and stop the run cleanly as resumable (exit 3) instead of permanently failing."""
 
 
+class SliceBlocked(DeferResumable):
+    """A session holds this slice's relation past the slice's own wait (a reader's lock, an
+    old snapshot). Unlike a host condition it says nothing about the other slices: the run
+    leaves this one uncheckpointed, notes it (``BLOCKED_PREFIX`` + key, the holder named),
+    goes on with the rest and ends stopped (exit 3). A slice blocked on two runs is an
+    alarm (``operating.ops_alarms`` ``pg_upkeep_blocked``); its next success clears it."""
+
+
+BLOCKED_PREFIX = "chunked-blocked:"
+BLOCKED_KEEP = 10   # runs kept per blocked slice
+
+
+def note_blocked(conn: Any, job: str, key: str, why: str) -> None:
+    """Adds this run to the slice's blocked note (the newest ``BLOCKED_KEEP`` runs)."""
+    row = conn.execute(f"SELECT value FROM {CHECKPOINT_TABLE} WHERE name = %s",
+                       (BLOCKED_PREFIX + key,)).fetchone()
+    runs = dict((row[0] or {}).get("runs") or {}) if row and isinstance(row[0], dict) else {}
+    runs[job] = {"at": time.time(), "why": why[:300]}
+    runs = dict(sorted(runs.items(), key=lambda kv: kv[1]["at"])[-BLOCKED_KEEP:])
+    conn.execute(f"INSERT INTO {CHECKPOINT_TABLE} (name, value) VALUES (%s, %s) ON CONFLICT "
+                 "(name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
+                 (BLOCKED_PREFIX + key, json.dumps({"runs": runs})))
+
+
+def blocked_notes(conn: Any) -> dict[str, dict[str, dict]]:
+    """key -> {run (job name) -> {"at", "why"}} of every blocked slice not done since."""
+    rows = conn.execute(f"SELECT name, value FROM {CHECKPOINT_TABLE} WHERE name LIKE %s",
+                        (BLOCKED_PREFIX + "%",)).fetchall()
+    return {name[len(BLOCKED_PREFIX):]: dict((value or {}).get("runs") or {})
+            for name, value in rows if isinstance(value, dict)}
+
+
 class Stop:
     """Why the run stops starting slices (first reason wins); set from a signal too."""
 
@@ -156,14 +189,14 @@ class Stop:
 def disk_floor(path: str, floor_gb: float,
                free_gb: Callable[[str], float] | None = None) -> Hook:
     """Refuse a slice when the free space of ``path`` less its ``disk_gb`` and the running
-    slices' would fall below ``floor_gb`` (``disk_budget``)."""
-    measure = free_gb or (lambda p: shutil.disk_usage(p).free / 1e9)
+    slices' would fall below ``floor_gb``. All sizes are in GiB, including injected probes."""
+    measure = free_gb or disk_budget.free_gb
 
     def hook(sl: Slice, running: Sequence[Slice]) -> str | None:
         free = measure(path)
         need = sl.disk_gb + sum(r.disk_gb for r in running)
         if free - need < floor_gb:
-            return (f"disk_budget: {path} {free:.1f} GB free, slice needs {sl.disk_gb:.1f} "
+            return (f"disk_budget: {path} {free:.1f} GiB free, slice needs {sl.disk_gb:.1f} "
                     f"(+{need - sl.disk_gb:.1f} running), floor {floor_gb:.0f}")
         return None
     return hook
@@ -462,7 +495,10 @@ def run(dsn: str, job: Job, *, workers: int = 4, budget_minutes: float = DEFAULT
     counts = {"done": 0, "done_before": 0, "split": 0, "rehearsed": 0}
     seen: list[dict] = []
     failed: dict | None = None
+    blocked: list[dict] = []
+    noted: set[str] = set()
     try:
+        noted = set(blocked_notes(lock))   # the lock's session: autocommit, this thread only
         with ThreadPoolExecutor(max_workers=max(1, workers),
                                 thread_name_prefix=f"chunked-{job.name}") as pool:
             running: dict[Future, Slice] = {}
@@ -515,6 +551,16 @@ def run(dsn: str, job: Job, *, workers: int = 4, budget_minutes: float = DEFAULT
                                   "detail": str(error)}
                         stop.set("slice_failed")
                         continue
+                    except SliceBlocked as error:
+                        # this slice's relation is held: the others go on (exit 3 at the end)
+                        why = str(error).splitlines()[0][:300] if str(error) else "blocked"
+                        blocked.append({"key": sl.key, "why": why})
+                        if not rehearse:
+                            note_blocked(lock, job.name, sl.key, why)
+                            noted.add(sl.key)
+                        print(json.dumps({"job": job.name, "key": sl.key, "state": "blocked",
+                                          "why": why}), file=log, flush=True)
+                        continue
                     except DeferResumable as error:
                         # Transient host pressure (e.g. sustained load): keep slice pending
                         # so the run stops cleanly (exit 3, resumable) instead of failing.
@@ -539,6 +585,10 @@ def run(dsn: str, job: Job, *, workers: int = 4, budget_minutes: float = DEFAULT
                         counts["split"] += 1
                         continue
                     counts[out["state"]] = counts.get(out["state"], 0) + 1
+                    if sl.key in noted and out["state"] in ("done", "done_before"):
+                        lock.execute(f"DELETE FROM {CHECKPOINT_TABLE} WHERE name = %s",
+                                     (BLOCKED_PREFIX + sl.key,))
+                        noted.discard(sl.key)
                     out["part"] = sl.part
                     out["weight"] = sl.weight
                     seen.append(out)
@@ -549,10 +599,12 @@ def run(dsn: str, job: Job, *, workers: int = 4, budget_minutes: float = DEFAULT
     finally:
         restore()
         lock.close()
-    left = len(todo)
+    left = len(todo) + len(blocked)
     summary: dict[str, Any] = {
         "job": job.name, "slices": len(job.slices), **counts, "left": left,
-        "stopped": stop.reason if (left or failed) else None,
+        "blocked": blocked,
+        "stopped": (stop.reason or ("blocked: " + ", ".join(b["key"] for b in blocked)))
+        if (left or failed) else None,
         "failed": failed, "seconds": round(monotonic() - started, 1)}
     if rehearse:
         summary.update(projection(job, seen, rehearse=rehearse, workers=workers,
@@ -661,7 +713,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     help="also run VACUUM/CONCURRENTLY/external slices in a rehearsal: only "
                          "against a scratch copy")
     go.add_argument("--disk-floor-gb", type=float, default=None,
-                    help="stop before a slice would leave less free (0: no floor)")
+                    help="stop before a slice would leave less free in GiB (0: no floor)")
     go.add_argument("--disk-path", default="/data")
     go.add_argument("--yield-to", default=None,
                     help="a window-lock job name (default: yield to every live hold)")
@@ -688,7 +740,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     with _connect(dsn, autocommit=True) as conn:
         job = factory(conn, **opts)
     hooks: list[Hook] = []
-    from operating import disk_budget   # the one floor unless the caller names another
     hooks.append(disk_floor(args.disk_path, disk_budget.floor_gb() if args.disk_floor_gb is None
                             else args.disk_floor_gb))
     if not args.ignore_windows:

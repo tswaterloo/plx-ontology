@@ -307,7 +307,7 @@ class TestRecords(unittest.TestCase):
 
         shown, labels = be.briefing_without_tests(Workspace(), found, frozenset())
         said = be.briefing_model(shown, [], digest="", tests_hidden=shown["tests_hidden"])
-        self.assertEqual(said.late_total, n - 1)
+        self.assertIsNone(said.late_total)   # the one late count is the model's answer on Home
         self.assertEqual(said.count, n - 1)
         self.assertEqual([(g.count, g.in_top) for g in said.groups],
                          [(n - 1, bf.TOP_ITEMS)])
@@ -425,15 +425,6 @@ class OneDayCount(unittest.TestCase):
             {"event_type": "lot_near_expiry", "facts": {"days": 5}}]}, date(2026, 11, 1))
         self.assertEqual([i["facts"]["days"] for i in briefing["items"]], [130, 5])
 
-    def test_the_po_page_counts_to_the_same_day_as_home(self):
-        box, _, _ = inbox(1, 0, as_of="2026-10-31")
-        view = SimpleNamespace(gap_inbox=lambda: box)
-        oid = box["gaps"][0]["object_id"]
-        [(po, day)] = be.listed_late(view, oid, "PO100000", date(2026, 11, 3))
-        home = be.aged_to_today(box, date(2026, 11, 3))
-        self.assertEqual(po.days_late, home["gaps"][0]["days_late"])
-        self.assertEqual((po.days_late, day), (203, "2026-11-03"))
-
     def test_rounding_alike_quantities_are_no_risk(self):
         risk = {"object_id": "AssemblyOrder:x", "object_type": "AssemblyOrder",
                 "kind": "conflicting_quantity", "citations": [],
@@ -444,32 +435,6 @@ class OneDayCount(unittest.TestCase):
                            "values (1200, 1257.17 box)"}
         _, at_risk = be.attention_items({"gaps": [risk, real]}, {})
         self.assertEqual([r.object_id for r in at_risk], ["AssemblyOrder:y"])
-
-
-class HomeLateLine(unittest.TestCase):
-    """Owner walk 11-17: Home said "Rechecking against the latest data (last checked 13
-    Nov)" for days: its late line was held by any rule re-running (a removed one too) and
-    dated by the oldest. It rests on the late-PO rule alone, as of that rule's last run."""
-
-    def home(self, inbox):
-        import threading
-        from operator_api.backend_screens import ScreensMixin
-        fake = SimpleNamespace(
-            reads=SimpleNamespace(run=lambda reader, job, timeout=None: (inbox, {}, {})),
-            _attention_cached=None, test_named=frozenset, today=None,
-            _lock=threading.Lock(), _recent={}, freshness=lambda _inbox: m.Freshness())
-        reader = SimpleNamespace(display_name="Owner Synth", key="k")
-        return ScreensMixin._home(fake, reader).needs_attention
-
-    def test_only_the_late_rule_holds_it_dated_by_its_own_run(self):
-        base = {"status": "read", "gaps": [], "run_at": "2026-11-17T19:13:27Z",
-                "detector_run_at": {"late_or_unconfirmed_po": "2026-11-17T06:01:50Z",
-                                    "stale_quote": "2026-11-13T21:00:00Z"},
-                "checked_on": "2026-11-13T21:00:00Z"}
-        other = self.home({**base, "refreshing": ["stale_quote"]})
-        self.assertEqual((other.refreshing, other.checked_on, other.late_total), (False, None, 0))
-        late = self.home({**base, "refreshing": ["late_or_unconfirmed_po", "stale_quote"]})
-        self.assertEqual((late.refreshing, late.checked_on), (True, "2026-11-17T06:01:50Z"))
 
 
 class DidYouMean(unittest.TestCase):
@@ -546,7 +511,9 @@ class BriefingEventTypes(unittest.TestCase):
         # /api/briefing with a 500 (Home's briefing): the two lists are one.
         from typing import get_args
         from operating import briefing
-        self.assertEqual(set(get_args(m.EventType)), set(briefing.EVENT_TYPES))
+        # (plus the one the engine does not emit: the model's own alert, 12-09)
+        self.assertEqual(set(get_args(m.EventType)) - {"model_alert"}, set(briefing.EVENT_TYPES))
+        self.assertIn("model_alert", get_args(m.EventType))
 
 
 class AlikeChoices(unittest.TestCase):

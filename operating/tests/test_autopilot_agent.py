@@ -354,6 +354,11 @@ class ScreenedReads(unittest.TestCase):
             def identity_clear(self, who):
                 return who == "me@plx.example" or not who.endswith("@plx.example")
 
+            participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+            def participant_clear(self, who):
+                return self.identity_clear(who)
+
         query = "{'sql': \"SELECT 1 FROM emails WHERE sender LIKE '%' || '@plx.example'\"}"
         self.assertIsNone(thread_screen(Directory(), query))
         for text in ("From: ghost@plx.example", "{'to': 'ghost@plx.example'}"):
@@ -1186,6 +1191,12 @@ class RegistryRule(unittest.TestCase):
         self.assertFalse(ap.agent_mode({}))
         self.assertFalse(ap.agent_mode({ap.AGENT_ENV: "yes"}))
         self.assertTrue(ap.agent_mode({ap.AGENT_ENV: "1"}))
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

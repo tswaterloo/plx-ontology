@@ -138,6 +138,7 @@ SENDER_URLS = {"operating/messages_planner.py": {"https://api.anthropic.com/v1/m
                "operating/canary_sender.py": {"http://127.0.0.1:8780/api/"},
                "operating/measure_sender.py": {"http://127.0.0.1:8780/api/"},
                "operating/crypto/kms_sender.py": {"https://kms.", "https://secretsmanager.",
+                                                  "https://sts.",
                                                   "http://169.254.169.254/latest/",
                                                   "http://127.0.0.1:"}}
 # Exception classes only (no connection can be opened through them).

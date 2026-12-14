@@ -280,6 +280,7 @@
       "operating.tests.test_semantic_proposals",
       "operating.tests.test_messages_planner",
       "operating.tests.test_ingest_forever",
+      "operating.tests.test_mass_removal",
       "operating.tests.test_answer_conflicts",
       "operating.tests.test_source_precedence",
       "operating.tests.test_deep_investigation",
@@ -290,6 +291,7 @@
       "operating.tests.test_search_hybrid",
       "operating.tests.test_why_trail",
       "operating.tests.test_crypto",
+      "operating.tests.test_crypto_service",
       "operating.tests.test_comms_crypto",
       "operating.tests.test_dp_train"
     ], "timeout_seconds": 900, "measured_seconds": 346.3},

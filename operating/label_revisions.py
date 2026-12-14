@@ -361,7 +361,7 @@ def _population(st: Any, as_of: date, people: Any) -> dict[str, Any]:
             at = _instant((row.get("sent_at") or {}).get("value"))
             sender = _addr((row.get("sender") or {}).get("value"))
             if at is None or (sender and pt._internal(sender, domains)
-                              and not people.identity_clear(sender)):
+                              and not people.participant_clear(sender)):
                 counts["sender_not_cleared" if at else "undated"] += 1
                 continue
             carried = list(own_links) + list(links.get(email, ()))

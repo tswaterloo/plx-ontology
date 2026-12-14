@@ -1,7 +1,10 @@
 "use client";
 
 import { useState } from "react";
+import { useAuth } from "@/components/auth";
+import { colLabel } from "@/components/answer-format";
 import { plainError } from "@/lib/errors";
+import { useViewingAs } from "@/components/view-as";
 import type { FilterEdit, QueryWork } from "@/lib/types";
 
 const link = "text-[12px] text-accent underline-offset-2 hover:underline cursor-pointer disabled:cursor-default disabled:opacity-50";
@@ -28,6 +31,24 @@ export function ShowWork({ work, read, onReset, testId }: { work: QueryWork; rea
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const changed = Object.keys(edits).length > 0;
+  // a filter as the statement writes it is a piece of SQL: only an ops reader (not viewing as
+  // someone) sees and edits it; everyone else reads the conditions in the session's own words
+  // (``work.said``), never a statement fragment (owner 12-09). The filters cannot be worded one
+  // by one from the payload, so they are not offered to change for staff.
+  const { state } = useAuth();
+  const viewing = useViewingAs();
+  const ops = state.status === "signed-in" && state.me.ops_reader === true && !viewing;
+  if (!ops) {
+    const said = (base.said ?? []).filter((x) => x.trim());
+    const views = base.views.map((v) => colLabel(v.split(".").pop() ?? v)).filter(Boolean);
+    if (views.length === 0 && said.length === 0) return null;
+    return (
+      <div className="space-y-1 text-[12px] text-muted" data-testid={testId}>
+        {views.length > 0 && <p>Reads {views.join(", ")}</p>}
+        {said.length > 0 && <p data-testid={`${testId}-said`}>Where {said.join("; ")}.</p>}
+      </div>
+    );
+  }
 
   const apply = async (next: Record<number, string | null>) => {
     setBusy(true);
@@ -106,7 +127,7 @@ export function ShowWork({ work, read, onReset, testId }: { work: QueryWork; rea
           })}
           {base.more_filters ? (
             <span className="text-muted">
-              {base.more_filters} further {base.more_filters === 1 ? "filter is" : "filters are"} in the whole query (Show query)
+              {base.more_filters} further {base.more_filters === 1 ? "filter is" : "filters are"} in the whole query
             </span>
           ) : null}
           {changed && (
@@ -122,15 +143,3 @@ export function ShowWork({ work, read, onReset, testId }: { work: QueryWork; rea
   );
 }
 
-/** The statement itself, put on screen only when asked for (Insights reads in words first). */
-export function QueryToggle({ sql, testId }: { sql: string; testId: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="text-[12px]" data-testid={testId}>
-      <button type="button" className={link} aria-expanded={open} onClick={() => setOpen((o) => !o)}>
-        {open ? "Hide query" : "Show query"}
-      </button>
-      {open && <pre className="mt-1 overflow-x-auto whitespace-pre-wrap rounded-md border border-border bg-surface p-2.5 font-mono text-fg">{sql}</pre>}
-    </div>
-  );
-}

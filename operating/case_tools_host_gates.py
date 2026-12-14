@@ -17,7 +17,7 @@ from .case_tools_host_rules import (
     LIVE_READ_GETS, REREAD_GETS, _READ_OK, _RECORDED_ACL, _UNREAD, _current_version,
     _mail_store,
 )
-from .case_tools_host_citations import _ACTIVE_CALL, _PAGE_BUILD, _carried_withheld, _member_container
+from .case_tools_host_citations import _ACTIVE_CALL, _PAGE_BUILD, _member_container
 
 
 def _set_key(fast: Any) -> tuple:
@@ -90,8 +90,7 @@ class _GatesMixin:
                 stores = lambda: _mail_store(self.runtime,  # noqa: E731
                                              Path(self.mail_capture_dir))
                 return self._mail_search_gate(citations, stores, audience, actor, handle,
-                                              memo) and not _carried_withheld(
-                    citations, stores, cited, memo)
+                                              memo)
             opened = self._mail()
             if opened is None:
                 return False
@@ -358,7 +357,7 @@ class _GatesMixin:
         decision as the capture's item gate followed by ``RuntimeCitations.mail_capture``
         (both read the one mail capture store with the live audience: the mailbox
         audience and owner ACL recorded at capture, the case mail scope, the employee's
-        item ACL, the people exclusion over the mailbox and every participant), made on the
+        item ACL, the people exclusion over the mailbox's owner), made on the
         capture's rows alone: never read live, no message body or attachment text
         decoded, and the reader's gate, its visible mailboxes and each mailbox's decision
         made once per call (``memo``). A page citation is decided by the full capture
@@ -409,12 +408,9 @@ class _GatesMixin:
                     if row is None:
                         memo[kept] = False
                         return False
-                    record = json.loads(row["record"])
-                    mailbox, sent = row["mailbox_id"], [record.get("from"),
-                                                        record.get("sender")]
-                    to = [record.get(k) for k in ("to", "cc", "bcc")]
+                    mailbox = row["mailbox_id"]
                 else:
-                    mailbox, sent, to = ahead[1], [ahead[2], ahead[3]], list(ahead[4:7])
+                    mailbox = ahead[1]
                 if mailbox not in memo[seen][1]:
                     memo[kept] = False
                     return False
@@ -425,16 +421,16 @@ class _GatesMixin:
                 if not memo[decided]:
                     memo[kept] = False
                     return False
-                memo[kept] = not citations.participants_withheld(store, sent, to, memo,
-                                                                 mailbox=mailbox, gated=gated)
-                return memo[kept]
+                # who sent or received it decides nothing (2026-11-23): a message of a mailbox this reader is served is served
+                memo[kept] = True
+                return True
         except Exception:  # noqa: BLE001 - a refused gate or unreadable capture admits nothing
             return False
 
     # ---- SharePoint: the per-item gate ----------------------------------------
 
-    def captured(self, actor: Any, handle: str, *, text: bool = False,
-                 _whole: bool = True) -> dict[str, Any] | None:
+    def captured(self, actor: Any, handle: str, *, text: bool = False
+                 ) -> dict[str, Any] | None:
         """The captured version ``handle`` names (``SharePointCaptureStore.resolve``
         shape) when this reader may be served it now, else None (module docstring).
         A refusal of a version the capture holds (or of the reader) is recorded for this
@@ -461,12 +457,9 @@ class _GatesMixin:
                                      "the employee gate refused this reader")
             return None
         try:
-            # the runtime's people guard decides the mail a file carries (DOC-008);
-            # ``_whole=False``: a member's container (the member decides its own)
             view = store.resolve(handle, gated, audience, text=text,
                                  ahead=self._read_ahead(store),
-                                 people=getattr(self.runtime, "people_exclusion", None),
-                                 _whole=_whole)
+                                 people=getattr(self.runtime, "people_exclusion", None))
             if view is None:
                 # Not captured, or not visible to this reader at capture: decided only
                 # when the capture holds this exact version as the item's current one.
@@ -657,7 +650,7 @@ class _GatesMixin:
         age bound all decide on the container's view), then read from the container's
         pinned bytes. A refusal of the container is the member's."""
         from integrations.capture_sharepoint import CaptureError
-        held = self.captured(actor, container, _whole=False)
+        held = self.captured(actor, container)
         if held is None:
             if container in self._refused:
                 self._refused[handle] = self._refused[container]

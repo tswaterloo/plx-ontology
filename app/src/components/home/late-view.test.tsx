@@ -147,3 +147,42 @@ describe("late list", () => {
     expect(within(rows()[0]).getByTestId("late-next").textContent).not.toContain("2026-06-24");
   });
 });
+
+describe("the late list is the model's answer (owner 12-09)", () => {
+  const answer = (status: string, extra: Record<string, unknown> = {}) => ({ panel: "late_purchase_orders", title: "Late purchase orders", question: "Which are really late?", status, ...extra });
+  function serveAnswer(items: LatePo[], ans: unknown) {
+    const f = vi.fn(async (url: string) => {
+      const u = new URL(String(url), "http://x");
+      if (u.pathname === "/api/suggestions") return new Response(JSON.stringify({ status: "read", items: [] }), { status: 200 });
+      if (u.pathname.startsWith("/api/panels/")) return new Response(JSON.stringify({ ...(ans as object), status: "asking" }), { status: 200 });
+      return new Response(JSON.stringify({ total: items.length, offset: 0, items, more: false, next_offset: items.length, as_of: null, answer: ans }), { status: 200 });
+    });
+    vi.stubGlobal("fetch", f);
+    return f;
+  }
+
+  it("keeps the model's order (most urgent first), says it is the answer and what it could not match, and offers Ask again", async () => {
+    const a = { ...row(2), object_id: "PurchaseOrder:2", label: "PO 5680", reason: "none of the jugs received" };
+    const b = { ...row(200), object_id: "late_purchase_orders:1", label: "PO 4837", reason: "25 of 5,000 in", sources: [], days_late: null, amount: null };
+    const f = serveAnswer([a, b], answer("ready", { asked_at: "2026-12-09T15:00:00Z", left_out: ["PO 4837"], matched_many: ["PO 100090"] }));
+    render(<LatePage />);
+    await screen.findByTestId("late-table");
+    expect(rows().map(po)).toEqual(["PO 5680", "PO 4837"]);   // not re-sorted by days
+    const line = screen.getByTestId("late-answer");
+    expect(line).toHaveTextContent("The model's answer");
+    expect(line).toHaveTextContent("Not matched to a record: PO 4837");
+    expect(line).toHaveTextContent("Matched more than one record, so not linked: PO 100090");
+    expect(line).not.toHaveTextContent("not on your records");
+    fireEvent.click(within(line).getByRole("button", { name: "Ask again" }));
+    await vi.waitFor(() => expect(f.mock.calls.some((c) => String(c[0]).includes("/api/panels/late_purchase_orders/ask"))).toBe(true));
+  });
+
+  it("not asked: says so with Ask, never 'No late POs'", async () => {
+    serveAnswer([], answer("not_asked", { note: "Not asked yet. Press Ask to have it worked out from the data." }));
+    render(<LatePage />);
+    const line = await screen.findByTestId("late-answer");
+    expect(line).toHaveTextContent("Not asked yet");
+    expect(within(line).getByRole("button", { name: "Ask" })).toBeTruthy();
+    expect(screen.queryByText("No late POs.")).toBeNull();
+  });
+});

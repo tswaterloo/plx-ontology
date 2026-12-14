@@ -77,6 +77,15 @@ BATCH = 50_000           # store rows (objects.row_no / link_rows.row_no) per st
 # does not come back. The capture must never run short.
 BATCH_GB = 3.0           # one worker's temp tables at BATCH rows, with headroom
 ROOM_WAIT_SECONDS = 600.0
+# A refresh that would drop at least this share of the served records (a rule change moved
+# every record's version) builds the tables beside the served ones and swaps them in
+# (``build``, parallel batches) instead of deleting and reading them again in place in one
+# transaction; the refresh's output names it (``rebuilt``: the share and this number).
+# 12-09 live: the last full build took 50 min (10.3M records, 25.5M links); the in-place
+# path over a share this size had not been timed and its link step reads by index probes.
+REBUILD_SHARE = 0.25
+# the keys of a build's type choice (``type_choice``) kept in the served notes
+CHOICE_KEYS = ("skip_types", "skip_mirrors", "skip_prefixes")
 # The comms tables own these (operating.pg.business_comms and its successors), and the
 # attachments and files are the documents' (search reads their text). Every other type is a
 # record here: Teams chats and channels, channel messages, meeting objects and container
@@ -130,17 +139,24 @@ def _arr(values: Sequence[str]) -> str:
     return gv._arr(values)
 
 
+def _removal_rules(o: str, now: str) -> tuple[str, str]:
+    """Missing without any interval, and an active interval (joined as rm)."""
+    at = f"{ONT}.sq_julianday({now})"
+    since = f"COALESCE(rm.since, {o}.missing_from_source_since)"
+    missing = (f"{o}.missing_from_source_since IS NOT NULL AND COALESCE({ONT}.sq_julianday("
+               f"{o}.missing_from_source_since) <= {at}, true) AND NOT EXISTS (SELECT 1 FROM "
+               f"{ONT}.object_removals rm WHERE rm.object_id = {o}.object_id)")
+    active = (f"{since} IS NOT NULL AND COALESCE({ONT}.sq_julianday({since}) <= {at}, true) AND "
+              f"(rm.until IS NULL OR COALESCE({ONT}.sq_julianday(rm.until) > {at}, true))")
+    return missing, active
+
+
 def removed_sql(o: str, now: str) -> str:
     """plx.table's removal rule (``ontology_tools_table._held``) at ``now``: a missing mark
     with no removal row, or a removal row in force; an unreadable time keeps it out."""
-    at = f"{ONT}.sq_julianday({now})"
-    since = f"COALESCE(rm.since, {o}.missing_from_source_since)"
-    return (f"(({o}.missing_from_source_since IS NOT NULL AND COALESCE({ONT}.sq_julianday("
-            f"{o}.missing_from_source_since) <= {at}, true) AND NOT EXISTS (SELECT 1 FROM "
-            f"{ONT}.object_removals rm WHERE rm.object_id = {o}.object_id)) OR EXISTS ("
-            f"SELECT 1 FROM {ONT}.object_removals rm WHERE rm.object_id = {o}.object_id AND "
-            f"{since} IS NOT NULL AND COALESCE({ONT}.sq_julianday({since}) <= {at}, true) AND "
-            f"(rm.until IS NULL OR COALESCE({ONT}.sq_julianday(rm.until) > {at}, true))))")
+    missing, active = _removal_rules(o, now)
+    return (f"(({missing}) OR EXISTS (SELECT 1 FROM {ONT}.object_removals rm "
+            f"WHERE rm.object_id = {o}.object_id AND {active}))")
 
 
 def _now() -> str:
@@ -515,10 +531,14 @@ from operating import record_evidence as _rev
 CONTRADICTORY_LEAD_PO_SQL = _rev.contradictory_lead_link_sql("l", "f", "t")
 
 
-def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> int:
-    """Live links of ``where`` (over ``l``, ``ontology.link_rows``) between two rows of
-    ``records``, each with its class (both ends, its markings, mail evidence), its version
-    and its evidence records.
+def _link_insert(pg: Any, schema: str, records: str, table: str, where: str, *,
+                 unique: bool = True) -> int:
+    """Live links of ``where`` (over ``l``, ``ontology.link_rows``; it may name the ends
+    ``f``/``t``) between two rows of ``records`` (a relation, schema-qualified), into
+    ``table`` (schema-qualified), each with its class (both ends, its markings, mail
+    evidence), its version and its evidence records. ``unique``: ``table`` holds the link
+    handle's unique index (a served or new table: a handle already there is kept); a
+    refresh's staging table has none (``refresh`` picks one row per link when it applies).
 
     Evidence (``evidence_handles``) other than a business system's or the from record's
     own handle (mail, Teams, SharePoint, Planner...) makes the link a full reader's only
@@ -557,8 +577,8 @@ def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> 
         "tc.rec_marks || ARRAY[l.markings]) m ORDER BY 1) AS marks, "
         "greatest(f.ver, t.ver, COALESCE(e.ver, 0)) AS ver, "
         "f.biz AND t.biz AND e.n = 0 AS biz, e.ids AS ev_ids "
-        f"FROM {ONT}.link_rows l JOIN {schema}.{records} f ON f.record_id = l.from_object "
-        f"JOIN {schema}.{records} t ON t.record_id = l.to_object "
+        f"FROM {ONT}.link_rows l JOIN {records} f ON f.record_id = l.from_object "
+        f"JOIN {records} t ON t.record_id = l.to_object "
         f"JOIN {schema}.access_classes fc ON fc.id = f.access_class "
         f"JOIN {schema}.access_classes tc ON tc.id = t.access_class "
         f"CROSS JOIN LATERAL ({evidence}) e "
@@ -567,7 +587,7 @@ def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> 
     with pg.transaction():
         ac.assign(pg, schema, "SELECT keys, marks FROM gr_l")
     return pg.execute(
-        f"INSERT INTO {schema}.{table} (from_rid, link_type, to_rid, tier, from_id, from_type, "
+        f"INSERT INTO {table} (from_rid, link_type, to_rid, tier, from_id, from_type, "
         "from_handle, to_id, to_type, to_handle, handle, access_class, col_class, ai_ok, ver, "
         "biz, ev_ids) "
         "SELECT DISTINCT ON (g.from_rid, g.link_type, g.to_rid) g.from_rid, g.link_type, "
@@ -578,7 +598,8 @@ def _link_insert(pg: Any, schema: str, records: str, table: str, where: str) -> 
         "k.rec_marks = g.marks AND k.doc_marks = '{}' AND NOT k.blocked "
         # one row per (from, link type, to): the best tier's link row (its own class)
         "ORDER BY g.from_rid, g.link_type, g.to_rid, array_position("
-        f"{_arr(gv.LINK_TIERS)}, g.tier), k.id ON CONFLICT (handle) DO NOTHING").rowcount
+        f"{_arr(gv.LINK_TIERS)}, g.tier), k.id"
+        + (" ON CONFLICT (handle) DO NOTHING" if unique else "")).rowcount
 
 
 def excluded_ready(pg: Any) -> bool:
@@ -604,12 +625,13 @@ def min_free_bytes() -> int:
 
 
 def room(pg: Any, workers: int, *, wait: float = ROOM_WAIT_SECONDS,
-         sleep: Any = None, free: Any = None, wal: bool = True) -> None:
+         sleep: Any = None, free: Any = None, wal: bool = True) -> int:
     """Before a batch: wait until the database's disk has the floor plus ``workers``
     batches' temp tables free; still short after ``wait`` seconds (or its free space
     unreadable): raise (the batch's transaction never starts; a build keeps the served
     tables). ``wal``: also wait for the WAL budget (``wal_budget``, up to
-    ``PLX_WAL_MAX_WAIT_S``); the in-place refresh (the delta) passes False."""
+    ``PLX_WAL_MAX_WAIT_S``); the in-place refresh (the delta) passes False. Return
+    how many whole batches fit above the floor at this check, not a reservation."""
     import time as _time
     from operating.pg import business_comms
     sleep = sleep or _time.sleep
@@ -619,7 +641,9 @@ def room(pg: Any, workers: int, *, wait: float = ROOM_WAIT_SECONDS,
             max_seconds=wal_budget.max_wait_seconds(), sleep=sleep)
     free = free or business_comms.free_bytes
     path = business_comms.disk_path(pg)
-    need = min_free_bytes() + int(max(1, workers) * BATCH_GB * 1024 ** 3)
+    floor = min_free_bytes()
+    batch_bytes = int(BATCH_GB * 1024 ** 3)
+    need = floor + max(1, workers) * batch_bytes
     deadline = _time.monotonic() + wait
     while True:
         try:
@@ -628,7 +652,7 @@ def room(pg: Any, workers: int, *, wait: float = ROOM_WAIT_SECONDS,
             raise RuntimeError(f"records: the free space of {path} cannot be read "
                                f"({exc}); stopped") from exc
         if have >= need:
-            return
+            return (have - floor) // batch_bytes
         if _time.monotonic() >= deadline:
             gb = 1024 ** 3
             raise RuntimeError(f"records: {have / gb:.1f} GB free on {path}, below the "
@@ -651,7 +675,9 @@ def _batches(dsn: str, statements: Sequence[Any], workers: int, setup: Any) -> i
                 n += step(pg)
         return n
 
-    parts = [statements[i::workers] for i in range(max(1, workers))]
+    if not statements:
+        return 0
+    parts = [p for p in (statements[i::workers] for i in range(max(1, workers))) if p]
     with cf.ThreadPoolExecutor(max_workers=len(parts)) as pool:
         for got in pool.map(run, parts):
             total += got
@@ -747,6 +773,12 @@ def served_notes(pg: Any, s: str) -> dict[str, Any] | None:
     return dict(json.loads(notes) if isinstance(notes, str) else notes or {})
 
 
+def served_notes_dsn(dsn: str, s: str) -> dict[str, Any] | None:
+    import psycopg
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        return served_notes(pg, s)
+
+
 def door_side(pg: Any, s: str, touched: Mapping[str, str] | None = None,
               tables: Mapping[str, str] | None = None) -> None:
     """The door's side tables for the generic tables: their ``lineage`` (each row's own
@@ -779,10 +811,10 @@ def door_side(pg: Any, s: str, touched: Mapping[str, str] | None = None,
         door.recount(pg, s, view, (tables or {}).get(view))
 
 
-def build(dsn: str, schema: str | None = None, workers: int = 4, *,
+def build(dsn: str, schema: str | None = None, workers: int | None = None, *,
           uncovered: bool = False, mirrors: bool = False,
           skip_prefixes: Sequence[str] = (), business: bool = False,
-          narrow: bool = False) -> dict[str, Any]:
+          narrow: bool = False, choice: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Build ``records`` and ``record_links`` beside the live ones, index them, then swap
     them in with the guarded views re-made (one transaction: readers see old or new).
     ``uncovered``: the types no curated table holds; ``mirrors`` with it: the raw relational
@@ -790,11 +822,22 @@ def build(dsn: str, schema: str | None = None, workers: int = 4, *,
     too, else they are left out (a first build that must stay small); ``business`` with it:
     the curated tables' own types too (``type_choice``). A choice that leaves out types the
     served build holds (``narrowed``) is refused before anything is dropped or written,
-    unless ``narrow``."""
+    unless ``narrow``. ``choice``: a type choice as kept (``CHOICE_KEYS``: the refresh's
+    rebuild keeps the served one) in place of the flags."""
     import psycopg
+    from operating.pg import business_comms
     s = schema or bv.SCHEMA
+    workers = max(1, int(workers or business_comms.read_workers()))
     started = time.monotonic()
-    choice = type_choice(uncovered, mirrors, skip_prefixes, business)
+    if choice is not None:
+        choice = {"skip_types": list(choice.get("skip_types") or ()),
+                  "skip_mirrors": bool(choice.get("skip_mirrors")),
+                  "skip_prefixes": list(choice.get("skip_prefixes") or ())}
+        bad = [p for p in choice["skip_prefixes"] if not (isinstance(p, str) and p.isalnum())]
+        if bad:   # types_sql would read no record: an empty build swapped in (fail closed)
+            raise ValueError(f"a type prefix is letters and digits only: {bad!r}")
+    else:
+        choice = type_choice(uncovered, mirrors, skip_prefixes, business)
     which = types_sql(choice)
     with psycopg.connect(dsn, autocommit=True) as pg:
         served = served_notes(pg, s)
@@ -839,7 +882,7 @@ def build(dsn: str, schema: str | None = None, workers: int = 4, *,
         def step(pg: Any) -> int:
             room(pg, workers)
             with pg.transaction():
-                return _link_insert(pg, s, "records_new", "record_links_new",
+                return _link_insert(pg, s, f"{s}.records_new", f"{s}.record_links_new",
                                     f"l.row_no > {lo} AND l.row_no <= {lo + BATCH}")
         return step
 
@@ -981,6 +1024,7 @@ def swap(pg: Any, s: str, got: Mapping[str, Any], notes: Mapping[str, Any]) -> N
             if pg.execute("SELECT to_regnamespace(%s)", (dst,)).fetchone()[0] is not None:
                 for name in ("record_links", "records"):
                     gv.sql_views.drop(pg, name, s)
+            _drop_reading_views(pg, s)
             for old, new in (("records", "records_new"), ("record_links", "record_links_new")):
                 pg.execute(f"DROP TABLE IF EXISTS {s}.{old}")
                 pg.execute(f"ALTER TABLE {s}.{new} RENAME TO {old}")
@@ -991,6 +1035,28 @@ def swap(pg: Any, s: str, got: Mapping[str, Any], notes: Mapping[str, Any]) -> N
             if revoked:
                 door.bump_revoked(pg, s)
         swap_lock.swap_in(pg, steps)
+
+
+def _drop_reading_views(pg: Any, s: str) -> None:
+    """Every view still reading ``records`` / ``record_links`` before the swap drops them:
+    a generic view ``make_views`` makes again (one that joins them, as the person pages'
+    ``plan_section_items``: 12-14 a build failed at DROP TABLE after 22 minutes) is dropped;
+    any other stops the swap by name before anything is dropped (never CASCADE)."""
+    names = {v.name for v in gv.generic_views()}
+    names |= {f"{n}_hidden" for n in names}
+    ours = {gv.sql_views.guarded_schema(s), gv.sql_views.page_schema(s)}
+    deps = pg.execute(
+        "SELECT DISTINCT n.nspname, c.relname FROM pg_depend d JOIN pg_rewrite r ON r.oid = "
+        "d.objid JOIN pg_class c ON c.oid = r.ev_class JOIN pg_namespace n ON n.oid = "
+        "c.relnamespace WHERE d.classid = 'pg_rewrite'::regclass AND d.refobjid = ANY(ARRAY["
+        "to_regclass(%s), to_regclass(%s)]) AND c.oid <> d.refobjid ORDER BY 1, 2",
+        (f"{s}.records", f"{s}.record_links")).fetchall()
+    other = [f"{n}.{v}" for n, v in deps if n not in ours or v not in names]
+    if other:
+        raise RuntimeError(f"records: views no make_views makes read records/record_links "
+                           f"({', '.join(other)}); the swap would drop them: stopped")
+    for n, v in deps:
+        pg.execute(f'DROP VIEW IF EXISTS "{n}"."{v}"')
 
 
 def _state(pg: Any, s: str, got: Mapping[str, Any], notes: Mapping[str, Any],
@@ -1251,122 +1317,309 @@ def _dead_links(
                 for row in part]
 
 
+# A refresh's staging tables (``refresh``): unlogged, in ``<biz>``, made at its start and
+# dropped at its end (one left by a stopped run is dropped by the next). The batches read and
+# write them on their own connections, so they cannot be the coordinator's temp tables.
+STAGE_CHANGED = "records_refresh_changed"   # rid: every store row with a newer version
+STAGE_DROP = "records_refresh_drop"         # rid, record_id: the served rows the refresh drops
+STAGE_ROWS = "records_refresh_rows"         # the changed records' new rows (``records``' shape)
+STAGE_TODO = "records_refresh_links_todo"   # n, a link (from, type, to) or a dropped record
+STAGE_LINKS = "record_links_refresh_rows"   # their links' new rows (no unique handle)
+STAGES = (STAGE_CHANGED, STAGE_DROP, STAGE_ROWS, STAGE_TODO, STAGE_LINKS)
+
+
+def _drop_stages(pg: Any, s: str) -> None:
+    pg.execute("DROP TABLE IF EXISTS " + ", ".join(f"{s}.{t}" for t in STAGES))
+
+
+def _stage_space(pg: Any) -> str:
+    """``TABLESPACE <name>`` for the staging tables: the first of the database's
+    ``temp_tablespaces`` (where its temporary tables already go: /data2 since 11-24), else
+    nothing (the default tablespace)."""
+    (raw,) = pg.execute("SELECT current_setting('temp_tablespaces')").fetchone()
+    for name in (raw or "").split(","):
+        name = name.strip().strip('"')
+        if name:
+            (ok,) = pg.execute("SELECT has_tablespace_privilege(%s, 'CREATE')",
+                               (name,)).fetchone()
+            if ok:
+                return "TABLESPACE " + pg.execute("SELECT quote_ident(%s)",
+                                                  (name,)).fetchone()[0]
+    return ""
+
+
+def _bounds(pg: Any, table: str, key: str) -> list[tuple[int, int]]:
+    """``table``'s ``key`` (unique, bigint) cut into ranges of ``BATCH`` rows each, every row
+    in exactly one range: [lo, hi)."""
+    los = [int(v) for (v,) in pg.execute(
+        f"SELECT {key} FROM (SELECT {key}, row_number() OVER (ORDER BY {key}) - 1 AS pos "
+        f"FROM {table}) x WHERE pos % {int(BATCH)} = 0 ORDER BY 1").fetchall()]
+    if not los:
+        return []
+    (top,) = pg.execute(f"SELECT max({key}) FROM {table}").fetchone()
+    return list(zip(los, los[1:] + [int(top) + 1]))
+
+
 def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
-            on_progress: Callable[[], None] | None = None) -> dict[str, Any]:
-    """Update the live tables in place, one transaction: records with a version recorded or
-    a link changed since the last marks are read again; records removed from their source,
-    newly excluded or found to be PLX's own documents since are dropped with their links.
-    A record the store holds under a new row (deleted and written again: its ``rid`` moved)
-    is dropped by its id before it is read again (11-18 live: the old row stayed and every
-    refresh failed on the record id's unique index). ``sweep``: also every row whose store
-    row is gone (a full scan, once a day: 2,516 such rows on 11-18)."""
+            on_progress: Callable[[], None] | None = None,
+            workers: int | None = None, rebuild: bool = True,
+            follower_day: dt.date | None = None) -> dict[str, Any]:
+    """Bring the live tables up to the store by what changed since the last marks (the
+    newest version, store row and link row it read; ``biz.state`` notes ``marks``): records
+    with a version recorded or a new store row are read again, records removed from their
+    source, newly excluded or found to be PLX's own documents since are dropped with their
+    links, and every link of a dropped record or named by a new or dead link row is read
+    again. A record the store holds under a new row (deleted and written again: its ``rid``
+    moved) is dropped by its id before it is read again (11-18 live). ``sweep``: also every
+    row whose store row is gone (a full scan, once a day: 2,516 such rows on 11-18).
+
+    Two phases. The reading is done first, set-based on ``workers`` connections
+    (``business_comms.read_workers``: every core unless the unit says), in batches of
+    ``BATCH`` changed store rows and then ``BATCH`` links, each its own short transaction,
+    into unlogged staging tables (``STAGES``) on the temp tablespace: the same ``_stage`` /
+    ``_insert`` / ``_link_insert`` a build runs, never one connection over the whole change
+    (12-09 live: 4.68M new Rel* mirror rows since 12-06 staged on one backend inside the
+    apply transaction, then an INSERT probing a 17 GB temp table per row: 4+ hours, killed at
+    the unit's 3 h each run; records stale from 12-06). The served tables are then changed
+    in one transaction that only deletes and inserts what was staged (readers see the old
+    rows or the new, never half). Links are read against the records as they will be
+    (served rows not dropped, plus the staged rows). Past ``REBUILD_SHARE`` of the served
+    rows to drop, nothing is staged: the tables are built beside and swapped (``build``),
+    unless ``rebuild`` is False (the follower job, ``follow``): then the change is applied in
+    place all the same and the output says the share (``in_place_over``). A build rewrites
+    every row of both tables (12-11: the box's WAL is shipped off AWS by the byte; in place
+    logs only the rows that changed)."""
     import psycopg
+    from operating.pg import business_comms
     started = time.monotonic()
     s = schema or bv.SCHEMA
+    workers = max(1, int(workers or business_comms.read_workers()))
     ping = on_progress or (lambda: None)
+    try:
+        return _refresh(dsn, s, sweep, ping, workers, started, rebuild, follower_day)
+    finally:
+        with psycopg.connect(dsn, autocommit=True) as pg:
+            _drop_stages(pg, s)
+
+
+def _refresh(dsn: str, s: str, sweep: bool, ping: Callable[[], None], workers: int,
+             started: float, rebuild: bool = True,
+             follower_day: dt.date | None = None) -> dict[str, Any]:
+    import psycopg
     with psycopg.connect(dsn, autocommit=True) as pg:
         _session(pg)
         (notes,) = pg.execute(f"SELECT notes FROM {s}.state WHERE view = 'records'").fetchone()
-        since = (notes or {}).get("marks") or {}
-        room(pg, 1, wal=False)   # before the transaction: never waits holding its locks
+        notes = dict(notes or {})
+        since = notes.get("marks") or {}
+        if follower_day is not None:
+            # A catalog rebuild commits before this job can sweep. Only the
+            # records transaction below publishes proof of a completed sweep.
+            row = pg.execute(f"SELECT built_at FROM {s}.state WHERE view = 'record_types'").fetchone()
+            stamp = row[0] if row else None
+            if _catalog_day(stamp) != follower_day:
+                sweep = True
+                notes.pop("swept_catalog", None)
+            elif sweep or notes.get("swept_catalog") != stamp:
+                sweep = True
+                notes["swept_catalog"] = stamp
+        capacity = room(pg, 1, wal=False)
+        if not rebuild:
+            # Size the in-place follower before probing links. Both staging passes
+            # recheck room for this many workers before starting each batch.
+            workers = min(workers, capacity)
         ping()
         _open_column(pg, s)
+        _drop_stages(pg, s)
         # Snapshot partition mutation counters BEFORE _dead_links so any UPDATE/DELETE
         # occurring during the scan is guaranteed to trigger a check on the next refresh.
         part_state = _link_partition_state(pg)
         dead_stats: dict[str, int] = {"checked": 0, "skipped": 0}
         dead = _dead_links(
-            dsn, s, sweep=sweep,
+            dsn, s, workers=min(workers, DEAD_WORKERS), sweep=sweep,
             prev_mut=since.get("link_part_mut"),
             prev_reset=since.get("link_stats_reset"),
             part_state=part_state,
             stats=dead_stats,
         )
         ping()
+        # the marks this refresh reads up to: a change after them is the next refresh's (a
+        # batch that reads a newer version stores it; the next refresh reads it again)
+        got: dict[str, Any] = _marks(pg)
+        if part_state is not None:
+            got["link_part_mut"] = part_state[0]
+            got["link_stats_reset"] = part_state[3]
+        lo_ver, lo_link = int(since.get("ver") or 0), int(since.get("link") or 0)
+        pg.execute("DROP TABLE IF EXISTS pg_temp.gr_changed")
+        pg.execute(
+            "CREATE TEMP TABLE gr_changed AS SELECT DISTINCT o.row_no AS rid FROM "
+            f"{ONT}.object_versions v JOIN {ONT}.objects o ON o.object_id = v.object_id "
+            "WHERE v.ver > %s AND v.ver <= %s UNION SELECT o.row_no FROM "
+            f"{ONT}.objects o WHERE o.row_no > %s AND o.row_no <= %s",
+            (lo_ver, got["ver"], int(since.get("row") or 0), got["row"]))
+        pg.execute("ANALYZE gr_changed")
+        ping()
+        for stmt in _drop_sql(s, sweep):
+            pg.execute(stmt)
+        drop = pg.execute("SELECT count(*) FROM gr_drop").fetchone()[0]
+        served = _served_rows(pg, s)
+        big = {"drop": drop, "served": served, "share": round(drop / served, 4),
+               "at": REBUILD_SHARE} if served and drop >= REBUILD_SHARE * served else None
+        if big and rebuild:
+            # most of the table goes (a rule change moved every record's version): built
+            # beside the served tables and swapped, nothing written in place (12-09 live: the
+            # last full build took 50 min). The build's sessions carry the unit's PGAPPNAME,
+            # so the business-views heartbeat (``view_state.PROGRESS_SQL``) sees them run.
+            out = build(dsn, s, workers, choice={k: notes.get(k) for k in CHOICE_KEYS})
+            return {**out, "rebuilt": big}
+        space = _stage_space(pg)
+        pg.execute(f"CREATE UNLOGGED TABLE {s}.{STAGE_CHANGED} (rid bigint PRIMARY KEY) {space}")
+        pg.execute(f"INSERT INTO {s}.{STAGE_CHANGED} SELECT rid FROM gr_changed")
+        pg.execute(f"CREATE UNLOGGED TABLE {s}.{STAGE_DROP} {space} AS SELECT g.rid, "
+                   f"g.own_doc, r.record_id FROM gr_drop g JOIN {s}.records r ON r.rid = g.rid")
+        pg.execute(f"ALTER TABLE {s}.{STAGE_DROP} ADD PRIMARY KEY (rid)")
+        # keyed from the start: each batch labels its own rows by rid (``_labels``)
+        pg.execute(f"CREATE UNLOGGED TABLE {s}.{STAGE_ROWS} (LIKE {s}.records INCLUDING "
+                   f"DEFAULTS, PRIMARY KEY (rid)) {space}")
+        for t in (STAGE_CHANGED, STAGE_DROP):
+            pg.execute(f"ANALYZE {s}.{t}")
+        rec_bounds = _bounds(pg, f"{s}.{STAGE_CHANGED}", "rid")
+        ready = excluded_ready(pg)
+    which = types_sql(notes)
+
+    def rec_step(lo: int, hi: int) -> Any:
+        def step(pg: Any) -> int:
+            pg.execute("DISCARD TEMP")   # the last batch's temp tables, before the check
+            room(pg, workers, wal=False)   # unlogged: no WAL
+            _stage(pg, f"o.row_no IN (SELECT rid FROM {s}.{STAGE_CHANGED} WHERE rid >= {lo} "
+                   f"AND rid < {hi}) AND {which}", ready)
+            return _insert(pg, s, STAGE_ROWS)
+        return step
+
+    _batches(dsn, [rec_step(lo, hi) for lo, hi in rec_bounds], workers, _session)
+    ping()
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        _session(pg)
+        # a record the delta wrote again under a new store row while the batches ran was
+        # read twice (old and new row): its newest row stays (``build``'s rule)
+        pg.execute(f"DELETE FROM {s}.{STAGE_ROWS} a USING {s}.{STAGE_ROWS} b WHERE "
+                   "a.record_id = b.record_id AND a.rid < b.rid")
+        pg.execute(f"CREATE UNIQUE INDEX ON {s}.{STAGE_ROWS} (record_id)")
+        pg.execute(f"ANALYZE {s}.{STAGE_ROWS}")
+        # the links to read again: every (from, type, to) a new link row names or the store
+        # no longer holds live (``_dead_links``), and every link of a dropped record
+        space = _stage_space(pg)
+        pg.execute(f"CREATE UNLOGGED TABLE {s}.{STAGE_TODO} (n bigint PRIMARY KEY, "
+                   "from_object text, link_type text, to_object text, gone_id text) " + space)
+        pg.execute("DROP TABLE IF EXISTS pg_temp.gr_lt")
+        pg.execute(f"CREATE TEMP TABLE gr_lt AS SELECT DISTINCT from_object, link_type, "
+                   f"to_object FROM {ONT}.link_rows WHERE row_no > %s AND row_no <= %s",
+                   (lo_link, got["link"]))
+        with pg.cursor().copy("COPY gr_lt FROM STDIN") as cp:
+            for row in dead:
+                cp.write_row(row)
+        pg.execute(f"INSERT INTO {s}.{STAGE_TODO} SELECT row_number() OVER (), from_object, "
+                   "link_type, to_object, NULL FROM (SELECT DISTINCT * FROM gr_lt) x")
+        pg.execute(f"INSERT INTO {s}.{STAGE_TODO} SELECT (SELECT COALESCE(max(n), 0) FROM "
+                   f"{s}.{STAGE_TODO}) + row_number() OVER (), NULL, NULL, NULL, record_id "
+                   f"FROM {s}.{STAGE_DROP}")
+        pg.execute(f"ANALYZE {s}.{STAGE_TODO}")
+        pg.execute(f"CREATE UNLOGGED TABLE {s}.{STAGE_LINKS} (LIKE {s}.record_links INCLUDING "
+                   f"DEFAULTS) {space}")
+        link_bounds = _bounds(pg, f"{s}.{STAGE_TODO}", "n")
+    ping()
+
+    def link_setup(pg: Any) -> None:
+        _session(pg)
+        # the records as the apply leaves them: the served rows it keeps and the staged
+        # ones (a staged record's served row, if any, is in the drop: ``_drop_sql``; a record
+        # read again keeps its rid, so only the served arm is checked against the drop)
+        pg.execute(f"CREATE TEMP VIEW gr_next AS SELECT r.*, false AS staged FROM {s}.records "
+                   f"r UNION ALL SELECT x.*, true FROM {s}.{STAGE_ROWS} x")
+
+    def link_step(lo: int, hi: int) -> Any:
+        def step(pg: Any) -> int:
+            room(pg, workers, wal=False)
+            with pg.transaction():
+                pg.execute("DROP TABLE IF EXISTS pg_temp.gr_lid")
+                todo = f"{s}.{STAGE_TODO} t"
+                rng = f"t.n >= {lo} AND t.n < {hi}"
+                # index probes per link, never a hash of every link row (``_probe_plan``).
+                # A (from, type, to) is probed by its from end (OFFSET 0: the to end is a
+                # filter, never the index): 12-09 live, 300 new triples sampled, from-side
+                # fan-out 1 at p100, to-side up to 68,142 rows, and the planner probed two
+                # partitions by the to end: 50k triples 7+ min, by the from end 5.1 s.
+                pg.execute("SET LOCAL enable_hashjoin = off")
+                pg.execute("SET LOCAL enable_mergejoin = off")
+                pg.execute(
+                    f"CREATE TEMP TABLE gr_lid ON COMMIT DROP AS SELECT l.link_id, l.link_type "
+                    f"FROM {todo} CROSS JOIN LATERAL (SELECT x.link_id, x.link_type, "
+                    f"x.to_object FROM {ONT}.link_rows x WHERE x.from_object = t.from_object "
+                    "AND x.link_type = t.link_type OFFSET 0) l WHERE l.to_object = t.to_object "
+                    f"AND {rng} AND t.gone_id IS NULL UNION SELECT l.link_id, l.link_type FROM "
+                    f"{todo} JOIN {ONT}.link_rows l ON l.from_object = t.gone_id WHERE {rng} "
+                    "UNION SELECT l.link_id, l.link_type FROM "
+                    f"{todo} JOIN {ONT}.link_rows l ON l.to_object = t.gone_id WHERE {rng}")
+                _probe_plan(pg, None)
+                pg.execute("ANALYZE gr_lid")
+                dropped = f"SELECT 1 FROM {s}.{STAGE_DROP} d WHERE d.rid = "
+                return _link_insert(
+                    pg, s, "pg_temp.gr_next", f"{s}.{STAGE_LINKS}",
+                    "(l.link_id, l.link_type) IN (SELECT link_id, link_type FROM gr_lid) AND "
+                    f"(f.staged OR NOT EXISTS ({dropped}f.rid)) AND "
+                    f"(t.staged OR NOT EXISTS ({dropped}t.rid))",
+                    unique=False)
+        return step
+
+    _batches(dsn, [link_step(lo, hi) for lo, hi in link_bounds], workers, link_setup)
+    ping()
+    with psycopg.connect(dsn, autocommit=True) as pg:
+        _session(pg)
+        room(pg, 1, wal=False)   # before the transaction: never waits holding its locks
         with pg.transaction():
-            got: dict[str, Any] = _marks(pg)
-            if part_state is not None:
-                got["link_part_mut"] = part_state[0]
-                got["link_stats_reset"] = part_state[3]
-            lo_ver, lo_link = int(since.get("ver") or 0), int(since.get("link") or 0)
-            pg.execute("DROP TABLE IF EXISTS pg_temp.gr_changed")
+            pg.execute("CREATE TEMP TABLE gr_changed ON COMMIT DROP AS SELECT rid FROM "
+                       f"{s}.{STAGE_CHANGED}")
+            pg.execute("CREATE TEMP TABLE gr_drop ON COMMIT DROP AS SELECT rid, own_doc FROM "
+                       f"{s}.{STAGE_DROP}")
+            pg.execute("ANALYZE gr_drop")
             pg.execute(
-                "CREATE TEMP TABLE gr_changed AS SELECT DISTINCT o.row_no AS rid FROM "
-                f"{ONT}.object_versions v JOIN {ONT}.objects o ON o.object_id = v.object_id "
-                "WHERE v.ver > %s AND v.ver <= %s UNION SELECT o.row_no FROM "
-                f"{ONT}.objects o WHERE o.row_no > %s", (lo_ver, got["ver"],
-                                                        int(since.get("row") or 0)))
-            ping()
-            pg.execute("DROP TABLE IF EXISTS pg_temp.gr_gone")
-            pg.execute(
-                "CREATE TEMP TABLE gr_gone AS WITH d AS (DELETE FROM " + s + ".records r "
-                "WHERE r.rid IN (SELECT rid FROM gr_changed) "
-                f"OR r.record_id IN (SELECT o.object_id FROM {ONT}.objects o WHERE o.row_no "
-                "IN (SELECT rid FROM gr_changed)) "
-                + (f"OR NOT EXISTS (SELECT 1 FROM {ONT}.objects o WHERE o.row_no = r.rid) "
-                   if sweep else "")
-                + "OR EXISTS (SELECT 1 FROM "
-                f"{ONT}.own_issued_documents oi WHERE oi.object_id = r.record_id) OR "
-                f"EXISTS (SELECT 1 FROM {ONT}.objects o WHERE o.row_no = r.rid AND "
-                f"{removed_sql('o', _now())}) RETURNING r.rid, r.record_id, r.handle, "
-                "r.access_class, r.col_class, EXISTS (SELECT 1 FROM "
-                f"{ONT}.own_issued_documents oi WHERE oi.object_id = r.record_id) AS own_doc"
-                ") SELECT * FROM d")
+                "CREATE TEMP TABLE gr_gone ON COMMIT DROP AS WITH d AS (DELETE FROM " + s +
+                ".records r USING gr_drop g WHERE r.rid = g.rid RETURNING r.rid, r.record_id, "
+                "r.handle, r.access_class, r.col_class, g.own_doc) SELECT * FROM d")
             gone = pg.execute("SELECT count(*) FROM gr_gone").fetchone()[0]
+            pg.execute("ANALYZE gr_gone")
             ping()
-            _stage(pg, "o.row_no IN (SELECT rid FROM gr_changed) AND "
-                   + types_sql(notes or {}), excluded_ready(pg))
+            # the staging tables are ``LIKE`` the served ones: the same columns in order
+            added = pg.execute(f"INSERT INTO {s}.records SELECT * FROM {s}.{STAGE_ROWS}"
+                               ).rowcount
             ping()
-            added = _insert(pg, s, "records")
+            pg.execute("CREATE TEMP TABLE gr_lt ON COMMIT DROP AS SELECT from_object, "
+                       f"link_type, to_object FROM {s}.{STAGE_TODO} WHERE gone_id IS NULL")
+            pg.execute("ANALYZE gr_lt")
+            pg.execute("CREATE TEMP TABLE gr_ldel (handle text, access_class integer, "
+                       "col_class integer) ON COMMIT DROP")
+            for stmt in _link_drop_sql(s):
+                pg.execute(stmt)
             ping()
-            # links: every link of a record read again or dropped, and every link (from,
-            # type, to) a new link row names, are dropped and read again from the store
-            pg.execute("DROP TABLE IF EXISTS pg_temp.gr_lt, pg_temp.gr_lid")
-            pg.execute(f"CREATE TEMP TABLE gr_lt AS SELECT DISTINCT from_object, link_type, "
-                       f"to_object FROM {ONT}.link_rows WHERE row_no > %s AND row_no <= %s",
-                       (lo_link, got["link"]))
-            # a link the store no longer holds live at its tier (deleted or superseded with
-            # no new row): found before the transaction (``_dead_links``), dropped here and
-            # read again from whatever live rows it has left
-            with pg.cursor().copy("COPY gr_lt FROM STDIN") as cp:
-                for row in dead:
-                    cp.write_row(row)
+            # one row per (from, link type, to): the best tier's (``_link_insert``'s rule
+            # across the batches, which each picked within their own)
+            linked = pg.execute(
+                f"INSERT INTO {s}.record_links SELECT DISTINCT ON (from_rid, link_type, "
+                f"to_rid) * FROM {s}.{STAGE_LINKS} ORDER BY from_rid, "
+                f"link_type, to_rid, array_position({_arr(gv.LINK_TIERS)}, tier), "
+                "access_class ON CONFLICT (handle) DO NOTHING").rowcount
             ping()
-            pg.execute("DROP TABLE IF EXISTS pg_temp.gr_ldel")
-            pg.execute(
-                "CREATE TEMP TABLE gr_ldel AS WITH d AS ("
-                f"DELETE FROM {s}.record_links l WHERE l.from_rid IN (SELECT rid FROM "
-                "gr_gone) OR l.to_rid IN (SELECT rid FROM gr_gone) OR EXISTS (SELECT 1 FROM "
-                f"gr_lt t JOIN {s}.records f ON f.record_id = t.from_object JOIN {s}.records "
-                "x ON x.record_id = t.to_object WHERE f.rid = l.from_rid AND x.rid = "
-                "l.to_rid AND t.link_type = l.link_type) "
-                "RETURNING l.handle, l.access_class, l.col_class) SELECT * FROM d")
-            ping()
-            _probe_plan(pg, "gr_lt", "gr_gone")
-            pg.execute(
-                f"CREATE TEMP TABLE gr_lid AS SELECT l.link_id, l.link_type FROM "
-                f"{ONT}.link_rows l JOIN gr_lt t ON t.from_object = l.from_object AND "
-                "t.link_type = l.link_type AND t.to_object = l.to_object UNION SELECT "
-                f"l.link_id, l.link_type FROM {ONT}.link_rows l JOIN gr_gone g ON "
-                "g.record_id = l.from_object UNION SELECT l.link_id, l.link_type FROM "
-                f"{ONT}.link_rows l JOIN gr_gone g ON g.record_id = l.to_object")
-            _probe_plan(pg, None)
-            ping()
-            linked = _link_insert(pg, s, "records", "record_links",
-                                  "(l.link_id, l.link_type) IN (SELECT link_id, link_type "
-                                  "FROM gr_lid)")
-            ping()
-            _state(pg, s, got, {**{k: v for k, v in (notes or {}).items() if k != "marks"},
+            _state(pg, s, got, {**{k: v for k, v in notes.items() if k != "marks"},
                                 "refreshed": {"dropped": gone, "read": added,
                                               "links_read": linked,
                                               "dead_links_checked": dead_stats["checked"],
-                                              "dead_links_skipped": dead_stats["skipped"]}},
+                                              "dead_links_skipped": dead_stats["skipped"],
+                                              "workers": workers}},
                    seconds=round(time.monotonic() - started, 1))
             door_side(pg, s, {
                 "records": "SELECT handle FROM gr_gone UNION SELECT handle FROM "
                            f"{s}.records WHERE rid IN (SELECT rid FROM gr_changed)",
-                "record_links": "SELECT handle FROM gr_ldel UNION SELECT 'link:' || "
-                                "from_rid || '/' || link_type || '/' || to_rid FROM gr_l"})
+                "record_links": "SELECT handle FROM gr_ldel UNION SELECT handle FROM "
+                                f"{s}.{STAGE_LINKS}"})
             ping()
             gv.mark_tables(pg, s)
             from operating.pg import door
@@ -1389,7 +1642,68 @@ def refresh(dsn: str, schema: str | None = None, *, sweep: bool = False,
                 door._bump(pg, s)
     return {"dropped": gone, "read": added, "links_read": linked, "marks": got,
             "dead_links_checked": dead_stats["checked"],
-            "dead_links_skipped": dead_stats["skipped"]}
+            "dead_links_skipped": dead_stats["skipped"], "workers": workers,
+            "batches": {"records": len(rec_bounds), "links": len(link_bounds)},
+            **({"in_place_over": big} if big else {})}
+
+
+def _served_rows(pg: Any, s: str) -> int:
+    """The served ``records``' row count as the planner holds it (``reltuples``), counted
+    when the table was never analysed (``-1``): the base of ``REBUILD_SHARE``."""
+    (est,) = pg.execute("SELECT reltuples FROM pg_class WHERE oid = %s::regclass",
+                        (f"{s}.records",)).fetchone()
+    if est is not None and est >= 0:
+        return int(est)
+    return int(pg.execute(f"SELECT count(*) FROM {s}.records").fetchone()[0])
+
+
+def _drop_sql(s: str, sweep: bool) -> list[str]:
+    """``pg_temp.gr_drop`` (rid, own_doc): the served records a refresh drops, each reason
+    its own join, the union distinct. Never one DELETE with ``IN (subquery) OR ...``: an OR
+    of subqueries cannot become joins, and a subquery whose hash would pass ``work_mem`` is
+    scanned again for every served row (12-09 live: the record ids of ~4.8M changed records,
+    123 bytes wide, re-scanned for each of 10.9M rows: a plan cost of 6.4e11, 3+ hours)."""
+    changed_ids = (f"SELECT o.object_id FROM gr_changed c JOIN {ONT}.objects o ON "
+                   "o.row_no = c.rid")
+    # The point-read OR/EXISTS plans a removal lookup per served record.
+    # Split the same predicates into two sets: missing marks on the objects
+    # and intervals joined to their objects. UNION deduplicates overlapping
+    # intervals and reasons. The final join by rid excludes unserved rows.
+    missing, active = _removal_rules("o", _now())
+    why = [f"SELECT r.rid FROM {s}.records r JOIN gr_changed c ON c.rid = r.rid",
+           # a record the store holds under a new row (its rid moved): dropped by its id
+           f"SELECT r.rid FROM {s}.records r JOIN ({changed_ids}) x ON "
+           "x.object_id = r.record_id",
+           f"SELECT r.rid FROM {s}.records r JOIN (SELECT DISTINCT object_id FROM "
+           f"{ONT}.own_issued_documents) oi ON oi.object_id = r.record_id",
+           f"SELECT o.row_no AS rid FROM {ONT}.objects o WHERE {missing}",
+           f"SELECT o.row_no AS rid FROM {ONT}.object_removals rm JOIN {ONT}.objects o "
+           f"ON o.object_id = rm.object_id WHERE {active}"]
+    if sweep:
+        why.append(f"SELECT r.rid FROM {s}.records r WHERE NOT EXISTS (SELECT 1 FROM "
+                   f"{ONT}.objects o WHERE o.row_no = r.rid)")
+    return ["DROP TABLE IF EXISTS pg_temp.gr_drop",
+            "CREATE TEMP TABLE gr_drop AS SELECT u.rid, (oi.object_id IS NOT NULL) AS own_doc "
+            f"FROM ({' UNION '.join(why)}) u JOIN {s}.records r ON r.rid = u.rid LEFT JOIN "
+            f"(SELECT DISTINCT object_id FROM {ONT}.own_issued_documents) oi ON "
+            "oi.object_id = r.record_id",
+            "ANALYZE gr_drop"]
+
+
+def _link_drop_sql(s: str) -> list[str]:
+    """The served links a refresh drops into ``gr_ldel``: every link of a dropped record
+    (either end), and every link (from, type, to) ``gr_lt`` names; one join each, never an
+    OR of subqueries (``_drop_sql``). A link the first statement drops is gone for the
+    next, so none is returned twice."""
+    ret = "RETURNING l.handle, l.access_class, l.col_class) INSERT INTO gr_ldel SELECT * FROM d"
+    return [f"WITH d AS (DELETE FROM {s}.record_links l USING gr_gone g "
+            f"WHERE l.from_rid = g.rid {ret}",
+            f"WITH d AS (DELETE FROM {s}.record_links l USING gr_gone g "
+            f"WHERE l.to_rid = g.rid {ret}",
+            f"WITH d AS (DELETE FROM {s}.record_links l USING gr_lt t "
+            f"JOIN {s}.records f ON f.record_id = t.from_object JOIN {s}.records x ON "
+            "x.record_id = t.to_object WHERE f.rid = l.from_rid AND x.rid = l.to_rid AND "
+            f"t.link_type = l.link_type {ret}"]
 
 
 def _open_column(pg: Any, s: str) -> None:
@@ -1452,6 +1766,18 @@ def _record_codes(dsn: str, s: str, codes: dict[str, str]) -> None:
                            (codes[table], view))
 
 
+def _catalog_day(stamp: Any) -> dt.date | None:
+    """Catalog timestamps are UTC. The follower uses the business calendar."""
+    from zoneinfo import ZoneInfo
+    if not isinstance(stamp, str):
+        return None
+    try:
+        at = dt.datetime.fromisoformat(stamp)
+        return at.astimezone(ZoneInfo(bv.BUSINESS_TZ)).date() if at.tzinfo else None
+    except (ValueError, OverflowError):
+        return None
+
+
 def follow(dsn: str, day: dt.date, schema: str | None = None, *,
            on_progress: Callable[[], None] | None = None) -> dict[str, Any]:
     """The business views' refresh (``business_views.refresh``) keeps the generic door
@@ -1469,7 +1795,7 @@ def follow(dsn: str, day: dt.date, schema: str | None = None, *,
     if "records" not in built:
         return {}
     out: dict[str, Any] = {}
-    new_day = not str(built.get("record_types") or "").startswith(day.isoformat())
+    new_day = _catalog_day(built.get("record_types")) != day
     # the code that writes each table, as of its last build/refresh (state.notes['code'])
     codes = code_fingerprints()
     held = _held_codes(dsn, s)
@@ -1483,12 +1809,15 @@ def follow(dsn: str, day: dt.date, schema: str | None = None, *,
         out["catalog"] = gv.build_catalog(dsn, SchemaView.from_compiled(load_schema()), s)
         ping()
     if codes.get("records") and held.get("records") not in (None, codes["records"]):
-        # a full rebuild of ``records`` is a deliberate job (hours: ``build``), never a
-        # side effect of a refresh: reported once, then the new code is the baseline
+        # a code change alone never rebuilds ``records`` (a deliberate ``build``): reported
+        # once, then the new code is the baseline (``refresh`` builds beside and swaps only
+        # when the data it must drop reaches ``REBUILD_SHARE``)
         out["records_code_changed"] = ("rows written before this change keep the old "
                                        "rule until a deliberate generic_records build")
     _record_codes(dsn, s, codes)
-    out["records"] = refresh(dsn, s, sweep=new_day, on_progress=ping)
+    # in place always (never a whole rebuild from here): its WAL is the changed rows only
+    out["records"] = refresh(dsn, s, sweep=new_day, on_progress=ping, rebuild=False,
+                             follower_day=day)
     ping()
     try:   # speed only: a failure is reported, never the refresh's
         made = ensure_indexes(dsn, s)
@@ -1500,12 +1829,82 @@ def follow(dsn: str, day: dt.date, schema: str | None = None, *,
     return out
 
 
+# pg advisory lock key: one writer of ``records``/``record_links`` at a time (``follow_run``,
+# ``build``, ``refresh`` from the command line); the business views' refresh holds its own
+# (``business_views.REFRESH_LOCK``) and no longer runs this follower (12-11).
+FOLLOW_LOCK = 41042
+
+
+def follow_run(dsn: str, day: dt.date, schema: str | None = None, *,
+               heartbeat: Any = None) -> dict[str, Any]:
+    """The records follower as its own job (``plx-generic-records.service``): ``follow``
+    under ``FOLLOW_LOCK``, its outcome recorded in ``view_state`` under ``records`` (``ok``,
+    or the failure with its class: the views' behind/failing alarms read it), never inside
+    the business views' refresh. 12-06..12-11 live: it ran at the end of every views refresh
+    under the refresh's lock; with five days of changes (4.8M records, 9.45M links to read
+    again) it took hours, so no views refresh started and 42 views fell behind. The views
+    now refresh on their cadence whatever this one takes.
+
+    Returns ``follow``'s output, ``{"skipped": ...}`` when another writer holds the lock, or
+    raises after recording the failure (the unit then fails: its OnFailure alarm)."""
+    import psycopg
+    from operating.pg import view_state as vs
+    s = schema or bv.SCHEMA
+    ping = (lambda: heartbeat.step("records", ["records"])) if heartbeat is not None else None
+    with psycopg.connect(dsn, autocommit=True) as meta:
+        if not meta.execute("SELECT pg_try_advisory_lock(%s)", (FOLLOW_LOCK,)).fetchone()[0]:
+            if heartbeat is not None:
+                heartbeat.ready()
+            return {"skipped": "another records writer is running"}
+        try:
+            if heartbeat is not None:
+                heartbeat.start()
+            tracked = vs.ready(meta, s)
+            at = dt.datetime.now(dt.timezone.utc)
+            lsn = meta.execute("SELECT pg_current_wal_lsn()").fetchone()[0]
+            try:
+                got = follow(dsn, day, s, on_progress=ping)
+            except Exception as exc:
+                if tracked:
+                    vs.failed(meta, s, "records", f"{type(exc).__name__}: {exc}")
+                raise
+            if got:
+                # the WAL the whole box wrote while this run ran (every writer's, not this
+                # run's alone: Postgres keeps no per-session count); per relation:
+                # deploy/spark/wal_by_relation.py over the run's window
+                (wal,) = meta.execute("SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), %s)",
+                                      (lsn,)).fetchone()
+                got["box_wal_gb_during_run"] = round(float(wal) / 1024 ** 3, 2)
+                got["seconds"] = round((dt.datetime.now(dt.timezone.utc) - at)
+                                       .total_seconds(), 1)
+            if tracked and got:
+                vs.ok(meta, s, ["records"], watermark=None, at=at)
+            return got or {"skipped": "records not built yet (generic_records build)"}
+        finally:
+            meta.execute("SELECT pg_advisory_unlock(%s)", (FOLLOW_LOCK,))
+
+
+def _locked(dsn: str, run: Callable[[], Any]) -> Any:
+    """``run()`` under ``FOLLOW_LOCK`` (a hand-run build or refresh never writes beside the
+    job); held elsewhere: said, nothing run."""
+    import psycopg
+    with psycopg.connect(dsn, autocommit=True) as meta:
+        if not meta.execute("SELECT pg_try_advisory_lock(%s)", (FOLLOW_LOCK,)).fetchone()[0]:
+            return {"skipped": "another records writer is running"}
+        try:
+            return run()
+        finally:
+            meta.execute("SELECT pg_advisory_unlock(%s)", (FOLLOW_LOCK,))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python3 -m operating.pg.generic_records")
-    ap.add_argument("command", choices=("build", "refresh", "indexes", "labels"))
+    ap.add_argument("command", choices=("follow", "build", "refresh", "indexes", "labels"))
     ap.add_argument("--dsn")
     ap.add_argument("--schema")
-    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--workers", type=int, default=None,
+                    help="connections reading at once (default: PLX_BIZ_READ_WORKERS, else "
+                         "every core)")
     ap.add_argument("--uncovered", action="store_true",
                     help="build: only the types no curated table reads, no Rel* mirrors")
     ap.add_argument("--mirrors", action="store_true",
@@ -1520,19 +1919,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     from operating.pg import config
     dsn = args.dsn or config.dsn()
+    if args.command == "follow":   # the unit's job (plx-generic-records.service)
+        bv._stop_on_term()   # SIGTERM unwinds: staging tables dropped, served ones kept
+        heartbeat = bv._heartbeat(dsn)
+        try:
+            out = follow_run(dsn, bv.today(), args.schema, heartbeat=heartbeat)
+        finally:
+            heartbeat.stop()
+        print(json.dumps(out, default=str))
+        if not out.get("skipped"):
+            import os
+            state_dir = os.environ.get("PLX_INGEST_STATE") or os.environ.get("PLX_STATE_DIR")
+            if state_dir:
+                from operating.ops_alarms_timers import record_unit_ok
+                record_unit_ok(state_dir, "plx-generic-records.service")
+        return 0
     if args.command == "build":
         from ontology.schema import load_schema
         from operating.ontology_tools_identity import SchemaView
-        gv.build_catalog(dsn, SchemaView.from_compiled(load_schema()), args.schema)
-        out = build(dsn, args.schema, args.workers, uncovered=args.uncovered,
-                    mirrors=args.mirrors, skip_prefixes=args.skip_prefix,
-                    business=args.business, narrow=args.narrow)
+
+        def run() -> Any:
+            gv.build_catalog(dsn, SchemaView.from_compiled(load_schema()), args.schema)
+            return build(dsn, args.schema, args.workers, uncovered=args.uncovered,
+                         mirrors=args.mirrors, skip_prefixes=args.skip_prefix,
+                         business=args.business, narrow=args.narrow)
+        out = _locked(dsn, run)
     elif args.command == "indexes":
         out = {"indexes": ensure_indexes(dsn, args.schema)}
     elif args.command == "labels":
-        out = relabel(dsn, args.schema)
+        out = _locked(dsn, lambda: relabel(dsn, args.schema))
     else:
-        out = refresh(dsn, args.schema)
+        out = _locked(dsn, lambda: refresh(dsn, args.schema))
     print(json.dumps(out, default=str))
     return 0
 

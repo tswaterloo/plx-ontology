@@ -10,6 +10,7 @@ import time
 from concurrent.futures import Future
 from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 from fastapi.testclient import TestClient
 
@@ -240,6 +241,77 @@ class AskRunsHttpTests(unittest.TestCase):
         self.assertTrue(stream_result)
         evs = _parse_sse(stream_result[0])
         self.assertTrue(any(n == "error" and d.get("code") == "stopped" for n, d in evs))
+
+    def test_a_run_that_ends_without_an_answer_says_so_and_a_reattach_replays_it(self):
+        """12-09: an Ask stream closed with no answer and no error. A runner that returns
+        nothing ends with one typed error (its run id, reason no_answer), the stream closes
+        on it, and the reattach route replays the same error."""
+        class Silent(MockBackend):
+            def ask(self, reader, request):
+                yield "status", m.StatusEvent(step="searching", message="Reading", elapsed_ms=1)
+
+        client = self._client(Silent())
+        got = client.post("/api/ask", json={"question": "q", "conversation_id": "silentrun01"})
+        evs = _parse_sse(got.text)
+        self.assertEqual([n for n, _ in evs], ["status", "error"])
+        err = evs[-1][1]
+        self.assertEqual((err["code"], err["reason"]), ("internal", "no_answer"))
+        self.assertRegex(err["run_id"], r"^[0-9a-f]{24}$")
+        self.assertIn(f"incident {err['run_id'][:12]}", err["message"])
+        again = _parse_sse(client.get("/api/ask/runs/silentrun01/stream").text)
+        self.assertEqual(again[-1], ("error", err))
+
+    def test_a_stalled_run_ends_said_and_stopped_but_one_waiting_on_its_person_does_not(self):
+        reg = ask_runs.AskRunRegistry(stall=60.0, watch_every=3600.0)
+        gate = threading.Event()
+
+        def runner(run):
+            while not run.cancel.is_set() and not gate.is_set():
+                time.sleep(0.01)
+
+        stalled = reg.start("r1", "c_stall", "q", runner)
+        waiting = reg.start("r1", "c_person", "q", runner)
+        waiting.person = SimpleNamespace(pending=lambda: True)
+        quiet = time.monotonic() + 61.0
+        self.assertEqual(reg.check_stalls(now=quiet), [stalled])
+        self.assertTrue(stalled.cancel.is_set())
+        self.assertFalse(waiting.cancel.is_set())
+        evs = _parse_sse("".join(stalled.subscribe(snapshot=True)))
+        self.assertEqual(evs[-1][0], "error")
+        self.assertEqual((evs[-1][1]["reason"], evs[-1][1]["run_id"]),
+                         ("stalled", stalled.run_id))
+        with self.assertRaises(ValueError):   # a reason the model does not name is refused
+            waiting.end("internal", "slow")
+        # progress (an event) restarts the clock: a run that keeps saying something is
+        # never stalled, however long it runs
+        waiting.person = None
+        waiting.emit("status", m.StatusEvent(step="reading", message="r", elapsed_ms=1))
+        self.assertEqual(reg.check_stalls(now=waiting.last_progress + 59.0), [])
+        gate.set()
+
+    def test_a_restart_ends_each_run_said_and_keeps_its_mark_for_the_next_process(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as tmp:
+            marks = ask_runs.RunMarks(Path(tmp), boot="old")
+            reg = ask_runs.AskRunRegistry(marks=marks, watch_every=3600.0)
+            run = reg.start("r1", "c_restart", "Which POs are late?",
+                            lambda r: r.cancel.wait(5.0))
+            reader = run.subscribe()
+            reg.closing(0.05)
+            evs = _parse_sse("".join(reader))
+            self.assertEqual(evs[-1][0], "error")
+            self.assertEqual((evs[-1][1]["code"], evs[-1][1]["reason"]),
+                             ("stream_interrupted", "restart"))
+            deadline = time.monotonic() + 3.0
+            while not run.done and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(run.done)
+            # the next process (another boot; this one counted gone) says it was cut off
+            nxt = ask_runs.RunMarks(Path(tmp), boot="new")
+            with unittest.mock.patch.object(ask_runs, "owner_alive", return_value=False):
+                self.assertEqual(nxt.interrupted("r1", "c_restart")["question"],
+                                 "Which POs are late?")
 
     def test_keep_alives_sent_during_quiet_run(self):
         run = ask_runs.AskRun("reader1", "c_ka", "Slow query")

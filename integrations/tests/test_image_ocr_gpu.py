@@ -183,11 +183,9 @@ class GpuOcrPassTests(unittest.TestCase):
         self.sent_log.touch()
         self.list_file = exclusion_file(self.tmp, [OID_X])
 
-    def gate(self, env=None):
-        """The pass's own gate: the real exclusion from the environment, re-read, with the
-        capture's recorded directory attached (no fake that already knows addresses)."""
-        env = {"PLX_EXCLUDED_PEOPLE_FILE": str(self.list_file)} if env is None else env
-        return g.Gate.from_env(env, self.mail, self.state)
+    def gate(self):
+        """The pass's own gate (nothing of the people exclusion decides it, 2026-12-14)."""
+        return g.Gate(self.mail)
 
     def host(self, name="h1", mode="ok", answer_seconds=30.0):
         cmd = f"{shlex.quote(sys.executable)} {self.tmp / 'fake.py'} {mode} {self.sent_log}"
@@ -228,7 +226,10 @@ class GpuOcrPassTests(unittest.TestCase):
                 self.assertEqual(again["sent"], 0)
                 self.assertEqual(len(self.sent()), n)
 
-    def test_withheld_excluded_and_undecidable_images_never_leave_the_box_and_freightcom_is_read(self):
+    def test_images_in_any_mailbox_naming_anyone_go_and_freightcom_is_read(self):
+        # owner 2026-12-13 ("don't keep any mail out"): an excluded person's own mailbox,
+        # mail they sent or were copied on and mail to an address nobody can decide all go
+        # to the reader; only a carrier whose message is gone is refused
         ok = self.mail.add(png(201))
         external = self.mail.add(png(210), sender="ap@vendor.example", to="a@petra.example")
         held = self.mail.add(png(202), mailbox=MB_X)
@@ -261,164 +262,23 @@ class GpuOcrPassTests(unittest.TestCase):
                              "FROM attachments WHERE content_sha256 = ?)", (orphan,))
         self.mail.db.commit()
         out = self.run_pass([self.host()])
-        read = [ok, external, freight, freight_name, freight_body, freight_ocr, freight_field,
-                old_ocr]
+        sha_shared = hashlib.sha256(shared).hexdigest()
+        read = [ok, external, held, person, cc_person, unknown, undecided, freight,
+                freight_name, freight_body, freight_ocr, freight_field, old_ocr, sha_shared]
         self.assertEqual(sorted(self.sent()), sorted(read))
         self.assertEqual(sorted(self.readings()), sorted(read))
-        sha_shared = hashlib.sha256(shared).hexdigest()
         reasons = dict(self.store.db.execute("SELECT content_sha256, reason FROM refused"))
-        self.assertEqual(reasons, {
-            held: "withheld_mailbox", person: "excluded_person", cc_person: "excluded_person",
-            unknown: "exclusion_undecided", undecided: "exclusion_undecided",
-            sha_shared: "withheld_mailbox", orphan: "message_missing"})
-        self.assertEqual(out["refused"], 7)
+        self.assertEqual(reasons, {orphan: "message_missing"})
+        self.assertEqual(out["refused"], 1)
 
-    def test_a_person_added_to_the_list_during_the_run_is_refused_from_then_on(self):
+    def test_no_people_list_at_all_still_reads_every_image(self):
         sha = self.mail.add(png(201), sender="b@petra.example", to="orders@petra.example")
-        gate = self.gate()
-        self.assertIsNone(gate.why_not(self.mail.db, sha))
-        exclusion_file(self.tmp, [OID_X, OID_B])     # the list changes mid-run
-        self.assertEqual(gate.why_not(self.mail.db, sha), "excluded_person")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("PLX_EXCLUDED_PEOPLE_OIDS", "PLX_EXCLUDED_PEOPLE_FILE"):
+                os.environ.pop(k, None)
+            out = self.run_pass([self.host()])
+        self.assertEqual((self.sent(), out["refused"]), ([sha], 0))
 
-    def test_x500_quoted_and_bare_identities_are_decided_or_refused_never_skipped(self):
-        """Live records name internal people by Exchange X.500 identity and hold quoted
-        addresses: each is decided through the directory or refuses. The exclusion keys
-        SMTP addresses only, so no X.500 identity (bare, ``X500:``, ``IMCEAEX``-encoded) is
-        decidable and every one refuses, even when it is an ``X500:`` proxy of a listed
-        user."""
-        from integrations.people_exclusion import PeopleExclusion
-        x500_a = "/o=ExchangeLabs/ou=Exchange Administrative Group (FYDIBOHF23SPDLT)" \
-                 "/cn=Recipients/cn=0a1b2c3d4e5f-a"
-        x500_x = x500_a[:-1] + "x"
-        x500_at = x500_a + "@vendor.example"   # an X.500 identity ending in "@<word>"
-
-        class Directory:   # GET /users, every page: what the capture binds with
-            def get_all_pages(self, url, **kw):
-                return self.get_pages(url, **kw)
-
-            def get_pages(self, url, **_):
-                return [{"id": OID_A, "userPrincipalName": "a@petra.example",
-                         "mail": "a@petra.example",
-                         "proxyAddresses": ["SMTP:a@petra.example", "X500:" + x500_a,
-                                            "X500:" + x500_at]},
-                        {"id": OID_B, "userPrincipalName": "b@petra.example",
-                         "proxyAddresses": ["smtp:orders@petra.example"]},
-                        {"id": OID_X, "userPrincipalName": "excluded.person@petra.example",
-                         "proxyAddresses": ["x500:" + x500_x]}], {"complete": True}
-
-        bound = PeopleExclusion([OID_X])
-        bound.bind(Directory())
-        self.mail.record_listing(bound)
-
-        def stored(sender, to=(), cc=(), **extra):   # the capture's record: bare strings
-            sha = self.mail.add(png(300 + len(self.mail.blobs)))
-            self.mail.db.execute(
-                "UPDATE messages SET record=? WHERE l1_handle=(SELECT message_handle FROM "
-                "attachments WHERE content_sha256=?)", (json.dumps(
-                    {"from": sender, "to": list(to), "cc": list(cc), "subject": "Order",
-                     **extra}), sha))
-            return sha
-
-        mapped = stored(x500_a.upper(), to=["b@petra.example"])
-        quoted_ok = stored("a@petra.example'", to=['"Orders" <ORDERS@petra.example>'])
-        graph_name = self.mail.add(png(330), sender="a@petra.example", toRecipients=[
-            {"emailAddress": {"name": "Order Desk", "address": "orders@petra.example"}}])
-        excluded_x500 = stored(x500_x, to=["a@petra.example"])
-        unmapped = stored("/O=EXCHANGELABS/OU=EXCHANGE ADMINISTRATIVE GROUP/CN=RECIPIENTS"
-                          "/CN=NOBODY-KNOWN", to=["a@petra.example"])
-        mapped_at = stored(x500_at.upper(), to=["a@petra.example"])
-        unmapped_at = stored("/O=EXCHANGELABS/OU=EXCHANGE ADMINISTRATIVE GROUP/CN=RECIPIENTS"
-                             "/CN=SOMEONE@vendor.example", to=["a@petra.example"])
-        def imceaex(dn, host="ab1pr01mb0001.canprd01.prod.outlook.com"):   # Exchange's form
-            enc = "".join("_" if c == "/" else c if c.isalnum() or c in "-=." else
-                          "+%02X" % ord(c) for c in dn)
-            return "IMCEAEX-" + enc + "@" + host
-        self.assertEqual(imceaex(x500_a)[:28], "IMCEAEX-_o=ExchangeLabs_ou=E")
-        # decoded, the encoded form is the same identity as the bare one
-        self.assertEqual(normalize_address("<" + imceaex(x500_x) + ">."), x500_x.lower())
-        self.assertIsNone(decode_imceaex(imceaex(x500_a).replace("+20", "+Z", 1)))
-        enc_mapped = stored(imceaex(x500_a).upper(), to=["b@petra.example"])
-        enc_unknown = stored("a@petra.example", cc=[imceaex(
-            "/o=ExchangeLabs/ou=Exchange Administrative Group/cn=Recipients/cn=nobody",
-            host="fr1p264mb0001.frap264.prod.outlook.com")])
-        enc_excluded = stored("a@petra.example", to=["<" + imceaex(x500_x).lower() + ">"])
-        enc_bad_hex = stored("a@petra.example", to=[imceaex(x500_a).replace("+20", "+Z", 1)])
-        enc_no_host = stored("a@petra.example", to=[imceaex(x500_a).split("@")[0] + "@"])
-        enc_not_x500 = stored("a@petra.example", to=["IMCEAEX-_cn+3Dsomeone@host.example"])
-        enc_smtp = stored("a@petra.example", to=["IMCEASMTP-a+40petra+2Eexample@host.example"])
-        trailing = stored("a@petra.example", to=["(excluded.person@petra.example)."])
-        trailing_ok = stored("a@petra.example.", to=["(B@petra.example)", "b@petra.example."])
-        two_ok = stored("a@petra.example", to=["ap@vendor.example, <B@petra.example>"])
-        two_one_unknown = stored("a@petra.example",
-                                 to=["ap@vendor.example; nobody@petra.example"])
-        two_unsplit = stored("a@petra.example", to=["ap@vendor.example b@petra.example"])
-        bare = stored("a@petra.example", cc=["Accounts Team"])
-        quoted_x = stored("a@petra.example", cc=["'excluded.person@petra.example'"])
-        sub_domain = stored("a@petra.example", to=["someone@mail.petra.example"])
-        odd_type = stored("a@petra.example", to=[7])
-        withheld = stored("a@petra.example", internet_message_id="<m1@petra.example>")
-        self.mail.db.execute("INSERT INTO people_withheld VALUES (?, '')", (
-            __import__("integrations.graph_read", fromlist=["x"]).withheld_message_key(
-                "<m1@petra.example>"),))
-        self.mail.db.commit()
-        out = self.run_pass([self.host()])
-        self.assertEqual(sorted(self.sent()),
-                         sorted([quoted_ok, graph_name, two_ok, trailing_ok]))
-        self.assertEqual(dict(self.store.db.execute(
-            "SELECT content_sha256, reason FROM refused")), {
-            mapped: "exclusion_undecided", mapped_at: "exclusion_undecided",
-            enc_mapped: "exclusion_undecided",
-            excluded_x500: "exclusion_undecided", unmapped: "exclusion_undecided",
-            bare: "exclusion_undecided", quoted_x: "excluded_person",
-            sub_domain: "exclusion_undecided", odd_type: "exclusion_undecided",
-            withheld: "people_withheld", unmapped_at: "exclusion_undecided",
-            two_one_unknown: "exclusion_undecided", two_unsplit: "exclusion_undecided",
-            enc_unknown: "exclusion_undecided", enc_excluded: "exclusion_undecided",
-            enc_bad_hex: "exclusion_undecided", enc_no_host: "exclusion_undecided",
-            enc_not_x500: "exclusion_undecided", enc_smtp: "exclusion_undecided",
-            trailing: "excluded_person"})
-        self.assertEqual(out["refused"], 20)
-        # the bound guard itself (the capture's, online) refuses them too in this gate
-        gate = g.Gate(bound, self.mail)
-        for sha in (mapped, mapped_at, enc_mapped, excluded_x500):
-            self.assertEqual(gate.why_not(self.mail.db, sha), "exclusion_undecided")
-        self.assertIsNone(gate.why_not(self.mail.db, quoted_ok))
-
-    def test_an_x500_identity_the_directory_maps_is_decided_by_its_object_id(self):
-        """When the guard's directory maps an X.500 identity to an object id, that id
-        decides it; any other X.500 identity still refuses, even from a guard that calls
-        an identity it does not hold "no excluded person's" (as a bound one does)."""
-        from integrations.people_exclusion import PeopleExclusion
-        x500_b, x500_x = "/o=org/cn=recipients/cn=b", "/o=org/cn=recipients/cn=x"
-
-        class Mapped(PeopleExclusion):
-            def object_id_of(self, address):
-                return {x500_b: OID_B, x500_x: OID_X}.get(address) \
-                    or super().object_id_of(address)
-
-            def is_excluded(self, value):
-                return False if "/o=" in str(value) else super().is_excluded(value)
-        guard = with_directory(Mapped([OID_X]), self.state)
-        ok = self.mail.add(png(401), sender="X500:" + x500_b.upper())
-        excluded = self.mail.add(png(402), to="<IMCEAEX-_o=org_cn=recipients_cn=x@h.example>")
-        unknown = self.mail.add(png(403), to="/o=org/cn=recipients/cn=nobody")
-        gate = g.Gate(guard, self.mail)
-        self.assertIsNone(gate.why_not(self.mail.db, ok))
-        self.assertEqual(gate.why_not(self.mail.db, excluded), "excluded_person")
-        self.assertEqual(gate.why_not(self.mail.db, unknown), "exclusion_undecided")
-
-    def test_a_person_added_to_the_env_files_inline_list_mid_run_is_refused(self):
-        sha = self.mail.add(png(201), sender="b@petra.example", to="orders@petra.example")
-        env_file = self.tmp / "proactive.env"
-
-        def write(oids):
-            env_file.write_text(f"PLX_EXCLUDED_PEOPLE_OIDS={','.join(oids)}\n")
-            os.chmod(env_file, 0o600)
-        write([OID_X])
-        gate = self.gate({"PLX_EXCLUSION_ENV_FILE": str(env_file)})
-        self.assertIsNone(gate.why_not(self.mail.db, sha))
-        write([OID_X, OID_B])   # the inline list changes mid-run
-        self.assertEqual(gate.why_not(self.mail.db, sha), "excluded_person")
 
     def test_a_failed_hosts_batch_is_decided_again_before_it_is_resent(self):
         shas = [self.mail.add(png(200 + i)) for i in range(12)]
@@ -438,27 +298,6 @@ class GpuOcrPassTests(unittest.TestCase):
         self.assertEqual(sorted(refused | set(self.readings())), sorted(shas))
         self.assertTrue(all(seen[s] == 2 for s in refused))
 
-    def test_without_a_usable_list_directory_or_tenant_domains_nothing_leaves(self):
-        self.mail.add(png(201))
-        for label, env, mail in (
-                ("no list", {"PLX_EXCLUSION_ENV_FILE": ""}, None),
-                ("list file unreadable", {"PLX_EXCLUDED_PEOPLE_FILE": str(self.tmp / "nope")},
-                 None),
-                # the recorded directory is older than the bound: tenant addresses undecided
-                ("stale directory", None, FakeMail(self.tmp / "stale", checked_hours_ago=24 * 30)),
-                ("no tenant domains", None, FakeMail(self.tmp / "none", people=()))):
-            with self.subTest(label), mock.patch.dict(os.environ, {}, clear=False):
-                for k in ("PLX_EXCLUDED_PEOPLE_OIDS", "PLX_EXCLUDED_PEOPLE_FILE"):
-                    os.environ.pop(k, None)
-                os.environ["PLX_EXCLUSION_ENV_FILE"] = ""
-                if mail is not None:   # the store and its recorded directory together
-                    self.mail, self.state = mail, mail.state
-                    self.mail.add(png(201))
-                self.store = g.Store(self.tmp / f"out-{label}")
-                gate = self.gate(env)
-                out = self.run_pass([self.host()], gate)
-                self.assertEqual((out["sent"], out["refused"]), (0, 1))
-
     def test_a_dropped_original_is_read_from_the_fetched_copy_only_when_it_hashes(self):
         from integrations.attach_fetch import blob_file
         fetch = self.tmp / "fetch"
@@ -474,13 +313,6 @@ class GpuOcrPassTests(unittest.TestCase):
                           budget_seconds=60, fetch_dir=fetch)
         self.assertEqual(sorted(self.sent()), sorted([kept, dropped]))
         self.assertEqual(out["bytes_missing"], 1)
-
-    def test_a_broken_guard_refuses_every_image(self):
-        self.mail.add(png(201))
-        gate = self.gate()
-        with mock.patch.object(type(gate.guard), "is_excluded", side_effect=RuntimeError):
-            out = self.run_pass([self.host()], gate)
-        self.assertEqual((self.sent(), out["refused"]), ([], 1))
 
     def test_a_host_text_is_stored_capped_and_without_control_characters(self):
         sha = self.mail.add(png(201))
@@ -706,6 +538,26 @@ class GpuApplyTests(tcm.CompactCase):
                 self.fetch_dir, budget_seconds=600, monotonic=lambda: now[0])
         self.assertEqual(counts["gpu_ocr"]["applied"], 3)
         self.assertEqual(self.texts()["ATT-1"], ("extracted_ocr", "GPU PO 4500012345"))
+
+    def test_a_reading_cut_at_the_token_bound_is_kept_where_there_was_no_text(self):
+        # Queue 1209 #4: 3,155 of 36,989 live GPU readings (dense packing lists, invoices)
+        # stopped at the token bound and were thrown away; one is kept on an image never
+        # read (``unsupported``) or whose OCR failed, its cut named; tesseract's whole
+        # text is never replaced by a cut one.
+        with self.store.db:
+            self.store.db.execute("UPDATE attachments SET text_status='unsupported' "
+                                  "WHERE attachment_id='ATT-5'")
+        env = {**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}
+        self.apply(env)
+        texts = self.texts()
+        self.assertEqual(texts["ATT-5"], ("extracted_ocr", "GPU CUT 2"))
+        self.assertEqual(texts["ATT-4"], ("extracted_ocr", "TESSERACT OLD"))
+        cut = {h for (h,) in self.store.db.execute(
+            "SELECT l1_handle FROM message_events WHERE event=?",
+            (capture_mail.GPU_OCR_CUT_EVENT,))}
+        att5 = self.store.db.execute("SELECT l1_handle FROM attachments WHERE "
+                                     "attachment_id='ATT-5'").fetchone()[0]
+        self.assertEqual(cut, {att5})
 
     def test_gpu_readings_replace_only_where_not_worse_and_only_once(self):
         env = {**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}

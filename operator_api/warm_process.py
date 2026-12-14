@@ -75,6 +75,13 @@ RECYCLE_EXIT = 75          # the child's exit code when it ended for its memory
 # a child that ended for its memory sooner than this after its start is not replaced (its
 # limit is below what one round needs: replacing it would only read everything again)
 MIN_CHILD_SECONDS = 120.0
+# a child that ended any other way (a crash) is replaced after CRASH_PAUSE_SECONDS, at most
+# CRASH_REPLACEMENTS times per API: 12-10 two children ended in ~14 h (one by a native
+# "double free or corruption" 18 min after its first pass) and none was replaced, so
+# /api/ready answered 503 until the next restart while the API served; 3 covers a day like
+# that with room, and a child that keeps crashing stops being replaced (said)
+CRASH_PAUSE_SECONDS = 60.0
+CRASH_REPLACEMENTS = 3
 # readers' workspaces each read worker of the warm-up process keeps (the API's: ``serving.
 # MAX_WORKSPACES``): it reads for every known and directory reader in turn, so each of its
 # workers kept a workspace (grants, item gates, decided handles) for up to 64 of them
@@ -190,6 +197,7 @@ class WarmProcess:
         # set: start the child now (a deploy's standby API serves no reader yet)
         self.prompt = threading.Event()
         self.respawns = 0
+        self.crashes = 0     # children replaced after a crash (``CRASH_REPLACEMENTS``)
         self._recycling = False
         self._new_child()
         self.started = threading.Event()
@@ -243,8 +251,10 @@ class WarmProcess:
 
     def _keep_child(self) -> None:
         """A child that ended for its memory (``RECYCLE_EXIT``, its reads done) at least
-        ``MIN_CHILD_SECONDS`` after its start is replaced by a fresh one; any other end is
-        final (the pages are then read when opened, as before)."""
+        ``MIN_CHILD_SECONDS`` after its start is replaced by a fresh one; a child that ended
+        any other way is replaced after ``CRASH_PAUSE_SECONDS``, at most ``CRASH_REPLACEMENTS``
+        times, each end logged with its exit code. Past that the end is final (the pages are
+        then read when opened, as before, and the API stays not ready)."""
         try:
             self._replace_recycled()
         finally:
@@ -254,9 +264,23 @@ class WarmProcess:
         while True:
             began = time.monotonic()
             self.process.join()
-            if self.stopping.is_set() or getattr(self.process, "exitcode", None) != RECYCLE_EXIT:
+            if self.stopping.is_set():
                 return
-            if time.monotonic() - began < MIN_CHILD_SECONDS:
+            code = getattr(self.process, "exitcode", None)
+            if code != RECYCLE_EXIT:
+                if self.crashes >= CRASH_REPLACEMENTS:
+                    LOG.error("warm-up process ended (exit %s) %.0f s after its start, its "
+                              "%d replacements used: not started again; pages are read when "
+                              "opened and /api/ready stays not ready", code,
+                              time.monotonic() - began, CRASH_REPLACEMENTS)
+                    return
+                self.crashes += 1
+                LOG.error("warm-up process ended (exit %s) %.0f s after its start: started "
+                          "again in %.0f s (%d of %d)", code, time.monotonic() - began,
+                          CRASH_PAUSE_SECONDS, self.crashes, CRASH_REPLACEMENTS)
+                if self.stopping.wait(CRASH_PAUSE_SECONDS):
+                    return
+            elif time.monotonic() - began < MIN_CHILD_SECONDS:
                 LOG.error("warm-up process ended for its memory %.0f s after its start: not "
                           "started again (PLX_WARM_MEMORY_MB too low?)", time.monotonic() - began)
                 return
@@ -489,7 +513,7 @@ def recycle_when_large(backend: Any, stop: threading.Event, warmed: Any,
                        hard_limit_mb: Optional[int] = None) -> bool:
     """Wait until this process is past ``limit_mb`` (``memory_limit_mb``) with its first
     pass kept and nothing read now (``idle``), or past ``hard_limit_mb`` (when set by
-    ``child()``) even if a long background weekly review is still running, then True (the
+    ``child()``) even if a long background read is still running, then True (the
     caller ends the process with ``RECYCLE_EXIT``, and the API starts a fresh one); False
     once ``stop`` is set."""
     from .serving import trim_allocator
@@ -587,12 +611,6 @@ def child(conn: Any, argv: list[str], settings: dict[str, Any], mode: str,
             be.start_read_worker(backend, argv, "warm-check", access=True, checks=True)
             be.start_read_worker(backend, argv, "warm-state", access=True, checks=True,
                                  states=True)
-            # the weekly reviews (7-12 min each) on workers of their own, never the ones
-            # the other screens are read on
-            from .serving import WEEKLY_WORKERS_WARM
-            backend.weekly_expected = WEEKLY_WORKERS_WARM
-            for number in range(WEEKLY_WORKERS_WARM):
-                be.start_read_worker(backend, argv, f"warm-weekly-{number}", weekly=True)
         if live is not None:
             # each read-ahead starts only while the API serves no request
             # (and on a standby behind, never during the first pass: ``_after_live``)

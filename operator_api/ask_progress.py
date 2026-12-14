@@ -20,15 +20,15 @@ only after deciding every citation of those claims for this reader again."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Iterable, Mapping, Optional
 
 from operating.agent_session import ANSWER_GATE_TOOL
 
-MAX_STEP_CHARS = 120
-MAX_VERDICT_CHARS = 400
+MAX_STEP_CHARS = MAX_VERDICT_CHARS = 20000  # abuse guard: over it the line is not shown, never cut
 # The reader's own identifier, as written in their question, at most this long.
-MAX_MENTION_CHARS = 40
+MAX_MENTION_CHARS = 20000
 GATE_STEP = "Checking the answer against the records"
 GATE_PASSED = "The answer checks out against the records"
 GATE_REPAIR = "A figure did not check out; correcting it"
@@ -166,7 +166,13 @@ def result_step(tool: str, arguments: Any, result: Any, is_error: Any = False
                                                                            f"{pair[1]}.")))
     if named is None:
         return None
-    return f"{verb} {named}"[:MAX_STEP_CHARS]
+    step = f"{verb} {named}"
+    return step if len(step) <= MAX_STEP_CHARS else _too_long("step")
+
+
+def _too_long(what: str) -> str:
+    logging.getLogger("operator_api.ask").warning("ask %s over the guard, replaced by a note", what)
+    return "This part was too long to show"
 
 
 def verdict(decision: Any, question: str, refused: Iterable[Any] = ()) -> Optional[str]:
@@ -196,7 +202,9 @@ def verdict(decision: Any, question: str, refused: Iterable[Any] = ()) -> Option
         return None
     said, _removed = presentation.reader_prose(first, [c.get("phrase") for c in passed])
     said = presentation.shown_words(said.strip())
-    return said[:MAX_VERDICT_CHARS] if said else None
+    if said and len(said) > MAX_VERDICT_CHARS:
+        return _too_long("verdict")
+    return said or None
 
 
 def citations(decision: Any) -> Optional[list[str]]:

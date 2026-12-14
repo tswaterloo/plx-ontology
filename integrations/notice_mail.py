@@ -20,9 +20,9 @@ kinds and its field patterns), never per-message code, into one record per messa
 People exclusion: a message any excluded person sent or received yields no record; the
 exclusion must be given (``people``), else :func:`parse` refuses (fail closed).
 
-Derived: :func:`delivery_late` (an alert per tracking number delivered after, or not
-delivered by, the date its carrier gave) and :func:`payment_received` (a fact per invoice
-number a payment notice names, finance-marked).
+Nothing is derived here: whether a shipment was late or an invoice paid is the model's
+reading of the notices and their messages at question time (12-09: the fixed
+``delivery_late`` / ``payment_received`` rules were removed, unused).
 
 ``python3 -m integrations.notice_mail measure --mail-state DIR --as-of ISO`` counts each
 family over a read-only mail store and validates 15 random parsed records per family
@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 import html
 import json
@@ -55,7 +55,6 @@ MARKINGS = frozenset({"finance", "pii"})
 MAX_TEXT = 200_000          # characters of a body read
 MAX_VALUES = 20             # values kept per many-field
 MIN_FREE_BYTES = 10 * 2**30
-LATE_GRACE = timedelta(days=1)
 
 
 class NoticeError(ValueError):
@@ -317,66 +316,6 @@ def for_reader(notices: Iterable[Notice], reader_markings: Iterable[str],
                may_read: Callable[[Any], bool]) -> list[Notice]:
     held = frozenset(reader_markings)
     return [n for n in notices if visible(n, held, may_read)]
-
-
-# ---------------------------------------------------------------- derived
-
-def delivery_late(notices: Iterable[Notice], today: date) -> list[dict[str, Any]]:
-    """Per tracking number of the carrier notices: late when delivered after the latest
-    date its carrier gave, or not delivered a day past it. Each alert cites every notice
-    it read and carries their references (orders, POs) for linking."""
-    by_number: dict[str, list[Notice]] = {}
-    for notice in notices:
-        if notice.record_type != "CarrierNotice":
-            continue
-        for number in notice.fields.get("tracking_numbers") or ():
-            by_number.setdefault(number, []).append(notice)
-    alerts = []
-    for number, group in sorted(by_number.items()):
-        group.sort(key=lambda n: n.received_at or "")
-        promised = [n.fields["scheduled_delivery"] for n in group
-                    if n.fields.get("scheduled_delivery")]
-        delivered = [n.fields.get("delivered_on") or (n.received_at or "")[:10]
-                     for n in group if n.kind == "delivered"]
-        if not promised:
-            continue
-        expected = date.fromisoformat(promised[-1])
-        if delivered:
-            on = date.fromisoformat(min(delivered))
-            if on <= expected:
-                continue
-            state, days = "delivered_late", (on - expected).days
-        elif today > expected + LATE_GRACE:
-            state, days = "not_delivered", (today - expected).days
-        else:
-            continue
-        alerts.append({"alert": "delivery_late", "tracking_number": number,
-                       "carrier": group[0].carrier, "state": state, "days_late": days,
-                       "expected": expected.isoformat(),
-                       "references": sorted({r for n in group
-                                             for r in n.fields.get("references") or ()}),
-                       "citations": [n.citation for n in group],
-                       "markings": sorted({m for n in group for m in n.markings})})
-    return alerts
-
-
-def payment_received(notices: Iterable[Notice]) -> list[dict[str, Any]]:
-    """A fact per invoice number a payment-received notice names: the amount (Decimal
-    text, its currency), when, the citation; finance-marked like its notice. A notice
-    naming several invoices gives each the notice's total, flagged ``shared_total``."""
-    facts = []
-    for notice in notices:
-        if notice.record_type != "PaymentNotice" or notice.kind != "payment_received":
-            continue
-        invoices = notice.fields.get("invoice_numbers") or []
-        amount = notice.fields.get("amount")
-        for invoice in invoices:
-            facts.append({"fact": "payment_received", "invoice_number": invoice,
-                          "amount": amount, "shared_total": len(invoices) > 1,
-                          "paid_at": notice.received_at, "citation": notice.citation,
-                          "payer": notice.fields.get("payer"),
-                          "markings": sorted(set(notice.markings) | {"finance"})})
-    return facts
 
 
 # ---------------------------------------------------------------- measurement

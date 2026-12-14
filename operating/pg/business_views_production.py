@@ -32,6 +32,8 @@ LAB_LOT = "RelPublicInventoryLabTest"
 SPEC = "RelPublicRawsupp"
 INGREDIENT = "RelPublicAppFormulationIngredient"
 RD_FORMULA = FM_FORMULA   # every FileMaker formula (public.bulk_formula serves 1,000 of them)
+# a FileMaker bulk card's final formula (bulk_product.finalformula = formula.id)
+FINAL_FORMULA_LINK = "Product.final_formula"
 FM_FORMULA_PREFIX = "fm-form-"   # app_formulation external_id of a FileMaker formula's copy
 
 
@@ -74,6 +76,7 @@ def _product(row: Row, thing: Thing | None, name_col: str, code_col: str,
 
 
 def _number(row: Row, thing: Thing, column: str, prop: str) -> Decimal | None:
+    row.contest(column, thing, prop)
     cell, rec = pick(thing, prop)
     value = to_decimal(cell.value) if cell is not None else None
     row.read(cell if value is not None else None, column, value, rec=rec)
@@ -126,7 +129,7 @@ LAB_LOT_PROPS = ("idlab", "lotno", "status_c", "expdate_c", "lasttestdate")
         "supplier)"),
        ("supplier_handle", "text", "the supplier (join suppliers on handle)")],
       reads=(MATERIAL, "Batch", LAB_LOT, "SupplierItem", "Supplier", "Product"),
-      memos=("products", "suppliers"), version=3, head="batches", grain=RECORD_GRAIN)
+      memos=("products", "suppliers"), version=5, head="batches", grain=RECORD_GRAIN)
 def _batch_materials(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     lines = rd.records(MATERIAL, MATERIAL_PROPS, include_empty=True)
     if not lines:
@@ -228,18 +231,25 @@ def _cell_text(rec: Rec, prop: str) -> str | None:
     return _text(cell.value) if cell is not None else None
 
 
-def _fm_formulas(rd: Reader) -> tuple[dict[str, Rec], dict[str, Rec], set[str]]:
+def _fm_formulas(rd: Reader) -> tuple[dict[str, Rec], dict[str, Rec], dict[str, Rec]]:
     """(the Portal formulation records, the FileMaker formula records no Portal record
-    copies, the FileMaker ids the Portal copies). A FileMaker formula the Portal copies is
-    one version, read once: from its Portal record (it carries ``fm_formula_id``)."""
-    def make() -> tuple[dict[str, Rec], dict[str, Rec], set[str]]:
+    copies, FileMaker id -> the FileMaker formula record a Portal record copies). A
+    FileMaker formula the Portal copies is one version, its row the Portal record's (it
+    carries ``fm_formula_id``) with the FileMaker record as its other copy: what FileMaker
+    states of it (its status: Final where the Portal's copy says DRAFT) is read beside the
+    Portal's (``value_copies``), never dropped."""
+    def make() -> tuple[dict[str, Rec], dict[str, Rec], dict[str, Rec]]:
         portal = rd.records(FORMULATION, FORMULATION_PROPS, include_empty=True)
         copied = {fm for rec in portal.values()
                   if (fm := _fm_formula_id(_cell_text(rec, "external_id"))) is not None}
-        own = {oid: rec for oid, rec in rd.records(FM_FORMULA, FM_FORMULA_PROPS,
-                                                   include_empty=True).items()
-               if _cell_text(rec, "id") not in copied}
-        return portal, own, copied
+        own, twins = {}, {}
+        for oid, rec in rd.records(FM_FORMULA, FM_FORMULA_PROPS, include_empty=True).items():
+            fm = _cell_text(rec, "id")
+            if fm in copied:
+                twins.setdefault(fm, rec)
+            else:
+                own[oid] = rec
+        return portal, own, twins
     return rd.memo("fm_formulas", make)
 
 
@@ -266,7 +276,7 @@ def formulation_versions(rd: Reader) -> dict[str, Any]:
 
 
 def _formulation_versions(rd: Reader) -> dict[str, Any]:
-    portal, own, _copied = _fm_formulas(rd)
+    portal, own, _twins = _fm_formulas(rd)
     products, pthings = product_things(rd)
     makes = {**_one(rd, f"{FORMULATION}.bulk_product", portal, products),
              **_one(rd, f"{FM_FORMULA}.bulk_product", own, products)}
@@ -296,7 +306,7 @@ def formulations_by_fm_id(rd: Reader) -> dict[str, list[Rec]]:
     columns it needs, not ``formulation_versions`` (its product and ingredient-line links
     tripled the batches view's build: 14 s -> 48 s on sb4ec, 12-05)."""
     def make() -> dict[str, list[Rec]]:
-        portal, own, _copied = _fm_formulas(rd)
+        portal, own, _twins = _fm_formulas(rd)
         out: dict[str, list[Rec]] = defaultdict(list)
         for rec in portal.values():
             fm_id = _fm_formula_id(_cell_text(rec, "external_id"))
@@ -343,6 +353,7 @@ def join_batch_formula(rd: Reader, row: Row) -> None:
 def _percent(row: Row, thing: Thing, column: str, prop: str, scale: Decimal) -> Decimal | None:
     """A percentage column from ``prop`` times ``scale`` (FileMaker states a share as a
     fraction, 0.8451 = 84.51 %: scale 100; the Portal states the percentage: scale 1)."""
+    row.contest(column, thing, prop)
     cell, rec = pick(thing, prop)
     raw = to_decimal(cell.value) if cell is not None else None
     value = raw * scale if raw is not None else None
@@ -351,7 +362,9 @@ def _percent(row: Row, thing: Thing, column: str, prop: str, scale: Decimal) -> 
 
 
 @view("formulations", "Every formulation version once: the Portal's formulations and the "
-      "FileMaker formulas no Portal record copies (source says which; each formula number "
+      "FileMaker formulas no Portal record copies (source says which; a Portal copy of a "
+      "FileMaker formula lists the FileMaker record as its other copy: value_copies holds "
+      "what each states, e.g. its status; each formula number "
       "F-YY-NNNN is one fixed version of a bulk product; a change takes a new number, though "
       "FileMaker holds a few numbers on more than one formula record: version_number tells "
       "them apart), with "
@@ -378,13 +391,18 @@ def _percent(row: Row, thing: Thing, column: str, prop: str, scale: Decimal) -> 
        ("project_key", "text", "the R&D project it belongs to, as the Portal states it"),
        ("created_date", "date", "the day the record was made")],
       reads=(FORMULATION, INGREDIENT, FM_FORMULA, FM_LINE, "Product"),
-      memos=("products", "formulations"), version=4,
+      memos=("products", "formulations"), version=6,
       labels=("formula_code", "item_code", "name"), grain=("formula_code", "version_number"))
 def _formulations(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     got = formulation_versions(rd)
     recs, makes, pthings, previous = got["recs"], got["makes"], got["pthings"], got["previous"]
+    _portal, _own, twins = _fm_formulas(rd)
     for oid, rec in recs.items():
-        thing = Thing([rec])
+        # a Portal copy of a FileMaker formula: the row is the Portal record's, the FileMaker
+        # record its other copy (source_systems, value_copies)
+        twin = (twins.get(_fm_formula_id(_cell_text(rec, "external_id")) or "")
+                if rec.object_type == FORMULATION else None)
+        thing = Thing([rec, twin] if twin is not None else [rec])
         row = Row(thing)
         if rec.object_type == FM_FORMULA:
             for column, prop in (("formula_code", "formulacode"),
@@ -469,7 +487,7 @@ def _ingredient_lines(rd: Reader, frecs: Mapping[str, Rec], products: Mapping[st
         "version (summed when it has several lines there)"),
        ("change", "text", "first, added, changed or same against the previous version")],
       reads=(INGREDIENT, FORMULATION, FM_LINE, FM_FORMULA, "Product"),
-      memos=("products", "formulations"), version=4, head="formulations",
+      memos=("products", "formulations"), version=6, head="formulations",
       labels=("formula_code",), grain=RECORD_GRAIN)
 def _formulation_ingredients(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     got = formulation_versions(rd)
@@ -570,7 +588,7 @@ SPEC_COLS = (("appearance_spec", "appearance", "appearance specification"),
        ("part_number", "text", "FileMaker's part number of the material as this supplier "
         "supplies it (with the material and supplier, one per record)"),
        *((c, "text", d) for c, _p, d in SPEC_COLS)],
-      reads=(SPEC, "Product", "Supplier"), memos=("products", "suppliers"), version=4,
+      reads=(SPEC, "Product", "Supplier"), memos=("products", "suppliers"), version=6,
       grain=("material_handle", "supplier_handle", "part_number"))
 def _raw_material_specs(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(SPEC, ("part_number", *(p for _c, p, _d in SPEC_COLS)),
@@ -642,7 +660,7 @@ RD_DATES = (("sample_date", "datesample", "the day the sample was made"),
        ("product_handle", "text", "the bulk product (join products on handle)"),
        *((c, "text", d) for c, _p, d in RD_COLS),
        *((c, "date", d) for c, _p, d in RD_DATES)],
-      reads=(RD_FORMULA, "Product"), memos=("products",), version=5,
+      reads=(RD_FORMULA, "Product"), memos=("products",), version=7,
       grain=("formula_code", "version_number"))
 def _rd_samples(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     props = tuple(p for _c, p, _d in RD_COLS) + tuple(p for _c, p, _d in RD_DATES)
@@ -690,7 +708,7 @@ FINISHED_NUMBERS = (("units_per_box", "units_per_box", "pieces in one box (NULL:
        ("min_inventory_unit", "text", "the item's FileMaker/Portal unit of measure for "
         "min_inventory (NULL when unstated or non-Sage copies disagree)"),
        ("product_handle", "text", "the product (join products on handle)")],
-      reads=(FINISHED, "Product"), memos=("products",), version=2, classed=True,
+      reads=(FINISHED, "Product"), memos=("products",), version=3, classed=True,
       grain=("code",))
 def _finished_products(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg.business_views_stock import fill_item_unit

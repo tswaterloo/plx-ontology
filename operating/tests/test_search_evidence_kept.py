@@ -122,6 +122,30 @@ class MeaningRankingWait(_Mail):
         self.assertIsNone(plug.leg_remaining())   # outside a leg: none
 
 
+class BulkMailKept(_Mail):
+    def test_bulk_and_automated_mail_is_kept_and_said_bulk(self):
+        """Owner 12-08 (audit D #11): a widened search never leaves bulk or automated mail
+        out (17% of all mail: supplier notices, carrier updates, system alerts); each such
+        row is kept and its match says "bulk mail", from the stored is_bulk fact."""
+        tool = _tool()
+        near = _near(3)
+        bot = ("emails", "graph-mail://r/bot@v1", "Shipment delayed", "no-reply@carrier.example",
+               T0, "carrier.example", None, None, 0, None, 0, False, "obot")
+        near = [*near, bot]
+        tool._comms_scoped = lambda conn, settings, work, actor: (
+            [], near, set(), {"graph-mail://r/bot@v1", "graph-mail://r/m1@v1"})
+        with plug.leg_deadline(time.monotonic() + 10.0), \
+                mock.patch.object(plug, "_gated", side_effect=lambda r, *a: r):
+            ready: cf.Future = cf.Future()
+            ready.set_result(_ranked(near))
+            kept, how = self.widened(tool, ready, unread=[])
+        self.assertEqual({r[1] for r in kept}, {r[1] for r in near})
+        said = {r[1]: h for r, (h, _) in zip(kept, how)}
+        self.assertEqual(said["graph-mail://r/bot@v1"], "close in meaning, bulk mail")
+        self.assertEqual(said["graph-mail://r/m1@v1"], "close in meaning, bulk mail")
+        self.assertEqual(said["graph-mail://r/m0@v1"], "close in meaning")
+
+
 class OneSharedRanking(_Mail):
     def test_the_legs_share_one_ranking_and_a_queued_one_is_never_cancelled(self):
         """Every search thread busy: the mail leg's wait ends (said unread) while the shared
@@ -247,6 +271,27 @@ class FilesText(unittest.TestCase):
         [gap] = [g for g in got["gaps"] if g["subject"] == "sharepoint"]
         self.assertEqual(gap["reason"], "query_timeout")
         self.assertIn("file text", gap["detail"])
+        self.assertNotIn("coverage", search.with_coverage(got, {}))
+
+    def test_participant_sources_are_only_the_views_that_can_match(self):
+        from operating.pg import comms_search as cs
+        pg = _Pg({})
+        tool = _tool()
+        tool._comms_scoped = lambda conn, settings, work, actor: work(pg)
+        views = ["emails", "teams_messages", "sharepoint_files"]
+        for patch in _patched(views=views):
+            patch.start()
+            self.addCleanup(patch.stop)
+        args = {"participant": "@example.test", "sources": ["graph_mail", "teams", "sharepoint"]}
+        for ready, sources in ((True, ["graph_mail", "teams"]), (False, ["graph_mail"])):
+            with self.subTest(ready=ready), mock.patch.object(
+                    cs, "served", return_value=(views, {}, ready)):
+                got = tool._comms_search(args, "reader", "biz_sql")
+                self.assertEqual(got["searched"]["sources"], sources)
+                self.assertEqual(search.with_coverage(got, args)["coverage"]["sources"], sources)
+        with self.assertRaises(ToolError) as caught:
+            tool._comms_search({**args, "sources": ["sharepoint"]}, "reader", "biz_sql")
+        self.assertEqual(caught.exception.code, "invalid_input")
 
     def test_a_text_pass_that_answers_says_nothing_unread(self):
         named, texted = _file("named-alpha.pdf", 1), _file("report.pdf", 9)

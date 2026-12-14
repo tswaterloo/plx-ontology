@@ -37,13 +37,13 @@ skipped), and ``plx.memory`` (``tool``, answered in this process by the session'
 ``reader = <the person's principals key>``; the owner reads their own only; a view-as
 session writes nothing.
 
-* **The people exclusion** fails closed both ways: with the list or the excluded people's
-  names (``ExcludedNames``: display, given and family name from the guard's directory
-  listing, held in this process only) unavailable nothing is written and nothing is read;
-  a text naming one by name is never written and never shown; nothing is written for an excluded actor, about an
-  excluded person (``people``), citing their mailbox or chat, or whose text names them (a
-  text the cleaning had to withhold anything from is refused whole); every row is checked
-  again on every read; ``purge_excluded`` deletes what a later exclusion covers.
+* **The people exclusion** keeps the excluded people's own data out:
+  with the list unavailable nothing is
+  written and nothing is read; nothing is written for an excluded actor, about an excluded
+  person (``people``) or citing their mailbox or chat; every row is checked again on every
+  read; ``purge_excluded`` deletes what a later exclusion covers. A text that merely names
+  one (their address, id or name) is kept and shown like any other: a mention is not their
+  data.
 * **Pay and finance are never stored** (owner 11-24: except a person's own private note,
   below): a sentence carrying an amount of money, a
   finance or pay word or personal financial content (``operating.chunking.sensitive``)
@@ -445,7 +445,7 @@ class Stated:
     (``Memory.state``): ``item`` the kept item's id, or None with ``why`` it was not kept:
     ``unavailable`` (no memory store, or the people exclusion cannot be checked now, so
     nothing may be written), ``finance`` (finance and pay are never kept), ``not_theirs``
-    (viewing as someone, the Ask canary), ``not_kept`` (it names someone the exclusion
+    (viewing as someone, the Ask canary), ``not_kept`` (it involves someone the exclusion
     keeps out, or the person deleted the same item before), ``error`` (the store failed)."""
     kind: str
     item: Optional[int] = None
@@ -456,10 +456,6 @@ class Stated:
         return self.item is not None
 
 
-# how long a stated instruction waits for the excluded names' first read (a new process)
-STATE_NAMES_SECONDS = 8.0
-# bounded first-read wait on /api/memory list/write so a cold process does not falsely say unavailable
-ITEMS_NAMES_SECONDS = 0.45
 ITEMS_MS = 2000
 
 
@@ -578,172 +574,6 @@ class Decisions:
         return decide
 
 
-# ---- the excluded people's names ---------------------------------------------------------
-
-NAMES_SECONDS = 3600.0     # the names are read again (in the background) after this
-FAIL_RETRY_SECONDS = 30.0  # retry sooner after a transient read failure (still fail-closed)
-
-
-class ExcludedNames:
-    """The excluded people's names (``listed_names``: display, given and family name from
-    one complete directory listing through the GET-only Graph client), kept in this
-    process only. A call never waits: it returns what
-    was read last (None before the first read finished, or when it failed: closed) and
-    starts a fresh read in the background once ``NAMES_SECONDS`` have passed.
-    ``read``: the reader (tests, the command line); default the Graph listing."""
-
-    def __init__(self, read: Optional[Callable[[], Optional[frozenset[str]]]] = None, *,
-                 seconds: float = NAMES_SECONDS,
-                 retry_seconds: float = FAIL_RETRY_SECONDS,
-                 key: Optional[Callable[[], Any]] = None) -> None:
-        self.read = read or _graph_names
-        self.seconds = seconds
-        self.retry_seconds = retry_seconds
-        # the list the names are read under (``_list_key``), taken before each read
-        self.key = key or (lambda: _list_key(fb.exclusion()))
-        self._under: Any = _UNKNOWN
-        self._held: Optional[frozenset[str]] = None
-        self._at: Optional[float] = None
-        self._lock = threading.Lock()
-        self._reading = False
-
-    def refresh(self) -> Optional[frozenset[str]]:
-        """Read the names now (the command line waits for this)."""
-        try:
-            under = self.key()
-        except Exception:  # noqa: BLE001 - unknown list: the names never match it
-            under = _UNKNOWN
-        try:
-            got = self.read()
-        except Exception as error:  # noqa: BLE001 - unreadable: closed until the next read
-            log.warning("excluded names unreadable: %s", type(error).__name__)
-            got = None
-        with self._lock:
-            self._held, self._under = got, under
-            self._at, self._reading = time.monotonic(), False
-        return got
-
-    def under(self, names: Any) -> Any:
-        """The list ``names`` (what a call returned) were read under, or ``_UNKNOWN``."""
-        with self._lock:
-            return self._under if names is self._held else _UNKNOWN
-
-    def stale(self) -> None:
-        """Read the names again on the next call (the exclusion list changed)."""
-        with self._lock:
-            self._at = None
-
-    def settle(self, seconds: float) -> None:
-        """Wait up to ``seconds`` for a read under way (or one this call starts) to end:
-        a person's stated instruction is kept before the answer, so it waits for the
-        names a new process has not read yet rather than refusing it."""
-        self()
-        ends = time.monotonic() + max(0.0, seconds)
-        while time.monotonic() < ends:
-            with self._lock:
-                if not self._reading:
-                    return
-            time.sleep(0.05)
-
-    def __call__(self) -> Optional[frozenset[str]]:
-        with self._lock:
-            ttl = self.seconds if self._held is not None else min(self.seconds, self.retry_seconds)
-            stale = self._at is None or time.monotonic() - self._at > ttl
-            start = stale and not self._reading
-            if start:
-                self._reading = True
-            held = self._held
-        if start:
-            threading.Thread(target=self.refresh, daemon=True,
-                             name="plx-memory-names").start()
-        return held
-
-
-def _graph_names() -> Optional[frozenset[str]]:
-    guard = fb.exclusion()
-    if guard is not None and not getattr(guard, "unavailable", True) \
-            and int(getattr(guard, "count", -1)) == 0:
-        return frozenset()
-    from integrations.graph_read import build_graph
-    api, _transport = build_graph()
-    return listed_names(api, api.people)
-
-
-def listed_names(api: Any, guard: Any) -> Optional[frozenset[str]]:
-    """The excluded people's names from one complete directory listing (``GET /users``,
-    every page, the GET-only client; it names nobody, as the guard's own ``bind``): each
-    excluded user's display, given and family name, lower case (a name of one letter is
-    no name). None (fail closed) when the guard is unusable, the listing failed or was cut
-    short, or it did not name every excluded object id with at least one name. Nothing is
-    recorded: held by the caller in this process only."""
-    from integrations import live_source_grammar as grammar
-    if guard is None or getattr(guard, "unavailable", "absent"):
-        return None
-    users, completeness = api.get_pages(grammar.url("graph.users", {
-        "$select": "id,displayName,givenName,surname", "$top": "999"}),
-        max_pages=50, max_items=5000)
-    if not completeness.get("complete"):
-        log.warning("excluded names unreadable: directory listing incomplete")
-        return None
-    named: dict[str, set[str]] = {}
-    for user in users:
-        oid = user.get("id") if isinstance(user, Mapping) else None
-        if not isinstance(oid, str) or not guard.is_excluded(oid):
-            continue
-        named.setdefault(oid.lower(), set()).update(
-            v.strip().lower() for v in (user.get("displayName"), user.get("givenName"),
-                                        user.get("surname"))
-            if isinstance(v, str) and len(v.strip()) > 1)
-    found = len([oid for oid, held in named.items() if held])
-    if found < int(guard.count):
-        # counts only: memory stays closed until every excluded person is named
-        log.warning("excluded names unreadable: %d of %d excluded people named in the "
-                    "directory", found, int(guard.count))
-        return None
-    return frozenset(n for held in named.values() for n in held)
-
-
-_PATTERNS: dict[frozenset[str], Optional["re.Pattern[str]"]] = {}
-
-
-def _name_pattern(names: frozenset[str]) -> Optional["re.Pattern[str]"]:
-    if names not in _PATTERNS:
-        parts = sorted({n.strip().lower() for n in names if len(n.strip()) > 1}, key=len,
-                       reverse=True)
-        _PATTERNS.clear() if len(_PATTERNS) > 8 else None
-        _PATTERNS[names] = re.compile(r"(?<![\w])(?:" + "|".join(
-            r"\s+".join(map(re.escape, p.split())) for p in parts) + r")(?![\w])",
-            re.IGNORECASE) if parts else None
-    return _PATTERNS[names]
-
-
-_UNKNOWN = object()     # a list never matched: the names were read under no known list
-
-
-def _list_key(guard: Any) -> Any:
-    """What the excluded-people list is now: its object ids (or, a guard that shows none,
-    its count), compared with the list the names were read under."""
-    ids = getattr(guard, "_ids", None)
-    if isinstance(ids, (set, frozenset)):
-        return frozenset(ids)
-    return getattr(guard, "count", None)
-
-
-class _Named:
-    """The people exclusion with one pattern over the excluded people's names: everything
-    the guard answers, and ``names_one(*texts)``."""
-
-    def __init__(self, guard: Any, pattern: Optional["re.Pattern[str]"]) -> None:
-        self._guard, self._pattern = guard, pattern
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._guard, name)
-
-    def names_one(self, *texts: Any) -> bool:
-        return self._pattern is not None and any(
-            isinstance(t, str) and self._pattern.search(t) for t in texts)
-
-
 # ---- the store ------------------------------------------------------------------------------
 
 @dataclass
@@ -772,11 +602,8 @@ class Memory:
     (tests, the command line); else through one background worker."""
 
     def __init__(self, connect: Callable[[], Any], *, guard: Callable[[], Any] = fb.exclusion,
-                 clock: Callable[[], datetime] = _now, sync: bool = False,
-                 names: Optional[Callable[[], Optional[frozenset[str]]]] = None) -> None:
+                 clock: Callable[[], datetime] = _now, sync: bool = False) -> None:
         self.connect, self.guard, self.clock = connect, guard, clock
-        # the excluded people's names (``ExcludedNames``); None from it: fail closed
-        self.names = names if names is not None else ExcludedNames()
         # told of every instruction or preference the person kept, corrected or forgot
         # (reader, item id, its text or None): their stated drafting rules
         # (``operating.learning.set_stated``); set by the app
@@ -784,7 +611,6 @@ class Memory:
         # told of a learned item the person deleted (reader, its subject): the learner
         # forgets that lesson (``operating.learning.unlearn``); set by the app
         self.unlearn: Optional[Callable[[Any, str], Any]] = None
-        self._names_under: Optional[tuple[Any, Any]] = None   # (names, the list's key)
         self.sync = sync
         self._jobs: "queue.Queue[Callable[[], Any]]" = queue.Queue(maxsize=QUEUE_MOST)
         self._worker: Optional[threading.Thread] = None
@@ -805,20 +631,14 @@ class Memory:
     @classmethod
     def for_backend(cls, backend: Any) -> Optional["Memory"]:
         """The backend's memory over its Postgres (None: no Postgres configured, so
-        nothing is remembered and nothing is offered). Starts the non-blocking background
-        excluded-names warm-up immediately so the first ``/api/memory`` visit is ready."""
+        nothing is remembered and nothing is offered)."""
         dsn = getattr(backend, "pg_dsn", None)
         if not dsn:
             return None
         opts: dict[str, Any] = {}
         if callable(getattr(backend, "people_guard", None)):
             opts["guard"] = lambda: backend.people_guard()
-        store = cls.for_dsn(dsn, **opts)
-        try:
-            store.names()
-        except Exception:  # noqa: BLE001 - fail closed; retried on demand
-            pass
-        return store
+        return cls.for_dsn(dsn, **opts)
 
     # -- background writes --
 
@@ -858,36 +678,12 @@ class Memory:
     # -- the rules every write passes --
 
     def _guard(self) -> Any:
-        """The people exclusion with the excluded people's names (``guard.names``: one
-        pattern over them), or None: the list or the names cannot be had, so nothing is
-        written or read (fail closed)."""
+        """The people exclusion, or None: the list cannot be had, so nothing is written or
+        read (fail closed)."""
         guard = self.guard()
         if guard is None or getattr(guard, "unavailable", "absent"):
             return None
-        try:
-            names = self.names()
-        except Exception:  # noqa: BLE001 - undecidable: closed
-            names = None
-        if names is None:
-            return None
-        # the names hold for the list they were read under: once the list changes (a
-        # person excluded since), a newly excluded name would pass, so nothing is written
-        # or read until the names are read again
-        key = _list_key(guard)
-        under = getattr(self.names, "under", None)
-        with self._lock:
-            held = self._names_under
-            if held is None or held[0] is not names:
-                # the list the names were read under, where the names say; else the list
-                # now, the first time these names are seen
-                read_under = under(names) if callable(under) else key
-                self._names_under = held = (names, read_under)
-        if held[1] is _UNKNOWN or held[1] != key:
-            stale = getattr(self.names, "stale", None)
-            if callable(stale):
-                stale()
-            return None
-        return _Named(guard, _name_pattern(frozenset(names)))
+        return guard
 
     def _cleared(self, reader: Any, text: Any, people: Iterable[str],
                  citations: Iterable[Mapping[str, Any]], subject: Any = None,
@@ -906,16 +702,15 @@ class Memory:
             return None
         cleaned = fb.clean(text, guard, MAX_TEXT)
         subject = fb.clean(subject, guard, 300) if subject else None
-        if not cleaned or fb.WITHHELD in cleaned or (subject and fb.WITHHELD in subject) \
-                or guard.names_one(cleaned, subject):
-            return None   # it names someone the exclusion keeps out: nothing of it
+        if not cleaned:
+            return None
         cites = []
         for cite in list(citations)[:MAX_CITATIONS]:
             handle = fb.clean_handle(cite.get("handle"), guard)
             if handle is None:
                 return None   # an excluded (or undecidable) person's mailbox or chat
             label = fb.clean(str(cite.get("label") or ""), guard, 200) or ""
-            if fb.WITHHELD in label or finance_text(label) or guard.names_one(label):
+            if finance_text(label):
                 label = ""
             cites.append({"handle": handle, "label": label})
         return cleaned, subject, people, cites
@@ -1041,16 +836,10 @@ class Memory:
     @staticmethod
     def _clear(guard: Any, row: Mapping[str, Any]) -> bool:
         """Whether a stored row is still clear of the exclusion as it is now: no person it
-        involves, no id or address in its text, subject or records, and no citation of a
-        mailbox or chat of someone excluded since it was written."""
+        involves and no citation of a mailbox or chat of someone excluded since it was
+        written (their own data). A row whose text merely names one is clear."""
         if any(wl._person_excluded(guard, p) for p in row.get("people") or ()):
             return False
-        if guard.names_one(row.get("text"), row.get("subject"),
-                           *(c.get("label") for c in row.get("citations") or ())):
-            return False
-        for text in (row.get("text"), row.get("subject"), " ".join(row.get("records") or ())):
-            if text and fb.WITHHELD in (fb.clean(text, guard, len(text) + 1) or ""):
-                return False
         return all(fb.clean_handle(c.get("handle"), guard) is not None
                    for c in row.get("citations") or ())
 
@@ -1574,17 +1363,6 @@ class Memory:
 
     # -- the person's own review --
 
-    def _settle_names_if_cold(self, seconds: float) -> None:
-        """If ``ExcludedNames`` has never finished its first read yet (cold server start),
-        wait briefly (up to ``seconds``) so the first ``/api/memory`` request does not
-        falsely report unavailable while the initial directory read is still in flight.
-        Never waits after a completed failure (returns immediately, fail-closed)."""
-        if getattr(self.names, "_at", True) is not None:
-            return
-        settle = getattr(self.names, "settle", None)
-        if callable(settle):
-            settle(seconds)
-
     def items(self, reader: Any, *, kinds: Sequence[str] = CORE_KINDS, limit: Optional[int] = 1000,
               decide: Optional[Callable[[list[str]], Mapping[str, Any]]] = None,
               about: Optional[Sequence[str]] = None) -> list[dict[str, Any]]:
@@ -1593,9 +1371,6 @@ class Memory:
         if any(k not in ITEM_KINDS for k in kinds):
             raise ValueError("memory_kind_unknown")
         guard = self._reading(reader)
-        if guard is None and not _not_theirs(reader):
-            self._settle_names_if_cold(ITEMS_NAMES_SECONDS)
-            guard = self._reading(reader)
         if guard is None:
             return []
         args: list[Any] = [reader.key, list(kinds)]
@@ -1702,9 +1477,7 @@ class Memory:
         if not personal and finance_text(text):
             return None, "finance"
         if self._guard() is None:
-            self._settle_names_if_cold(ITEMS_NAMES_SECONDS)
-            if self._guard() is None:
-                return None, "unavailable"
+            return None, "unavailable"
         subject = None
         if replaces is not None:
             with self.connect() as conn:
@@ -1772,7 +1545,8 @@ class Memory:
 
     def purge_excluded(self) -> Optional[dict[str, int]]:
         """Delete every row of or about a person the exclusion now keeps out (their own
-        memory, rows naming them); None while the exclusion cannot decide (nothing done)."""
+        memory, rows involving them or citing their mail or chats); None while the exclusion
+        cannot decide (nothing done)."""
         guard = self._guard()
         if guard is None:
             return None
@@ -1783,7 +1557,7 @@ class Memory:
                 readers = [r[0] for r in conn.execute(
                     f"SELECT DISTINCT reader FROM memory.{table}").fetchall()]
                 gone = [k for k in readers if wl._actor_excluded(guard, KeyReader(k))]
-                # every other row read once: one naming someone excluded goes too
+                # every other row read once: one involving someone excluded goes too
                 named = [row["id"] for row in (_row(columns, r) for r in conn.execute(
                     f"SELECT {', '.join(columns)} FROM memory.{table} WHERE NOT "
                     "(reader = ANY(%s))", (gone,)).fetchall()) if not self._clear(guard, row)]
@@ -1897,11 +1671,7 @@ class Memory:
             return Stated(kind, why="finance")
         try:
             if self._guard() is None:
-                settle = getattr(self.names, "settle", None)
-                if callable(settle):
-                    settle(STATE_NAMES_SECONDS)
-                if self._guard() is None:
-                    return Stated(kind, why="unavailable")
+                return Stated(kind, why="unavailable")
             kept = self._keep_stated(reader, kind, str(said).strip(), conversation, [])
         except Exception as error:  # noqa: BLE001 - told as not saved, never fails the Ask
             log.warning("stated %s not kept: %s", kind, type(error).__name__)
@@ -2097,11 +1867,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps({"forgotten": forget_answer_facts(
             Memory.for_dsn(args.dsn or config.dsn(), sync=True))}))
         return 0
-    names = ExcludedNames()
-    if names.refresh() is None:
-        print(json.dumps({"error": "excluded_names_unavailable"}))   # fail closed
-        return 1
-    store = Memory.for_dsn(args.dsn or config.dsn(), sync=True, names=names)
+    store = Memory.for_dsn(args.dsn or config.dsn(), sync=True)
     if args.command == "backfill":
         from pathlib import Path
         out: Any = backfill(store, wl.WorkLog(Path(args.state_dir) / "work-log"))

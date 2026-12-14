@@ -31,7 +31,7 @@ def guard(ids=(EX_A, EX_B), directory=DIRECTORY):
 
 
 def check(**kw):
-    return lh.ExclusionCheck(guard(**kw), DIRECTORY)
+    return lh.ExclusionCheck(guard(**kw))
 
 
 def workbook(week: date, people, *, ot="2", dept="Production", run=None, rate=True,
@@ -71,11 +71,12 @@ def raw(handle, text, sent=datetime(2026, 6, 8, tzinfo=timezone.utc)):
                     ("sam.lee@example.test",))
 
 
-def sheet(handle, week, people, *, sender="sam.lee@example.test", sent=None, **kw):
+def sheet(handle, week, people, *, sender="sam.lee@example.test", sent=None, mailbox=OK,
+          **kw):
     sent = sent or datetime.combine(week + timedelta(days=7), datetime.min.time(),
                                     tzinfo=timezone.utc)
     return lh.Sheet(handle, sent, workbook(week, people, **kw), "time sheet.xlsx",
-                    "Weekly time sheet", OK, (sender, "outside@vendor.test"))
+                    "Weekly time sheet", mailbox, (sender, "outside@vendor.test"))
 
 
 class LabourAggregates(unittest.TestCase):
@@ -198,20 +199,6 @@ class ReviewRepros(unittest.TestCase):
                      "overtime_hours": None})
         self.assertEqual(lh.overtime_spikes(rows), [])
 
-    def test_a_first_name_only_address_withholds_the_full_name(self):
-        directory = [(EX_A, "morgan@example.test", []), DIRECTORY[1], DIRECTORY[2]]
-        c = lh.ExclusionCheck(guard(directory=directory), directory)
-        built = lh.aggregate([sheet("x", MONDAY, PEOPLE[:3] + ["Morgan Quill"])], c)
-        self.assertEqual((built["weeks"], built["coverage"]["withheld_excluded"]), ([], 1))
-        # an address with no word of two letters names nobody: refused
-        bare = [(EX_A, "m@example.test", []), DIRECTORY[1], DIRECTORY[2]]
-        with self.assertRaises(lh.LabourRefused):
-            lh.ExclusionCheck(guard(directory=bare), bare)
-        # one excluded person listed twice never stands in for the other
-        twice = [DIRECTORY[0], (EX_A, "mq@example.test", []), DIRECTORY[2]]
-        with self.assertRaises(lh.LabourRefused):
-            lh.ExclusionCheck(guard(directory=twice), twice)
-
 
 class SmallGroups(unittest.TestCase):
     def test_fewer_than_three_people_are_never_stored(self):
@@ -229,45 +216,27 @@ class SmallGroups(unittest.TestCase):
 
 
 class PeopleExclusionFailClosed(unittest.TestCase):
-    def test_no_guard_or_unresolved_excluded_person_builds_nothing(self):
+    def test_no_guard_builds_nothing(self):
         with self.assertRaises(lh.LabourRefused):
-            lh.ExclusionCheck(PeopleExclusion(None), DIRECTORY)
+            lh.ExclusionCheck(PeopleExclusion(None))
         with self.assertRaises(lh.LabourRefused):
-            lh.ExclusionCheck(guard(), None)
-        with self.assertRaises(lh.LabourRefused):   # an excluded id the directory lacks
-            lh.ExclusionCheck(guard(directory=DIRECTORY[1:]), DIRECTORY[1:])
+            lh.ExclusionCheck(None)
 
-    def test_owner_given_addresses_resolve_only_from_a_private_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "addresses.json"
-            path.write_text(json.dumps({EX_A: ["morgan.quill@example.test"]}))
-            path.chmod(0o644)
-            env = {lh.ADDRESSES_ENV: str(path)}
-            self.assertEqual(lh.excluded_addresses(env), [])     # readable by others
-            path.chmod(0o600)
-            given = lh.excluded_addresses(env)
-            c = lh.ExclusionCheck(guard(ids=(EX_A,), directory=DIRECTORY[2:]),
-                                  DIRECTORY[2:] + given)
-            self.assertTrue(c.names_excluded("Quill, Morgan"))
-            self.assertTrue(c.names_excluded("Morgan Lee"))   # a first name alone: over-excluded
-            self.assertFalse(c.names_excluded("Sam Lee"))
-
-    def test_excluded_people_never_enter_an_aggregate(self):
-        c = check()
+    def test_only_an_excluded_persons_own_mailbox_is_skipped(self):
+        """A sheet naming an excluded person, or sent by
+        or to one, is counted like any other; a sheet read from their own mailbox is not."""
         base = PEOPLE[:4]
         sheets = [sheet("named-a", MONDAY, base + ["Morgan Quill"]),
-                  sheet("named-b", MONDAY + timedelta(weeks=1), base + ["R. Tandy"]),
-                  sheet("from-ex", MONDAY + timedelta(weeks=2), base,
+                  sheet("from-ex", MONDAY + timedelta(weeks=1), base,
                         sender="morgan.quill@example.test"),
-                  sheet("undecided", MONDAY + timedelta(weeks=3), base,
-                        sender="nobody.known@example.test"),
-                  sheet("clean", MONDAY + timedelta(weeks=4), base)]
-        built = lh.aggregate(sheets, c)
+                  sheet("own-box", MONDAY + timedelta(weeks=2), base, mailbox=EX_A),
+                  sheet("clean", MONDAY + timedelta(weeks=3), base)]
+        built = lh.aggregate(sheets, check())
         self.assertEqual([w["week"] for w in built["weeks"]],
-                         [(MONDAY + timedelta(weeks=4)).isoformat()])
-        self.assertEqual(built["weeks"][0]["sources"][0]["handle"], "clean")
-        cov = built["coverage"]
-        self.assertEqual((cov["withheld_excluded"], cov["withheld_participants"]), (2, 2))
+                         [(MONDAY + timedelta(weeks=i)).isoformat() for i in (0, 1, 3)])
+        self.assertEqual(built["weeks"][0]["sources"][0]["handle"], "named-a")
+        self.assertGreater(float(built["weeks"][0]["hours"]), float(built["weeks"][2]["hours"]))
+        self.assertEqual(built["coverage"]["withheld_own_mailbox"], 1)
 
 
 class Access(unittest.TestCase):

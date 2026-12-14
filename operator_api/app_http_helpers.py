@@ -43,6 +43,11 @@ def _weak_etag(raw: bytes) -> bytes:
     return f'W/"{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'.encode("ascii")
 
 
+def _wire_etag(raw: bytes) -> bytes:
+    """Distinct weak ETag over ``X-PLX-Wire: 1`` compact bytes."""
+    return f'W/"w1-{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'.encode("ascii")
+
+
 def _etag_matches(if_none_match: bytes, etag: bytes) -> bool:
     """True when an ``If-None-Match`` header matches ``etag`` (weak comparison per RFC 9110)."""
     if not if_none_match:
@@ -62,6 +67,8 @@ def _etag_matches(if_none_match: bytes, etag: bytes) -> bool:
 
 _API_VARY_TOKENS: tuple[bytes, ...] = (b"Cookie", b"Authorization", b"Accept-Encoding")
 _API_VARY_HEADER: bytes = b", ".join(_API_VARY_TOKENS)
+_API_WIRE_VARY_TOKENS: tuple[bytes, ...] = (*_API_VARY_TOKENS, b"X-PLX-Wire")
+_API_WIRE_VARY_HEADER: bytes = b", ".join(_API_WIRE_VARY_TOKENS)
 
 
 def _accepts_encoding(accept_header: bytes, coding: bytes) -> bool:

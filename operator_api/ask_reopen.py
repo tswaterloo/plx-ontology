@@ -81,6 +81,17 @@ MOVED = ("A result this answer read comes back differently for you now, and your
 UPDATING = ("A table this answer read is being updated just now, so it cannot be checked "
             "against your access yet. Open it again in a few minutes.")
 REASONS = frozenset({SOURCE_CLOSED, UNDECIDED, NOT_KEPT, REFUSED, UNREAD, MOVED, UPDATING})
+# what a re-read must POSITIVELY show to withhold a person's OWN kept answer (tiles, 12-09; a
+# reopened own chat, ``withheld_own``): a cited source closed to them, a result refused to
+# them, a result that reads differently under access that keeps rows from them. Slow, unread,
+# undecided, not kept, a table being rebuilt: shown.
+LOST = frozenset({SOURCE_CLOSED, REFUSED, MOVED})
+
+
+def not_rechecked(at: Any) -> str:
+    """The quiet note on an own answer shown without a fresh access check (``withheld_own``)."""
+    when = f" as of {str(at)[:16].replace('T', ' ')}" if at else ""
+    return f"Shown as it was answered{when}; not re-checked against your access just now."
 
 
 def reason(held: Any) -> str:
@@ -97,7 +108,7 @@ def _own_table(answer: Mapping[str, Any], handle: str) -> Optional[Mapping[str, 
 
 
 def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, Any], *,
-                 shared_owner_key: Optional[str] = None
+                 shared_owner_key: Optional[str] = None, snapshots: Sequence[str] = ()
                  ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     """(what the answer read for ``handle``, None) : its statement, the rows it kept (the
     store's and the answer's own cited table's) and the door mark it was read under (the
@@ -121,6 +132,23 @@ def saved_result(backend: Any, reader: Any, handle: str, answer: Mapping[str, An
     if kept is not None and kept.get("reader") != expected_reader:
         return None, NOT_KEPT
     own = _own_table(answer, handle)
+    if shared_owner_key is not None and own is not None and kept is not None:
+        # The recipient sees the answer's own table. A conflicting stored
+        # statement cannot authorize it, even for a full view reader.
+        if own.get("query") is not None and own.get("query") != kept["statement"]:
+            return None, NOT_KEPT
+    if snapshots:
+        if (kept is None or own is None or not kept.get("door_mark")
+                or own.get("query") != kept["statement"]
+                or own.get("columns") != kept["columns"]
+                or own.get("rows") != kept["rows"]
+                or own.get("as_of") != kept.get("as_of")):
+            return None, NOT_KEPT
+        for snapshot in snapshots:
+            row = aq.saved_row(snapshot)
+            if (not row or row[0] != handle
+                    or aq._row_handle(kept, row[1], row[2]) != snapshot):
+                return None, NOT_KEPT
     statement = kept["statement"] if kept is not None else (own or {}).get("query")
     if not isinstance(statement, str) or not statement.strip():
         return None, None
@@ -172,22 +200,29 @@ def _same_record(cell: Any) -> Any:
 
 
 def _contained(columns: Sequence[Any], rows: Sequence[Any], now_columns: Sequence[str],
-               now_rows: Sequence[Sequence[Optional[str]]]) -> bool:
+               now_rows: Sequence[Sequence[Optional[str]]], *, exact: bool = False) -> bool:
     """Every kept row is among the rows read now (each once, by column name). A cell that is
     a record handle is compared as the record it names (``record_handles.record_key``):
     a load that moves the data version (the 12-05 Portal load moved every Portal handle's;
     418 of 1,042 kept results hold such handles) is not a row gone."""
-    at = {c: i for i, c in enumerate(now_columns)}
-    if any(str(c) not in at for c in columns):
-        return False
-    pick = [at[str(c)] for c in columns]
-    have = Counter(tuple(_same_record(r[i] if i < len(r) else None) for i in pick)
-                   for r in now_rows)
+    if exact:
+        # A raw join can project two columns with the same label. Check each
+        # by position and compare the actual values, including versions.
+        if list(columns) != list(now_columns) or any(len(r) != len(columns) for r in now_rows):
+            return False
+        have = Counter(tuple(r) for r in now_rows)
+    else:
+        at = {c: i for i, c in enumerate(now_columns)}
+        if any(str(c) not in at for c in columns):
+            return False
+        pick = [at[str(c)] for c in columns]
+        have = Counter(tuple(_same_record(r[i] if i < len(r) else None) for i in pick)
+                       for r in now_rows)
     for row in rows:
         cells = row.get("cells") if isinstance(row, Mapping) else row
         if not isinstance(cells, (list, tuple)) or len(cells) != len(columns):
             return False
-        key = tuple(_same_record(aq._cell(c)) for c in cells)
+        key = tuple(aq._cell(c) if exact else _same_record(aq._cell(c)) for c in cells)
         if have[key] <= 0:
             return False
         have[key] -= 1
@@ -209,19 +244,12 @@ def keeps_out(backend: Any, reader: Any, statement: str) -> Optional[bool]:
         return None
     decided, dsn, _comms = got
     from operating.page_reads import pool_for
-    from operating.pg import business_views as bv, sql_views
     try:
         with pool_for(dsn).connection() as pg:
             with pg.transaction():
                 pg.execute("SET TRANSACTION READ ONLY")
-                names = {n for (n,) in pg.execute(
-                    "SELECT c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = "
-                    "c.relnamespace WHERE s.nspname = %s UNION SELECT p.proname FROM pg_proc "
-                    "p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = %s",
-                    (sql_views.guarded_schema(), sql_views.guarded_schema())).fetchall()}
-                named = sorted(n for n in names
-                               if re.search(rf"\b{re.escape(n)}\b", statement, re.I))
-                if not named or any(n not in bv.VIEWS or bv.VIEWS[n].fill for n in named):
+                named = _curated(_relations(pg), statement)
+                if named is None:
                     return None
                 return kept_out(pg, decided, named)
     except Exception as error:  # noqa: BLE001 - not decidable: said by None, logged
@@ -230,8 +258,51 @@ def keeps_out(backend: Any, reader: Any, statement: str) -> Optional[bool]:
         return None
 
 
+def _relations(pg: Any) -> set[str]:
+    """Every relation and function of plx.sql's guarded schema (all its role can read)."""
+    from operating.pg import sql_views
+    return {n for (n,) in pg.execute(
+        "SELECT c.relname FROM pg_class c JOIN pg_namespace s ON s.oid = "
+        "c.relnamespace WHERE s.nspname = %s UNION SELECT p.proname FROM pg_proc "
+        "p JOIN pg_namespace s ON s.oid = p.pronamespace WHERE s.nspname = %s",
+        (sql_views.guarded_schema(), sql_views.guarded_schema())).fetchall()}
+
+
+def _curated(names: set[str], statement: str) -> Optional[list[str]]:
+    """The relations of ``names`` that ``statement`` names (a whole word, so an alias that
+    is a view's name counts too: the safe side), when each is a curated business view
+    whose rows the door decides by access class alone (no communications or generic table:
+    ``business_views.VIEWS``, no ``fill``); None otherwise (nothing named included)."""
+    from operating.pg import business_views as bv
+    named = sorted(n for n in names if re.search(rf"\b{re.escape(n)}\b", statement, re.I))
+    if not named or any(n not in bv.VIEWS or bv.VIEWS[n].fill for n in named):
+        return None
+    return named
+
+
+def curated_only(backend: Any, reader: Any, statements: Sequence[str]) -> bool:
+    """Whether every one of ``statements`` reads only curated business views (``_curated``),
+    whose rows and cells two readers see alike exactly when their doors' access marks are
+    alike (``door.access_mark``: the classes, column allow-lists, hidden documents and
+    revocation epoch). False on any doubt (no door, the store unread, none given)."""
+    got = door_of(backend, reader)
+    if got is None or not statements:
+        return False
+    from operating.page_reads import pool_for
+    try:
+        with pool_for(got[1]).connection() as pg:
+            with pg.transaction():
+                pg.execute("SET TRANSACTION READ ONLY")
+                names = _relations(pg)
+    except Exception as error:  # noqa: BLE001 - not decidable: False, logged
+        LOG.warning("ask reopen: the guarded schema was not read (%s: %s)",
+                    type(error).__name__, error)
+        return False
+    return all(_curated(names, str(s)) is not None for s in statements)
+
+
 def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
-            seconds: float = CHECK_SECONDS) -> Optional[str]:
+            seconds: float = CHECK_SECONDS, *, shared_raw: bool = False) -> Optional[str]:
     """None when the result opens to the reader now (module docstring, steps 1-3); else
     the reason it does not. ``seconds``: the re-read's time (a page is waiting on it); past
     it the result was not read (``UNREAD``).
@@ -245,7 +316,8 @@ def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
     got = door_of(backend, reader)
     if got is not None and names_any(saved["statement"], got[0].get("refused") or ()):
         return UPDATING      # refused to every reader now: a rebuild, not their access
-    keeps = keeps_out(backend, reader, saved["statement"])
+    # Curated view grants cannot establish access to raw rows in a mixed query.
+    keeps = None if shared_raw else keeps_out(backend, reader, saved["statement"])
     if keeps is False:
         return None          # every row of what it reads is theirs now: nothing to read
     try:
@@ -254,8 +326,12 @@ def recheck(backend: Any, reader: Any, saved: Mapping[str, Any],
         LOG.info("ask reopen: a kept result was not read again (%s)", error.code)
         return REFUSED if error.code == "insight_withheld" else UNREAD
     columns = [str(c) for c in again.get("columns") or []]
+    if shared_raw:
+        from .simple_ask import _column_names
+        columns = _column_names(again.get("columns") or [])
     rows = aq._rows_of(again)
-    if all(_contained(c, r, columns, rows) and (records <= len(r) or len(rows) == records)
+    if all(_contained(c, r, columns, rows, exact=shared_raw)
+           and (records <= len(r) or len(rows) == records)
            for c, r, records in saved["tables"]):
         return None
     return MOVED if keeps else UNDECIDED
@@ -334,12 +410,53 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
             return NOT_KEPT, rechecked
         extra, unnamed, row_views = got_rows
         handles = [*handles, *extra]
+    snapshots: dict[str, list[str]] = {}
+    named: dict[str, Mapping[str, Any]] = {}
+    unlabelled: list[dict[str, Any]] = []
+    if shared_owner_key is not None:
+        if not shared_owner_key:
+            return NOT_KEPT, rechecked
+        for h in handles:
+            if "#saved" in h:
+                if aq.saved_row(h) is None:
+                    return NOT_KEPT, rechecked
+                snapshots.setdefault(h.partition("#")[0], []).append(h)
+        # The source list carries the cards the answer mentions. The shared
+        # projection also sends every cited table, including unmentioned reads.
+        tables = answer.get("cited") or ()
+        # A standalone SQL page or an over-query missing its parent can
+        # otherwise look like a search table. A missing table cannot be
+        # checked. Results with a stored ID still go through saved_result.
+        sql_tables = answer.get("_sql_tables", [])
+        if not isinstance(sql_tables, list) or any(
+                type(i) is not int or not 0 <= i < len(tables) for i in sql_tables):
+            return NOT_KEPT, rechecked
+        for i, table in enumerate(tables):
+            if not isinstance(table, Mapping):
+                return NOT_KEPT, rechecked
+            result, query = table.get("result"), table.get("query")
+            if result:
+                if (not isinstance(result, str) or not aq.rid_of(result)
+                        or named.setdefault(result, table) != table):
+                    return NOT_KEPT, rechecked
+            elif isinstance(query, str) and query.strip():
+                # A historical query table may predate result IDs. Recheck
+                # its own rows. Ordinary search tables carry no statement.
+                unlabelled.append({"statement": query, "tables": [_table(table)],
+                                   "door_mark": None})
+            elif (i in sql_tables or query is not None
+                  or table.get("work") or table.get("measure")):
+                return NOT_KEPT, rechecked
+        handles = [*handles, *named]
     for handle in dict.fromkeys(h.split("#", 1)[0] for h in handles):
         saved, why = saved_result(backend, reader, handle, answer,
-                                  shared_owner_key=shared_owner_key)
+                                  shared_owner_key=shared_owner_key,
+                                  snapshots=snapshots.get(handle, ()))
         if why:
             return why, rechecked
         if saved is None:
+            if handle in named or handle in snapshots:
+                return NOT_KEPT, rechecked
             unnamed = True
         else:
             todo.append((handle, saved))
@@ -362,6 +479,8 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
             if shared_owner_key:
                 loose = [{**item, "door_mark": None} for item in loose]
             todo += [(f"cited:{i}", saved) for i, saved in enumerate(loose)]
+            unlabelled = []  # these historical tables have already been included
+    todo += [(f"cited:{i}", saved) for i, saved in enumerate(unlabelled)]
     if row_views:
         statements = [saved["statement"] for _label, saved in todo]
         lost = [h for v, h in row_views if not any(reads_view(s, v) for s in statements)]
@@ -379,15 +498,24 @@ def check(backend: Any, reader: Any, answer: Mapping[str, Any], handles: Sequenc
                 LOG.info("ask reopen: a kept result reads a view being rebuilt; updating")
                 return UPDATING, rechecked
             continue
-        if full is None:
-            got = full_reader(backend, reader)
-            full = False if got is None else got      # the views refused to everyone
-        if full is not False:
-            if not names_any(saved["statement"], full):
-                continue
-            LOG.info("ask reopen: a kept result reads a view being rebuilt; updating")
-            return UPDATING, rechecked
-        why = _decided(backend, reader, saved, door_now, budget or Budget())
+        from operating.pg import raw_sources
+        if shared_owner_key and raw_sources.named_any(saved["statement"]):
+            # A shared recipient's raw row markings may change independently
+            # of the view grant digest. Reuse the normal guarded read and page
+            # budget, never a previous decision made under that digest.
+            seconds = (budget or Budget()).take()
+            why = (UNDECIDED if seconds is None else
+                   recheck(backend, reader, saved, seconds, shared_raw=True))
+        else:
+            if full is None:
+                got = full_reader(backend, reader)
+                full = False if got is None else got      # the views refused to everyone
+            if full is not False:
+                if not names_any(saved["statement"], full):
+                    continue
+                LOG.info("ask reopen: a kept result reads a view being rebuilt; updating")
+                return UPDATING, rechecked
+            why = _decided(backend, reader, saved, door_now, budget or Budget())
         if why:
             LOG.info("ask reopen: a kept result withheld: %s", why)
             return why, rechecked
@@ -599,13 +727,10 @@ def withheld_now(backend: Any, reader: Any, answer: Mapping[str, Any], *, budget
     try:
         handles = cited_handles(answer)
         if shared_owner_key is not None:
-            try:
-                held = backend.ask_withheld(reader, handles, answer=answer, rechecked=rechecked,
-                                            budget=budget, shared_owner_key=shared_owner_key)
-            except TypeError:
-                # test doubles with narrower ask_withheld signatures
-                held = backend.ask_withheld(reader, handles, answer=answer,
-                                            rechecked=rechecked, budget=budget)
+            # A failure inside the recipient check must not fall back to an
+            # own-turn check. The outer handler withholds any undecidable turn.
+            held = backend.ask_withheld(reader, handles, answer=answer, rechecked=rechecked,
+                                        budget=budget, shared_owner_key=shared_owner_key)
         else:
             held = backend.ask_withheld(reader, handles, answer=answer, rechecked=rechecked,
                                         budget=budget)
@@ -617,6 +742,50 @@ def withheld_now(backend: Any, reader: Any, answer: Mapping[str, Any], *, budget
         LOG.warning("kept answer not decided: %s", type(error).__name__)
         held = UNDECIDED
     return held or None
+
+
+def withheld_own(backend: Any, reader: Any, answer: Mapping[str, Any], *, budget: Any = None,
+                 rechecked: Optional[list[str]] = None, unsettled: Optional[list[str]] = None
+                 ) -> Optional[str]:
+    """``withheld_now`` for a person's OWN kept answer reopened (12-09: "A result this answer
+    read could not be read again just now" hid the owner's old chats): withheld only on a
+    PROVEN loss (``LOST``: a cited record the reader's door now refuses, finance-marked
+    included, a source closed, a result refused, a result that moved under narrowed access).
+    A slow, failed or undecided re-read shows the answer: why it was not settled is added to
+    ``unsettled`` (the caller's quiet as-of note). One unsettled result never hides another
+    cited source's loss: every other source and result is still decided. Never starts a
+    model run. A shared answer or a view-as session does not come here (``withheld_now``)."""
+    from . import notebook
+    from .ask_drafts import cited_handles
+    note = unsettled if unsettled is not None else []
+    held = withheld_now(backend, reader, answer, budget=budget, rechecked=rechecked)
+    # a withholding decision that is none of ours (``reason``: no sentence of ours means a
+    # source is no longer open) is a loss, never "unsettled" and shown
+    if held is None or reason(held) in LOST:
+        return None if held is None else reason(held)
+    note.append(held)
+    try:
+        handles = cited_handles(answer)
+        results = [h for h in handles if h.startswith("sql://")]
+        rows = [h for h in handles if h.startswith("record://")]
+        others = [h for h in handles if not h.startswith(("sql://", "record://"))]
+        door = backend._ask_door_mark(reader) if hasattr(backend, "_ask_door_mark") else None
+        for handle in results:
+            why, _again = check(backend, reader, answer, [handle], door, budget, rows=rows)
+            if why and reason(why) in LOST:
+                return reason(why)
+        if others:
+            why = backend.ask_withheld(reader, others, answer=answer, budget=budget)
+            if why and reason(why) in LOST:
+                return reason(why)
+        again = getattr(backend, "instruction_withheld", None)
+        if again is not None and again(reader, answer):
+            return SOURCE_CLOSED
+        if notebook.closed(backend, reader, answer):
+            return SOURCE_CLOSED
+    except Exception as error:  # noqa: BLE001 - undecided: shown, said so
+        LOG.warning("own kept answer: a source was not decided: %s", type(error).__name__)
+    return None
 
 
 class Budget:
@@ -639,5 +808,5 @@ class Budget:
 
 
 __all__ = ["Budget", "MOVED", "host_opens", "hosts_open", "NOT_KEPT", "REASONS", "RECHECKED",
-           "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "UPDATING", "check", "keeps_out",
-           "names_any", "reads_view", "reason", "recheck", "saved_result", "withheld_now"]
+           "REFUSED", "SOURCE_CLOSED", "UNDECIDED", "UNREAD", "UPDATING", "LOST", "check", "not_rechecked", "keeps_out",
+           "names_any", "reads_view", "reason", "recheck", "saved_result", "withheld_now", "withheld_own"]

@@ -1,0 +1,52 @@
+# The search word index process (docs/sealed-search.md): exact BM25 over every readable chunk, held in memory only
+# (mlockall, no core dumps, no swap), the reader's scope applied in the process before any rank.
+# One process (a second copy for a gapless restart would need twice the locked memory the box
+# has spare): while it is down or loading (measured 6.6 s warm), the API falls back to the
+# database's list, logged and named in the search's notes (sealed_search_fallback:sql).
+# Rebuilt nightly and restarted onto the new build by plx-search-words-build. Follows its database every 60 s and before each request
+# (delta segments from the write stamps), so a chunk committed before a search is in it.
+# Keys: the build's data key is wrapped by the local dev provider until the KMS key for the
+# search class exists (security plan v4 2.7: KMS-wrapped, opened only in this process).
+# Memory (incident 2026-12-11 03:17 UTC): the box ran out of memory (global OOM, swap full)
+# with this process's 7.5 GB locked; the kernel killed ingest and delta, then this process, and
+# Restart= reloaded 7-8 GB into the same full box 11 times. Now: it refuses to load unless the
+# box has --min-available-gb free (the compact form: 3.6 GB measured + a margin); it is the first the OOM killer
+# takes (OOMScoreAdjust, above ingest and delta), never Postgres or the API; and a failed start
+# waits 15 min, at most 2 starts in 3 hours, then stays failed (OnFailure alarm).
+[Unit]
+Description=PLX search word index process (exact BM25 in memory)
+After=postgresql.service
+StartLimitIntervalSec=3h
+StartLimitBurst=2
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=@PLX_USER@
+# the API's group: the socket (0660) and its directory (0750) are the API's to open
+Group=plx-workbench
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=@PLX_SECRETS@/plx.env
+UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PGAPPNAME=%N
+Environment=PLX_CRYPTO_LOCAL_DEV=1
+# two malloc arenas: the load's scratch is given back (16 arenas kept it on the box)
+Environment=MALLOC_ARENA_MAX=2
+ExecStart=/data/venv/bin/python3 -m operating.sealed_search.server --dir /data/plx-state/search-words/current --socket /run/plx-search-words/a.sock --dev-key-file /data/plx-state/search-words/dev.key --follow-dsn default --words-only --min-available-gb 10 --allowed-user plx-workbench --allowed-user @PLX_USER@
+RuntimeDirectory=plx-search-words
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+Slice=system-plxsearch.slice
+LimitMEMLOCK=infinity
+LimitCORE=0
+MemoryHigh=5G
+MemoryMax=6G
+MemorySwapMax=0
+NoNewPrivileges=true
+PrivateTmp=true
+TimeoutStartSec=5min
+Restart=on-failure
+RestartSec=15min
+OOMScoreAdjust=900
+UMask=0077

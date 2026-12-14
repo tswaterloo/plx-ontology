@@ -1,19 +1,19 @@
-"""PRIV-1114-1: a captured message is served only when every person on it is cleared.
+"""Who took part in a message never withholds it (PRIV-1114-1's participant rule retired 2026-12-08).
 
 The mail item gate (``RuntimeCitations.mail_capture``, which the host's item gate, the claim
 gate and ``plx.read`` all read through) and the search gate
-(``CaptureCaseHostTools._mail_search_gate``) withhold a message unless its sender and every
-To/Cc/Bcc recipient is a cleared person of ours or an external counterpart
-(``operating.excluded_people.participants_withheld`` over ``people_graph.PeopleDirectory``,
-the rule of the people graph and vendor terms engines). Every tool that reaches mail
-through a gate inherits it: plx.find, plx.object, plx.read, plx.around, plx.aggregate,
-plx.query, plx.documents, and the plans of plx.investigate built on them.
+(``CaptureCaseHostTools._mail_search_gate``) serve a message of a mailbox the reader is
+served whoever sent, received or was copied on it: an excluded person or a tenant address
+nothing can decide changes nothing. Every tool that reaches mail through a gate shows it:
+plx.find, plx.object, plx.read, plx.around, plx.aggregate, plx.query. With no usable
+exclusion list no captured message is served (the mailbox owner cannot be decided).
+The people directory (``operating.people_graph``) resolves an excluded person as the
+person they are.
 
 Fixture: three messages to the orders mailbox from an outside supplier, one addressed to
-the orders mailbox only (cleared), one copied to a tenant address no captured mailbox and
-no directory can decide (undecided), one copied to the finance mailbox whose owner is
-excluded after the capture ran (excluded). Every answer shows the cleared one and nothing
-of the other two: no subject, no message id, no count.
+the orders mailbox only, one copied to a tenant address no captured mailbox and no
+directory can decide, one copied to the finance mailbox whose owner is excluded after the
+capture ran. Every answer shows all three.
 
 Evidence label: injected-transport (the mail capture over the capture tests' in-process
 FakeGraph, behind the real GET-only client; no network, made-up ids and addresses).
@@ -42,7 +42,6 @@ from ontology.project import MailCaptures, build_store
 from operating.case_mail_scope import MailScope
 from operating.case_runtime import CaseRuntime, LiveReaders
 from operating.case_tools_host import CaptureCaseHostTools, CaseCaptures
-from operating.cases import CitationUnresolvable
 from operating.mcp_server import MCPServer
 from operating.ontology_tools_results import item_gate_from_case_runtime
 from operating.tests.test_case_tools_host import NOW, _client
@@ -54,7 +53,7 @@ SUBJECTS = {"cleared": "Cleared order note", "undecided": "Undecided copy note",
 MESSAGES = {"cleared": "MSG-OK", "undecided": "MSG-UND", "excluded": "MSG-EXC"}
 # The finance mailbox's owner, excluded after the capture ran.
 EXCLUDED_B = {**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": BOX_B}
-HIDDEN = ("undecided", "excluded")
+COPIES = ("undecided", "excluded")
 EMAIL_LIST = {"object_type": "Email", "limit": 50,
               "filters": [{"property": "subject", "op": "present"}]}
 
@@ -136,14 +135,10 @@ class MailParticipantsClearedTests(unittest.TestCase):
         self.assertFalse(result["isError"], result)
         return result["structuredContent"]
 
-    def assert_only_cleared(self, answer, *, cleared_shown=True):
+    def assert_all_shown(self, answer):
         text = json.dumps(answer)
-        for name in HIDDEN:
-            self.assertNotIn(SUBJECTS[name], text, name)
-            self.assertNotIn(MESSAGES[name], text, name)
-        self.assertNotIn(UNDECIDED, text)
-        if cleared_shown:
-            self.assertIn(MESSAGES["cleared"], text)
+        for name in MESSAGES:
+            self.assertIn(MESSAGES[name], text, name)
 
     def emails(self, server) -> dict[str, str]:
         """Every Email object ``server``'s reader finds, with its candidate as text."""
@@ -152,54 +147,37 @@ class MailParticipantsClearedTests(unittest.TestCase):
 
     # ------------------------------------------------------------------ the gate
 
-    def test_the_item_gate_serves_a_message_only_when_every_participant_is_cleared(self):
-        # Fails on the old gate: it decided the mailbox and the sender only, so both
-        # copies were served.
-        gate = item_gate_from_case_runtime(self.runtime())
-        self.assertEqual({name: gate(READER_A, handle)
-                          for name, handle in self.handles.items()},
-                         {"cleared": True, "undecided": False, "excluded": False})
-        # Before the finance owner's exclusion only the undecided copy is withheld.
-        gate = item_gate_from_case_runtime(self.runtime(ENV))
-        self.assertEqual({name: gate(READER_A, handle)
-                          for name, handle in self.handles.items()},
-                         {"cleared": True, "undecided": False, "excluded": True})
-        # No usable list: nothing is served at all.
+    def test_the_item_gate_serves_every_message_whoever_took_part(self):
+        # Fails on the participant rule (PRIV-1114-1): both copies were withheld.
+        for environ in (EXCLUDED_B, ENV):
+            gate = item_gate_from_case_runtime(self.runtime(environ))
+            self.assertEqual({name: gate(READER_A, handle)
+                              for name, handle in self.handles.items()},
+                             {"cleared": True, "undecided": True, "excluded": True})
+        # No usable list: nothing is served at all (the mailbox owner cannot be decided).
         gate = item_gate_from_case_runtime(self.runtime({}))
         self.assertFalse(any(gate(READER_A, h) for h in self.handles.values()))
 
-    def test_the_participant_rule_fails_closed_on_what_it_cannot_decide(self):
-        from operating.excluded_people import participants_withheld
-        from operating.people_graph import PeopleDirectory
+    def test_the_directory_resolves_a_participant_as_who_they_are(self):
+        """An excluded person, or a tenant address no mailbox holds, resolves as a person
+        (who took part decides nothing); only an ambiguous or malformed identity is
+        undecided, and an unusable exclusion withholds everything (fail closed)."""
+        from operating.people_graph import PERSON, WITHHELD, PeopleDirectory
         runtime = self.runtime(ENV)
         store = MailCaptureStore(self.state, clock=Clock())
         self.addCleanup(store.close)
-        directory = PeopleDirectory.from_store(runtime, store)
-        rule = lambda *named, **kw: participants_withheld(directory, list(named), **kw)
-        self.assertFalse(rule(SUPPLIER, UPN_A, BOX_A))
-        for bad in (UNDECIDED, "not-an-address@", "a@b@c.example"):
-            with self.subTest(bad=bad):
-                self.assertTrue(rule(SUPPLIER, bad))
-        self.assertTrue(rule(UPN_A, sender=[], sender_required=True))   # no sender
-        # ... unless the mailbox it was read from stands for its sender: a cleared owner
-        # clears it, an excluded or malformed one does not
-        self.assertFalse(rule(UPN_A, sender=[], sender_required=True, mailbox=BOX_A))
-        self.assertTrue(rule(UPN_A, sender=[], sender_required=True, mailbox="not-an-id"))
-        excluded = PeopleDirectory.from_store(self.runtime(), store)
-        self.assertTrue(participants_withheld(excluded, [UPN_A], sender=[],
-                                              sender_required=True, mailbox=BOX_B))
-        self.assertTrue(rule(SUPPLIER, sender={"name": "no address"}, sender_required=True))
-        # a sender that is there but names no identity (a display name) may be anyone's: the
-        # mailbox never stands in for it (only a message with no sender recorded at all)
-        self.assertTrue(rule(UPN_A, sender=["Accounts Payable"], sender_required=True,
-                             mailbox=BOX_A))
-        self.assertTrue(participants_withheld(None, [SUPPLIER]))
+        for built in (PeopleDirectory.from_store(runtime, store),
+                      PeopleDirectory.from_store(self.runtime(), store)):   # B excluded
+            self.assertEqual(built.address(UPN_A).state, PERSON)
+            self.assertEqual(built.address(UPN_B).state, PERSON)
+            self.assertEqual(built.address(UNDECIDED).state, PERSON)   # tenant, held by none
+            for bad in ("not-an-address@", "a@b@c.example"):
+                self.assertEqual(built.address(bad).state, "undecided", bad)
         unusable = PeopleDirectory(PeopleExclusion(unavailable="excluded_people_file_unreadable"))
-        self.assertTrue(participants_withheld(unusable, [SUPPLIER]))
+        self.assertEqual(unusable.address(SUPPLIER).state, WITHHELD)
+        self.assertEqual(PeopleDirectory(None).address(SUPPLIER).state, WITHHELD)
 
-    def test_a_withheld_message_is_never_read_live_in_its_place(self):
-        # Fails on the old code twice over: the capture served the copies, and a message
-        # the capture refused fell through to the live reader (another guard's decision).
+    def test_a_copy_is_read_from_the_capture_never_live(self):
         from unittest import mock
 
         from operating.ontology_tools_evidence import RuntimeCitations
@@ -208,107 +186,61 @@ class MailParticipantsClearedTests(unittest.TestCase):
         reader = RuntimeCitations(runtime, mail_capture_dir=self.state)
         with mock.patch.object(RuntimeCitations, "_read_live",
                                side_effect=AssertionError("read live")):
-            for name in HIDDEN:
+            for name in MESSAGES:
                 read = reader.read(self.handles[name], READER_A)
-                self.assertEqual((read["status"], read["reason"]),
-                                 ("withheld", "participants_not_cleared"), name)
-                self.assertEqual([g["reason"] for g in read["gaps"]],
-                                 ["participants_not_cleared"])
-                self.assert_only_cleared(read, cleared_shown=False)
-                with self.assertRaises(CitationUnresolvable):
-                    runtime.resolve_citation(self.handles[name], READER_A)
-            self.assertEqual(reader.read(self.handles["cleared"], READER_A)["status"],
-                             "resolved")
+                self.assertEqual(read["status"], "resolved", name)
+                self.assertIn(SUBJECTS[name], json.dumps(read), name)
+                runtime.resolve_citation(self.handles[name], READER_A)
         self.assertEqual(runtime.live.mail.method_calls, [])
 
     # ------------------------------------------------------------------ every tool
 
-    def test_find_object_and_read_show_nothing_of_an_uncleared_message(self):
-        # Fails on the old code: find listed all three, object opened them, read served
-        # their subjects.
-        every = self.emails(self.server(ENV))   # the finance owner not yet excluded
+    def test_find_object_and_read_show_every_message(self):
         server = self.server()
         found = self.call(server, "plx.find", EMAIL_LIST)
-        self.assertEqual(len(found["candidates"]), 1, found)
-        self.assert_only_cleared(found)
-        hidden = [oid for oid, text in every.items()
-                  if SUBJECTS["excluded"] in text or MESSAGES["excluded"] in text]
-        for object_id in hidden:
-            result = _client(server, "plx.object", {"object_id": object_id})
-            self.assertEqual(result["structuredContent"]["error"]["code"], "object_not_found")
-            self.assert_only_cleared(result["structuredContent"], cleared_shown=False)
-        for name in HIDDEN:
-            read = dict(_client(server, "plx.read", {"citation": self.handles[name]}
-                                )["structuredContent"])
-            self.assertNotEqual(read.get("status"), "resolved", name)
-            self.assertNotIn("content", read, name)
-            read.pop("citation", None)   # the handle the caller asked about, echoed back
-            self.assert_only_cleared(read, cleared_shown=False)
-        read = self.call(server, "plx.read", {"citation": self.handles["cleared"]})
-        self.assertEqual(read["status"], "resolved")
+        self.assertEqual(len(found["candidates"]), 3, found)
+        self.assert_all_shown(found)
+        for object_id in self.emails(server):
+            result = self.call(server, "plx.object", {"object_id": object_id})
+            self.assertNotIn("error", result, result)
+        for name in MESSAGES:
+            read = self.call(server, "plx.read", {"citation": self.handles[name]})
+            self.assertEqual(read["status"], "resolved", name)
+            self.assertIn(SUBJECTS[name], json.dumps(read), name)
         # free text search over the captured messages (the search gate)
-        text = self.call(server, "plx.find", {"query": "copy note"})
-        self.assert_only_cleared(text, cleared_shown=False)
-        # the people tools: a person known only from a withheld copy is no one
-        for address in (UNDECIDED, UPN_B):
-            person = 'Person:graph_mail.people:{"person_key":"%s"}' % address_key(address)
-            found = _client(server, "plx.object", {"object_id": person})["structuredContent"]
-            self.assertEqual(found["error"]["code"], "object_not_found", address)
+        text = json.dumps(self.call(server, "plx.find", {"query": "copy note"}))
+        for name in COPIES:
+            self.assertIn(MESSAGES[name], text, name)
 
-    def test_around_aggregate_and_query_count_only_cleared_mail(self):
-        # Fails on the old code: the supplier's sent mail counted and showed three.
+    def test_around_aggregate_and_query_count_every_message(self):
         server = self.server()
         people = ['Person:graph_mail.people:{"person_key":"%s"}' % address_key(SUPPLIER)]
         around = self.call(server, "plx.around", {
             "from": people[0], "response_format": "detailed",
             "path": [{"link_type": "Email.sent_by_person", "direction": "reverse"}]})
-        self.assert_only_cleared(around)
+        self.assert_all_shown(around)
         counts = self.call(server, "plx.object", {"object_id": people[0]}).get(
             "linked_counts", [])
         self.assertEqual(sum(c["count"] for c in counts
-                             if c["link_type"] == "Email.sent_by_person"), 1, counts)
+                             if c["link_type"] == "Email.sent_by_person"), 3, counts)
         aggregate = self.call(server, "plx.aggregate", {
             "object_type": "Email", "measure": {"op": "count"}})
-        self.assert_only_cleared(aggregate, cleared_shown=False)
-        self.assertIn(1, _numbers(aggregate), aggregate)
-        self.assertNotIn(3, _numbers(aggregate), aggregate)
+        self.assertEqual([g["value"] for g in aggregate["groups"]], ["3"], aggregate)
         # plx.query composes find, around and aggregate (the host's own call: the agent
         # surface does not list it)
         query = server.ontology.call("plx.query", {"from": {"object_type": "Email"},
                                                    "measures": [{"op": "count"}]}, READER_A)
         self.assertNotIn("error", query, query)
-        self.assert_only_cleared(query, cleared_shown=False)
-        self.assertIn(1, _numbers(query), query)
-        self.assertNotIn(3, _numbers(query), query)
+        self.assertTrue(3 in _numbers(query) or '"3"' in json.dumps(query), query)
 
-    def test_a_person_excluded_since_withholds_at_once_whatever_was_decided_before(self):
-        # The traversal shares gate results between the hosts of one process for minutes
-        # (``ontology_tools_traverse``'s slice gate): keyed by the exclusion too, the
-        # copy to the finance owner leaves plx.around as soon as the owner is excluded.
+    def test_a_person_excluded_since_takes_nothing_away(self):
         supplier = 'Person:graph_mail.people:{"person_key":"%s"}' % address_key(SUPPLIER)
         args = {"from": supplier, "response_format": "detailed",
                 "path": [{"link_type": "Email.sent_by_person", "direction": "reverse"}]}
-        before = json.dumps(self.call(self.server(ENV), "plx.around", args))
-        self.assertIn(MESSAGES["excluded"], before)
-        self.assertNotIn(MESSAGES["undecided"], before)
-        self.assert_only_cleared(self.call(self.server(), "plx.around", args))
-
-    def test_one_to_sixty_messages_lose_no_cleared_row_and_keep_no_uncleared_one(self):
-        # Cardinality probe of the per-message decision: of n cleared and n uncleared
-        # messages a reader is served exactly the n cleared ones.
-        runtime = self.runtime(ENV)
-        from operating.ontology_tools_evidence import RuntimeCitations
-        reader = RuntimeCitations(runtime, mail_capture_dir=self.state)
-        store = MailCaptureStore(self.state, clock=Clock())
-        self.addCleanup(store.close)
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                cleared = [reader.participants_withheld(store, [SUPPLIER], [UPN_A, f"x{i}@o.example"])
-                           for i in range(n)]
-                uncleared = [reader.participants_withheld(store, [SUPPLIER],
-                                                          [UPN_A, f"p{i}@example-plx.com"])
-                             for i in range(n)]
-                self.assertEqual((cleared.count(False), uncleared.count(True)), (n, n))
+        before = self.call(self.server(ENV), "plx.around", args)
+        after = self.call(self.server(), "plx.around", args)
+        self.assert_all_shown(before)
+        self.assert_all_shown(after)
 
 
 def _numbers(value) -> list:
@@ -362,11 +294,9 @@ class TenantRecordTests(unittest.TestCase):
             self.assertNotIn(address_digest(address), kinds, address)
         self.assertNotIn("p@example-plx.com", json.dumps(rows))   # digests only
 
-    def test_the_directory_decides_by_a_recent_record_of_this_listing_only(self):
+    def test_the_capture_keeps_a_recent_record_of_the_tenant_listing(self):
         from datetime import datetime, timedelta, timezone
         from integrations.people_exclusion import mail_capture_tenant_withheld
-        from operating.excluded_people import participants_withheld
-        from operating.people_graph import PERSON, UNDECIDED, WITHHELD, PeopleDirectory
         with tempfile.TemporaryDirectory() as tmp:
             store = MailCaptureStore(Path(tmp), clock=Clock())
             self.addCleanup(store.close)
@@ -392,51 +322,12 @@ class TenantRecordTests(unittest.TestCase):
             self.assertIsNotNone(recorded)
             later = datetime.now(timezone.utc) + timedelta(days=2)
             self.assertIsNone(mail_capture_tenant_withheld(tmp, now=later))   # stale
-            offline = PeopleExclusion([self.PARTNER])
-
-            def state(address, record):
-                return PeopleDirectory(offline, internal_domains=["example-plx.com"],
-                                       tenant_withheld=record).address(address).state
-            self.assertEqual(state(self.GONE, recorded), PERSON)
-            self.assertEqual(state(self.GONE, None), UNDECIDED)
-            self.assertEqual(state("all@example-plx.com", recorded), UNDECIDED)
-            self.assertEqual(state("shared@example-plx.com", recorded), UNDECIDED)
-            self.assertEqual(state("alias.p@example-plx.com", recorded), WITHHELD)
-            # an alias they sent from once is theirs, not an address nobody holds
-            self.assertEqual(state("old.p@example-plx.com", recorded), WITHHELD)
-            directory = PeopleDirectory(offline, internal_domains=["example-plx.com"],
-                                        tenant_withheld=recorded)
-            self.assertFalse(participants_withheld(directory, [self.GONE],
-                                                   sender=["x@outside.example"]))
-            self.assertTrue(participants_withheld(directory, [self.GONE, "p@example-plx.com"],
-                                                  sender=["x@outside.example"]))
             # a later listing recorded without a groups listing: the old record no longer
             # matches the listing's time and decides nothing
             with store.db:
                 store.db.execute("UPDATE meta SET value='2000-01-01T00:00:00Z' "
                                  "WHERE key='tenant_listing_at'")
             self.assertIsNone(mail_capture_tenant_withheld(tmp))
-
-    def test_the_gate_serves_an_unheld_address_with_the_record_and_never_the_excluded(self):
-        case = MailParticipantsClearedTests
-        case.setUpClass()
-        self.addCleanup(case.tearDownClass)
-        self.assertIsNotNone(case.record)   # the capture's bound guard recorded it
-        db = MailCaptureStore(case.state, clock=Clock())
-        self.addCleanup(db.close)
-        with db.db:
-            db.db.execute("INSERT INTO meta VALUES ('tenant_withheld_at', ?)", case.record)
-            # as a store whose excluded people's own mailboxes are captured (their alias
-            # history complete: ``MailCaptureStore._alias_history``)
-            db.db.execute("INSERT INTO meta VALUES ('tenant_alias_history', 'complete') ON "
-                          "CONFLICT(key) DO UPDATE SET value = excluded.value")
-        probe = case("test_the_item_gate_serves_a_message_only_when_every_participant_is_"
-                     "cleared")
-        probe.setUp()
-        self.addCleanup(probe.doCleanups)
-        gate = item_gate_from_case_runtime(probe.runtime())
-        self.assertEqual({name: gate(READER_A, handle) for name, handle in case.handles.items()},
-                         {"cleared": True, "undecided": True, "excluded": False})
 
 
 if __name__ == "__main__":

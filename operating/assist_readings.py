@@ -22,7 +22,7 @@ message, or its handle when it has none; a Teams message's handle) holds:
   ``read_ver`` (``READ_VER``: a reading older than the code's is read again, newest first).
 
 TYPED STATUS (never silent): ``ok``; ``screened`` with the reason (``bulk``: automated or
-list mail, ``pay_or_hr``, ``marked`` text,
+list mail by the mail store's own flag, ``own_alarm``: our alarm mailer's own mail, ``pay_or_hr``, ``marked`` text,
 ``no_text``, ``unreadable``, ``empty``: no words of its own); ``failed`` with the reason and
 ``attempts`` (a call that answered nothing or an answer without a yes/no verdict). A failed
 message is read again up to ``ATTEMPTS`` times, then once every ``RETRY_HOURS``. When NO call
@@ -364,134 +364,11 @@ def own_text(text: str, *, mail: bool, most: Optional[int] = None) -> tuple[str,
     return text[:most] + "\n" + CUT.format(n=left), left
 
 
-_SYSTEM_ALERT_SENDERS = frozenset({
-    "cos@petrasoap.com",
-    "quarantine@messaging.microsoft.com",
-    "stage-rail@plxcustomer.io",
-    "password-expiry@emvue.ca",
-    "password-expiry@nfd.ca",
-    "cwadmin@emvue.ca",
-    "no-reply@microsoft.com",
-    "azure-noreply@microsoft.com",
-    "microsoft-noreply@microsoft.com",
-    "maccount@microsoft.com",
-    "flow-noreply@microsoft.com",
-    "powerautomate-noreply@microsoft.com",
-})
-_SYSTEM_ALERT_PREFIXES = (
-    "password-expiry@",
-    "quarantine@",
-    "mailer-daemon@",
-    "postmaster@",
-    "stage-rail@",
-    "flow-noreply@",
-    "powerautomate-noreply@",
-    "microsoft-noreply@",
-)
-_GENERIC_NOREPLY_PREFIXES = (
-    "noreply@",
-    "no-reply@",
-    "donotreply@",
-    "do-not-reply@",
-)
-_SYSTEM_ALERT_SUBJECT = re.compile(
-    r"^(?:(?:Workbench\s+API|API|System|Staging)\s+health\b|"
-    r"(?:Daily\s+)?(?:Workbench\s+API\s+)?health\s+(?:check|alert|report)\b|"
-    r"ALERT:|In\s+Progress\s+Seal\s+has\s+no\s+agent\s+run\b|"
-    r"UAT\s+(?:BC|Business\s+Central)\s+(?:scheduled\s+)?sync\s+has\s+not\s+(?:refreshed|run)\b|"
-    r"PLX\s+required\s+CI\s+red:|"
-    r"Microsoft\s+365\s+security:\s+You\s+have\s+messages\s+in\s+quarantine\b|"
-    r"\[ACTION\].*Stage\s+Rail\s+loop\b|"
-    r"\[(?:VMC|TRADING|COMPUTE|OPS|SYSTEM|MONITOR(?:ING)?|CI|WATCHDOG|INFRA|DB|BACKUP)\s+ALERT\]|"
-    r"\[STAGING\s*(?:→|->)\s*[^\]]+\]|"
-    r"(?:Second\s+Brain\s+Compile|Knowledge\s+Lint|Dispatch\s+Ingest)\s+failed\b|"
-    r"Synchronization\s+Log\s*:\s*$|"
-    r"Certificate\s+Exchange\s+Local\s+Response\s+Expiration\s+Warning\b|"
-    r"Your\s+password\s+expires\s+soon\b|"
-    r"Action\s+needed:\s+your\s+work\s+password\s+expires\b|"
-    r"QC\s+Morning\s+Headcount\s+Logged\b|"
-    r"\[[^\]]+\]\s+Possible\s+valid\s+secrets\s+detected\b|"
-    r"Automated(?:\s+(?:daily|weekly|hourly|staging|uat|system|health|stage\s+rail|qc|it|ops|monitoring|sync))*\s+"
-    r"(?:health\s+)?(?:alert|notice|check|report)\s*:|"
-    r"Automated\s+QC\s+notice\b|"
-    r"Microsoft\s+quarantine\s+notice:|"
-    r"NetFusion\s+Designs\s+automated\s+notice:|"
-    r"Password-expiry\s+notice\b|"
-    r"Portal-to-BC\s+sync\s+has\s+not\s+(?:run|refreshed)\b|"
-    r"UAT\s+BC\s+sync\s+has\s+not\s+(?:run|refreshed)\b|"
-    r"Power\s+Automate\s+(?:disabled|suspended|failed|turned\s+off)\b)",
-    re.IGNORECASE,
-)
-_SYSTEM_ALERT_INLINE = re.compile(
-    r"\b(?:email-relay\s+job\s+failed|"
-    r"(?:UAT\s+(?:BC|Business\s+Central)|Portal-to-BC)\s+(?:scheduled\s+)?sync\s+has\s+not\s+(?:run|refreshed)|"
-    r"(?:unavailable\s+)?Workbench\s+API(?:\s+staging)?\s+relations|"
-    r"Daily\s+(?:Workbench\s+API\s+)?health\s+(?:check|alert)\b|"
-    r"(?:Mission\s+Control\s+)?PR\s+merge[- ]class(?:\s+gate)?|"
-    r"merge[- ]class\s+gate|"
-    r"(?:staging|uat)\s+(?:sync|relay|health|monitor(?:ing)?)\s+(?:alert|failure|failed|error|has\s+not\s+run)|"
-    r"(?:Second\s+Brain\s+Compile|Knowledge\s+Lint|Dispatch\s+Ingest)\s+failed|"
-    r"failed\s+\d+\s+consecutive\s+runs|"
-    r"backup\s+restore\s+test\s+failed|"
-    r"(?:silent|stale)\s+compute\s+worker|"
-    r"orphan\s+paper\s+positions|"
-    r"Microsoft\s+365\s+security:\s+You\s+have\s+messages\s+in\s+quarantine|"
-    r"quarantine\s+digest|"
-    r"system\s+health\s+check|"
-    r"plx-[a-z0-9._-]+\.(?:service|timer)|"
-    r"(?:disk_used|served_lag|capture_lag|freshness_lag):[a-z0-9._-]+|"
-    r"status\s+page\s+at\s+https?://[^\s]+/ops|"
-    r"systemd\s+(?:unit|service|timer)\s+(?:failed|inactive|degraded|down|alert|skipped)|"
-    r"ExecCondition|"
-    r"re-?mailed\s+every\s+\d+\s*h|"
-    r"power\s+automate\s+disabled\s+one\s+of\s+your\s+flows|"
-    r"disabled\s+one\s+of\s+your\s+flows|"
-    r"microsoft\s+flow\s+(?:disabled|failed|alert|notification)|"
-    r"(?:no\s+reply\s*:\s*)?this\s+is\s+an?\s+(?:automated|automatic)\s+"
-    r"(?:(?:critical|high|warning|ops|system|staging|uat|monitoring|health|backup|disk|dev)\s+)*"
-    r"(?:alert|warning|notice)|"
-    r"stale\s+physical\s+backup|"
-    r"stage\s+rail\s+(?:route\s+[a-z0-9]+\s+promotion|loop)|"
-    r"automated\s+(?:daily|weekly|hourly|staging|uat|system|health|it|ops|monitoring|sync)\s+"
-    r"(?:health\s+)?(?:alert|warning|notice|digest|report))\b",
-    re.IGNORECASE,
-)
-_NOREPLY_SYSTEM_SIGNAL = re.compile(
-    r"\b(?:flow|power\s+automate|systemd|\.service|disk_used|ops\s+alert|monitoring|health\s+check|"
-    r"quarantine|password\s+expir|security\s+alert|ci\s+red|digest|disabled\s+one\s+of\s+your|"
-    r"stale\s+physical\s+backup|(?:automated|automatic)\s+(?:ops\s+|system\s+|critical\s+)?alert|"
-    r"consecutive\s+runs|compute\s+worker|market\s+data\s+stale)\b",
-    re.IGNORECASE,
-)
-_SELF_ALERT_SIGNAL = re.compile(
-    r"(?:\[[A-Z0-9 _-]*ALERT\]|\b(?:failed\s+\d+\s+consecutive\s+runs|synchronization\s+log|"
-    r"expiration\s+warning|watchdog|cron\s+job|disk_used|backup\s+(?:failed|restore)|"
-    r"systemd|automatic\s+alert|automated\s+(?:critical\s+|ops\s+|system\s+)?alert)\b)",
-    re.IGNORECASE,
-)
-_NOOP_MODEL_SUMMARY_RE = re.compile(
-    r"\b(?:no\s+reply\s*(?::|(?:is\s+)?(?:needed|required|necessary|wanted))|"
-    r"needs\s+no\s+reply|"
-    r"so\s+no\s+reply|"
-    r"this\s+is\s+an?\s+automatic\s+(?:(?:critical|ops|system)\s+)?(?:alert|warning|notice)|"
-    r"no\s+(?:action|response|follow[- ]?up|further\s+action)\s+(?:is\s+)?(?:needed|required|necessary)|"
-    r"nothing\s+to\s+do|"
-    r"(?:reply|message|email|body)\s+is\s+(?:blank|empty)|"
-    r"fyi\s+only|"
-    r"for\s+your\s+information\s+only)\b",
-    re.IGNORECASE,
-)
-_SYSTEM_ALERT_SUFFIX = re.compile(r":\s*ALERT\s*$", re.IGNORECASE)
 _ANGLE_ADDR = re.compile(r"<([^>\s]+@[^>\s]+)>")
 
 
-def is_noop_model_summary(text: Any) -> bool:
-    """True when model summary/note prose itself states that no reply or action is needed."""
-    cleaned = str(text or "").strip()
-    return bool(cleaned and _NOOP_MODEL_SUMMARY_RE.search(cleaned))
-
-
 def _bare_email(sender: Any) -> str:
+    """A sender as its bare address, lower case ("Ana <ana@x.example>" -> "ana@x.example")."""
     raw = str(sender or "").strip().lower()
     if not raw:
         return ""
@@ -499,86 +376,15 @@ def _bare_email(sender: Any) -> str:
     return m.group(1).strip() if m else raw
 
 
-def is_automated_system_alert(
-    sender: Any = "",
-    subject: Any = "",
-    summary: Any = "",
-    note: Any = "",
-    message: Any = "",
-    recipients: Any = None,
-) -> bool:
-    """Shared automated IT/system monitoring filter reused by Assist readings, Assist matters,
-    Assist waits, Assist inbox, Autopilot prepared cards, and Home Needs-you. Catches
-    staging/UAT health checks, email-relay failures, UAT/Portal BC sync alerts,
-    quarantine/password-expiry/CI notices, self-addressed system alerts, and cos@petrasoap.com
-    automated Mission Control/VMC/staging alerts without hiding genuine customer, supplier,
-    or staff business messages."""
-    addr = _bare_email(sender)
-    subj = str(subject or "").strip()
+def is_own_alarm(subject: Any) -> bool:
+    """A mail our own alarm mailer sent (``operating.ops_notify`` stamps its subject with
+    ``SUBJECT_PREFIX``; it is sent from a person's mailbox): the Workbench's own provenance
+    mark, never a guess at what a message is. Every other message is read by the model, which
+    decides whether it needs an act (audit 12-08 F4: sender lists and subject/body regexes
+    dropped real asks: a supplier's "ALERT: carrier strike, your PO delayed", QC calibration
+    overdue notices)."""
     from operating.ops_notify import SUBJECT_PREFIX
-    if any(str(t or "").lstrip().startswith(SUBJECT_PREFIX) for t in (subject, summary, note, message)):
-        return True      # our own alarm mailer's mail (it is sent from a person's mailbox): an alarm, never their ask
-    summ = str(summary or "").strip()
-    note_text = str(note or "").strip()
-    msg_text = str(message or "").strip()
-    if not (subj or summ or note_text or msg_text or addr):
-        return False
-    for text in (subj, summ, note_text):
-        if text and (_SYSTEM_ALERT_SUBJECT.search(text) or _SYSTEM_ALERT_INLINE.search(text)):
-            return True
-    if msg_text:
-        head = msg_text[:2000]
-        if _SYSTEM_ALERT_SUBJECT.search(head) or _SYSTEM_ALERT_INLINE.search(head):
-            return True
-    if addr and recipients is not None:
-        recips = {_bare_email(r) for r in (recipients if isinstance(recipients, (list, tuple, set, frozenset)) else (recipients,)) if _bare_email(r)}
-        if recips and recips == {addr}:
-            combined = f"{subj} {summ} {note_text} {msg_text[:800]}"
-            if _SELF_ALERT_SIGNAL.search(combined):
-                return True
-    if addr in _SYSTEM_ALERT_SENDERS:
-        if addr != "cos@petrasoap.com":
-            return True
-        low = f"{subj} {summ} {note_text} {msg_text}".lower()
-        if (
-            _SYSTEM_ALERT_SUFFIX.search(subj)
-            or "health" in low
-            or "scheduled sync" in low
-            or "has no agent run" in low
-            or "required ci red" in low
-            or "uat bc sync" in low
-            or "uat business central sync" in low
-            or "portal-to-bc sync" in low
-            or "email-relay" in low
-            or "merge-class" in low
-            or "merge class" in low
-            or "pr merge" in low
-            or "workbench api" in low
-            or "vmc alert" in low
-            or "second brain compile" in low
-            or "knowledge lint" in low
-            or "dispatch ingest" in low
-            or "consecutive runs" in low
-        ):
-            return True
-    if any(addr.startswith(prefix) for prefix in _SYSTEM_ALERT_PREFIXES):
-        return True
-    if any(addr.startswith(prefix) for prefix in _GENERIC_NOREPLY_PREFIXES):
-        combined = f"{subj} {summ} {note_text} {msg_text[:800]}"
-        if _NOREPLY_SYSTEM_SIGNAL.search(combined):
-            return True
-    if addr in ("support@github.com", "noreply@github.com", "notifications@github.com"):
-        low = f"{subj} {summ} {note_text} {msg_text[:500]}".lower()
-        if "secret" in low or "security" in low or "alert" in low or "ci " in low or "merge-class" in low:
-            return True
-    return False
-
-
-def is_system_alert_mail(sender: Any, subject: Any, summary: Any = "") -> bool:
-    """Whether an email is an automated internal system monitoring, IT, quarantine, CI,
-    password-expiry, or Stage Rail alert that should be classified as automated/bulk rather
-    than polluting an employee's Assist queue."""
-    return is_automated_system_alert(sender=sender, subject=subject, summary=summary)
+    return str(subject or "").lstrip().startswith(SUBJECT_PREFIX)
 
 
 def screened(text: str, subject: str) -> str:
@@ -1162,48 +968,64 @@ def parse(reply: Any, batch: Sequence[Mapping[str, Any]]) -> list[Optional[dict]
     return out
 
 
-def claude_read(model: str, *, seconds: float = SECONDS,
-                call: Optional[Callable[..., Any]] = None) -> Read:
-    """One ``claude -p`` turn per batch, no tools, no settings, on the Workbench's own
-    access-token config (``chat_ask_model``; nothing is called when it fails
-    ``credential_path_safe``), the prompt masked. Every call goes to the model ledger."""
+def claude_call(model: str, system: str, prompt: str, *, feature: str = FEATURE,
+                seconds: float = SECONDS, call: Optional[Callable[..., Any]] = None,
+                on_reply: Optional[Callable[[Mapping[str, Any]], None]] = None
+                ) -> Optional[str]:
+    """One ``claude -p`` turn, no tools, no settings, on the Workbench's own access-token
+    config (``chat_ask_model``; nothing is called when it fails ``credential_path_safe``),
+    ``system`` as the cached system prompt, ``prompt`` masked on stdin: the answer's text, or
+    None (a failed call, said in the model ledger under ``feature``). The reading model's one
+    call, used by the readings, the settle judge (``assist_settle``) and the tile check
+    (``operator_api.tile_refresh``). ``on_reply``: given the whole reply of a call that
+    answered (its stated cost, ``total_cost_usd``)."""
     from operating import chat_ask_model as cam
+    from operating import humanize, model_ledger
+    from operating.agent_environment import agent_environment
+    from operating.card_text import mask_served
     run = call or subprocess.run
-
-    def read(batch: Sequence[Mapping[str, Any]]) -> Optional[Sequence[Any]]:
-        from operating import humanize, model_ledger
-        from operating.agent_environment import agent_environment
-        from operating.card_text import mask_served
-        exe = os.environ.get(cam.BINARY_ENV) or cam.BINARY
-        home = os.environ.get(cam.HOME_ENV) or cam.CLAUDE_HOME
-        if not cam.credential_path_safe(exe, home):
-            log.error("readings: the model's config is not safe; nothing called")
-            return None
-        sys_prompt = system_prompt()
-        prompt = mask_served(batch_lines(batch))
-        argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
-                "--max-turns", "1", "--output-format", "json",
-                "--system-prompt", sys_prompt, "--exclude-dynamic-system-prompt-sections",
-                "--model", model]
+    exe = os.environ.get(cam.BINARY_ENV) or cam.BINARY
+    home = os.environ.get(cam.HOME_ENV) or cam.CLAUDE_HOME
+    if not cam.credential_path_safe(exe, home):
+        log.error("%s: the model's config is not safe; nothing called", feature)
+        return None
+    prompt = mask_served(prompt)
+    argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
+            "--max-turns", "1", "--output-format", "json",
+            "--system-prompt", system, "--exclude-dynamic-system-prompt-sections",
+            "--model", model]
+    started = time.monotonic()
+    try:
         env = dict(agent_environment(os.environ))
         env["HOME"] = home
         env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
-        started = time.monotonic()
-        try:
-            done = run(argv, input=prompt, capture_output=True, text=True, timeout=seconds,
-                       env=env, cwd=humanize.neutral_dir(), start_new_session=True)
-            reply = json.loads(done.stdout or "{}")
-        except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
-            model_ledger.record(FEATURE, prompt=prompt, ok=False,
-                                seconds=time.monotonic() - started, reason=type(exc).__name__)
-            return None
-        good = isinstance(reply, dict) and not reply.get("is_error") \
-            and isinstance(reply.get("result"), str)
-        turns, tokens = model_ledger.usage_of(reply)
-        model_ledger.record(FEATURE, prompt=prompt, ok=good, turns=turns, tokens=tokens,
-                            seconds=time.monotonic() - started)
-        return parse(reply["result"], [{**m, "text": mask_served(m["text"])} for m in batch]
-                     ) if good else None
+        done = run(argv, input=prompt, capture_output=True, text=True, timeout=seconds,
+                   env=env, cwd=humanize.neutral_dir(), start_new_session=True)
+        reply = json.loads(done.stdout or "{}")
+    except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
+        model_ledger.record(feature, prompt=prompt, ok=False,
+                            seconds=time.monotonic() - started, reason=type(exc).__name__)
+        return None
+    good = isinstance(reply, dict) and not reply.get("is_error") \
+        and isinstance(reply.get("result"), str)
+    turns, tokens = model_ledger.usage_of(reply)
+    model_ledger.record(feature, prompt=prompt, ok=good, turns=turns, tokens=tokens,
+                        seconds=time.monotonic() - started)
+    if good and on_reply is not None:
+        on_reply(reply)
+    return reply["result"] if good else None
+
+
+def claude_read(model: str, *, seconds: float = SECONDS,
+                call: Optional[Callable[..., Any]] = None) -> Read:
+    """One ``claude_call`` per batch with the reading rubric; every call goes to the model
+    ledger."""
+
+    def read(batch: Sequence[Mapping[str, Any]]) -> Optional[Sequence[Any]]:
+        from operating.card_text import mask_served
+        got = claude_call(model, system_prompt(), batch_lines(batch), seconds=seconds, call=call)
+        return parse(got, [{**m, "text": mask_served(m["text"])} for m in batch]
+                     ) if got is not None else None
     return read
 
 
@@ -1387,10 +1209,8 @@ def prepare(pg: Any, s: str, page: Sequence[dict[str, Any]], covered: int, staff
         if m.get("bulk"):
             whys.append("bulk")
             continue
-        recips = list(m.get("to") or ()) + list(m.get("cc") or ())
-        if is_automated_system_alert(sender=m.get("sender"), subject=m.get("subject"),
-                                     recipients=recips):
-            whys.append("system_noise")
+        if is_own_alarm(m.get("subject")):
+            whys.append("own_alarm")
             continue
         text, why = texts.get((m["handle"], m["oid"]), (None, "no_text"))
         if text is None:
@@ -1399,10 +1219,6 @@ def prepare(pg: Any, s: str, page: Sequence[dict[str, Any]], covered: int, staff
         own, left = own_text(text, mail=m["view"] == "emails")
         if _WORD.search(own) is None:
             whys.append("empty")
-            continue
-        if is_automated_system_alert(sender=m.get("sender"), subject=m.get("subject"),
-                                     message=own[:2000], recipients=recips):
-            whys.append("system_noise")
             continue
         why = screened(own, m["subject"])
         if not why:

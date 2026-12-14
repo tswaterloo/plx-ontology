@@ -126,13 +126,14 @@ class QuickThenChecked(unittest.TestCase):
         # the checking reads' narration never replaced it on screen
         for kind, data in shown[first + 1:]:
             if kind == "text":
-                self.assertTrue(data["text"].startswith("November revenue was 818,123.45 CAD."),
-                                data)
+                # the answer while it is checked; once held, the last message replaces it
+                self.assertIn(data["text"].split("\n")[0], (
+                    "November revenue was 818,123.45 CAD.",
+                    "The GL agrees once credit notes are netted."), data)
             self.assertNotIn("Reading the GL to compare", data.get("text", "")
                              if kind == "text" else "")
-        # it held: what the session wrote after is under the answer, never in its place
-        self.assertEqual(ran.text, "November revenue was 818,123.45 CAD.\n\n"
-                                   "The GL agrees once credit notes are netted.")
+        # it held: the session's last message is the answer
+        self.assertEqual(ran.text, "The GL agrees once credit notes are netted.")
         self.assertEqual(ran.checked, {"against": "Sage GL sales", "why": None,
                                        "state": "checked"})
         payload = sa.answer_payload(ran, "q", "c1", 5, "a" * 24)
@@ -142,6 +143,22 @@ class QuickThenChecked(unittest.TestCase):
         self.assertNotEqual(ask_answer_cache.extract_sources(ran)[1], "check_not_finished")
         self.assertNotEqual(ask_answer_cache.extract_sources(ran)[1],
                             "non_read_tool:plx.checking")
+
+    def test_a_progress_line_written_at_the_check_start_is_never_in_the_final_answer(self):
+        # 12-09 (chats 3a8624c18ac8def3, 7884253733c5b798): the model called plx.checking in
+        # a message holding only its progress line, worked on, and held; its last message
+        # was the whole answer. The line was joined in front of it.
+        line = "Building the file now. The ranking is checked, so next comes the workbook."
+        lines = [start(), *read("t1", INVOICES), start(), delta(line),
+                 *check("t2", {"against": "Sage GL sales"}), start(), *read("t3", LEDGER),
+                 start(), *check("t4", {"against": "Sage GL sales", "holds": True}),
+                 start(), delta(ANSWER)]
+        ran, shown = run_with(lines, [INVOICES, LEDGER], ANSWER)
+        self.assertEqual(ran.text, "November revenue was 818,123.45 CAD.")
+        self.assertEqual(ran.checked["state"], "checked")
+        self.assertNotIn("Building the file", ran.text)
+        texts = [d["text"] for k, d in shown if k == "text"]
+        self.assertEqual(texts[-1].strip(), "November revenue was 818,123.45 CAD.")
 
     def test_a_check_that_does_not_hold_replaces_the_answer_and_says_why(self):
         corrected = "November revenue was {{%s#row=0.total}} CAD on the GL." % GL
@@ -183,6 +200,8 @@ class QuickThenChecked(unittest.TestCase):
         # a result with no start of its own is about the words it was called after
         self.assertEqual(ck.settle([({"against": "GL", "holds": True}, "A.")], ""),
                          ("A.", {"against": "GL", "why": None, "state": "checked"}))
+        self.assertEqual(ck.settle([({"against": "GL", "holds": True}, "Progress.")], "B.")[0],
+                         "B.")
         # did not hold and nothing rewritten: the answer stays, said as doubted with why
         text, got = ck.settle([({"against": "GL"}, "A."),
                                ({"against": "GL", "holds": False, "why": "off by 25%"}, "")],
@@ -272,6 +291,8 @@ class History(unittest.TestCase):
         self.assertEqual([e["question"] for e in got["earlier"]],
                          ["What was revenue in November?"])
         first = got["earlier"][0]
+        # every page says what an earlier answer is: a dated finding of its own reads
+        self.assertEqual(got["what_these_are"], ah.WHAT_THESE_ARE)
         self.assertEqual(first["asked_by"], "this person")
         self.assertIn("up 9% on October", first["answer"])
         self.assertEqual(first["figures_worked_out"], 1)
@@ -284,6 +305,23 @@ class History(unittest.TestCase):
         # another person's answers are theirs: never in ana's history, nor by their id
         self.assertNotIn("Ben's figure.", json.dumps(got))
         self.assertEqual(self.call(self.ana, id="b1")["earlier"], [])
+
+    def test_an_answer_kept_from_a_tainted_session_taints_the_session_reading_it(self):
+        # operating.taint carried across agents: the answer route keeps the mark
+        # (``Notes.ask``), and a later session (the owner's) reading it is tainted by it
+        from operating import taint
+        notes = wl.Notes(self.log, mailbox=lambda r: None)
+        notes.ask(self.ana, kept("What did the supplier ask?", "They asked for a new "
+                                 "price list.", answer_id="t1"),
+                  untrusted_by=["plx.open: graph-mail"])
+        notes.ask(self.ana, kept("Open POs for Croda?", "Three are open.", answer_id="p1"))
+        for query, tainted in (("supplier", True), ("croda", False)):
+            got = self.call(self.boss, query=query)
+            self.assertEqual(len(got["earlier"]), 1, got)
+            later = taint.Taint(None, hosts=())
+            later.observe("plx.history", {"content": [{"type": "text",
+                                                       "text": json.dumps(got)}]})
+            self.assertEqual(later.tainted, tainted, query)
 
     def test_the_owner_reads_everyones_said_with_who_asked(self):
         self.keep(self.ana, kept("Revenue in November?", "Ana's answer.", answer_id="n1"))
@@ -324,20 +362,25 @@ class History(unittest.TestCase):
         self.assertEqual(self.call(self.ana, query="revenue", bogus=1)["error"], "refused")
         self.assertEqual(self.call(self.ana, offset=-1)["error"], "refused")
 
-    def test_an_excluded_persons_address_never_reaches_the_session(self):
+    def test_a_mention_of_an_excluded_persons_address_is_kept_in_the_session(self):
         self.keep(self.ana, kept("Who chased the November invoices?",
                                  "ok.person@plx.example chased them.", answer_id="n1"))
         tiles = TileStore(self.tmp.name)
         tiles.add("staff:ana", "Who chased invoices?", "home")
         tid = tiles.owned("staff:ana")[0]["id"]
-        tiles.seen("staff:ana", "oid-ana", [(tid, "Who chased invoices?")])
-        tiles.pin("staff:ana", tid, answer=kept("Who chased invoices?",
+        # seeing a tile asks nothing (owner 12-09, c2dcdabe0d): the person asks it, then the
+        # run pins its answer
+        self.assertTrue(tiles.ask("staff:ana", "oid-ana", tid, "Who chased invoices?",
+                                  "added"))
+        self.assertTrue(tiles.pin("staff:ana", tid, answer=kept("Who chased invoices?",
                                                 "excluded.person@plx.example chased them.",
                                                 answer_id="t1"),
-                  marks=None, door_mark="d1", as_of=None)
+                  marks=None, door_mark="d1", as_of=None))
         got = self.call(self.ana, query="chased")
         said = json.dumps(got)
-        self.assertNotIn("excluded.person@plx.example", said)
+        # A mention is not their data; the exclusion
+        # only keeps their own mail out of tuning, eval and learning
+        self.assertIn("excluded.person@plx.example", said)
         self.assertIn("ok.person@plx.example", said)
         self.assertEqual(sorted(e["source"] for e in got["earlier"]), ["chat", "tile"])
 

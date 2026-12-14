@@ -94,6 +94,17 @@ class SourcesBack(unittest.TestCase):
         self.assertEqual(_tf(batches["backs"]), [{"text": "Only 59 of the 150 unmade batches have "
                                                      "a formula.", "figures": ["59", "150"]}])
 
+    def test_a_one_row_result_never_backs_a_one_by_its_row_count(self):
+        # 12-09 supplier answer: a 1-row lots read (6.44 KG) backed "1% salicylic acid" and
+        # "about 1 kg per litre" by its row count; its 6.44 still backs its own sentence
+        ans = _answer([_item("sql://" + "e1" * 10, "Computed from lots (1 row)", "Query")])
+        ans["direct_answer"] += ("\n\nTheir formulas use 0.5% and 1% salicylic acid.\n\n"
+                                 "We have 6.44 kg in one lot.")
+        ans["cited"].append({"about": "lots", "result": "sql://" + "e1" * 10, "records": 1,
+                             "columns": ["kind", "qty", "unit"], "rows": [["lot", "6.44", "KG"]]})
+        (lots,) = aq.present(ans)["evidence"]
+        self.assertEqual([b["figures"] for b in lots["backs"]], [["6.44"]])
+
     def test_a_record_marks_its_own_number_never_another_records_in_its_row(self):
         # 12-05 order-risk answer: OR1000154221's rows also hold the 7 other orders' numbers
         ans = _answer([_item("api://public.sales_order/1", "Portal sales order SO-1001")])
@@ -179,9 +190,11 @@ class SourcesBack(unittest.TestCase):
                                 "94 are already past due", "Stock on hand is 0 for 3", "status"])
         self.assertNotIn("open_due_2w", [f["column"] for f in orders["facts"]])
 
-    def test_a_kept_title_reads_in_plain_words(self):
-        ans = _answer([_item("api://sage.oe_order_header/1", "Sage oe order header W1000005571 · Calgary", "Sage")])
-        self.assertEqual(aq.present(ans)["evidence"][0]["title"], "Sage sales order W1000005571 · Calgary")
+    def test_a_kept_title_retains_the_original_record_and_system(self):
+        for system in ("Portal", "Sage"):
+            title = f"{system} oe order header W1000005571 · Calgary"
+            ans = _answer([_item(f"api://{system.lower()}.oe_order_header/1", title, system)])
+            self.assertEqual(aq.present(ans)["evidence"][0]["title"], title)
 
     def test_a_figure_no_source_holds_is_claimed_by_none(self):
         got = aq.present(_answer([_item(LOTS, "Computed from lots", "Query"),
@@ -189,6 +202,19 @@ class SourcesBack(unittest.TestCase):
         claimed = {f for it in got["evidence"] for b in it["backs"] for f in b["figures"]}
         self.assertNotIn("T-7866", claimed)
         self.assertNotIn("2026", claimed)
+
+    def test_a_list_item_marker_is_never_a_backed_sentence(self):
+        """12-09 walk: "1." of a numbered list was split off as a sentence holding the
+        figure 1, backed by every source holding a 1, and the app marked it inside
+        "the 1.25 rate". The list's items are the sentences; their markers are syntax."""
+        from operator_api import ask_backs
+        text = ("Here is the memo.\n\n1. Fhernandosh is down 11.3% to 1,226,842.47 CAD.\n"
+                "2) Thames rose 184.3%.\n- 3 bills came late.\n\n"
+                "USD bills are converted at the 1.25 rate.")
+        self.assertEqual([s[4] for s in ask_backs._sentences(text)],
+                         ["Fhernandosh is down 11.3% to 1,226,842.47 CAD.",
+                          "2) Thames rose 184.3%.", "- 3 bills came late.",
+                          "USD bills are converted at the 1.25 rate."])
 
     def test_unexpected_shapes_fail_closed(self):
         odd = _answer([{"handle": None, "title": None}, _item(LOTS, "x", "Query")])
@@ -305,14 +331,14 @@ class EachSourceIsItsOwnRecord(unittest.TestCase):
 
     LOT_ROWS = "sql://" + "e8" * 10
     ITEMS = "sql://" + "d6" * 10
-    LOT = "api://public.receipt_raw_material/%7B%22id%22%3A12491%7D@5a1c-131078"
-    BLANK = "api://public.receipt_raw_material/%7B%22id%22%3A12389%7D@5a1c-44969"
+    LOT = "api://public.receipt_raw_material/%7B%22id%22%3A12491%7D@5a1c29f59e06162d-131078"
+    BLANK = "api://public.receipt_raw_material/%7B%22id%22%3A12389%7D@5a1c29f59e06162d-44969"
     PRODUCT = "bc://production/co/items/277e@ae95-169736"
     TEXT = ("| Material | Held lot | Stock on hand |\n|---|---|---|\n"
             "| R-0433 SLES | 14780-14781, quarantined (received 30 Nov 2026) | -640.6 kg |\n\n"
             "R-0322 has a held lot too.")
 
-    def _answer(self, lot_version: str = "@5a1c-131078") -> dict:
+    def _answer(self, lot_version: str = "@5a1c29f59e06162d-131078") -> dict:
         lot = self.LOT.split("@")[0] + lot_version
         return {
             "direct_answer": self.TEXT,
@@ -352,8 +378,179 @@ class EachSourceIsItsOwnRecord(unittest.TestCase):
         self.assertEqual(product["read_in"], [1])     # the item's own row only
         self.assertIn("on_hand", cols)
 
+    def test_distinct_source_fragments_and_opaque_suffixes_keep_their_own_rows(self):
+        version = "@0123456789abcdef-1"
+        for first, second in (
+            ("graph-mail://box/m@v#attachment=a", "graph-mail://box/m@v#attachment=b"),
+            ("graph-mail://box/m@v", "graph-mail://box/m@v#attachment=a"),
+            ("graph-mail://box/m@old", "graph-mail://box/m@new"),
+            ("graph-mail://people/person/a@one.invalid", "graph-mail://people/person/a@two.invalid"),
+            ("sharepoint://drive/file@x#page=1", "sharepoint://drive/file@x#page=2"),
+            ("api://a/b@5a1c-1", "api://a/b@5a1c-2"),
+            ("api://a/b" + version + "#amount", "api://a/b" + version + "#tax"),
+        ):
+            with self.subTest(first=first):
+                answer = {"direct_answer": "Two sources.",
+                          "evidence": [_item(first, "First"), _item(second, "Second")],
+                          "cited": [{"columns": ["citation"], "rows": [[h]]}
+                                    for h in (first, second)]}
+                got = aq.present(answer)
+                self.assertEqual([item["read_in"] for item in got["evidence"]], [[0], [1]])
+                self.assertEqual(got["direct_answer"], "Two sources.")
+
+
+    def test_exact_primary_wins_across_reads_with_all_its_rows_and_reopens(self):
+        from copy import deepcopy
+        a = self._answer()
+        stale = deepcopy(a["cited"][0])
+        stale["rows"][0][0] = "34567-34568"
+        stale["rows"][0][-1] = self.LOT.partition("@")[0] + "@0123456789abcdef-1"
+        stale["rows"][0][2] = "Earlier"
+        extra = deepcopy(a["cited"][0])
+        extra["rows"] = [[*extra["rows"][0]], [*extra["rows"][0]]]
+        a["cited"] = [stale, a["cited"][0], extra]
+        got = aq.present(a)
+        lot = got["evidence"][0]
+        self.assertEqual(lot["title"], "Lot 14780-14781 · R-0433")
+        self.assertEqual(lot["read_in"], [1, 2])
+        self.assertNotIn("Earlier", [f["value"] for f in lot["facts"]])
+        before = deepcopy(got["evidence"])
+        self.assertEqual(aq.present(got)["evidence"], before)
+
+    def test_ambiguous_versions_never_fall_back_to_title_or_first_result(self):
+        from copy import deepcopy
+        a = self._answer(lot_version="@0123456789abcdef-1")
+        second = deepcopy(a["cited"][0])
+        second["rows"][0][-1] = self.LOT.partition("@")[0] + "@0123456789abcdef-2"
+        a["cited"].append(second)
+        lot = aq.present(a)["evidence"][0]
+        self.assertEqual(lot["title"], "Lot R-0433")
+        self.assertEqual((lot["read_in"], lot["facts"], lot["backs"]), ([], [], []))
+
+    def test_primary_only_duplicates_and_no_prose_identity(self):
+        for cols, row in (
+            (["handle", "file_handle", "notes"], [self.BLANK, self.LOT, self.LOT]),
+            (["handle", "citation"], [None, self.LOT]),
+            (["handle", "HANDLE"], [self.LOT, self.BLANK]),
+            (["handle", "handle"], [self.LOT, self.LOT]),
+            (["notes"], [self.LOT]),
+        ):
+            with self.subTest(cols=cols):
+                a = {"direct_answer": "Read.", "cited": [{"columns": cols, "rows": [row]}],
+                     "evidence": [_item(self.LOT, "Source")]}
+                self.assertEqual(aq.present(a)["evidence"][0]["read_in"], [])
+
+    def test_single_spelling_matches_all_lines_but_never_a_different_fragment(self):
+        from operator_api.ask_backs import _Rows, _citing
+        base = "api://a/item@name"
+        rows = _Rows({"columns": ["handle"], "rows": [
+            [base + "@0123456789abcdef-1#amount"], [base + "@0123456789abcdef-1#amount"],
+            [base + "@0123456789abcdef-1#tax"], [base + "@0123456789abcdef-1"]]})
+        self.assertEqual(_citing([rows], base + "@fedcba9876543210-2#amount"), {0: [0, 1]})
+
+    def test_file_search_and_saved_sql_row_remain_separate(self):
+        file = "sharepoint://drive/item@tag#page=2"
+        saved = LOTS + "#saved=1.9." + "a"*64
+        a = _answer([_item(file, "File", "File"), _item(saved, "Saved", "Query")])
+        a["cited"].append({"columns": ["file_handle", "note"], "rows": [[file, saved]]})
+        file_item, sql = aq.present(a)["evidence"]
+        self.assertEqual(file_item["read_in"], [3])
+        self.assertEqual(sql["read_in"], [0])
+        self.assertEqual([b["figures"] for b in sql["backs"]], [["16"]])
+
+    def test_real_search_union_selects_per_hit_and_reopens(self):
+        from copy import deepcopy
+        from operator_api import simple_ask
+        a, b, c, d = (f"sharepoint://drive/{n}@tag" for n in "abcd")
+        web = "https://example.invalid/file"
+        sql_slots = []
+        tables, _ = simple_ask._cited([
+            {"name": "plx.search", "result": {"documents": [
+                {"citation": a, "handle": d}, {"file_handle": b}, {"url": web}]}},
+            {"name": "plx.search", "result": {"documents": [
+                {"handle": c}, {"citation": b}]}},
+            {"name": "plx.sql", "result": {"columns": ["handle", "citation"],
+                                           "rows": [{"cells": [d, a]}]}},
+        ], sql_tables=sql_slots)
+        self.assertEqual(sql_slots, [2])
+        answer = {"direct_answer": "Read.", "cited": tables, "_sql_tables": sql_slots,
+                  "evidence": [_item(h, "File", "File") for h in (a, b, c, d, web)]}
+        got = aq.present(answer)
+        self.assertEqual([it["read_in"] for it in got["evidence"]], [[0], [0, 1], [1], [2], [0]])
+        before = deepcopy(got["evidence"])
+        self.assertEqual(aq.present(deepcopy(got))["evidence"], before)
+
+    def test_declared_aliases_do_not_rejoin_an_unrelated_code(self):
+        from operator_api import simple_ask
+        for field, handle in (
+            ("record_handle", self.LOT), ("document_handle", "sharepoint://d/a@one"),
+            ("attachment_handle", "graph-mail://box/m@tag#attachment=item"),
+            ("web_url", "https://example.invalid/file"),
+        ):
+            with self.subTest(field=field):
+                slots = []
+                tables, _ = simple_ask._cited([
+                    {"name": "plx.sql", "result": {"columns": [field, "item_code", "on_hand"],
+                        "rows": [{"cells": [handle, "Other", "13"]},
+                                 {"cells": [self.BLANK, "R-0433", "42"]}]}},
+                ], sql_tables=slots)
+                answer = {"direct_answer": "R-0433 has 42.", "cited": tables,
+                          "_sql_tables": slots, "evidence": [_item(handle, "Item R-0433"),
+                                                            _item(self.PRODUCT, "Item R-0433")]}
+                own, other = aq.present(answer)["evidence"]
+                self.assertEqual((own["read_in"], other["read_in"]), ([0], []))
+                for it in (own, other):
+                    self.assertNotIn("42", [f["value"] for f in it["facts"]])
+
+    def test_linked_order_cannot_claim_receipt_amount(self):
+        from operator_api import simple_ask
+        slots = []
+        tables, _ = simple_ask._cited([
+            {"name": "plx.sql", "result": {"columns": ["po_handle", "receipt_amount"],
+                "rows": [{"cells": [self.PRODUCT, "42"]}]}},
+        ], sql_tables=slots)
+        answer = {"direct_answer": "R-0433 has 42.", "cited": tables,
+                  "_sql_tables": slots, "evidence": [_item(self.PRODUCT, "Order R-0433")]}
+        order, = aq.present(answer)["evidence"]
+        self.assertEqual(order["read_in"], [0])
+        self.assertEqual((order["facts"], order["backs"]), ([], []))
+
+    def test_search_only_uses_normalized_hit_and_never_a_secondary_order(self):
+        from copy import deepcopy
+        from operator_api import ask_evidence, simple_ask
+        event = 'CalendarEvent:example:{"mailbox":"box","id":"a/b"}'
+        canonical = "calendar-event://box/a%2Fb"
+        hit = {"citation": event, "handle": self.BLANK}
+        self.assertEqual(ask_evidence._extract_from_mapping(hit, from_search=True)["handle"],
+                         canonical)
+        slots = []
+        tables, _ = simple_ask._cited([
+            {"name": "plx.search", "result": {"documents": [
+                hit, {"po_handle": self.PRODUCT, "snippet": "R-0433 has 42."}]}},
+        ], sql_tables=slots)
+        self.assertEqual(slots, [])
+        answer = {"direct_answer": "R-0433 has 42.", "cited": tables, "_sql_tables": slots,
+                  "evidence": [_item(canonical, "Event"), _item(self.BLANK, "Other"),
+                               _item(self.PRODUCT, "Order R-0433")]}
+        got = aq.present(answer)
+        calendar, other, order = got["evidence"]
+        self.assertEqual([calendar["read_in"], other["read_in"], order["read_in"]],
+                         [[0], [], []])
+        self.assertEqual(order["facts"], [])
+        self.assertFalse(any("42" in b["figures"] for b in order["backs"]))
+        self.assertEqual(aq.present(deepcopy(got))["evidence"], got["evidence"])
+
+    def test_profile_alone_never_overrides_a_legacy_primary_handle(self):
+        from operator_api import simple_ask
+        tables, _ = simple_ask._cited([{"name": "plx.sql", "result": {
+            "columns": ["handle", "citation"], "rows": [{"cells": [self.LOT, self.BLANK]}]}}])
+        self.assertIsNotNone(tables[0]["profile"])
+        a = {"direct_answer": "Read.", "cited": tables,
+             "evidence": [_item(self.LOT, "First"), _item(self.BLANK, "Other")]}
+        self.assertEqual([it["read_in"] for it in aq.present(a)["evidence"]], [[0], []])
+
     def test_another_version_of_the_record_is_the_same_record(self):
-        got = aq.present(self._answer(lot_version="@5a1c-999999"))
+        got = aq.present(self._answer(lot_version="@5a1c29f59e06162d-999999"))
         self.assertEqual(got["evidence"][0]["title"], "Lot 14780-14781 · R-0433")
         self.assertEqual(got["evidence"][0]["read_in"], [0])
 

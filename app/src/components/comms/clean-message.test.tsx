@@ -417,7 +417,7 @@ describe("Unified Sheet drawer stacking & MeetingSheet single title", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders Team Person drawer without duplicate visible name heading and reconciles Planner task count", async () => {
+  it("renders Team Person drawer without duplicate visible name heading and its own open counts (no fixed Planner read)", async () => {
     const vince = {
       key: "emp:vince",
       name: "Vince Alton",
@@ -466,7 +466,7 @@ describe("Unified Sheet drawer stacking & MeetingSheet single title", () => {
     );
 
     render(<TeamDashboard data={teamView} />);
-    await screen.findByText("6");
+    await screen.findByTestId("team-row");
     fireEvent.click(screen.getByTestId("team-row"));
     const drawer = await screen.findByTestId("evidence-drawer");
     // Top bar shows "Team member" (not a second visible "Vince Alton" heading); visible name appears once in hero header
@@ -475,9 +475,10 @@ describe("Unified Sheet drawer stacking & MeetingSheet single title", () => {
       .getAllByText("Vince Alton")
       .filter((el) => !el.className.includes("sr-only"));
     expect(visibleNameNodes).toHaveLength(1);
-    // Reconciled open counts match table row: 3 replies, 6 Planner tasks, 3 alerts (alerts 2 + tasks 1)
-    expect(drawer).toHaveTextContent("Open tasks 6");
-    expect(drawer).toHaveTextContent("Other alerts 3");
+    // the row's own counts (owner 12-09: the fixed planner_open built-in is not read): 1 task, 2 alerts
+    expect(drawer).toHaveTextContent("Open tasks 1");
+    expect(drawer).toHaveTextContent("Other alerts 2");
+    expect(vi.mocked(fetch).mock.calls.some(([u]) => String(u).includes("planner_open"))).toBe(false);
     vi.unstubAllGlobals();
   });
 });

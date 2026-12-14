@@ -4,12 +4,12 @@ One shared pure module used across Home, Needs you, Alerts, Insights, Ask, Assis
 daily per-surface truth check so every surface enforces the exact same business definitions:
 
 1. **One governed definition per business fact** (delegated directly to ``operating.measures``
-   so there is never a second copy of a predicate or ``measure_exclusions`` rule):
+   so there is never a second copy of a predicate):
    - ``late_po`` (``late_purchase_orders``: ``verdict = 'late'``; a BC pilot order is left
      out, as its ``bc_pilot`` parameter says),
-   - ``open_order`` (``open_orders``: open, live, not quote, not copy_of_record, not FileMaker
+   - ``open_order`` (``open_orders``: open, something owed, not quote, not copy_of_record, not FileMaker
      order-entry form),
-   - ``late_order`` (``late_orders``: open, ``days_late > 0``, live, not quote, not FileMaker
+   - ``late_order`` (``late_orders``: open, ``days_late > 0``, something owed, not quote, not FileMaker
      order-entry form),
    - ``overdue_invoice`` (``receivables_overdue_net``, each customer's overdue open invoices, for AR,
      ``payables_overdue`` for AP),
@@ -27,7 +27,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 import re
-from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
+from typing import Any, Iterable, Mapping, Optional, Sequence
 from urllib.parse import quote
 
 from operating import canonical_truth as ct
@@ -93,12 +93,12 @@ def late_po_where(alias: str = "") -> str:
 
 
 def open_order_where(alias: str = "") -> str:
-    """Governed SQL predicate for a live open sales order (``open_orders``)."""
+    """Governed SQL predicate for a open sales order with something owed (``open_orders``)."""
     return governed_where("open_orders", alias=alias)
 
 
 def late_order_where(alias: str = "") -> str:
-    """Governed SQL predicate for a live late sales order (``late_orders``)."""
+    """Governed SQL predicate for a late sales order with something owed (``late_orders``)."""
     return governed_where("late_orders", alias=alias)
 
 
@@ -171,8 +171,8 @@ def _class_counted(row: Mapping[str, Any], measure: str) -> bool:
 
 def is_po_governed_late(row: Mapping[str, Any]) -> bool:
     """True when a purchase-order row satisfies the governed ``late_purchase_orders`` definition
-    (``verdict = 'late'``, not received/closed), its record class counted as the measure says
-    (a BC pilot order and a test order are both left out)."""
+    (``verdict = 'late'``, not received/closed), its record class
+    counted as the measure says (a test order is left out; a BC pilot order counts, as its bc_pilot default says)."""
     if not _class_counted(row, "late_purchase_orders"):
         return False
     if is_po_received(row):
@@ -190,8 +190,8 @@ def is_order_governed_open(row: Mapping[str, Any]) -> bool:
         return False
     if not _class_counted(row, "open_orders"):
         return False
-    open_state = str(row.get("open_state") or "live").strip().lower()
-    if open_state != "live":
+    from operating.pg.order_state import is_owed
+    if not is_owed(row.get("open_state")):
         return False
     if str(row.get("source_systems") or "").strip().lower() == "filemaker":
         return False
@@ -215,35 +215,6 @@ def is_invoice_governed_overdue(row: Mapping[str, Any], *, payable: bool = False
         return False
     doc_type = str(row.get("document_type") or "").strip().lower()
     return doc_type == "invoice"
-
-
-def is_waiting_on_someone_mail(
-    row: Mapping[str, Any],
-    *,
-    owner_emails: Collection[str] = (),
-) -> bool:
-    """True when a mail row represents a live non-automated thread waiting on the recipient."""
-    if bool(row.get("excluded")) or bool(row.get("is_bulk")) or bool(row.get("bulk_sender")):
-        return False
-    if row.get("owner_replied_at") not in (None, ""):
-        return False
-    role = str(row.get("owner_role") or "").strip().lower()
-    if role and role != "to":
-        return False
-    sender = str(row.get("sender") or "").strip().lower()
-    if not sender or "@" not in sender:
-        return False
-    owners = {str(e).strip().lower() for e in owner_emails if e}
-    if sender in owners:
-        return False
-    from operating.pg.alerts import is_automated_reply_alert
-    if is_automated_reply_alert(
-        row.get("why") or "",
-        sender=sender,
-        subject=row.get("subject") or "",
-    ):
-        return False
-    return True
 
 
 # ----------------------------------------------------------------- Cross-system record identity

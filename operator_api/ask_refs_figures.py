@@ -16,6 +16,8 @@ from typing import Any, Iterable, Mapping, Optional, Sequence
 from zoneinfo import ZoneInfo
 
 from operating import display_numbers
+from operating.claim_checks_grammar import ROUNDED_PLACES
+from operating.claim_checks_parse import rounded_values
 
 TZ = ZoneInfo("America/New_York")
 # tools whose results back a typed figure (their text, cells and profiles)
@@ -292,6 +294,26 @@ class Backing:
     numbers: set[Decimal] = field(default_factory=set)
     dates: set[tuple[int, int, Optional[int]]] = field(default_factory=set)
     codes: set[str] = field(default_factory=set)
+    _rounded: dict[int, tuple[int, set[Decimal]]] = field(default_factory=dict, repr=False)
+
+    def holds(self, figure: Decimal) -> bool:
+        """Whether ``figure`` as typed traces to what was read: a number held as it is, or
+        one held with more decimals that rounds half up to it at its own 2-4 places (the
+        currency's cent or finer: ``claim_checks_parse.rounded_from``, the one rule). A
+        typed 1,426,843.29 traces to a read 1426843.2894; 1,426,843 or 1.4 does not (a
+        coarser figure is printed from its reference with ``| N``). The trace checks
+        where a figure comes from; it never makes the answer copy a value's raw digits
+        (owner 12-08)."""
+        if figure in self.numbers or abs(figure) in self.numbers:
+            return True
+        places = -figure.as_tuple().exponent
+        if not isinstance(places, int) or not ROUNDED_PLACES[0] <= places <= ROUNDED_PLACES[1]:
+            return False
+        kept = self._rounded.get(places)
+        if kept is None or kept[0] != len(self.numbers):   # numbers only grow: re-read then
+            kept = self._rounded[places] = (len(self.numbers),
+                                            rounded_values(self.numbers, places))
+        return abs(figure) in kept[1]
 
     def read(self, text: str) -> None:
         text = signs(text)
@@ -536,7 +558,7 @@ def typed(text: str, back: Backing) -> list[str]:
             d = Decimal(m.group(1).replace(",", ""))
         except InvalidOperation:
             continue
-        if d not in back.numbers and abs(d) not in back.numbers:
+        if not back.holds(d):
             miss(m.group(0))
         spans.append(m.span())
     for m in _CODE.finditer(plain):
@@ -556,6 +578,6 @@ def typed(text: str, back: Backing) -> list[str]:
             d = Decimal(m.group(0).replace(",", ""))
         except InvalidOperation:
             continue
-        if d not in back.numbers and abs(d) not in back.numbers:
+        if not back.holds(d):
             miss(m.group(0))
     return out

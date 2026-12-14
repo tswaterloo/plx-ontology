@@ -23,7 +23,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
 LOG = logging.getLogger("operator_api.quote_design")
@@ -37,34 +36,17 @@ ROLE = (
 
 
 def company_layout(state_dir: Any) -> list[str]:
-    """The company's newest quotation layout as its own sent quotations print it (the same
-    template ``report_page.letterhead_lines`` reads): one line per row, its fixed words by
-    column, a value's place as ``[value]`` (never another customer's value). Empty: none on
-    record."""
-    path = Path(str(state_dir or "")) / "doc-style" / "templates.json"
-    try:
-        got = json.loads(path.read_text("utf-8"))
-    except (OSError, ValueError) as err:
-        LOG.warning("quote layout not read: %s", type(err).__name__)
-        return []
-    quotes = [t for t in got.get("templates") or () if isinstance(t, dict)
-              and t.get("kind") == "quote" and t.get("format") == "pdf"
-              and len(t.get("members") or ()) >= 3]
-    if not quotes:
-        return []
-    best = max(quotes, key=lambda t: str((t.get("exemplar") or {}).get("sent") or ""))
-    rows: dict[int, dict[int, str]] = {}
-    for u in best.get("units") or ():
-        row, col = u.get("row"), u.get("col")
-        if not isinstance(row, int) or not isinstance(col, int):
-            continue
-        text = str(u.get("text") or "").strip() if u.get("role") == "fixed" else "[value]"
-        rows.setdefault(row, {})[col] = text
-    return [f"row {r}: " + " | ".join(rows[r][c] for c in sorted(rows[r])) for r in sorted(rows)]
+    """The company's newest quotation layout as its own sent quotations print it (the house
+    layout, ``doc_layout.house``, the same ``report_page.letterhead_lines`` reads): one line
+    per row, its fixed words by column, a value's place as ``[value]`` (never another
+    customer's value). Empty: none on record."""
+    from . import doc_layout
+    best = doc_layout.house(state_dir, "quote")
+    return doc_layout.rows(best.get("units") or ()) if best else []
 
 
 def _prompt(view: Mapping[str, Any], layout: list[str], problems: list[str],
-            letterhead: bool, last: str = "") -> str:
+            letterhead: bool, last: str = "", heading: str = "") -> str:
     parts = [{k: r.get(k) for k in ("part", "result", "about", "columns", "rows")}
              for r in view.get("results") or ()]
     lines = [
@@ -72,11 +54,10 @@ def _prompt(view: Mapping[str, Any], layout: list[str], problems: list[str],
         "is {{<result>#row=N.<column>}}; an amount is written {{...|money}}):",
         json.dumps(parts, default=str, ensure_ascii=False),
         "",
-        "THE COMPANY'S OWN QUOTATION LAYOUT (its newest sent quotation, top to bottom; "
-        "[value] is where a value goes):" if layout else
-        "No quotation the company sent is on record: lay it out as a careful company "
-        "quotation (letterhead, Sold To and Ship To, customer number, salesperson, terms, "
-        "the lines, the tax summary and the totals).",
+        heading or "THE COMPANY'S OWN QUOTATION LAYOUT (its newest sent quotation, top to "
+        "bottom; [value] is where a value goes):" if layout else
+        "No quotation the company sent is on record: design the quotation yourself from "
+        "the draft's results.",
         *layout,
         "",
         "Rules for this quotation: "
@@ -84,8 +65,8 @@ def _prompt(view: Mapping[str, Any], layout: list[str], problems: list[str],
            "own, filled by the host); " if letterhead else
            "no letterhead of the company's own is on record: leave the letterhead out "
            "(never write the company's address from memory); ")
-        + "print {{today}} as the quotation date; give the page data-plx-currency with "
-        "the draft's currency; print each tier's lines, taxes and totals (one block per tier "
+        + "print {{today}} as the quotation date; every amount is in the currency its own "
+        "result row states (bind the currency column and print it on the page); print each tier's lines, taxes and totals (one block per tier "
         "when there are several); a field no record holds (the header's not_in_records) is "
         "left out, never written from memory. Every digit on the page is a reference or "
         "text a result holds: no page number (the PDF has its own pages), no number the "
@@ -139,27 +120,49 @@ def design(backend: Any, reader: Any, draft: Mapping[str, Any], *,
                "input": {"action": "get", "id": draft.get("id")},
                "result": json.dumps(got, default=str)}]
     from .report_page import letterhead_lines
+    from . import doc_layout
     layout = company_layout(getattr(backend, "state_dir", None))
-    has_letterhead = bool(letterhead_lines(getattr(backend, "state_dir", None)))
+    # the layout the person chose for this customer's quotations, or for all of theirs
+    # (``doc_layout.remembered``), else the house layout
+    customer = str((draft.get("customer") or {}).get("name") or "")
+    chosen = doc_layout.remembered(getattr(backend, "memory", None), reader, "quote",
+                                   customer) or []
+    layout_from, heading, fallback = doc_layout.HOUSE, "", ""
+    if chosen and chosen[0]["layout_from"] != doc_layout.HOUSE:
+        try:
+            ref = doc_layout.reference(backend, reader, chosen[0]["layout_from"])
+            layout_from, layout = chosen[0]["layout_from"], ref["rows"]
+            heading = ("THE LAYOUT THEY CHOSE FOR THESE QUOTATIONS (top to bottom; [value] "
+                       "is where a value goes, never its value):")
+        except doc_layout.Unopened as why:
+            LOG.warning("chosen quote layout not read (%s): the house layout is used",
+                        why.code)
+            fallback = ("The layout they chose for these quotations can't be read now ("
+                        + str(why) + "), so the company's house layout was used.")
+    from . import company_logo
+    has_letterhead = bool(letterhead_lines(getattr(backend, "state_dir", None))) \
+        or company_logo.load(getattr(backend, "state_dir", None)) is not None
     write = writer or writer_for()
     name = f"Quotation {(draft.get('customer') or {}).get('name') or ''}".strip()
     problems: list[str] = []
     last = ""
     for turn in range(1, TRIES + 1):
-        reply = write(_prompt(got, layout, problems, has_letterhead, last))
+        reply = write(_prompt(got, layout, problems, has_letterhead, last, heading))
         if not reply or not reply.strip():
             LOG.warning("quote design turn %d: no reply", turn)
             return {"made": False, "why": "The page designer did not answer, so no quotation "
                                           "was made; finish again to retry."}
         last = _html(reply)
         made = page_call(reader, {"page": last, "purpose": "quote", "name": name,
+                                  "layout_from": layout_from,
                                   ask_refs.SESSION_RESULTS: events}, "pdf", guard)
         if isinstance(made, Mapping) and made.get("file_id"):
             out = {"made": True, **{k: made.get(k) for k in (
                 "file_id", "name", "kind", "size", "download_url")}}
             out.update(report_pages.urls(str(made["file_id"]), {}))
-            if made.get("made_as"):
-                out["note"] = made["made_as"]
+            note = " ".join(x for x in (str(made.get("made_as") or ""), fallback) if x)
+            if note:
+                out["note"] = note
             return out
         why = str((made or {}).get("refused") or "the page was not made")
         LOG.warning("quote design turn %d refused: %s", turn, why[:500])

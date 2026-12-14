@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX plaintext meter, nightly (sensitive values stored in plaintext, target 0)
+
+[Timer]
+OnCalendar=*-*-* 08:40:00 UTC
+Persistent=true
+RandomizedDelaySec=600
+
+[Install]
+WantedBy=timers.target

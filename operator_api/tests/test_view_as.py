@@ -130,6 +130,15 @@ class ViewAsApi(unittest.TestCase):
         path = self.state / "view-as" / "audit.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()]
 
+    def test_batch_is_refused_and_audited_when_viewing_as_another_person(self):
+        as_vince = {va.HEADER: va.key_of(VINCE)}
+        # Batch stays outside the View As allowlist, even for otherwise allowed reads.
+        batch = self.owner.get("/api/batch", params={"p": ["/api/home", "/api/sidebar"]}, headers=as_vince)
+        self.assertEqual(batch.status_code, 403)
+        self.assertEqual(batch.json()["error"]["code"], "view_as_refused")
+        self.assertEqual([(r["route"], r["status"]) for r in self.audit()], [("/api/batch", 403)])
+        self.assertFalse(self.backend.readers)
+
     def test_the_owner_sees_the_persons_own_screens_and_nothing_is_written_as_them(self):
         people = self.owner.get("/api/view-as/people").json()
         self.assertTrue(people["available"])

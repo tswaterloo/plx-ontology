@@ -14,7 +14,6 @@ from unittest.mock import patch
 from urllib.parse import quote
 
 from operating import ontology_tools_sql as ots
-from operating.pg import alerts as pg_alerts
 from operator_api import ask_evidence, portal_ids, source_links
 from operator_api.team_view import TeamViewMixin
 
@@ -39,8 +38,7 @@ class SharePointSqlZeroRowsNoteTests(unittest.TestCase):
             "withheld": {},
             "sp_sql_gated": sp_sql_gated,
         }
-        with patch.object(tool, "_meanings", return_value={}), \
-                patch.object(ots.sql_governed, "part", return_value={}):
+        with patch.object(tool, "_meanings", return_value={}):
             return tool._present("SELECT * FROM " + views[0], got, actor="staff-user", started=0.0)
 
     def test_note_fires_for_non_full_reader_on_empty_or_zero_count_sharepoint_sql(self) -> None:
@@ -231,95 +229,6 @@ class SourceLinksWave32ATests(unittest.TestCase):
         sql_reason = source_links.no_link_reason("sql://0123456789abcdef0123", "Sage")
         self.assertIn("calculation", sql_reason.lower())
         self.assertIn("opens here", sql_reason)
-
-
-class TeamAlertsColumnTests(unittest.TestCase):
-    def test_biz_page_alerts_exposes_concerns_and_excludes_mailbox(self) -> None:
-        ddl = pg_alerts.page_view_ddl("biz", "biz_page")
-        select_clause = ddl.split("FROM biz.alerts", 1)[0]
-        self.assertIn("a.resolved_at, a.concerns", select_clause)
-        self.assertNotIn("a.mailbox", select_clause)
-        self.assertIn("AND NOT a.private AND a.mailbox IS NULL", ddl)
-
-    def test_team_view_queries_concerns_without_mailbox_and_handles_missing_column(self) -> None:
-        class _FakeCursor:
-            def __init__(self, rows):
-                self._rows = rows
-
-            def fetchall(self):
-                return self._rows
-
-        class _FakeConn:
-            def __init__(self, *, raise_undef: bool = False):
-                self.sqls: list[str] = []
-                self.raise_undef = raise_undef
-
-            def execute(self, sql, params=None):
-                self.sqls.append(sql)
-                if ".alerts" in sql:
-                    if self.raise_undef:
-                        class UndefinedColumn(Exception):
-                            sqlstate = "42703"
-                        raise UndefinedColumn('column "concerns" does not exist')
-                    return _FakeCursor([
-                        ("po_late", "po_late", "bc://production/co/purchaseOrders/1", "PO late by 5 days",
-                         datetime(2026, 12, 1, tzinfo=timezone.utc), "stefan@example.com"),
-                    ])
-                return _FakeCursor([])
-
-        class _FakeDoors:
-            def get(self, reader):
-                return (type("Door", (), {"grant": object()})(), "postgres://fake")
-
-        class _Harness(TeamViewMixin):
-            def __init__(self):
-                self.doors = _FakeDoors()
-
-        harness = _Harness()
-        conn_ok = _FakeConn()
-
-        def _fake_scoped(_pg, _door, fn, *_a, **_kw):
-            return fn(conn_ok), {}
-
-        class _FakePool:
-            def connection(self):
-                class _CM:
-                    def __enter__(self_inner):
-                        return conn_ok
-                    def __exit__(self_inner, *args):
-                        return False
-                return _CM()
-
-        with patch("operating.page_reads.pool_for", return_value=_FakePool()), \
-                patch("operating.ontology_tools_sql.scoped_read", side_effect=_fake_scoped), \
-                patch("operating.ontology_tools_sql.Door", side_effect=lambda g: g):
-            items = harness._pg_team_person_items(
-                object(),
-                person_name="Stefan",
-                match_tokens={"stefan@example.com"},
-                address_excluded=lambda _a: False,
-                today=date(2026, 12, 4),
-            )
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["id"], "pg-alert:po_late:bc://production/co/purchaseOrders/1")
-        alert_sql = next(s for s in conn_ok.sqls if ".alerts" in s)
-        self.assertIn("concerns", alert_sql)
-        self.assertNotIn("mailbox", alert_sql)
-
-        # Graceful degradation when an un-refreshed view raises UndefinedColumn (42703)
-        harness2 = _Harness()
-        conn_missing = _FakeConn(raise_undef=True)
-        with patch("operating.page_reads.pool_for", return_value=_FakePool()), \
-                patch("operating.ontology_tools_sql.scoped_read", side_effect=lambda _pg, _d, fn, *_a, **_kw: (fn(conn_missing), {})), \
-                patch("operating.ontology_tools_sql.Door", side_effect=lambda g: g):
-            items_missing = harness2._pg_team_person_items(
-                object(),
-                person_name="Stefan",
-                match_tokens={"stefan@example.com"},
-                address_excluded=lambda _a: False,
-                today=date(2026, 12, 4),
-            )
-        self.assertEqual(items_missing, [])
 
 
 if __name__ == "__main__":

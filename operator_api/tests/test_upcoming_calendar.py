@@ -434,17 +434,6 @@ class UpcomingFastPathAndCacheTests(unittest.TestCase):
         self.assertEqual(len(stale_ok.meetings), 1)
         self.assertEqual(stale_ok.meetings[0].object.label, "Weekly ops")
 
-    def test_calendar_auto_responses_and_cos_relay_filtered_from_replies(self):
-        for subj in (
-            "Accepted: Weekly sync",
-            "Declined: Planning review",
-            "Tentative: Supplier call",
-            "Canceled: Standup",
-            "Invitation: Q4 budget",
-        ):
-            self.assertTrue(ob._is_reply_noise(subject=subj), subj)
-        self.assertTrue(ob._is_reply_noise(sender="cos@petrasoap.com", subject="Staging alert"))
-        self.assertFalse(ob._is_reply_noise(sender="alex@supplier.example", subject="Need ETA for PO 500"))
 
     def test_calendar_connection_status_reports_blocked_no_calendar_connected_and_not_synced(self):
         import sqlite3

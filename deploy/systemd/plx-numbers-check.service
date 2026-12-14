@@ -27,4 +27,4 @@ CPUWeight=20
 IOWeight=20
 MemoryMax=1G
 TimeoutStartSec=90min
-UMask=0077
+UMask=0007

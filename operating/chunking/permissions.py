@@ -87,6 +87,26 @@ class Exclusion:
         self.drive_owners = dict(drive_owners or {})
         self.chat_members = dict(chat_members or {})
         self.drive_sites = dict(drive_sites or {})   # drive id -> its site's name
+        # The partners are excluded only from tuning, eval and learning
+        # on their OWN mail; who merely took part in a message, meeting or chat is no reason to
+        # withhold it. False: serving (``participant_clear`` clears everyone). True
+        # (``for_tuning``): a tuning, eval or learning run, which skips as ``identity_clear``.
+        self.participants_decide = False
+
+    def for_tuning(self) -> "Exclusion":
+        """This exclusion as a tuning, eval or learning run applies it: a participant the
+        exclusion does not clear bars the item (``participant_clear`` is ``identity_clear``)."""
+        import copy
+        other = copy.copy(self)
+        other.participants_decide = True
+        return other
+
+    def participant_clear(self, value: Any) -> bool:
+        """The decider for someone who only TOOK PART in an item (sender, recipient, cc,
+        attendee, chat member, a person a record names). Serving reads clear them all; a
+        tuning run (``for_tuning``) clears as ``identity_clear`` does. The owner of a mailbox
+        or calendar, or the person being served, is always decided by ``identity_clear``."""
+        return self.identity_clear(value) if self.participants_decide else True
 
     @property
     def unavailable(self) -> str | None:
@@ -155,14 +175,17 @@ class Exclusion:
         if head == "teams":
             if unit.startswith("chat:"):
                 members = self.chat_members.get(unit[len("chat:"):])
-                return members is not None and all(self.identity_clear(m) for m in members)
+                return members is not None and all(self.participant_clear(m) for m in members)
             return unit.startswith("channel:")
         if head == "meetings":
-            # a calendar's or an organizer's unit is that person's; a plan is its group's
-            # (a task naming an excluded person is never captured)
+            # a calendar's unit is that person's; an organizer's (a meeting's transcripts)
+            # is its attendees' too, so the organizer only took part (owner 2026-12-13:
+            # serving clears them, a tuning run decides them); a plan is its group's
             kind, _, owner = unit.partition(":")
-            if kind in ("calendar", "organizer"):
+            if kind == "calendar":
                 return is_object_id(owner) and self._oid_clear(owner)
+            if kind == "organizer":
+                return is_object_id(owner) and self.participant_clear(owner)
             return kind == "plan"
         return True
 

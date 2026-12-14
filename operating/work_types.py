@@ -121,18 +121,21 @@ def claude_call(model: str, *, run: Optional[Callable[..., Any]] = None) -> Call
         argv = [exe, "-p", "--setting-sources", "", "--tools", "", "--no-session-persistence",
                 "--max-turns", "1", "--output-format", "json", "--system-prompt", system_prompt(),
                 "--exclude-dynamic-system-prompt-sections", "--model", model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(home, ".claude")
             done = runner(argv, input=prompt, capture_output=True, text=True, timeout=SECONDS,
                           env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")
         except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
             model_ledger.record(FEATURE, prompt=prompt, ok=False,
                                 seconds=time.monotonic() - started, reason=type(exc).__name__)
-            log.error("work types: model call failed (%s)", type(exc).__name__)
+            # the file or folder an OSError names (never the prompt): 12-09 a run of
+            # FileNotFoundError said only its class and 300 readings went unlabelled
+            log.error("work types: model call failed (%s: %s)", type(exc).__name__,
+                      getattr(exc, "filename", None) or "-")
             return None
         good = isinstance(reply, dict) and not reply.get("is_error") \
             and isinstance(reply.get("result"), str)

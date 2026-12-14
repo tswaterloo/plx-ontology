@@ -1,6 +1,6 @@
 """The Team view (``/api/team``, ``/api/team/{key}``): each person's activity across systems,
 their open work and who they work with, served from the precomputed snapshot
-(``operating.team_activity``) and the run's inbox, so a page reads in well under a second.
+(``operating.team_activity``) and the matters on record, so a page reads in well under a second.
 
 Who sees whom (2026-11-11), decided per request from the signed-in
 session only (nothing in a request can claim it):
@@ -51,7 +51,7 @@ from operating import briefs as br
 from . import models as m
 from .auth import Reader
 from .errors import UserFacing
-from .page_core import clean_person, clean_subject, clean_text
+from .page_core import clean_person, clean_text
 
 LOG = logging.getLogger(__name__)
 
@@ -67,7 +67,6 @@ _CACHE: dict[str, tuple[float, Any]] = {}
 _LOCK = threading.Lock()
 TEAM_CACHE_TTL_SECONDS = 60.0
 TEAM_CACHE_STALE_SECONDS = 300.0
-_INBOX_COUNTS_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Counter]]] = {}
 _PG_DOMAINS_CACHE: dict[tuple[Any, ...], tuple[float, tuple[str, ...]]] = {}
 _PARTS_CACHE: dict[tuple[Any, ...], tuple[float, Any]] = {}
 _PARTS_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
@@ -97,7 +96,6 @@ _EXTERNAL_PERSONAL_DOMAINS = frozenset({
 def clear_cache() -> None:
     """Clear in-memory Team aggregation caches (intended for tests)."""
     with _PARTS_LOCK:
-        _INBOX_COUNTS_CACHE.clear()
         _PG_DOMAINS_CACHE.clear()
         _PARTS_CACHE.clear()
         _PARTS_INFLIGHT.clear()
@@ -300,6 +298,24 @@ def _sum(days: Mapping[str, Mapping[str, int]], start: date, until: date) -> dic
 
 CLOSED_ON = "closed_on:"     # open_counts key prefix: alerts closed on that day
 
+# Which recorded ``done_reason`` codes of an Assist matter are a close by the team: a person
+# acted (owner_acted, person_done, approval_decided, task_closed) or a real outcome was seen
+# in the data (answered, answered_in_thread, answered_later, replied_cross_channel, kept,
+# question_answered). The system's own housekeeping (aged out, stale, settled later,
+# duplicate, merged, noise, no longer true, rerouted, inverted, covered) is not. The data's
+# own reason codes (a fact filter); a code in neither set is not counted and is logged.
+TEAM_CLOSES = frozenset({"owner_acted", "person_done", "approval_decided", "task_closed",
+                         "answered", "answered_in_thread", "answered_later",
+                         "replied_cross_channel", "kept", "question_answered"})
+HOUSEKEEPING_CLOSES = frozenset({"aged_out", "stale_aged_out", "settled_later",
+                                 "duplicate_superseded", "merged_into_conversation",
+                                 "system_noise", "no_longer_true", "not_asked_on_two_readings",
+                                 "inverted_direction", "reassigned", "misrouted_role",
+                                 "covered_by_other"})
+# an open conversation whose next act is answering (a reply, or asking a person) is "awaiting
+# reply"; the other next acts (forward, a system write, attach, ...) are open items
+AWAITING_ACTS = frozenset({"reply", "ask_person"})
+
 
 def tracker_weeks(row: Mapping[str, Any], *, until: date,
                   open_: Mapping[str, int]) -> list[dict[str, Any]]:
@@ -403,23 +419,6 @@ def person_row(oid: str, row: Mapping[str, Any], *, until: date, team: Optional[
             "replies_28": int(n.get("28") or 0), "trend": trend,
             "hours": [int(h) for h in (row.get("hours") or [0] * 24)][:24],
             "weeks": tracker_weeks(row, until=until, open_=open_)}
-
-
-def open_counts(rows: Iterable[Mapping[str, Any]], closed: Iterable[Mapping[str, Any]],
-                owner_kinds: Iterable[str]) -> dict[str, Counter]:
-    from operating import inbox_triage as it
-    per: dict[str, Counter] = {}
-    for row in rows:
-        if row.get("owner"):
-            per.setdefault(row["owner"], Counter())[it.bucket_of(row.get("kind"),
-                                                                 owner_kinds)] += 1
-    for row in closed:
-        if row.get("owner"):
-            mine = per.setdefault(row["owner"], Counter())
-            mine["alerts_closed"] += 1
-            if row.get("resolved_on"):
-                mine[CLOSED_ON + str(row["resolved_on"])] += 1
-    return per
 
 
 _NAME_RANK = {"teams": 0, "calendar": 1, "address": 2}
@@ -681,7 +680,8 @@ def enrich_from_pg(
     until: date,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, Counter], date]:
     """Enrich Team rows with live Postgres aggregates from ``assist.actions`` (human-only),
-    ``assist.matters`` (open count and 14-day closed throughput), and ``biz.meetings``
+    the Assist matters (open: ``assist.matter_items``; closed: ``assist.person_closed``), and
+    ``biz.meetings``
     (non-cancelled, non-excluded meetings) without forcing a ``0`` meetings key for people
     with no calendar capture. Safe no-op when tables are absent or PG is unavailable."""
     out_people: dict[str, dict[str, Any]] = {
@@ -757,73 +757,64 @@ def enrich_from_pg(
         except Exception:  # noqa: BLE001 - plx_api lacks SELECT on assist.actions; savepoint prevents tx poison
             LOG.debug("team_view: assist.actions enrichment skipped", exc_info=True)
 
-    matters_read = False
-    for matter_rel, closed_expr, closed_7d_expr in (
-        (
-            "assist.matters",
-            "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '14 days')",
-            "count(*) FILTER (WHERE state = 'done' AND done_at >= now() - interval '7 days')",
-        ),
-        (
-            "assist.matter_items",
-            "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '14 days')",
-            "count(*) FILTER (WHERE state = 'done' AND coalesce(verified_at, touched_at) >= now() - interval '7 days')",
-        ),
-    ):
-        if matters_read:
-            break
-        try:
-            with _subtx():
-                has_rel = bool(pg.execute(f"SELECT to_regclass('{matter_rel}') IS NOT NULL").fetchone()[0])
-                if not has_rel:
+    # Each person's open work and what they closed: the Assist matters (opened only from data
+    # that says someone owes an act: a model-read message, an approval, a task). Open ones from
+    # ``assist.matter_items`` (the API's grant): a ``conversation`` is a message awaiting their
+    # reply or act, a ``task`` a task, every other kind an open item; every open one, however
+    # old (no age cut). Closed ones from ``assist.person_closed`` (counts per person and day,
+    # migration 0125): all time, the last 7 days and each day for the weekly tracker. A read
+    # that fails is logged as a warning and sets nothing (the old inbox counts are retired).
+    by_rep: dict[str, Counter] = {}
+    try:
+        with _subtx():
+            # a task past due by more than 90 days is a stale Planner/MC task, kept apart (TA9)
+            for owner, kind, act, n in pg.execute(
+                "SELECT lower(owner_person), CASE WHEN kind = 'task' AND due_at < now() - "
+                "interval '90 days' THEN 'stale_task' ELSE kind END, coalesce(next_act, ''), "
+                "count(*) FROM assist.matter_items WHERE state IN ('open', 'unverified') "
+                "AND owner_person NOT LIKE 'pool:%%' GROUP BY 1, 2, 3"
+            ).fetchall():
+                rep = oid_to_rep.get(str(owner or "").strip().lower())
+                if not rep:
                     continue
-                open_tasks_by_rep: Counter = Counter()
-                open_alerts_by_rep: Counter = Counter()
-                closed_by_rep: Counter = Counter()
-                closed_7d_by_rep: Counter = Counter()
-                for row_vals in pg.execute(
-                    f"SELECT lower(owner_person), "
-                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind = 'task' "
-                    f"AND (due_at IS NULL OR due_at >= now() - interval '90 days')) AS open_tasks, "
-                    f"count(*) FILTER (WHERE state IN ('open', 'unverified') AND kind IS DISTINCT FROM 'task') AS open_alerts, "
-                    f"{closed_expr} AS closed_14d, "
-                    f"{closed_7d_expr} AS closed_7d "
-                    f"FROM {matter_rel} "
-                    "WHERE owner_person NOT LIKE 'pool:%%' "
-                    "GROUP BY 1"
-                ).fetchall():
-                    if len(row_vals) >= 5:
-                        owner, open_tasks_n, open_alerts_n, closed_14d, closed_7d = (
-                            row_vals[0], row_vals[1], row_vals[2], row_vals[3], row_vals[4]
-                        )
-                    elif len(row_vals) >= 4:
-                        owner, open_tasks_n, open_alerts_n, closed_14d = row_vals[0], row_vals[1], row_vals[2], row_vals[3]
-                        closed_7d = 0
-                    else:
-                        owner, open_tasks_n, closed_14d = row_vals[0], row_vals[1], row_vals[2]
-                        open_alerts_n = 0
-                        closed_7d = 0
-                    rep = oid_to_rep.get(str(owner or "").strip().lower())
-                    if not rep:
-                        continue
-                    open_tasks_by_rep[rep] += int(open_tasks_n or 0)
-                    open_alerts_by_rep[rep] += int(open_alerts_n or 0)
-                    closed_by_rep[rep] += int(closed_14d or 0)
-                    closed_7d_by_rep[rep] += int(closed_7d or 0)
-                for rep in set(open_tasks_by_rep) | set(open_alerts_by_rep) | set(closed_by_rep) | set(closed_7d_by_rep):
-                    slot = out_counts.setdefault(rep, Counter())
-                    if open_tasks_by_rep[rep] > slot.get("tasks", 0):
-                        slot["tasks"] = open_tasks_by_rep[rep]
-                    if open_alerts_by_rep[rep] > slot.get("alerts", 0):
-                        slot["alerts"] = open_alerts_by_rep[rep]
-                    if closed_by_rep[rep] > slot.get("alerts_closed", 0):
-                        slot["alerts_closed"] = closed_by_rep[rep]
-                    if closed_7d_by_rep[rep] > slot.get("alerts_closed_7", 0):
-                        slot["alerts_closed_7"] = closed_7d_by_rep[rep]
-                matters_read = True
-        except Exception:  # noqa: BLE001 - fall back from assist.matters to API-granted assist.matter_items
-            LOG.debug("team_view: %s read failed; trying fallback", matter_rel, exc_info=True)
-            continue
+                if kind == "stale_task":
+                    continue
+                bucket = ("awaiting_reply" if kind == "conversation" and act in AWAITING_ACTS
+                          else "tasks" if kind == "task" else "alerts")
+                by_rep.setdefault(rep, Counter())[bucket] += int(n or 0)
+    except Exception as exc:  # noqa: BLE001 - said in the log; nothing set
+        LOG.warning(json.dumps({"team_open_matters_unread": type(exc).__name__}))
+    try:
+        with _subtx():
+            week_from = today - timedelta(days=6)
+            unknown: Counter = Counter()
+            for owner, done_on, reason, n in pg.execute(
+                "SELECT lower(owner_person), done_on, done_reason, sum(n) "
+                "FROM assist.person_closed WHERE owner_person NOT LIKE 'pool:%%' GROUP BY 1, 2, 3"
+            ).fetchall():
+                if reason not in TEAM_CLOSES:
+                    if reason not in HOUSEKEEPING_CLOSES:
+                        unknown[str(reason)] += int(n or 0)
+                    continue
+                # only the people shown on Team (an excluded or hidden person is in no row)
+                rep = oid_to_rep.get(str(owner or "").strip().lower())
+                if not rep or done_on is None:
+                    continue
+                slot = by_rep.setdefault(rep, Counter())
+                slot["alerts_closed"] += int(n or 0)
+                day = done_on if isinstance(done_on, date) else date.fromisoformat(str(done_on)[:10])
+                if day >= window_start:
+                    slot[CLOSED_ON + day.isoformat()] += int(n or 0)
+                if day >= week_from:
+                    slot["alerts_closed_7"] += int(n or 0)
+            if unknown:
+                LOG.warning(json.dumps({"team_close_reason_unclassified": dict(unknown)}))
+    except Exception as exc:  # noqa: BLE001 - said in the log; nothing set
+        LOG.warning(json.dumps({"team_closed_matters_unread": type(exc).__name__}))
+    for rep, got in by_rep.items():
+        slot = out_counts.setdefault(rep, Counter())
+        for key, n in got.items():
+            slot[key] = n
 
     has_meetings = False
     try:
@@ -1021,29 +1012,6 @@ class TeamViewMixin:
             return oid in hidden or excluded(oid)
         return everyone, me, gone, bool(hidden)
 
-    def _cached_inbox_counts(self, inbox: Optional[Path]) -> dict[str, Counter]:
-        from operating import inbox_triage as it
-        from operating.proactive_commitments import OWNER_KINDS
-        if inbox is None:
-            return {}
-        mtime = _path_mtime(inbox)
-        if mtime is None:
-            return {}
-        key = (str(inbox), mtime)
-        now = time.monotonic()
-        with _PARTS_LOCK:
-            hit = _INBOX_COUNTS_CACHE.get(key)
-            if hit is not None and now - hit[0] < TEAM_CACHE_TTL_SECONDS:
-                return {k: Counter(v) for k, v in hit[1].items()}
-        since = ""   # every resolved alert, not the last 28 days (owner no-limits rule 11-23)
-        counts = open_counts(it.open_rows(inbox), it.closed_rows(inbox, since), OWNER_KINDS)
-        with _PARTS_LOCK:
-            _INBOX_COUNTS_CACHE[key] = (time.monotonic(), {k: Counter(v) for k, v in counts.items()})
-            if len(_INBOX_COUNTS_CACHE) > 8:
-                oldest = min(_INBOX_COUNTS_CACHE, key=lambda k: _INBOX_COUNTS_CACHE[k][0])
-                _INBOX_COUNTS_CACHE.pop(oldest, None)
-        return counts
-
     def _cached_pg_domains(self, pg_provider: Any, domains: tuple[str, ...]) -> tuple[str, ...]:
         if pg_provider is None or not domains:
             return domains
@@ -1074,11 +1042,11 @@ class TeamViewMixin:
         gone: Callable[[str], bool],
         known: bool,
     ):
-        from operating import proactive_engine as pe
         snap = snapshot(self._team_file())
-        store = getattr(self, "store_path", None)
-        inbox = pe.inbox_path(store) if store else None
-        counts = self._cached_inbox_counts(inbox)
+        # no rule-made counts (12-09: the old engine's "awaiting reply" and alert buckets were
+        # fixed detectors): each person's open tasks and alerts are the matters on record
+        # (``enrich_from_pg``); who most needs support is the model's panel (``panel_answers``)
+        counts: dict[str, Counter] = {}
         grants = self._workload_grants()   # type: ignore[attr-defined]
         teams = (grants.load() if grants else {}).get("teams") or {}
         people = (snap or {}).get("people") or {}
@@ -1108,19 +1076,14 @@ class TeamViewMixin:
         return everyone, me, gone, snap, counts, teams, people, shown, known, members
 
     def _team_parts(self, reader: Reader):
-        from operating import proactive_engine as pe
         everyone, me, gone, known = self._team_scope(reader)
         team_file = self._team_file()
-        store = getattr(self, "store_path", None)
-        inbox = pe.inbox_path(store) if store else None
         grants = self._workload_grants()   # type: ignore[attr-defined]
         grants_path = getattr(grants, "path", None) if grants else None
         cache_key = (
             id(self),
             str(team_file or ""),
             _path_mtime(team_file),
-            str(inbox or ""),
-            _path_mtime(inbox),
             _path_mtime(grants_path),
             str(getattr(self, "pg_dsn", None) or ""),
             everyone,
@@ -1223,11 +1186,10 @@ class TeamViewMixin:
         *,
         person_name: str,
         match_tokens: set[str],
-        address_excluded: Callable[[str], bool],
         today: date,
     ) -> Optional[list[dict[str, Any]]]:
-        """Fast Postgres door read for a person's open items (``biz_page.alerts`` and open
-        ``MCTask``/``MCApproval`` records in ``biz_page.records``), strictly through this
+        """Fast Postgres door read for a person's open items (open ``MCTask``/``MCApproval``
+        records in ``biz_page.records``; no alerts: see below), strictly through this
         reader's own ``Door``. Returns None when doors are not configured."""
         doors = getattr(self, "doors", None)
         if doors is None or not match_tokens:
@@ -1262,38 +1224,9 @@ class TeamViewMixin:
         def _read_fn(conn: Any) -> list[dict[str, Any]]:
             tx_fn = getattr(conn, "transaction", None)
             found: list[dict[str, Any]] = []
-            try:
-                with (tx_fn() if callable(tx_fn) else nullcontext()):
-                    arows = conn.execute(
-                        f"SELECT rule, kind, handle, why, since, concerns "
-                        f"FROM {page_schema}.alerts "
-                        "WHERE state = 'open' AND lower(coalesce(concerns, '')) = ANY(%(toks)s) "
-                        "ORDER BY since ASC NULLS LAST, handle LIMIT 100",
-                        {"toks": toks},
-                    ).fetchall()
-                for rule, kind, handle, why, since, _concerns in arows or ():
-                    age = max(0, (today - since.date()).days) if hasattr(since, "date") else None
-                    k_str = str(kind or rule or "alert")
-                    bucket = "awaiting_reply" if k_str == "reply_owed" else "alerts"
-                    title = clean_text(why, max_len=240, strip_email_noise=True) or k_str.replace("_", " ").title()
-                    found.append({
-                        "id": f"pg-alert:{rule}:{handle}",
-                        "bucket": bucket,
-                        "kind": k_str,
-                        "title": title,
-                        "counterpart": None,
-                        "age_days": age,
-                        "channel": "mail" if bucket == "awaiting_reply" else None,
-                        "waiting_on": person_name,
-                        "snippet": None,
-                        "record_id": str(handle) if handle else None,
-                        "record_type": None,
-                    })
-            except Exception as exc:  # noqa: BLE001
-                if getattr(exc, "sqlstate", None) == "42703" or type(exc).__name__ == "UndefinedColumn":
-                    LOG.info("team_view: %s.alerts lacks concerns column; skipping PG person alerts until view refresh", page_schema)
-                else:
-                    LOG.warning("team_view: PG person alerts query failed", exc_info=True)
+            # no alert rows here: the rule alerts are retired (12-09) and the model's alerts
+            # are private to the person they were judged for (``alert_judge``), never shown
+            # to a colleague's team view
             try:
                 with (tx_fn() if callable(tx_fn) else nullcontext()):
                     trows = conn.execute(
@@ -1305,14 +1238,14 @@ class TeamViewMixin:
                         "    OR lower(coalesce(fields->>'assigned_to', '')) = ANY(%(toks)s) "
                         "    OR lower(coalesce(fields->>'approver', '')) = ANY(%(toks)s) "
                         "    OR lower(coalesce(fields->>'requested_by', '')) = ANY(%(toks)s)"
-                        "  ) LIMIT 60",
+                        "  )",   # every open one the reader's door admits: no cut (guardrail 1)
                         {"toks": toks},
                     ).fetchall()
                 for rtype, handle, rname, fields in trows or ():
                     f = fields if isinstance(fields, Mapping) else {}
+                    # a task an excluded person requested is a business record, not their
+                    # data: shown like any other
                     counterpart = str(f.get("requested_by") or f.get("created_by") or "").strip()
-                    if counterpart and "@" in counterpart and address_excluded(counterpart):
-                        continue
                     dt_raw = str(f.get("requested_at") or f.get("created_at") or "").strip()
                     age = None
                     if dt_raw:
@@ -1334,8 +1267,11 @@ class TeamViewMixin:
                         "record_id": str(handle) if handle else None,
                         "record_type": str(rtype),
                     })
-            except Exception:  # noqa: BLE001
+            except Exception:
+                # a failed read is never "nothing open": raised to the caller, which says the
+                # items were not read (``items_unread``)
                 LOG.warning("team_view: PG person tasks/approvals query failed", exc_info=True)
+                raise
             return found
 
         def _after_ids(conn: Any, rows_in: list[dict[str, Any]]) -> dict[str, tuple[str, str]]:
@@ -1379,8 +1315,6 @@ class TeamViewMixin:
         """One person's drill-down; 404 for a key the reader may not open (never 403, so a
         key tells nothing about who exists)."""
         from operating import inbox_triage as it
-        from operating import proactive_engine as pe
-        from operating.proactive_commitments import OWNER_KINDS
         everyone, me, gone, snap, counts, teams, people, shown, known, members = self._team_parts(reader)
         oid = next((o for o in shown if key_of(o) == key), None)
         if oid is None or snap is None:
@@ -1400,14 +1334,6 @@ class TeamViewMixin:
                                   n=int(n))
                     for o, n in (row.get("with") or {}).items()
                     if known and o in people and not gone(o)]   # owner unknown: name no one
-        from . import feedback
-        guard_fn = getattr(self, "people_guard", None)
-        people_guard = guard_fn() if callable(guard_fn) else br.env_people()
-        excluded = it.excluded_by(people_guard)
-
-        def address_excluded(address: str) -> bool:
-            return feedback._excluded_address(people_guard, address)
-
         mine = members.get(oid) or frozenset({oid})   # every row this one person is
         today_d = date.today()
         match_tokens = {m_id.lower() for m_id in mine}
@@ -1425,64 +1351,24 @@ class TeamViewMixin:
                 reader,
                 person_name=person["name"],
                 match_tokens=match_tokens,
-                address_excluded=address_excluded,
                 today=today_d,
             )
             if known
             else None
         )
-        items: list[dict[str, Any]] = []
-        unread = False
-        gaps: Any = ()
-        if pg_items is not None:
-            items = pg_items
-        else:
-            # Fallback for non-Postgres / fixture environments without doors: bounded timeout
-            store = getattr(self, "store_path", None)
-            kinds = sorted({r["kind"] for r in (it.open_rows(pe.inbox_path(store)) if store
-                                                else ())
-                            if r.get("owner") in mine and isinstance(r.get("kind"), str)})
-
-            def job(view: Any) -> Any:
-                found = view.gap_inbox(limit=br_max(), all_owners=everyone, kinds=kinds,
-                                       include_off=True)
-                if not isinstance(found, Mapping) or found.get("status") != "read":
-                    return None
-                return found.get("gaps") or ()
-            try:
-                gaps = None if not known else () if not kinds else \
-                    self._brief_run(reader, job, timeout=5.0)   # type: ignore[attr-defined]
-            except (UserFacing, TimeoutError):
-                # a busy or slow old-engine read must not fail the panel: its counts, days and
-                # partners stand, and the open items say they could not be read just now
-                gaps, unread = None, True
-            for bucket in it.BUCKETS:
-                for member in sorted(mine):
-                    for x in it.owner_items(gaps or (), person=member, bucket=bucket,
-                                            owner_kinds=OWNER_KINDS, excluded=lambda o: gone(o)
-                                            or excluded(o), address_excluded=address_excluded,
-                                            today=today_d):
-                        if x["waiting_on"] in mine:
-                            x["waiting_on"] = person["name"]
-                        else:
-                            x["waiting_on"] = clean_person(x.get("waiting_on")) or person["name"]
-                        if x.get("summary"):
-                            x["summary"] = clean_text(x["summary"], strip_email_noise=True)
-                        if x.get("counterpart"):
-                            x["counterpart"] = clean_person(x["counterpart"])
-                        if x.get("subject"):
-                            x["subject"] = clean_subject(x["subject"], fallback="") or None
-                        items.append({**x, "bucket": bucket})
+        # the person's open items are the matters on record, read through the reader's own
+        # door (``_pg_team_person_items``); without it they are said unread, never the old
+        # engine's rule findings and never "nothing open"
+        items: list[dict[str, Any]] = list(pg_items) if pg_items is not None else []
+        unread = pg_items is None
         counted = sum(counts.get(oid, {}).get(b, 0) for b in it.BUCKETS)
         items.sort(key=lambda r: (-(r["age_days"] if r["age_days"] is not None else -1),
                                   r["id"]))
         return m.TeamPersonDetail(
             person=m.TeamPerson(**person), timeline=timeline, partners=partners,
-            items=[m.TeamItem(**x) for x in items[:it.DRILL_MAX]],
-            withheld=0 if unread else max(counted - len(items), 0) if gaps is not None else counted,
-            truncated=len(items) > it.DRILL_MAX, items_unread=unread)
+            # every item the reader's door admits (no display cut: the panel lists them all)
+            items=[m.TeamItem(**x) for x in items],
+            withheld=0 if unread else max(counted - len(items), 0),
+            truncated=False, items_unread=unread)
 
 
-def br_max() -> int:
-    from .briefs import bf_max
-    return bf_max()

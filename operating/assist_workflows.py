@@ -10,9 +10,10 @@ Triggers:
 * ``schedule``: hourly, daily, weekdays, weekly (named weekday) or monthly (first working day or day 1-28),
   evaluated in US Eastern (``America/New_York``).
 * ``event``: ``mail_from`` (new mail in the person's own mailbox), ``teams_from`` (new readable Teams message
-  addressed to the person), ``po_late`` (open non-private, non-excluded ``biz.alerts`` row with
-  ``rule = 'po_late'``), ``mc_question`` (new open Mission Control question matter for this person),
-  ``qc_hold`` (open non-private, non-excluded ``biz.alerts`` row with ``rule = 'lot_on_hold'``).
+  addressed to the person), ``po_late`` (a purchase order past its date by the late measure over
+  ``biz.purchase_orders``: a fact), ``mc_question`` (new open Mission Control question matter for
+  this person), ``qc_hold`` (a batch on hold whose quality status was recorded since),
+  ``customer_change`` (the person's own model alert on a customer record: ``alert_judge``).
   Mission Control approvals stay in Mission Control itself and are not workflow triggers.
 * ``manual``: on demand ("Run now"). Scheduled and event workflows can also be run on demand at any time.
 
@@ -1815,34 +1816,38 @@ def _door_for(pg: Any, person: str, *, state_dir: Optional[str | Path] = None) -
     return workflow_door(pg, person, mailboxes=_person_mailboxes(pg, person), state_dir=state_dir)
 
 
-def _match_alert_events(
+def _match_own_alerts(
     pg: Any,
     *,
-    rule: str,
     since: dt.datetime,
     filter_text: str,
+    record_type: str,
     dk_prefix: str,
     note_prefix: str,
     instr: str,
     door: WorkflowDoor,
 ) -> list[tuple[str, str, str]]:
-    """Query open, non-private, non-excluded business alerts matching ``rule`` through the person's door."""
+    """The workflow owner's own open model alerts (``alert_judge``, rule ``model_alert``:
+    the model's judgement of what changed, private to them) raised since ``since`` on a
+    record of ``record_type``, through their door. The fixed-threshold rules these triggers
+    read before are retired (12-09)."""
     if not door.authorized:
         return []
+    from operating import alert_judge
     cols = _table_columns(pg, "biz", "alerts")
     door_sql, door_params = door.alert_sql(cols, alias="a")
+    me = sorted({str(i).strip().lower() for i in (door.identities or ()) if str(i or "").strip()}
+                | ({str(door.person).strip().lower()} if door.person else set()))
     sql = (
         "SELECT a.handle, a.why, a.first_seen FROM biz.alerts a "
-        "WHERE a.rule = %s AND a.state = 'open' "
-        "AND a.private IS FALSE AND a.mailbox IS NULL AND coalesce(cardinality(a.units), 0) = 0 "
-        "AND a.objects IS NOT NULL "
-        "AND NOT EXISTS ("
-        "SELECT 1 FROM unnest(a.objects) o(id) "
-        "JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
-        ") AND a.first_seen >= %s"
+        "WHERE a.rule = %s AND a.state = 'open' AND a.private IS TRUE "
+        "AND lower(a.concerns) = ANY(%s) AND a.first_seen >= %s "
+        "AND EXISTS (SELECT 1 FROM biz.records r WHERE r.handle = a.handle AND r.type = %s) "
+        "AND NOT EXISTS (SELECT 1 FROM unnest(coalesce(a.objects, '{}')) o(id) "
+        "JOIN ontology.people_excluded_objects p ON p.object_id = o.id)"
         + door_sql
     )
-    params: list[Any] = [rule, since, *door_params]
+    params: list[Any] = [alert_judge.RULE, me, since, record_type, *door_params]
     if filter_text:
         sql += " AND lower(a.why) LIKE %s ESCAPE '\\'"
         params.append(_like_contains(filter_text))
@@ -1852,8 +1857,77 @@ def _match_alert_events(
         day = _as_utc(first_seen).date().isoformat() if isinstance(first_seen, dt.datetime) else str(first_seen)
         dk = f"{dk_prefix}:{handle}:{day}"
         note = f"{note_prefix}: {why}"
-        text = f"{note} [record {handle}]. {instr}"
-        out.append((dk, note, text))
+        out.append((dk, note, f"{note} [record {handle}]. {instr}"))
+    return out
+
+
+def _match_late_pos(
+    pg: Any, *, since: dt.datetime, filter_text: str, instr: str, door: WorkflowDoor,
+) -> list[tuple[str, str, str]]:
+    """Purchase orders past their date by the one late definition (the measure
+    ``late_purchase_orders`` over ``biz.purchase_orders``: a fact, never a judgement) whose
+    date passed on or after ``since``'s day, through the owner's door; ``filter_text`` narrows
+    by supplier. One fire per order and date (``dk``)."""
+    if not door.authorized:
+        return []
+    from operating.measures import where_sql
+    cols = _table_columns(pg, "biz", "purchase_orders")
+    door_sql, door_params = door.table_sql(cols, alias="p")
+    sql = (
+        "SELECT p.handle, coalesce(p.supplier_po_number, p.po_number, p.handle), "
+        "coalesce(p.supplier, ''), p.days_late, (current_date - p.days_late)::text "
+        "FROM biz.purchase_orders p WHERE " + where_sql("late_purchase_orders", alias="p")
+        + " AND p.days_late IS NOT NULL AND current_date - p.days_late >= %s::date" + door_sql
+    )
+    params: list[Any] = [_as_utc(since).date(), *door_params]
+    if "ai_ok" in cols:
+        sql += " AND p.ai_ok IS TRUE"
+    if filter_text:
+        sql += " AND lower(coalesce(p.supplier, '')) LIKE %s ESCAPE '\\'"
+        params.append(_like_contains(filter_text))
+    sql += " ORDER BY p.days_late DESC, p.handle"
+    out: list[tuple[str, str, str]] = []
+    for handle, number, supplier, days, due in pg.execute(sql, params).fetchall():
+        note = (f"PO {number} went late" + (f" ({supplier})" if supplier else "")
+                + f": {days} days past its date {due}")
+        out.append((f"po_late:{handle}:{due}", note, f"{note} [record {handle}]. {instr}"))
+    return out
+
+
+def _match_holds(
+    pg: Any, *, since: dt.datetime, filter_text: str, instr: str, door: WorkflowDoor,
+) -> list[tuple[str, str, str]]:
+    """Batches on hold now (``biz.batches.on_hold``: a fact) whose current quality status was
+    recorded on or after ``since`` (``ontology.object_values``: when the hold was recorded),
+    through the owner's door; ``filter_text`` narrows by product. One fire per batch and
+    recorded status (``dk``)."""
+    if not door.authorized:
+        return []
+    cols = _table_columns(pg, "biz", "batches")
+    door_sql, door_params = door.table_sql(cols, alias="b")
+    sql = (
+        "SELECT b.handle, coalesce(b.batch_code, b.lot_number, b.handle), "
+        "coalesce(b.product, ''), max(v.recorded_at::timestamptz) FROM biz.batches b "
+        "JOIN biz.lineage lg ON lg.view = 'batches' AND lg.handle = b.handle "
+        "CROSS JOIN LATERAL unnest(lg.object_ids) x(oid) "
+        "JOIN ontology.object_values v ON v.object_id = x.oid AND v.superseded_at IS NULL "
+        "AND v.property = 'quality_status' "
+        "WHERE b.on_hold IS TRUE AND v.recorded_at::timestamptz >= %s "
+        "AND NOT EXISTS (SELECT 1 FROM ontology.people_excluded_objects px "
+        "WHERE px.object_id = x.oid)" + door_sql
+    )
+    params: list[Any] = [since, *door_params]
+    if "ai_ok" in cols:
+        sql += " AND b.ai_ok IS TRUE"
+    if filter_text:
+        sql += " AND lower(coalesce(b.product, '')) LIKE %s ESCAPE '\\'"
+        params.append(_like_contains(filter_text))
+    sql += " GROUP BY 1, 2, 3 ORDER BY 4, 1"
+    out: list[tuple[str, str, str]] = []
+    for handle, number, product, at in pg.execute(sql, params).fetchall():
+        day = _as_utc(at).date().isoformat() if isinstance(at, dt.datetime) else str(at)
+        note = f"Batch {number} on QC hold" + (f" ({product})" if product else "")
+        out.append((f"qc_hold:{handle}:{day}", note, f"{note} [record {handle}]. {instr}"))
     return out
 
 
@@ -2112,10 +2186,8 @@ def _match_events(
         elif ev == "po_late":
             assert resolved_door is not None
             supplier = str(trig.get("supplier") or "").strip()
-            return _match_alert_events(
-                pg, rule="po_late", since=since, filter_text=supplier,
-                dk_prefix="po_late", note_prefix="PO went late", instr=instr, door=resolved_door,
-            )
+            return _match_late_pos(pg, since=since, filter_text=supplier, instr=instr,
+                                   door=resolved_door)
         elif ev == "mc_question":
             rows = pg.execute(
                 "SELECT subject_key, title, basis_at FROM "
@@ -2132,10 +2204,8 @@ def _match_events(
         elif ev == "qc_hold":
             assert resolved_door is not None
             product = str(trig.get("product") or "").strip()
-            return _match_alert_events(
-                pg, rule="lot_on_hold", since=since, filter_text=product,
-                dk_prefix="qc_hold", note_prefix="Batch on QC hold", instr=instr, door=resolved_door,
-            )
+            return _match_holds(pg, since=since, filter_text=product, instr=instr,
+                                door=resolved_door)
         elif ev == "sales_order_created":
             assert resolved_door is not None
             customer = str(trig.get("customer") or "").strip()
@@ -2338,9 +2408,10 @@ def _match_events(
         elif ev == "customer_change":
             assert resolved_door is not None
             customer = str(trig.get("customer") or trig.get("keyword") or "").strip()
-            return _match_alert_events(
-                pg, rule="customer_demand_drop", since=since, filter_text=customer,
-                dk_prefix="cust_change", note_prefix="Customer order change", instr=instr, door=resolved_door,
+            return _match_own_alerts(
+                pg, since=since, filter_text=customer, record_type="Customer",
+                dk_prefix="cust_change", note_prefix="Customer change", instr=instr,
+                door=resolved_door,
             )
         elif ev == "metric_threshold":
             assert resolved_door is not None

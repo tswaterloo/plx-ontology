@@ -42,6 +42,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from operating import deep_investigation as deep
 from operating.card_text import masked_spawn
+from operating.claude_failures import AUTH_TEXT, LIMIT_TEXT
 
 from .errors import RecordNotFound
 
@@ -110,21 +111,6 @@ def ticket_claims(session: Any) -> dict[str, str]:
             "entraObjectId": employee.object_id}
 
 
-# The Claude Code CLI's own words when the login's quota is spent ("You've hit your weekly
-# limit", "Claude AI usage limit reached") or the login is not usable; matched only on a
-# session that produced no answer and ended in an error (``session_failure``).
-LIMIT_TEXT = re.compile(r"hit your (?:\w+[ -])?limit|usage limit|limit reached|rate[ -]limit"
-                        r"|out of (?:extra )?usage|quota (?:exceeded|reached)|overloaded",
-                        re.I)
-AUTH_TEXT = re.compile(
-    r"invalid api key|run /login|please log ?in|not logged in"
-    r"|(?:oauth\s+)?(?:access\s+)?token\s+(?:has\s+)?expired"
-    r"|re-?authenticate|authentication[_ ](?:error|failed)"
-    r"|unauthori[sz]ed|credit balance is too low"
-    r"|(?:api\s+error|status|http)\s*:?\s*401\b"
-    r"|\b401\b[^\n]{0,80}(?:auth|token|oauth|expired|unauthori[sz]ed|credential)",
-    re.I,
-)
 # the CLI's own words when the conversation no longer fits the model's context window
 # (a session that ended in an error with no answer: ``session_failure``): the CLI's one message
 # for it, read from its result text. Live-unverified: no run of this server has hit it yet.
@@ -146,7 +132,10 @@ def session_failure(final_text: str, usage: Mapping[str, Any], events: list,
         or (not events and not text.strip())
     if usage.get("subtype") == "timeout":
         return None
-    if not errored and events:
+    # A successful follow-up can answer from context alone. Its prose may quote
+    # diagnostics verbatim. Keep the CLI fallback for missing result frames.
+    clean_reply = usage.get("subtype") == "success" and usage.get("is_error") is False
+    if not errored and (events or clean_reply):
         return None
     if LIMIT_TEXT.search(text):
         return "usage_limit"

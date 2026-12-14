@@ -1,0 +1,25 @@
+{
+  "about": "The panels of the 12-08 screens (Home's late purchase orders and lists, Team's standings), each a question in plain words that the Ask model answers as its reader, reasoning over everything they may read (operator_api/panel_answers.py). No formula, threshold, status set or definition is carried here: what is late, worth chasing, waiting or slow is the model's judgement from the data, with its working. A panel is asked only when its person asks (they add it, or press Ask / Ask again); otherwise its pinned answer is shown. 'serves' names where the screen reads it (the Home list modules keep the ids their saved layouts carry); 'opens' names the page a row opens (po: the purchase order named by the row's first cell, /po/<name>).",
+  "panels": [
+    {"id": "late_purchase_orders", "serves": "home.late", "opens": "po", "title": "Late purchase orders",
+     "question": "Which of our purchase orders are really late and worth chasing with the supplier right now? Judge each open order from everything recorded about it (its dates, receipts, invoices, mail and how old it is): one that looks received, closed elsewhere, cancelled or never logged properly is not late, so leave it off and say how many you left off and why. Show the ones worth chasing as a list, most urgent first: the order number, the supplier, how late it is, and in a few words why it is worth chasing."},
+    {"id": "receivables_to_chase", "serves": "home.list", "title": "Receivables to chase",
+     "question": "Which customers should we chase for payment right now, and why? Show them as a list, most important first: the customer, what they owe that is past due (with its currency), how long it has been owed, and in a few words why to chase them now."},
+    {"id": "customers_waiting", "serves": "home.list", "title": "Customers waiting on us",
+     "question": "Which customers are waiting on us for an answer right now? Show them as a list, longest waiting first: the customer, who at our company owes the answer, how long they have waited, and in a few words what they asked for."},
+    {"id": "supplier_lead_time", "serves": "home.list", "title": "Supplier lead time",
+     "question": "Which suppliers are taking longer than usual to deliver after we order, and by how much? Show them as a list, the most worrying first: the supplier, what they take now, what they took before, and in a few words what it means for us."},
+    {"id": "complaints_latest", "serves": "home.list", "title": "Latest complaints",
+     "question": "What have customers and suppliers complained about recently? Show the complaints as a list, latest first: who complained, what about, when, and in a few words what is being done or still open."},
+    {"id": "customers_lost", "serves": "home.list", "title": "Customers gone quiet",
+     "question": "Which customers used to buy from us regularly but have gone quiet? Show them as a list, the most important first: the customer, when they last ordered, what they used to buy in a year (with its currency), and in a few words what may have happened."},
+    {"id": "stock_vs_open_orders", "serves": "home.list", "title": "Stock against open orders",
+     "question": "Do we have the finished stock to cover our open customer orders? Show what is short as a list, the most urgent first: the product, what the open orders need, what we have, and in a few words which orders it holds up."},
+    {"id": "approvals_waiting", "serves": "home.list", "title": "Approvals waiting",
+     "question": "Which approvals are still waiting for a decision, and how long have they waited? Show them as a list, longest waiting first: what is to be approved, who it waits on, how long, and in a few words what it holds up."},
+    {"id": "team_most_output", "serves": "team.output", "title": "Most output",
+     "question": "Over the last four weeks, who in each role has done the most real work (closing, replying, handling records in the systems), compared only with the people in the same role? Volume of mail or chat is not output. Show everyone as one list, grouped by role and best first within each role: the person's full name exactly as the people records have it, their role, and in a few words why they stand where they do."},
+    {"id": "team_needs_support", "serves": "team.support", "title": "Needs support",
+     "question": "Over the last four weeks, who in each role most needs support (the most waiting on them, the slowest to answer), compared only with the people in the same role? Show everyone with something waiting on them as one list, grouped by role and most in need first within each role: the person's full name exactly as the people records have it, their role, and in a few words why."}
+  ]
+}

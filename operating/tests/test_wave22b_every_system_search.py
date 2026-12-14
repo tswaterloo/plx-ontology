@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import datetime as dt
 import unittest
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -182,6 +183,79 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
         tool._comms_reader = lambda a: (base.store.conn, {"plx.reader_audience": '["mail:alice@example.com"]'})
         return tool
 
+    @contextmanager
+    def _empty_word_search(self, tool, pg=None):
+        class FakePG:
+            def execute(self, sql, params=None):
+                return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: (None,))
+
+        with mock.patch.object(plug, "enabled", return_value=False), \
+                mock.patch.object(sqlt, "data_as_of", return_value={"read_from": "standby", "as_of": "2026-12-03T00:00:00+00:00"}), \
+                mock.patch("operating.pg.comms_search.served", return_value=(["emails"], {}, False)), \
+                mock.patch("operating.pg.comms_search.reads_plan", return_value=(frozenset(), 1)), \
+                mock.patch("operating.pg.comms_search.search_sql", return_value="SELECT 1"), \
+                mock.patch("operating.pg.rls.dates_views", return_value={}), \
+                mock.patch("operating.pg.rls.words_rows", return_value=None):
+            tool._comms_scoped = lambda conn, settings, work, actor: work(pg or FakePG())
+            yield
+
+    def test_attachment_timeout_can_restart_once_under_the_same_reader(self):
+        from operating.pg import comms_search as cs
+        tool = self._make_tool()
+        args = {"query": "zzwidget", "sources": ["graph_mail"], "since": "2026-08-01"}
+        with self._empty_word_search(tool), mock.patch.object(sqlt._ATTACH_POOL, "submit") as job:
+            job.return_value.result.side_effect = sqlt.cf.TimeoutError("private")
+            out = tool._comms_search(args, "alice", "biz_sql")
+            self.assertNotIn("private", str(out))
+            self.assertFalse(out["completeness"]["complete"])
+            self.assertEqual(out["gaps"][0]["reason"], "attachment_timeout")
+            self.assertEqual(out["completeness"]["continue"],
+                             [{"sources": ["graph_mail"], "cursor": cs.attach_cursor(None)}])
+            retry = {**args, "cursor": out["completeness"]["next_cursor"]}
+            # Even a cursor obtained before a restriction must pass today's marks gate.
+            with mock.patch.object(tool, "_attachments_blocked_by_marks", return_value=True) as gate:
+                with self.assertRaises(sqlt.ToolError) as error:
+                    tool._comms_search(retry, "alice", "biz_sql")
+                gate.assert_called_once_with("alice")
+                self.assertEqual(error.exception.code, "not_ready")
+            job.assert_called_once()
+
+    def test_attachment_retry_never_falls_back_to_documents(self):
+        from operating.pg import comms_search as cs
+        docs = mock.Mock(return_value={"documents": []})
+        comms = mock.Mock(return_value={"error": {"code": "not_ready", "message": "private"}})
+        args = {"query": "zzwidget", "cursor": cs.attach_cursor(None), "sources": ["graph_mail"]}
+        result = ots_search.run(docs, args, call_comms=comms)
+        self.assertEqual(result["error"]["code"], "not_ready")
+        self.assertNotIn("private", str(result))
+        self.assertEqual(ots_search.run(docs, args)["error"]["code"], "invalid_input")
+        comms.assert_called_once()
+        docs.assert_not_called()
+
+    def test_unavailable_attachment_pass_has_no_retry_or_private_detail(self):
+        tool = self._make_tool()
+        with self._empty_word_search(tool), mock.patch.object(sqlt._ATTACH_POOL, "submit") as job:
+            job.return_value.result.side_effect = RuntimeError("private")
+            out = tool._comms_search({"query": "zzwidget"}, "alice", "biz_sql")
+            self.assertNotIn("private", str(out))
+            self.assertNotIn("timed out", str(out))
+            self.assertFalse(out["completeness"]["complete"])
+            self.assertIsNone(out["completeness"]["next_cursor"])
+            self.assertEqual(out["gaps"][0]["reason"], "attachment_unread")
+            self.assertNotIn("coverage", ots_search.with_coverage(out, {}))
+
+    def test_attachment_statement_timeout_is_retryable_but_denial_is_not(self):
+        tool = self._make_tool()
+        for code in ("timeout", "query_timeout", "not_readable"):
+            depth = {}
+            with self.subTest(code=code), mock.patch.object(
+                    tool, "_attachments_blocked_by_marks", return_value=False), mock.patch.object(
+                        tool, "_comms_scoped", side_effect=sqlt.ToolError(code, "private")):
+                self.assertEqual(tool._comms_attached(
+                    tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                    None, None, None, 5, set(), depth=depth), [])
+                self.assertEqual(depth, {"unread": True, "timed_out": code != "not_readable"})
+
     def test_non_full_staff_runs_attachment_search_and_cursor_pagination(self):
         tool = self._make_tool(full=False)
         self.assertFalse(tool._files_reader("alice"))
@@ -201,24 +275,8 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
                 "Attachment:graph_mail.attachments:1",
             )]
 
-        def fake_scoped(conn, settings, work, actor):
-            if getattr(work, "__name__", "") == "work":
-                return ["emails"], None, []
-            return None, None, []
-
         tool._comms_attached = fake_attached
-        class FakePG:
-            def execute(self, sql, params=None):
-                return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: (None,))
-
-        with mock.patch.object(plug, "enabled", return_value=False), \
-                mock.patch.object(sqlt, "data_as_of", return_value={"read_from": "standby", "as_of": "2026-12-03T00:00:00+00:00"}), \
-                mock.patch("operating.pg.comms_search.served", return_value=(["emails"], {}, False)), \
-                mock.patch("operating.pg.comms_search.reads_plan", return_value=(frozenset(), 1)), \
-                mock.patch("operating.pg.comms_search.search_sql", return_value="SELECT 1"), \
-                mock.patch("operating.pg.rls.dates_views", return_value={}), \
-                mock.patch("operating.pg.rls.words_rows", return_value=None):
-            tool._comms_scoped = lambda conn, settings, work, actor: work(FakePG())
+        with self._empty_word_search(tool):
             res = tool._comms_search({"query": "zzwidget"}, "alice", "biz_sql")
             self.assertEqual(len(att_calls), 1)
             self.assertEqual([d["citation"] for d in res["documents"]],
@@ -235,6 +293,19 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
             self.assertIsNotNone(att_calls[1]["after"])
             self.assertEqual([d["citation"] for d in page2["documents"]],
                              ["graph-mail://alice/msg-att@v1"])
+
+            # An interrupted walk can already have returned visible rows. Resume
+            # after the last one shown instead of restarting from the beginning.
+            def interrupted(*args):
+                rows = fake_attached(*args)
+                args[-1].update(unread=True, timed_out=True, more=False)
+                return rows
+
+            tool._comms_attached = interrupted
+            partial = tool._comms_search({"query": "zzwidget"}, "alice", "biz_sql")
+            self.assertEqual(partial["documents"], res["documents"])
+            self.assertEqual(partial["completeness"]["next_cursor"], cont[0])
+            self.assertEqual(partial["gaps"][0]["reason"], "attachment_timeout")
 
     def test_comms_attached_fails_closed_when_dm_types_blocks_attachments(self):
         tool = self._make_tool(full=False)
@@ -272,9 +343,14 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 if "to_regclass" in sql:
                     return SimpleNamespace(fetchone=lambda: (params[0],))
-                if "NOT EXISTS" in sql and "biz_sql.attachments" in sql:
-                    # Attachment:hidden_in_view exists in biz.attachments but NOT in biz_sql.attachments!
-                    return [("Attachment:hidden_in_view",)]
+                if "FROM biz.attachments" in sql:
+                    # both attachments are in biz.attachments ...
+                    return SimpleNamespace(fetchall=lambda: [
+                        ("Attachment:ok", "att-row-ok"),
+                        ("Attachment:hidden_in_view", "att-row-hidden")])
+                if "FROM biz_sql.attachments" in sql:
+                    # ... but the reader's guarded view shows only the first by its handle
+                    return [(h,) for h in params["hs"] if h == "att-row-ok"]
                 if "SELECT split_part" in sql:
                     return [("graph-mail://alice/m1@v1",), ("graph-mail://alice/m2@v1",)]
                 if "SELECT DISTINCT ON" in sql:
@@ -284,7 +360,7 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
         tool._comms_scoped = lambda conn, settings, work, actor: work(FakePG())
         with mock.patch("operating.search.document_marks.params",
                         return_value={"dm_ids": "[]", "dm_types": "[]"}), \
-                mock.patch("operating.pg.comms_search.walk_rows", return_value=1), \
+                mock.patch("operating.pg.comms_search.attach_walks", return_value=False), \
                 mock.patch("operating.pg.comms_search.listed_sql", return_value="SELECT 0 WHERE false"), \
                 mock.patch("operating.pg.comms_search.attachment_blocked_sql", return_value="SELECT 0 WHERE false"):
             got = tool._comms_attached(
@@ -292,6 +368,239 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
                 None, None, None, 5, set(),
             )
         self.assertEqual([r[1] for r in got], ["graph-mail://alice/m1@v1"])
+
+    def test_attachment_sibling_visibility_before_parent_deduplication(self):
+        from operating.pg import comms_search as cs
+
+        tool = self._make_tool()
+        t0 = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
+        parents = [f"graph-mail://alice/m{i}@v1" for i in range(6)]
+
+        def row(i, file):
+            version = f"{parents[i]}#attachment={file}&sha256=" + "a" * 64
+            return ("emails", parents[i], "title", "vendor@example.com",
+                    t0 - dt.timedelta(minutes=i), "example.com", [], b"", 0, "external",
+                    version, f"Attachment:{i}:{file}")
+
+        first = [row(i, "a") for i in range(6)]
+        # First and last mail have ordinary hits. Mail 1 has two denied files,
+        # a stale version, then two visible files. Mail 2 has no visible file.
+        # Mail 3 was listed, mail 4 already seen. Neither should be retried.
+        matches = [*first, row(1, "b"), row(1, "c"), row(1, "d"), row(1, "e"),
+                   row(2, "b"), row(3, "b"), row(4, "b")]
+        hidden = {first[i][-2] for i in range(1, 5)} | {row(2, "b")[-2]}
+        stale = row(1, "c")[-2]
+        selected = [first[0], row(1, "d"), first[5]]
+
+        floors, scans = [], []
+        class FakePG:
+            def execute(self, sql, params=None):
+                if "to_regclass" in sql:
+                    return SimpleNamespace(fetchone=lambda: (params[0],))
+                if "FROM biz.attachments" in sql:
+                    return SimpleNamespace(fetchall=lambda: [
+                        (oid, version if version != stale else version[:-1] + "b")
+                        for *_, version, oid in matches if oid in params["ids"]])
+                if "FROM biz_sql.attachments" in sql:
+                    return [(h,) for h in params["hs"] if h not in hidden]
+                if sql == "listed":
+                    return [(parents[3],)]
+                if sql == "blocked":
+                    return [(row(1, "b")[-1],)]
+                if "SELECT split_part" in sql and "sibling_mails" not in params:
+                    scans.append(True)
+                    return [(h,) for h in parents]
+                if params and "sibling_mails" in params:
+                    retry = params["sibling_mails"]
+                    retried.extend(retry)
+                    return SimpleNamespace(fetchall=lambda: sorted(
+                        (r for r in matches if r[1] in retry), key=lambda r: r[-2]))
+                if params and "k" in params:
+                    older = [r for r in first if "c_at" not in params or
+                             (r[4], r[1]) < (params["c_at"], params["c_h"])]
+                    if sql == "floor":
+                        floors.append(params.get("c_h"))
+                        batch = older[:params["walk"]]
+                        floor = (batch[-1][4], batch[-1][1], len(batch)) if batch else None
+                        return SimpleNamespace(fetchone=lambda: floor)
+                    if "f_at" in params:
+                        older = [r for r in older if
+                                 (r[4], r[1]) >= (params["f_at"], params["f_h"])]
+                    return SimpleNamespace(fetchall=lambda: older[:params["k"]])
+                return None
+
+        tool._comms_scoped = lambda conn, settings, work, actor: work(FakePG())
+        for common in (False, True):
+            retried, depth = [], {}
+            with (self.subTest(common=common),
+                  mock.patch.object(tool, "_attachments_blocked_by_marks", return_value=False),
+                  mock.patch.object(cs, "attach_walks", return_value=common),
+                  mock.patch.object(cs, "attachment_dates", return_value=None),
+                  mock.patch.object(cs, "attachment_floor_sql", return_value="floor"),
+                  mock.patch.object(cs, "listed_sql", return_value="listed"),
+                  mock.patch.object(cs, "attachment_blocked_sql", return_value="blocked")):
+                got = tool._comms_attached(
+                    tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                    None, None, None, 5, {parents[4]}, depth=depth)
+                self.assertCountEqual(retried, parents[1:3])
+                self.assertEqual(got, selected)
+                self.assertEqual(depth["verified_attachments"], {(r[-1], r[-2]) for r in selected})
+                self.assertFalse(depth.get("more"))
+                self.assertFalse(depth.get("unread"))
+
+                # Break immediately before the denied first file. The replacement
+                # advances by its parent, even when finding the next hit takes
+                # another batch. No proof from that lookahead belongs on this page.
+                after = None
+                for index, expected in enumerate(selected):
+                    page = {}
+                    rows = tool._comms_attached(
+                        tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                        None, None, None, 1, {parents[4]}, depth=page, after=after)
+                    self.assertEqual(rows, [expected])
+                    self.assertEqual(page["verified_attachments"], {(expected[-1], expected[-2])})
+                    self.assertEqual(bool(page.get("more")), index < len(selected) - 1)
+                    self.assertFalse(page.get("unread"))
+                    after = cs.read_attach_cursor(cs.attach_cursor(rows[0]))
+                    self.assertEqual(after, (expected[4], expected[1]))
+
+                if common:
+                    with (mock.patch.object(cs, "ATTACH_BATCH", 2),
+                          mock.patch.object(cs, "ATTACH_WALK_BATCHES", 2)):
+                        # Only two hits in the first batch, much less than the
+                        # speculative fetch size. The sibling supplies the lookahead.
+                        floors.clear()
+                        scans.clear()
+                        page = {}
+                        got = tool._comms_attached(
+                            tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                            None, None, None, 1, {parents[4]}, spare=20, depth=page)
+                        self.assertEqual(got, selected[:1])
+                        self.assertTrue(page["more"])
+                        self.assertEqual(floors, [None])
+                        self.assertFalse(scans)
+                        self.assertEqual(page["verified_attachments"], {(first[0][-1], first[0][-2])})
+
+                        # Exactly a full visible page needs another readable hit.
+                        # The next batch is denied/listed. The index tail must
+                        # start at its floor and find the last readable mail.
+                        floors.clear()
+                        page = {}
+                        got = tool._comms_attached(
+                            tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                            None, None, None, 2, {parents[4]}, spare=20, depth=page)
+                        self.assertEqual(got, selected[:2])
+                        self.assertTrue(page["more"])
+                        self.assertEqual(floors, [None, parents[1]])
+                        self.assertEqual(scans, [True])
+                        self.assertEqual(page["verified_attachments"],
+                                         {(r[-1], r[-2]) for r in selected[:2]})
+
+                # The first object is visible but only at a different version.
+                # The next verified file must still win, including on continuation.
+                with self.subTest(stale_first=True):
+                    original = first[1]
+                    first[1] = row(1, "c")
+                    try:
+                        for after in (None, (first[0][4], first[0][1])):
+                            page = {}
+                            got = tool._comms_attached(
+                                tool.base.store.conn, {}, "biz_sql", "alice", "'zzwidget'",
+                                None, None, None, 2, {parents[4]}, depth=page, after=after)
+                            expected = selected[:2] if after is None else selected[1:]
+                            self.assertEqual(got, expected)
+                            self.assertEqual(page["verified_attachments"],
+                                             {(r[-1], r[-2]) for r in expected})
+                            self.assertFalse(page.get("stale_attachments"))
+                            self.assertEqual(bool(page.get("more")), after is None)
+                    finally:
+                        first[1] = original
+
+    def test_verified_attachment_origin_on_first_and_continued_mail_only(self):
+        import zlib
+        from operating import model_view, open_refs
+        from operating.pg import comms_search as cs
+
+        tool = self._make_tool()
+        t0 = dt.datetime(2026, 11, 10, 12, 0, tzinfo=dt.timezone.utc)
+        mailbox = "00000000-0000-4000-8000-000000000001"
+        parents = [f"graph-mail://{mailbox}/m{i}@v1" for i in range(6)]
+        versions = [f"{h}#attachment=file{i}&sha256=" + "a" * 64 for i, h in enumerate(parents)]
+        ids = [f"Attachment:graph_mail.attachments:{i}" for i in range(len(parents))]
+        rows = [
+            ("emails", h, "title", "vendor@example.com", t0 - dt.timedelta(minutes=i),
+             "example.com", ["alice@example.com"], zlib.compress(b"zzwidget " * 150),
+             0, "external", versions[i], ids[i])
+            for i, h in enumerate(parents)]
+        # Visible, denied, visible, stale index, handle belonging to a different
+        # object, and an already listed message. The other object's handle is
+        # visible on purpose, so independent ID and handle checks would leak it.
+        present = list(zip(ids, versions))
+        present[3] = (ids[3], versions[3][:-1] + "b")
+        present[4] = (ids[4], versions[4][:-1] + "b")
+        present.append((ids[5], versions[4]))
+
+        class FakePG:
+            def execute(self, sql, params=None):
+                if "to_regclass" in sql:
+                    return SimpleNamespace(fetchone=lambda: (params[0],))
+                if "FROM biz.attachments" in sql:
+                    return SimpleNamespace(fetchall=lambda: present)
+                if "FROM biz_sql.attachments" in sql:
+                    return [(h,) for h in params["hs"] if h != versions[1]]
+                if sql == "listed":
+                    return [(parents[5],)]
+                if sql == "blocked":
+                    return []
+                if "SELECT split_part" in sql:
+                    return [(h,) for h in parents]
+                if "SELECT DISTINCT ON" in sql:
+                    return SimpleNamespace(fetchall=lambda: [
+                        r for r in rows if "c_at" not in params or r[4] < params["c_at"]])
+                return SimpleNamespace(fetchall=lambda: [], fetchone=lambda: (None,))
+
+        args = {"query": "zzwidget", "sources": ["graph_mail"]}
+        with (self._empty_word_search(tool, FakePG()),
+              mock.patch.object(sqlt, "ATTACH_EXTRA", 1),
+              mock.patch.object(tool, "_attachments_blocked_by_marks", return_value=False),
+              mock.patch.object(cs, "attach_walks", return_value=False),
+              mock.patch.object(cs, "listed_sql", return_value="listed"),
+              mock.patch.object(cs, "attachment_blocked_sql", return_value="blocked")):
+            first = tool._comms_search(args, "alice", "biz_sql")
+            cursor = first["completeness"]["next_cursor"]
+            self.assertEqual(cursor, cs.attach_cursor(rows[0]))
+            later = tool._comms_search({**args, "cursor": cursor}, "alice", "biz_sql")
+
+        self.assertEqual([d["citation"] for d in first["documents"]], [parents[0]])
+        self.assertEqual([d["citation"] for d in later["documents"]], parents[2:5])
+        self.assertTrue(later["completeness"]["complete"])
+        mv = model_view.ModelView()
+        for page, i in ((first, 0), (later, 2)):
+            hit = page["documents"][0]
+            self.assertEqual(hit["title"]["origin"]["citation"], parents[i])
+            self.assertEqual(hit["snippet"]["origin"]["citation"], versions[i])
+            result = open_refs.Refs().search(ots_search.compact(page))
+            shown = mv.value("plx.search", result)["documents"][0]
+            self.assertEqual(shown["citation"], parents[i])
+            self.assertEqual(shown["snippet"]["origin"]["citation"], versions[i])
+        for i in (1, 3, 4, 5):
+            self.assertNotIn(versions[i], str((first, later)))
+        # A visible object at another version is only a mail lead. Never
+        # attribute the stale attachment's text to that email as a fallback.
+        for stale_hit in later["documents"][1:]:
+            self.assertIsNone(stale_hit["snippet"])
+            self.assertIn("version differs", stale_hit["match"])
+        # Neither ordinary hits nor alternate result shapes may infer an origin.
+        plain = cs.hits(rows[:1], words=[], party_=None)[0]
+        self.assertEqual(plain["snippet"]["origin"]["citation"], parents[0])
+        unverified = cs.attachment_hits(rows[:1], words=[], party_=None, depth={})[0]
+        self.assertNotIn(versions[0], str(unverified))
+        for version, oid in ((versions[2], ids[2]), ("malformed", ids[0]), (1, 2),
+                             (versions[0] + "&attachment=another", ids[0])):
+            other = (*rows[0][:10], version, oid)
+            hit = cs.attachment_hits([other], words=[], party_=None,
+                                     depth={"verified_attachments": {(oid, version)}})[0]
+            self.assertEqual(hit["snippet"]["origin"]["citation"], parents[0])
 
     def test_lazy_stemming_skipped_when_exact_words_meet_widen_below(self):
         tool = self._make_tool(full=False)
@@ -370,11 +679,44 @@ class AttachmentAndLazyStemmingTests(unittest.TestCase):
             pg, "biz_sql", "biz",
             ["Attachment:graph_mail.attachments:1", "Attachment:graph_mail.attachments:2"],
         )
-        self.assertIn("JOIN biz_sql.attachments ga", pg.last_sql)
+        self.assertIn("JOIN LATERAL (SELECT handle FROM biz_sql.attachments "
+                      "WHERE handle = ba.handle OFFSET 0) ga ON TRUE", pg.last_sql)
         self.assertEqual(mapped, {
             "Attachment:graph_mail.attachments:1": "Email:graph_mail.messages:m1",
         })
         self.assertNotIn("Attachment:graph_mail.attachments:2", mapped)
+
+    def test_attachment_lookup_matches_guarded_join_for_mixed_candidates(self):
+        import psycopg
+        from operating.tests import pg_testdb
+
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        resolve = self._make_tool(full=False)._resolve_attachment_meaning_ids
+        ids = ["Attachment:a", "Attachment:hidden", "Attachment:b", "Attachment:absent", "Attachment:a"]
+        with psycopg.connect(dsn) as pg:
+            pg.execute("CREATE SCHEMA biz")
+            pg.execute("CREATE SCHEMA guarded")
+            pg.execute("CREATE TABLE biz.attachments (handle text PRIMARY KEY, object_ids text[], visible boolean)")
+            pg.execute("CREATE TABLE biz.emails (handle text PRIMARY KEY, object_ids text[])")
+            pg.execute("""INSERT INTO biz.emails VALUES
+                ('m1', ARRAY['Email:one']), ('m2', ARRAY['Email:two']), ('m3', ARRAY['Email:three'])""")
+            pg.execute("""INSERT INTO biz.attachments VALUES
+                ('m1#attachment=a', ARRAY['Attachment:a'], true),
+                ('m2#attachment=b', ARRAY['Attachment:b'], true),
+                ('m3#attachment=h', ARRAY['Attachment:hidden'], false),
+                ('m3#attachment=c', ARRAY['Attachment:other'], true)""")
+            self.assertEqual(resolve(pg, "guarded", "biz", ids), {})
+            pg.execute("""CREATE VIEW guarded.attachments WITH (security_barrier=true) AS
+                SELECT handle FROM biz.attachments WHERE visible""")
+            original = pg.execute("""SELECT ba.object_ids[1], be.object_ids[1]
+                FROM biz.attachments ba JOIN guarded.attachments ga ON ga.handle = ba.handle
+                JOIN biz.emails be ON be.handle = split_part(ga.handle, '#attachment=', 1)
+                WHERE ba.object_ids[1] = ANY(%s::text[])""", (ids,)).fetchall()
+            expected = {"Attachment:a": "Email:one", "Attachment:b": "Email:two"}
+            self.assertEqual(dict(original), expected)
+            self.assertEqual(resolve(pg, "guarded", "biz", ids), expected)
+            self.assertEqual(resolve(pg, "guarded", "biz", ["Attachment:hidden", "Attachment:absent"]), {})
 
 
 class EverySystemChunksAndSharePointRoutingTests(unittest.TestCase):

@@ -116,11 +116,11 @@ class DocStyleApi(ti.InstructApi):
             self.ana, "make a quote for Harbor Naturals like Quinn does").text)
         self.assertIn("Say who or what it is for", self.instruct(
             self.ana, "make a quote like Pat does").text)
-        # a value naming an excluded person never enters the document
+        # a record value naming an excluded person is filled like any other
         StyleWorld.excluded_value = True
         made = self.instruct(self.ana, "make a quote for Harbor like Pat does").json()
         data = self.ana.get(made["fills"][0]["download_url"]).content
-        self.assertNotIn(ti.EXCLUDED, " ".join(u.text for u in ds.read(data).units))
+        self.assertIn(ti.EXCLUDED, " ".join(u.text for u in ds.read(data).units))
         # learned templates that cannot be read pause it, nothing guessed
         (self.backend.style_store() / "templates.json").write_text("{}")
         self.assertIn("Templates are paused", self.instruct(

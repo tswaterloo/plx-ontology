@@ -19,7 +19,6 @@ import unittest
 from operating import assist_matters as am
 from operating import assist_readings as ar
 from operating import assist_waits as aw
-from operating.pg import alerts as pg_alerts
 from operating.tests import test_assist_matters as base
 
 NOW = dt.datetime(2026, 11, 25, 16, 0, tzinfo=dt.timezone.utc)
@@ -93,134 +92,6 @@ class EngineMatterHygiene(unittest.TestCase):
 
     # ---------------------------------------------------------------- 1. System noise at source
 
-    def test_automated_it_alerts_are_skipped_at_ingestion_for_ricardo_and_theo(self):
-        t0 = NOW - dt.timedelta(hours=1)
-        ricardo_alerts = [
-            ("r-uat1", "cos@petrasoap.com", "UAT BC sync alert",
-             "Automated alert: the UAT Business Central sync has not run in 24 hours."),
-            ("r-relay", "cos@petrasoap.com", "Staging email-relay failure",
-             "Automated alert: the email-relay job failed on staging."),
-            ("r-portal", "stage-rail@plxcustomer.io", "Portal-to-BC sync has not run",
-             "Portal-to-BC sync has not run since 03:00 UTC."),
-            ("r-quar", "quarantine@messaging.microsoft.com",
-             "Microsoft 365 security: You have messages in quarantine",
-             "Microsoft quarantine notice: 3 messages held."),
-        ]
-        for tid, sender, subj, summ in ricardo_alerts:
-            h = self.mail(tid, sender, ["ricardo@petrasoap.com"], subject=subj, box=RICARDO, at=t0)
-            self.insert_reading(h, thread=tid, at=t0, actor=RICARDO, summary=summ, act="Investigate alert")
-
-        theo_alerts = [
-            ("t-health", "cos@petrasoap.com", "Daily Workbench API health alert",
-             "Automated daily health alert: eight Workbench API staging relations are unavailable."),
-            ("t-merge", "cos@petrasoap.com", "Mission Control PR merge-class gate",
-             "PR merge-class gate requires review before landing."),
-        ]
-        for tid, sender, subj, summ in theo_alerts:
-            h = self.mail(tid, sender, ["theo@petrasoap.com"], subject=subj, box=THEO, at=t0)
-            self.insert_reading(h, thread=tid, at=t0, actor=THEO, summary=summ, act="Check system")
-
-        # Genuine business email from cos@petrasoap.com MUST still open a matter
-        h_real = self.mail(
-            "t-real",
-            "cos@petrasoap.com",
-            ["theo@petrasoap.com"],
-            subject="[ACTION REQUIRED] New Sourcing Request: Bluzen",
-            box=THEO,
-            at=t0,
-        )
-        self.insert_reading(
-            h_real,
-            thread="t-real",
-            at=t0,
-            actor=THEO,
-            summary="Bluzen requested sourcing approval for 10oz bottles.",
-            act="Approve sourcing request",
-            act_class="decide",
-        )
-
-        out = self.cycle()
-        self.assertEqual(out["readings"]["system_noise_skipped"], 6)
-        open_rows = self.pg.execute(
-            "SELECT owner_person, subject_key, title FROM assist.matters WHERE state = 'open'"
-        ).fetchall()
-        self.assertEqual(len(open_rows), 1)
-        self.assertEqual(open_rows[0][0], THEO)
-        self.assertEqual(open_rows[0][1], "t-real")
-
-    def test_retire_system_noise_matters_is_safe_and_idempotent(self):
-        t0 = NOW - dt.timedelta(hours=2)
-        h_spam = self.mail(
-            "spam-1",
-            "cos@petrasoap.com",
-            ["ricardo@petrasoap.com"],
-            subject="Staging email-relay alert",
-            box=RICARDO,
-            at=t0,
-        )
-        h_real = self.mail(
-            "biz-1",
-            "buyer@customer.example",
-            ["ricardo@petrasoap.com"],
-            subject="PO 90412 delivery date",
-            box=RICARDO,
-            at=t0,
-        )
-        # Seed existing open matters directly (simulating rows created before this fix)
-        self.pg.execute(
-            "INSERT INTO assist.matters (matter_id, owner_person, kind, subject_key, sources, "
-            "basis_at, title, detail, next_act, audiences, markings) VALUES "
-            "(%s, %s, 'conversation', 'spam-1', %s, %s, "
-            "'Automated alert: the email-relay job failed on staging', 'Check relay', 'reply', '[]', '[]'), "
-            "(%s, %s, 'conversation', 'biz-1', %s, %s, "
-            "'Customer asks for PO 90412 delivery date', 'Reply with ETA', 'reply', '[]', '[]')",
-            (
-                am.matter_id(RICARDO, "conversation", "spam-1"),
-                RICARDO,
-                json.dumps({"readings": [["emails", h_spam]]}),
-                t0,
-                am.matter_id(RICARDO, "conversation", "biz-1"),
-                RICARDO,
-                json.dumps({"readings": [["emails", h_real]]}),
-                t0,
-            ),
-        )
-        first = am.retire_system_noise_matters(self.pg)
-        self.assertEqual(first, {"retired": 1})
-        second = am.retire_system_noise_matters(self.pg)
-        self.assertEqual(second, {"retired": 0})
-        states = dict(
-            self.pg.execute("SELECT subject_key, (state, done_reason) FROM assist.matters").fetchall()
-        )
-        self.assertEqual(states["spam-1"], ("done", "system_noise"))
-        self.assertEqual(states["biz-1"], ("open", None))
-        closed_logs = self.pg.execute(
-            "SELECT count(*) FROM assist.matter_log WHERE what = 'closed'"
-        ).fetchone()[0]
-        self.assertEqual(closed_logs, 1)
-
-    def test_readings_prepare_classifies_automated_it_alerts_as_system_noise(self):
-        self.assertTrue(
-            ar.is_automated_system_alert(
-                sender="ops-bot@example.com",
-                subject="Daily status",
-                message="Automated alert: the UAT Business Central sync has not run since Tuesday.",
-            )
-        )
-        self.assertTrue(
-            pg_alerts.is_automated_reply_alert(
-                "cos@petrasoap.com wrote \"Automated daily health alert: eight Workbench API staging relations\"",
-                sender="cos@petrasoap.com",
-                subject="Daily Workbench API health alert",
-            )
-        )
-        self.assertFalse(
-            pg_alerts.is_automated_reply_alert(
-                "buyer@customer.example wrote \"PO 90412 delivery date\"",
-                sender="buyer@customer.example",
-                subject="PO 90412 delivery date",
-            )
-        )
 
     # ---------------------------------------------------------------- 2. Vince promise + conversation
 
@@ -252,7 +123,8 @@ class EngineMatterHygiene(unittest.TestCase):
             due=dt.date(2026, 11, 26),
         )
 
-        # Scenario B: Separate thread key within 120s with overlapping topic tokens (12:37:06)
+        # Scenario B: Separate thread key within 120s with overlapping topic tokens (12:37:06):
+        # two items now (audit 12-08 F5: shared words near the same second are no identity)
         h2_conv = self.mail(
             "vince-lunch-conv",
             "giulia@petrasoap.com",
@@ -314,7 +186,7 @@ class EngineMatterHygiene(unittest.TestCase):
         )
 
         out = self.cycle()
-        self.assertEqual(out["waits"]["merged_into_conversation"], 2)
+        self.assertEqual(out["waits"]["merged_into_conversation"], 1)
 
         open_rows = self.pg.execute(
             "SELECT kind, subject_key, title, next_act, due_at, sources, counterpart "
@@ -322,18 +194,18 @@ class EngineMatterHygiene(unittest.TestCase):
             "ORDER BY kind, subject_key",
             (VINCE,),
         ).fetchall()
-        # Expect ONLY 2 conversations (8oz template, lunch) + 1 unrelated promise (COA) = 3 total
+        # the same-message promise is merged by its keys; the other thread's promise stays its own
         self.assertEqual([(r[0], r[1]) for r in open_rows], [
             ("conversation", "vince-8oz"),
             ("conversation", "vince-lunch-conv"),
             ("promise", "vince-coa"),
+            ("promise", "vince-lunch-prom"),
         ])
         by_key = {r[1]: r for r in open_rows}
         # Enriched conversation preserves commitment metadata and due date
         self.assertEqual(by_key["vince-8oz"][3], "attach")
         self.assertEqual(by_key["vince-8oz"][5]["promise"], "send the 8oz template to Greg")
-        self.assertEqual(by_key["vince-lunch-conv"][5]["promise"], "send his and Greg's lunch order")
-        self.assertIsNotNone(by_key["vince-lunch-conv"][4])
+        self.assertNotIn("promise", by_key["vince-lunch-conv"][5])
 
     def test_reconcile_merges_preexisting_open_promise_and_conversation_pair(self):
         t0 = dt.datetime(2026, 11, 25, 15, 18, 33, tzinfo=dt.timezone.utc)

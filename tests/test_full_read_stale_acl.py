@@ -1,11 +1,11 @@
 """A full-read grantee and a captured permission list past the capture-age bound.
 
 A Teams chat whose captured member list is older than ``UNIT_ACL_MAX_AGE`` opens for a
-reader holding a declared full-read grant for Teams only when (a) the list names no excluded
-person, (b) its members are recorded, checkable (object ids) and cleared, and (c) the
-exclusion list is loaded; every open is journalled with the list's age. Every other reader,
-a member included, keeps the strict bound. A SharePoint file past the bound opens for the
-grantee only with a recorded, checkable, cleared creator and last modifier. Synthetic ids
+reader holding a declared full-read grant for Teams when its members are recorded and the
+exclusion list is loaded, whoever the members are;
+every open is journalled with the list's age. Every other reader, a member
+included, keeps the strict bound. A SharePoint file past the bound opens for the grantee
+unless it is in an excluded (or undecidable) person's OneDrive. Synthetic ids
 (the injected-transport Teams fixture of ``integrations.tests.test_capture_teams``)."""
 
 from __future__ import annotations
@@ -101,19 +101,19 @@ class StaleTeamsChatTest(tct.CaptureCase):
         self.assertEqual(rows[0]["source"], "teams_chat")
         self.assertRegex(rows[0]["note"],
                          r"^opened on a permission list 7[12] h old under full-read$")
-        # Refused (an excluded person on the list, the exclusion not loaded, no grant):
-        # never journalled, before or after the refusal.
-        for held in (entitlement(PeopleExclusion([tct.U_COS])), entitlement(PeopleExclusion([])),
-                     entitlement(full_read=False)):
+        # Refused (the exclusion not loaded, no grant): never journalled, before or after
+        # the refusal.
+        for held in (entitlement(PeopleExclusion([])), entitlement(full_read=False)):
             self.assertIsNone(self.open(held, handle))
         self.assertEqual(len(self.stale_rows()), 1)
-        # The stale membership decided open, then the item refused by a later check (the
-        # runtime's own exclusion names a chat member now): no row either.
+        # A chat member excluded now (on the list, or by the runtime's own exclusion):
+        # opened as before, and journalled
+        self.assertTrue(self.open(entitlement(PeopleExclusion([tct.U_COS])), handle))
         held_guard = self.runtime.people_exclusion
         self.runtime.people_exclusion = PeopleExclusion([CLEAR, tct.U_OTHER])
-        self.assertIsNone(self.open(entitlement(), handle))
+        self.assertTrue(self.open(entitlement(), handle))
         self.runtime.people_exclusion = held_guard
-        self.assertEqual(len(self.stale_rows()), 1)
+        self.assertEqual(len(self.stale_rows()), 3)
 
     def test_never_for_a_non_grantee_even_a_member(self):
         self.age(72)
@@ -124,10 +124,9 @@ class StaleTeamsChatTest(tct.CaptureCase):
         self.assertTrue(self.chat(member))
         self.assertEqual(self.stale_rows(), [])
 
-    def test_never_when_the_stale_list_names_an_excluded_person(self):
+    def test_a_stale_list_naming_an_excluded_person_opens_as_any(self):
         self.age(72)
-        self.assertEqual(self.chat(entitlement(PeopleExclusion([tct.U_COS]))), [])
-        self.assertEqual(self.stale_rows(), [])
+        self.assertTrue(self.chat(entitlement(PeopleExclusion([tct.U_COS]))))
 
     def test_never_when_the_exclusion_list_is_not_loaded(self):
         self.age(72)
@@ -164,25 +163,22 @@ class StaleSharePointTest(unittest.TestCase):
         guard.attach_directory(users)
         return guard
 
-    def test_no_creator_needed_but_every_person_must_be_decidable_and_cleared(self):
+    def test_only_an_excluded_persons_onedrive_stays_out(self):
         oids = {"status": "read", "identities": [tct.U_COS]}
         self.assertTrue(self.allows(entitlement(), oids))                  # no fields needed
         self.assertTrue(self.allows(entitlement(), oids, modifier=tct.U_VINCE))
         self.assertFalse(self.allows(entitlement(full_read=False), oids))   # non-grantee
-        # A recorded modifier the exclusion cannot decide: withheld (never opened blind);
-        # the captured directory decides it.
-        self.assertFalse(self.allows(entitlement(), oids, modifier=tct.VINCE))
+        # who last changed it, decidable or not, excluded or not, decides nothing
+        self.assertTrue(self.allows(entitlement(), oids, modifier=tct.VINCE))
         self.assertTrue(self.allows(entitlement(self.directory()), oids, modifier=tct.VINCE))
-        self.assertFalse(self.allows(entitlement(self.directory()), oids, modifier=tct.OTHER))
-        # The list is checked as a fresh item's: what the exclusion decides must be clear,
-        # an entry it cannot name (an unlisted address, a link scope) is no person to it.
+        self.assertTrue(self.allows(entitlement(self.directory()), oids, modifier=tct.OTHER))
         addresses = {"status": "read", "identities": [tct.COS, "link-scope:organization"]}
         self.assertTrue(self.allows(entitlement(self.directory()), addresses))
-        # An excluded person, on the list, as modifier, or as OneDrive owner: withheld.
+        # an excluded person on the list or as modifier: opened; their OneDrive: withheld
         gone = self.directory(tct.U_OTHER)
-        self.assertFalse(self.allows(entitlement(gone), {"status": "read",
-                                                         "identities": ["gone0@petrasoap.com"]}))
-        self.assertFalse(self.allows(entitlement(gone), oids, modifier="gone0@petrasoap.com"))
+        self.assertTrue(self.allows(entitlement(gone), {"status": "read",
+                                                        "identities": ["gone0@petrasoap.com"]}))
+        self.assertTrue(self.allows(entitlement(gone), oids, modifier="gone0@petrasoap.com"))
         self.assertFalse(self.allows(entitlement(gone), oids,
                                      onedrive_owner="gone0_petrasoap_com"))
         self.assertTrue(self.allows(entitlement(gone), oids,
@@ -197,7 +193,7 @@ class StaleSharePointTest(unittest.TestCase):
         notes = SessionJournal.for_state_dir(self.tmp.name).summary()["full_read_stale_opens"]
         self.assertEqual({n["note"] for n in notes},
                          {"opened on a permission list 100 h old under full-read"})
-        self.assertEqual(len(notes), 5)   # one row per open above
+        self.assertEqual(len(notes), 9)   # one row per open above
 
 
 class EvalRunJournalTest(unittest.TestCase):
@@ -331,8 +327,13 @@ class CapturedDirectoryExclusionTest(unittest.TestCase):
         guard.attach_directory([(tct.U_COS, tct.COS, []), (tct.U_OTHER, tct.OTHER, [])])
         self.assertIs(decide(runtime, "cos_petrasoap_com", [tct.U_COS, tct.COS]), True)
         self.assertEqual(decide(runtime, "guest_example-plx_com"), REFUSED)
-        self.assertEqual(decide(runtime, "cos_petrasoap_com", [tct.OTHER]), REFUSED)
-        self.assertEqual(decide(runtime, "cos_petrasoap_com", ["x@example.com"]), FAILED)
+        # the people a source names (a chat's members) decide nothing, excluded or
+        # undecidable (f2262700e6): the OneDrive
+        # owner alone does
+        self.assertIs(decide(runtime, "cos_petrasoap_com", [tct.OTHER]), True)
+        self.assertIs(decide(runtime, "cos_petrasoap_com", ["x@example.com"]), True)
+        self.assertEqual(decide(runtime, "guest_example-plx_com", [tct.COS]), REFUSED)
+        self.assertEqual(decide(runtime, "nobody_example_com", [tct.COS]), FAILED)
 
     def test_a_onedrive_path_is_decided_by_a_upn_only(self):
         """The excluded person is not in the captured directory (excluded people's

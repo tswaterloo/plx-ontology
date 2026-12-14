@@ -28,9 +28,9 @@ person's own file, theirs only, like the copies the Ask edits for them
 (``operator_api.backend_ask._keep_attached``), so the Ask can edit it and hand the edited
 copy back (``Attached.kept``: the ``file:`` citation ``plx.edit_document`` takes).
 
-The people exclusion is applied by the caller (``operator_api.backend``): the text read
-here is cleaned of excluded people's addresses and ids before a model sees it, and with
-the exclusion list unavailable no attachment is read.
+The caller (``operator_api.backend_ask``) cleans the text read here of secret-looking
+strings before a model sees it; a person it names (excluded or not) stays in, as in any
+document the person reads.
 """
 
 from __future__ import annotations
@@ -85,7 +85,7 @@ class Attached:
     # a .docx/.xlsx/.pptx's own bytes (any file's when its text was cut), for the caller to
     # keep as the person's file (never in ``meta``, never shown); ``kept``: that file's
     # ``file:`` citation once kept (an editable one's); ``whole``: a cut file's whole text,
-    # for the people-exclusion screen only, never shown
+    # for the caller to measure and keep, never shown
     data: Optional[bytes] = field(default=None, repr=False, compare=False)
     kept: Optional[str] = None
     whole: Optional[str] = field(default=None, repr=False, compare=False)

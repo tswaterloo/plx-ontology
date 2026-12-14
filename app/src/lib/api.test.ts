@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { beginAuthCheck, setBundlePrincipal, settleAuth, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getHomeNeeds, getLateList, getMe, getOpsAlarms, getObject, getRecordViews, getSharePointFolders, getSuggestions, getTeamPerson, getWeeklyReview, peekPane, peekSessionFresh, prefetchFriendlyRecord, prefetchRecord, prefetchRouteData, suggest, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, bizPagePath, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS } from "./api";
+import { prefetchSource, beginAuthCheck, setBundlePrincipal, settleAuth, ask, ASK_STALL_MS, getApprovals, onHomeBundleFresh, startHomeBundle, IDLE_STALL_MS, getHomeNeeds, getLateList, getMe, getOpsAlarms, getObject, getRecordViews, getSharePointFolders, getSuggestions, getTeamPerson, getWeeklyReview, askPanel, peekPane, peekSessionFresh, prefetchFriendlyRecord, prefetchRecord, prefetchRouteData, suggest, streamInsights, getInsight, saveInsight, logout, getObjectSection, getSource, bizPage, bizPagePath, mergeSection, READING_MOST_MS, READING_POLL_MS, readingDelay, setTokenProvider, PANE_REUSE_MS } from "./api";
 import { ApiError } from "./errors";
 import { resetSessionCaches } from "./session-cache";
 import type { AskEvent, ObjectPage, ObjectSection } from "./types";
@@ -513,6 +513,23 @@ describe("Home's one-round-trip bundle", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it("a write drops the bundle read before it: a panel's Ask is read back from the server, never the bundle's not asked", async () => {
+    const calls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      calls.push(url);
+      if (url === "/api/home/bundle") return json({ parts: { late: ok({ items: [], total: 0, answer: { status: "not_asked" } }) } });
+      if (url.startsWith("/api/panels/")) return json({ panel: "late_purchase_orders", status: "asking" });
+      return json({ items: [], total: 0, answer: { status: "asking" }, reading: false });
+    }));
+    // the last kept bundle answers first, the fresh one (composed before the Ask) after
+    window.sessionStorage.setItem("plx.home-bundle ", JSON.stringify({ at: Date.now(), principal: "alice", as: "", parts: { late: ok({ items: [], total: 0, answer: { status: "not_asked" } }) } }));
+    startHomeBundle();
+    expect((await getLateList(0, undefined, 100)).answer?.status).toBe("not_asked");
+    await askPanel("late_purchase_orders");
+    expect((await getLateList(0, undefined, 100)).answer?.status).toBe("asking");
+    expect(calls.filter((c) => c.startsWith("/api/late"))).toHaveLength(1);
+  });
+
   it("reads each part on its own when the bundle fails or lacks it, and never for a part that is still being read", async () => {
     const calls: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
@@ -847,6 +864,20 @@ describe("round-2 fetch deduplication and early-read preservation", () => {
     // Re-opening the same panels within TTL hits cache with 0 network calls
     await Promise.all([getTeamPerson("k1"), getWeeklyReview("2026-11-09"), getSource("mail://1")]);
     expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("rechecks a saved row on reopen while sharing simultaneous requests", async () => {
+    resetSessionCaches();
+    const handle = "sql://" + "ab".repeat(10) + "#saved=0.0." + "c".repeat(64);
+    const fetchMock = vi.fn(async () => json({ handle }));
+    vi.stubGlobal("fetch", fetchMock);
+    prefetchSource(handle);
+    await Promise.resolve();
+    expect(fetchMock).not.toHaveBeenCalled();
+    await Promise.all([getSource(handle), getSource(handle)]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await getSource(handle);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it("prefetchRecord also warms fast /api/biz/page for door-backed ontology records", async () => {

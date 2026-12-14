@@ -108,7 +108,7 @@ and `/data/scratch/cfg/*.sh` can be retired.
 REL=/data/plx-releases/current/deploy/release/plx-release
 /data/plx-releases/current/deploy/ops/deploy_compat.sh       # origin/main on the served schema: build, switch, restart, re-derive
 # or by hand: ID=$($REL build origin/main | tail -1) && $REL switch $ID && $REL restart
-$REL status; $REL list; $REL prune --keep 5
+$REL status; $REL list; $REL prune --keep 2
 ```
 
 Landings use `deploy/ops/land.sh`, and the product-repo push uses `deploy/ops/rishi_push.sh`.

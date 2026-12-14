@@ -7,10 +7,10 @@ failed unit, system and user, with the systemd properties below. From it:
 
 * ``timer_late:<host>:<scope>:<timer>`` (high): no real success within the timer's
   ``late_h`` in ``deploy/ops/expected-intervals.json``. A real success is a run that ended
-  with exit status 0 and ``Result=success``: a run its start condition skipped
-  (``Result=exec-condition``, ``ConditionResult=no``) or one that ended with an exit status
-  its unit counts as success but is not 0 (``SuccessExitStatus=75``: the job's own "not
-  started") is a skip, not a success. The line says why (skipped since when and how often,
+  with exit status 0 and ``Result=success``. The two scheduled checks with a
+  ``findings_report`` can also complete with exit 1 and a verified report from
+  that run. Their findings retain independent alarms. A skipped start condition
+  or a job's own skip (exit 75) never counts. The line says why (skipped since when and how often,
   failed, or never seen succeeding since the alarms started watching it).
 * ``timer_skipped:<host>:<scope>:<timer>`` (warning): every run seen since the last success
   was skipped, for longer than the row's ``skip_h`` (left out once ``timer_late`` fires:
@@ -57,8 +57,25 @@ BOX = "box"
 SCOPES = ("system", "user")
 RUNNING = ("active", "activating", "deactivating", "reloading")
 PROPS = ("Id", "Type", "LoadState", "ActiveState", "SubState", "Result", "UnitFileState",
-         "Unit", "ExecMainStatus", "ExecMainExitTimestamp", "InactiveEnterTimestamp",
-         "ConditionResult", "ConditionTimestamp", "Transient", "NRestarts")
+         "Unit", "ExecMainStatus", "ExecMainCode", "SuccessExitStatus", "ExecMainStartTimestamp",
+         "ExecMainExitTimestamp", "InactiveEnterTimestamp",
+         "ConditionResult", "ConditionTimestamp", "Transient", "NRestarts",
+         "TimersCalendar", "TimersMonotonic")
+# a calendar spec that names one moment (a date and a time, an optional zone): no interval
+_ONE_MOMENT = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?( [A-Za-z_/+-]+)?$")
+
+
+def one_off(timer: Mapping[str, str]) -> bool:
+    """A timer that fires once (no monotonic trigger; every ``OnCalendar`` one moment, e.g.
+    ``2026-12-11 01:10:00 America/New_York``): it has no interval to expect, so it needs no
+    row in the table. Its service is still watched like any unit (``unit_failed``). Without
+    ``TimersCalendar`` (an older probe) nothing is a one-off; ``systemctl show`` leaves out an
+    empty ``TimersMonotonic``, so a missing one beside a calendar is none."""
+    cal, mono = timer.get("TimersCalendar"), timer.get("TimersMonotonic") or ""
+    if cal is None or mono.strip():
+        return False
+    specs = re.findall(r"OnCalendar=([^;}]+?)\s*;", cal)
+    return bool(specs) and all(_ONE_MOMENT.match(x.strip()) for x in specs)
 PROBE_SECONDS = 30
 LABELS = (("timer_late:", "Scheduled job late"), ("timer_skipped:", "Scheduled job skipped"),
           ("timer_unlisted:", "Scheduled job without an expected interval"),
@@ -142,6 +159,12 @@ def load_table(environ: Mapping[str, str] = os.environ) -> dict[str, Any]:
             for timer, row in rows.items():
                 if not isinstance(row, dict) or not timer.endswith(".timer"):
                     raise ValueError(f"{host}:{scope}:{timer}: not a timer row")
+                if "findings_report" in row:
+                    report = row["findings_report"]
+                    if (report not in ("numbers-check", "source-coverage") or
+                            (host, scope, timer) != (BOX, "system", f"plx-{report}.timer") or
+                            row.get("watch") is False):
+                        raise ValueError(f"{host}:{scope}:{timer}: invalid findings_report")
                 if row.get("watch") is False:
                     if not str(row.get("why") or "").strip():
                         raise ValueError(f"{host}:{scope}:{timer}: not watched without why")
@@ -284,9 +307,59 @@ def load_unit_ok(state_dir: Optional[Path]) -> dict[str, datetime]:
     return out
 
 
+def _completed_with_findings(state: Path, report: str, service: Mapping[str, str],
+                             ended: datetime, now: datetime) -> bool:
+    """A normal exit 1 and a complete findings report produced by this invocation."""
+    if (report not in ("numbers-check", "source-coverage") or
+            service.get("Id") != f"plx-{report}.service" or service.get("Type") != "oneshot" or
+            service.get("LoadState") != "loaded" or service.get("ActiveState") != "inactive" or
+            service.get("ConditionResult") != "yes" or service.get("Result") != "success" or
+            service.get("ExecMainCode") != "1" or service.get("ExecMainStatus") != "1" or
+            "1" not in service.get("SuccessExitStatus", "").split()):
+        return False
+    started = _unix(service.get("ExecMainStartTimestamp"))
+    if not started or not started <= ended <= now:
+        return False
+    try:
+        with (state / report / "status.json").open(encoding="utf-8") as f:
+            written = datetime.fromtimestamp(os.fstat(f.fileno()).st_mtime, timezone.utc)
+            data = json.load(f)
+    except (OSError, ValueError, OverflowError):
+        return False
+    if (not isinstance(data, dict) or data.get("schema") != f"plx-{report}/v1" or
+            data.get("ok") is not True or data.get("error") or data.get("partial") or
+            data.get("skipped") or data.get("failed")):
+        return False
+    checked = _parse(data.get("checked_at"))
+    # systemctl --timestamp=unix truncates both endpoints to whole seconds.
+    if (not checked or not checked.tzinfo or
+            not started <= checked <= written < ended + timedelta(seconds=1)):
+        return False
+    if report == "source-coverage":
+        alarms, types, summary = data.get("alarms"), data.get("types"), data.get("summary")
+        return (isinstance(alarms, list) and bool(alarms) and
+                all(isinstance(a, dict) and a.get("kind") for a in alarms) and
+                isinstance(types, list) and bool(types) and
+                all(isinstance(t, dict) and t.get("type") for t in types) and
+                isinstance(summary, dict) and type(summary.get("types")) is int and
+                summary["types"] == len(types))
+    rows = data.get("results")
+    if data.get("partial") is not False or not isinstance(rows, list) or not rows:
+        return False
+    counts = {"match": 0, "mismatch": 0, "unreadable": 0}
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("status"), str) or
+                row["status"] not in counts):
+            return False
+        counts[row["status"]] += 1
+    return (all(type(data.get(k)) is int and data[k] == n
+                for k, n in {**counts, "total": len(rows)}.items()) and
+            counts["match"] < len(rows) and counts["unreadable"] < len(rows))
+
+
 def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
                  table: Mapping[str, Any], runs: dict[str, Any], now: datetime,
-                 *, unit_ok: Optional[Mapping[str, datetime]] = None
+                 *, unit_ok: Optional[Mapping[str, datetime]] = None, state: Optional[Path] = None
                  ) -> list[Check]:
     """The timer checks of one host's reading; ``runs`` (the alarm state's
     ``timer_runs``) is updated in place."""
@@ -299,6 +372,8 @@ def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
                 continue   # not scheduled (stopped or disabled): nothing to expect
             name = f"{host}:{scope}:{timer}"
             row = _row(table, host, scope, timer)
+            if row is None and one_off(t):
+                continue   # fires once: nothing to expect of a schedule (its service is watched)
             if row is None:
                 out.append(_check(f"timer_unlisted:{name}", None, 0, True, "",
                                   f"{timer} on {host} ({scope}) has no expected interval "
@@ -311,10 +386,19 @@ def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
             seen = runs.setdefault(name, {"seen_at": _iso(now)})
             seen["checked_at"] = _iso(now)
             run = last_run(service) if service else None
+            report = row.get("findings_report")
+            completed = False
+            if (report and run and run[0] == "skipped" and service.get("Result") == "success"
+                    and service.get("ConditionResult") != "no" and service.get("ExecMainStatus") == "1"
+                    and (host, scope, timer) == (BOX, "system", f"plx-{report}.timer")):
+                completed = state is not None and _completed_with_findings(
+                    state, report, service, run[1], now)
+                run = (("success", run[1], "") if completed else
+                       ("skipped", run[1], "exit 1 without verified completion of this check"))
             # Verified clean completion recorded directly by the unit before exit 0:
             # advances ok_at even when a later ExecCondition skip cleared systemd's
             # Result=success before this 5-minute poll, unless the unit failed at/after it.
-            ok_stamp = (unit_ok or {}).get(service_id) if scope == "system" else None
+            ok_stamp = (unit_ok or {}).get(service_id) if scope == "system" and not report else None
             if ok_stamp is not None and ok_stamp <= now + timedelta(minutes=5):
                 failed_after = (
                     service.get("ActiveState") == "failed"
@@ -330,7 +414,9 @@ def timer_checks(host: str, units: Mapping[str, Sequence[Mapping[str, str]]],
             if run is not None:
                 kind, when, why = run
                 newer = _parse(seen.get("last_end"))
-                if newer is None or when > newer:
+                # Correct an existing skip of this same exit after the policy is installed.
+                if (newer is None or when > newer or
+                        (completed and when == newer and seen.get("skip_since"))):
                     seen["last_end"] = _iso(when)
                     cur_ok = _parse(seen.get("ok_at"))
                     if kind == "success":
@@ -435,7 +521,8 @@ def spark_checks(health: Optional[Mapping[str, Any]], table: Mapping[str, Any],
 
 
 def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict[str, Any],
-               now: datetime, *, unit_ok: Optional[Mapping[str, datetime]] = None
+               now: datetime, *, unit_ok: Optional[Mapping[str, datetime]] = None,
+               state: Optional[Path] = None
                ) -> list[Check]:
     """The box's timers and its failed units other than ``plx-*`` (``unit:`` has those)."""
     try:
@@ -444,7 +531,7 @@ def box_checks(snapshot: Callable[[], str], table: Mapping[str, Any], runs: dict
         return [_check(f"units_seen:{BOX}", None, 0, None, "",
                        f"unit probe unreadable ({type(exc).__name__})")]
     out = [_check(f"units_seen:{BOX}", None, 0, False, "", "")]
-    out += timer_checks(BOX, units, table, runs, now, unit_ok=unit_ok)
+    out += timer_checks(BOX, units, table, runs, now, unit_ok=unit_ok, state=state)
     out += failed_unit_checks(BOX, units, table, lambda s, u: u.startswith("plx-"))
     return out
 
@@ -462,7 +549,7 @@ def all_checks(state: Path, now: datetime, environ: Mapping[str, str],
                 _check(f"units_seen:{BOX}", None, 0, None, "", "no table")]
     runs = (held if held is not None else {}).setdefault("timer_runs", {})
     out = [_check("timer_table", None, 0, False, "", "")]
-    out += box_checks(snapshot, table, runs, now, unit_ok=load_unit_ok(state))
+    out += box_checks(snapshot, table, runs, now, unit_ok=load_unit_ok(state), state=state)
     out += spark_checks(health(state, now), table, runs, now)
     keep = now - timedelta(days=14)   # timers gone for two weeks: forgotten
     for name in [n for n, r in runs.items()

@@ -203,10 +203,15 @@ class TableMailParity(unittest.TestCase):
         runtime = self.runtime()
         tool = self.tool(runtime)
         expected_visible = {
+            # who a message was sent to or copied on decides nothing:
+            # every copy in the orders mailbox is the reader's
             NARROW: {"Order note one", "Order note two", "Sent with bcc to a colleague",
-                     "Accented copy", "No sender address"},
+                     "Accented copy", "No sender address", "Undecided copy", "Excluded copy",
+                     "List copy", "Sent with bcc to excluded", "Shared address copy"},
             MID: {"Order note one", "Order note two", "Sent with bcc to a colleague",
-                  "Accented copy", "No sender address", "Sales note", "Internal note",
+                  "Accented copy", "No sender address", "Undecided copy", "Excluded copy",
+                  "List copy", "Sent with bcc to excluded", "Shared address copy",
+                  "Sales note", "Internal note",
                   *(f"Bulk {n} note {k}" for n in (1, 10, 60) for k in range(n))},
         }
         expected_visible[OWNER] = expected_visible[MID]
@@ -240,51 +245,10 @@ class TableMailParity(unittest.TestCase):
         self.assertNotIn("bulk", json.dumps(tool.call(
             "plx.table", {"from": "Email", "group_by": ["sender"]}, NARROW)))
 
-    def test_past_the_caps_undecided_messages_are_withheld_never_counted(self):
-        from operating import ontology_tools_table_items as items
-        runtime = self.runtime()
-        gate = self.gated(runtime, OWNER)
-        with mock.patch.object(items, "PENDING_MAX", 0), mock.patch.object(items, "BCC_MAX", 0):
-            out, table = self.listed(self.tool(runtime), OWNER)
-        self.assertLess(table, gate)
-        # the sent/no-sender copies (not looked up for a Bcc/mailbox owner) and the accented copy (not decided)
-        self.assertEqual({"Sent with bcc to a colleague", "Internal note", "Accented copy",
-                          "No sender address"},
-                         self.subjects(gate - table))
-        self.assertTrue(out["partial"])
-        self.assertGreaterEqual(out["withheld"]["objects"], 3, out)
-        self.assertEqual({g["reason"] for g in out["gaps"]} >= {"item_rules_capped",
-                                                               "mail_withheld"}, True, out)
-        text = json.dumps(out)
-        for secret in ("Undecided copy", "Sent with bcc to excluded", "pat.unlisted"):
-            self.assertNotIn(secret, text)
-
-    def test_bcc_lookups_stop_at_the_calls_time_and_withhold_the_rest(self):
-        import time
-        from operating import call_limits
-        from operating import ontology_tools_table as tt
-        runtime = self.runtime()
-        gate = self.gated(runtime, OWNER)
-        # a bounded call whose time leaves the second pass none for lookups
-        with mock.patch.object(tt, "SECOND_PASS_MARGIN", 10_000.0), \
-                call_limits.sql_deadline(time.monotonic() + 60):
-            out, table = self.listed(self.tool(runtime), OWNER)
-        self.assertLess(table, gate)
-        self.assertTrue({"Sent with bcc to a colleague", "Internal note"}
-                        <= self.subjects(gate - table), out)
-        self.assertTrue(out["partial"])
-        self.assertIn("item_rules_capped", {g["reason"] for g in out["gaps"]})
-        self.assertNotIn("Sent with bcc to excluded", json.dumps(out))
-        # unbounded, every one is looked up: the table is the gate's set
-        out, table = self.listed(self.tool(runtime), OWNER)
-        self.assertEqual(table, gate)
-
-    def test_hidden_messages_leave_no_trace_in_any_shape(self):
+    def test_the_excluded_persons_own_mailbox_leaves_no_trace_in_any_shape(self):
         runtime = self.runtime()
         tool = self.tool(runtime)
-        hidden = ("Undecided copy", "Excluded copy", "List copy", "Sent with bcc to excluded",
-                  "Shared address copy", "Finance note",
-                  "pat.unlisted", LIST, UPN_B)
+        hidden = ("Finance note",)
         for args in ({"from": "Email", "group_by": ["subject"], "limit": 200},
                      {"from": "Email", "group_by": ["sender"], "limit": 200},
                      {"from": "Email", "group_by": ["to_addresses"], "limit": 200},

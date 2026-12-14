@@ -147,7 +147,7 @@ class StaleQuotes(Engine):
 
     def test_the_briefing_names_the_follow_up_step_and_a_one_line_wording(self):
         spec = briefing.EVENT_TYPES["stale_quote"]
-        self.assertIn("SALES", spec["departments"])
+        self.assertNotIn("departments", spec)   # people, not boxes (c7d3632b11): no department routes it
         text, playbook = briefing.NEXT_ACTIONS["stale_quote"]
         self.assertTrue(text.startswith("Follow up"))
         self.assertEqual(playbook, "quote_follow_up")

@@ -290,14 +290,14 @@ class Replay(World):
                 self.reply(i)
 
     def replay(self, *, role: str = f"person:{OURS}", end=None, probe=lambda: 64.0,
-            guard=None, ask_judge=None):
+            guard=None, proposer=None):
         st = pe._Store(self.dir / "s.sqlite", threads=1)
         try:
             return rp.replay(st, people() if guard is None else guard, role=role,
                              out=self.dir / "out", since=DAY, until=DAY + timedelta(days=1),
                              roles={}, config=rp.load_config(), environ={},
                              end=end or DAY + timedelta(days=10), probe=probe, floor_gb=9.0,
-                             ask_judge=ask_judge)
+                             proposer=proposer)
         finally:
             st.close()
 
@@ -812,6 +812,12 @@ class Config(unittest.TestCase):
             self.assertEqual(wf.classify("graph-mail://box/remit"), "cash_remittance")
             self.assertEqual(wf.classify("graph-mail://box/Remittance advice"), "unclassified")
 
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -882,68 +888,11 @@ class WaitingOnYou(World):
     REQUEST = "Please coordinate the filling day with Oxana for these three batches."
     FYI = "The labels were printed and handed over to shipping this morning."
 
-    def test_cardinality_a_mail_request_without_a_question_goes_to_the_ask_model(self):
-        """Replayed mail: 40 of 41 replies no rule noticed answered mail the phrase rules read
-        as asking nothing ("Please coordinate the day with her", "Checking in on this").
-        Mail to the reader with no phrase ask is read by the ask model: its yes is prepared,
-        its no is not; mail only copied to the reader never reaches the model; with no model
-        nothing changes (the phrase rules' answer). Each mail read once; N=1/10/60."""
-        from operating import chat_ask_model as cam
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                # the reader wrote to the sender before (a correspondent), not in these threads
-                self.sent(mail(self.w, SENT - timedelta(days=5), sender=OURS, to=(REP,),
-                               body="Here are the specs.", subject="Specs", mailbox=OURS_OID,
-                               conversation="intro", n=79_000, hour=9), 9, -5)
-                for i in range(n):
-                    self.thread(i, ask=self.REQUEST if i % 2 == 0 else self.FYI, earlier=False)
-                copied = mail(self.w, SENT, sender=REP, to=(OTHER,), cc=(OURS,),
-                              body=self.REQUEST, subject="Batches", mailbox=OURS_OID,
-                              conversation="copied", n=78_000, hour=10)
-                self.sent(copied, 10)
-                self.store()
-                model = StubAsks(yes=(self.REQUEST,))
-                st = pe._Store(self.dir / "s.sqlite", threads=1)
-                try:
-                    out = rp.replay(st, people(), role=f"person:{OURS}", out=self.dir / "out",
-                                    since=DAY, until=DAY + timedelta(days=1), roles={},
-                                    config=rp.load_config(), environ={},
-                                    end=DAY + timedelta(days=10), probe=lambda: 64.0,
-                                    ask_judge=cam.Judge(model, batch=25))
-                finally:
-                    st.close()
-                self.assertEqual(out["prepared_by_autopilot"], {"reply_prep": (n + 1) // 2})
-                sent = [m for b in model.sent for m in b]
-                self.assertEqual(len(sent), n)          # each mail to the reader once
-                self.assertTrue(all(m.get("email") and m.get("subject") for m in sent))
-                self.assertFalse(any("@" in json.dumps(m) for m in sent))
-                q = self.queue_file()
-                self.assertFalse([i for i in q.items(None) if "copied" in json.dumps(i)])
-                # no model: the phrase rules' answer, nothing prepared for these mails
-                self.setUp()
-                for i in range(n):
-                    self.thread(i, ask=self.REQUEST, earlier=False)
-                self.store()
-                self.assertEqual(self.replay()["prepared_by_autopilot"], {})
-
     def correspondent(self) -> None:
         """The reader wrote to the supplier before (not in the window's threads)."""
         self.sent(mail(self.w, SENT - timedelta(days=5), sender=OURS, to=(REP,),
                        body="Here are the specs.", subject="Specs", mailbox=OURS_OID,
                        conversation="intro", n=79_000, hour=9), 9, -5)
-
-    def mail_run(self, model):
-        from operating import chat_ask_model as cam
-        st = pe._Store(self.dir / "s.sqlite", threads=1)
-        try:
-            return rp.replay(st, people(), role=f"person:{OURS}", out=self.dir / "out",
-                             since=DAY, until=DAY + timedelta(days=1), roles={},
-                             config=rp.load_config(), environ={},
-                             end=DAY + timedelta(days=10), probe=lambda: 64.0,
-                             ask_judge=cam.Judge(model, batch=25))
-        finally:
-            st.close()
 
     def test_screen_reads_every_participant_of_mail_and_teams(self):
         """The model screen covers each participant field, not only text and names: a mail's
@@ -953,6 +902,9 @@ class WaitingOnYou(World):
         class Clear:
             def identity_clear(self, _who):
                 return True
+
+            def participant_clear(self, who):
+                return True   # who took part decides nothing (business rule 2026-11-21)
         base = {"cleared": True, "text": "Please coordinate the filling day.",
                 "subject": "Batches", "sender": "rep@synth-supplier.example"}
         self.assertIsNone(cam.screened({**base, "channel": "mail"}, Clear(), OURS))
@@ -960,30 +912,6 @@ class WaitingOnYou(World):
                       {"sender_name": "Dana (FreightCom)"}):
             with self.subTest(extra=extra):      # Freightcom is read like any other party
                 self.assertIsNone(cam.screened({**base, **extra}, Clear(), OURS))
-
-    def test_a_failed_model_call_keeps_the_phrase_rules_answer_for_mail(self):
-        """A timeout, an error or an unparsed reply never turns mail into an ask: the mail
-        keeps the phrase rules' answer (nothing prepared for a request without a question
-        form), is not cached, and is read again on a later cycle. A phrase-rule ask is read
-        by the model too (it may be automated); with no verdict it stays prepared."""
-        for fail in ("raise", "none", "short"):
-            with self.subTest(fail=fail):
-                self.setUp()
-                self.correspondent()
-                for i in range(3):
-                    self.thread(i, ask=self.REQUEST, earlier=False)
-                self.thread(9, ask="Thanks. Can you confirm the quantity for next week?",
-                            earlier=False)
-                self.store()
-                model = StubAsks(yes=(self.REQUEST,), fail=fail)
-                out = self.mail_run(model)
-                got = out["prepared_by_autopilot"].get("reply_prep", 0)
-                # "short": the batch's last verdict (the phrase-rule ask's) is missing: it
-                # keeps the rules' answer; the three requests are the model's yes
-                self.assertEqual(got, 1 + (3 if fail == "short" else 0))
-                q = self.queue_file()
-                cached = q.conn.execute("SELECT count(*) FROM chat_asks").fetchone()[0]
-                self.assertEqual(cached, 3 if fail == "short" else 0)
 
     def own_again(self, i: int) -> None:
         """A second own message in thread ``i``, the day before the window."""
@@ -1129,59 +1057,6 @@ class WaitingOnYou(World):
         self.assertEqual(out["skipped"].get("participants_not_cleared"), 1)
         self.assertEqual(sum(c.get("participant_not_cleared", 0)
                              for c in out["misses"]["by_workflow"].values()), 1)
-
-    def test_cardinality_a_cold_ask_from_an_unknown_sender_makes_no_item(self):
-        """An ask from a sender with no customer or supplier record, in a thread the owner
-        never wrote in, to someone they never wrote to (offers, trials, newsletters: 1 of
-        22 answered on fresh mail) prepares nothing; the same ask from someone the owner
-        wrote to before, or from a sender on both a customer and a supplier record, still
-        does, and without the rule the cold ask did. N=1/10/60."""
-        ask = "Can you confirm the quantity for next week?"
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                for i in range(n):
-                    known = f"known{i}@partner-{i}.example"
-                    made = mail(self.w, SENT - timedelta(days=5), sender=OURS, to=(known,),
-                                body="Here is the spec sheet.", subject=f"Spec {i}",
-                                mailbox=OURS_OID, conversation=f"old-{i}", n=89_000 + i,
-                                hour=9)
-                    self.sent(made, 9, -5)
-                    both = f"both{i}@two-sided-{i}.example"   # a customer and a supplier
-                    self.w.obj("Customer", {"name": f"Two sided {i}", "email": both})
-                    self.w.obj("Supplier", {"name": f"Two sided {i}", "rep_email": both})
-                    for kind, sender in (("cold", f"sales{i}@cold-{i}.example"),
-                                         ("known", known), ("both", both)):
-                        made = mail(self.w, SENT, sender=sender, to=(OURS,), body=ask,
-                                    subject=f"Quote {i}", mailbox=OURS_OID,
-                                    conversation=f"{kind}-{i}",
-                                    n={"cold": 90_000, "known": 91_000,
-                                       "both": 92_000}[kind] + i, hour=10)
-                        self.sent(made, 10)
-                self.store()
-
-                def run(registry):          # the owner's desk: the approver roster
-                    shutil.rmtree(self.dir / "out", ignore_errors=True)
-                    st = pe._Store(self.dir / "s.sqlite", threads=1)
-                    try:
-                        out = rp.replay(st, people(), role=f"person:{OURS}",
-                                        out=self.dir / "out", since=DAY,
-                                        until=DAY + timedelta(days=1),
-                                        roles={"owner": [OURS_OID]}, config=rp.load_config(),
-                                        registry=registry, environ={},
-                                        end=DAY + timedelta(days=10), probe=lambda: 64.0)
-                    finally:
-                        st.close()
-                    return out["prepared_by_autopilot"], self.prepared_in()
-                shipped = ap.load_registry()
-                # a sender on both a customer and a supplier record reads as side unknown,
-                # yet is a known party: never dropped as cold
-                self.assertEqual(run(shipped), ({"desk": 2 * n}, {"known": n, "both": n}))
-                # the shipped desk rule without its cold-sender condition took both
-                reg = json.loads(json.dumps(shipped))
-                next(a for a in reg["autopilots"] if a["id"] == "desk")["when"].pop("any_of")
-                self.assertEqual(run(reg), ({"desk": 3 * n},
-                                            {"known": n, "cold": n, "both": n}))
 
     def test_cardinality_a_fresh_opt_in_reads_their_captured_sent_mail_once(self):
         """A person opted in today has an empty queue: whom they wrote to before comes from
@@ -1414,9 +1289,11 @@ class PastApprovals(World):
                     ("P-OURS", OURS): {APPROVER_OID},
                     # every approver: the asker is left out
                     ("P-NONE", OURS): {APPROVER_OID},
-                    # an asker outside our domains: every approver; one of ours the
-                    # directory does not hold, or none: no item (ap.approvals_cleared)
-                    ("P-NONE", "nobody@synth-agents.example"): both})
+                    # an asker outside our domains, or one of ours the directory does not hold
+                    # (who asked only took part): every approver; none named: no item
+                    # (ap.approvals_cleared)
+                    ("P-NONE", "nobody@synth-agents.example"): both,
+                    ("P-NONE", "nobody@synth-tenant.example"): both})
                 # no one else can decide: the asker keeps it
                 with mock.patch.object(ap, "_approvers", lambda _d: [OURS_OID]):
                     q2 = ap.Queue(self.dir / "q2" / ap.QUEUE_FILE)
@@ -1424,66 +1301,6 @@ class PastApprovals(World):
                     ap.run_cycle(st, q2, asked[("P-OURS", OURS)], people=people(), environ={},
                                  now=DAY + timedelta(hours=12), settle_items=False)
                     self.assertEqual({i["owner"] for i in q2.items(None)}, {OURS_OID})
-
-
-class SenderHistory(World):
-    """``answers_sender``: the owner's own record of answering a sender, from messages whose
-    answer window closed before the new one (no later evidence)."""
-
-    queue_file = WaitingOnYou.queue_file
-
-    def registry(self):
-        reg = json.loads(json.dumps(ap.load_registry()))
-        entry = next(a for a in reg["autopilots"] if a["id"] == "reply_prep")
-        entry["when"] = {"answers_sender": [2, 0.8], "intents_none": ["customer_po"],
-                         "side_in": ["internal", "customer", "supplier", "unknown"]}
-        return ap.validate_registry(reg)
-
-    def history(self, i: int, sender: str, answered: bool, day: int) -> None:
-        made = mail(self.w, SENT + timedelta(days=day), sender=sender, to=(OURS,),
-                    body="Update attached.", subject=f"Old {i}", mailbox=OURS_OID,
-                    conversation=f"old-{i}", n=84_000 + i, hour=10)
-        self.sent(made, 10, day)
-        if answered:
-            made = mail(self.w, SENT + timedelta(days=day), sender=OURS, to=(sender,),
-                        body="Thanks.", subject=f"Re: Old {i}", mailbox=OURS_OID,
-                        conversation=f"old-{i}", n=85_000 + i, hour=12)
-            self.sent(made, 12, day)
-
-    def fresh(self, i: int, sender: str) -> None:
-        made = mail(self.w, SENT, sender=sender, to=(OURS,), body="New topic, see attached.",
-                    subject=f"New {i}", mailbox=OURS_OID, conversation=f"new-{i}",
-                    n=86_000 + i, hour=10)
-        self.sent(made, 10)
-
-    def test_a_sender_the_owner_answers_prepares_and_one_they_ignore_does_not(self):
-        answered, ignored, late = REP, "ignored@synth-supplier.example", \
-            "late@synth-supplier.example"
-        for k in range(3):
-            self.history(k, answered, True, -5 + k)           # before the window: seeded
-            self.history(10 + k, ignored, False, -5 + k)
-        self.history(20, late, True, -1)      # answered, but its window is still open
-        self.history(21, late, True, 0)
-        self.fresh(1, answered)
-        self.fresh(2, ignored)
-        self.fresh(3, late)
-        self.store()
-        st = pe._Store(self.dir / "s.sqlite", threads=1)
-        try:
-            out = rp.replay(st, people(), role=f"person:{OURS}", out=self.dir / "out",
-                            since=DAY, until=DAY + timedelta(days=1), roles={},
-                            config=rp.load_config(), environ={}, registry=self.registry(),
-                            end=DAY + timedelta(days=10), probe=lambda: 64.0)
-        finally:
-            st.close()
-        self.assertEqual(out["prepared_by_autopilot"], {"reply_prep": 1})
-        item = self.queue_file().items(None)[0]
-        self.assertEqual(item["body"]["happened"]["sender"], answered)
-        bad = json.loads(json.dumps(ap.load_registry()))
-        next(a for a in bad["autopilots"] if a["id"] == "reply_prep")["when"] = {
-            "answers_sender": [0, 2]}
-        with self.assertRaises(ap.RegistryInvalid):
-            ap.validate_registry(bad)
 
 
 class MCQuestions(World):
@@ -1928,14 +1745,16 @@ class RdStatusUpdate(World):
     def test_answered_excluded_unasked_and_unavailable_make_none(self):
         from operating import autopilot_work as aw
         self.project(1, ours_last=True)                          # we answered: waits on them
-        self.project(2, cc=(BOSS,))                              # the excluded person is on it
+        self.project(2, cc=(BOSS,))                              # the excluded person is on it: served
         self.project(3, ask="Thank you, all received.")          # closed by the customer
         self.project(4)                                          # the one waiting on us
         st = self.store()
         due = aw.rd_due_events(st, self.measuring(), DAY.date(), people())
-        self.assertEqual([e["conversation_id"] for e in due], ["rd-4"])
-        self.assertEqual(due[0]["fields"]["state"], "waiting_on_us")
-        self.assertGreaterEqual(due[0]["fields"]["days"], 3)
+        # an excluded person on the thread only took part: it is due like any other
+        self.assertEqual(sorted(e["conversation_id"] for e in due), ["rd-2", "rd-4"])
+        (waiting,) = [e for e in due if e["conversation_id"] == "rd-4"]
+        self.assertEqual(waiting["fields"]["state"], "waiting_on_us")
+        self.assertGreaterEqual(waiting["fields"]["days"], 3)
         self.assertEqual(aw.rd_due_events(st, self.measuring(), DAY.date(),
                                           people(unavailable=True)), [])
         # it ships off: nothing is read for it

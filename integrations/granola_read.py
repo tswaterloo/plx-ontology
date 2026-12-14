@@ -5,7 +5,8 @@ Vince is moving meeting notes from Circleback to Granola. ``GET /v1/notes`` (cur
 ``created_after``/``updated_after``) lists notes; ``GET /v1/notes/{id}?include=transcript``
 reads one with its transcript. Each note becomes one ``plx-meeting-transcript/v1`` document
 through ``integrations.meeting_transcripts.from_json`` (``source="granola"``), so it passes
-the same people-exclusion admission (``meeting_transcripts.admit``) and carries the same
+the same admission (``meeting_transcripts.admit``: since 2026-12-14 it withholds no note for
+who took part, owner 2026-12-13) and carries the same
 markings (``meeting``; also ``hr`` and ``pii`` when pay, HR or personal matters are spoken of)
 as every other meeting source: this module admits nothing itself, it only reads and shapes.
 
@@ -215,9 +216,9 @@ def sweep(environ: Mapping[str, str] | None = None, *, state_path: str | Path,
           transport: GuardedTransport | None = None, now: datetime | None = None,
           store: Any = None, people: Any = None) -> dict[str, Any]:
     """One bounded incremental read. With ``store`` each note is saved under its owner
-    (unit ``granola:<owner address>``) only once ``meeting_transcripts.admit`` clears every
-    person in it against ``people`` (the people exclusion); without a guard nothing is read
-    (``people_exclusion_unavailable``), so no note is saved unchecked."""
+    (unit ``granola:<owner address>``) through ``meeting_transcripts.admit`` (whoever took
+    part); without a usable people guard nothing is read (``people_exclusion_unavailable``:
+    the exclusion list must load, fail closed)."""
     env = os.environ if environ is None else environ
     if store is not None and (people is None or getattr(people, "unavailable", "absent")):
         return {"source": SOURCE, "blocked": "people_exclusion_unavailable",

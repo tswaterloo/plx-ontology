@@ -228,6 +228,7 @@ from operating.case_mail_scope import MailScope
 from . import live_source_grammar as grammar
 from . import blob_pack
 from .captured_text import (COMPRESSED_SUFFIX, DROPPED_SUFFIX, OCR_DEFERRED, OCR_PENDING,
+                            ocr_failure_cause,
                             OCR_UNAVAILABLE, TEXT_EXTRACTED,
                             TEXT_OCR, TEXT_UNREAD, UNTYPED_OCR_FAILURES, blob_path,
                             capture_text, captured_text, file_type, image_worth_reading, inflate,
@@ -240,7 +241,7 @@ from .capture_store import (SourceKind, register_source_kind, signal_new, sqlite
                             checkpoint, wal_journal)
 from .graph_evidence import (FILE_ATTACHMENT_TYPE, ITEM_ATTACHMENT_TYPE, MAX_ATTACHMENT_BYTES,
                              is_mail_attachment_citation, mail_attachment_citation)
-from .graph_read import (BCC_UNREAD, MAX_ATTACHMENTS_LISTED, MailboxAbsent,
+from .graph_read import (MAX_ATTACHMENTS_LISTED, MailboxAbsent,
                          withheld_message_key)
 from .people_exclusion import (ExclusionUnavailable, PeopleExcluded, PeopleExclusion,
                                is_object_id)
@@ -354,43 +355,17 @@ _WALK_CURSOR = "apply_cursor:"
 WALK_SAVE_EVERY = 500
 
 
-def _purge_digest(people: Any) -> str | None:
-    """A one-way digest of everything that decides an address for the purge
-    (``PeopleExclusion.is_excluded``: excluded, cleared or undecided): whether the guard
-    loaded and is bound, the excluded ids, their bound addresses, the lists the last
-    complete groups listing found an excluded person on or could not confirm, and (no
-    complete listing) the listed addresses and the tenant domains a list may be in. The
-    purge reads the whole store when it differs from the one it last purged under. Never
-    the ids or addresses themselves. Kept here, not on the guard: the guard's module is
-    step code (``tools/digest_gate.py``). None (the whole store is read) for a guard
-    without these fields or any value it cannot give."""
-    try:
-        groups = people._groups
-        listed, domains = people._listed
-        unsure = None if groups is not None else [
-            sorted(listed), sorted(set(domains) | set(people._group_domains))]
-        groups = dict(groups or {})
-        cleared = sorted(getattr(people, "_cleared", ()) or ())
-        value = json.dumps(
-            ["purge/v1", people._unavailable, bool(people.bound), sorted(people._ids),
-             sorted(people._addresses), sorted(a for a, v in groups.items() if v is True),
-             sorted(a for a, v in groups.items() if v is None),
-             people._groups is None, unsure, *([cleared] if cleared else [])])
-    except Exception:  # noqa: BLE001 - unknown: fail closed to the whole-store purge
-        return None
-    return sha256(value.encode("utf-8")).hexdigest()
-
-
 def _purge_fields(record: Any) -> Any:
-    """What the exclusion purge decides a stored record by: its sender, To/Cc/Bcc and
-    internetMessageId (a record that cannot be read: itself, so any change counts)."""
+    """What the exclusion purge decides a stored record by: its from, sender, reply-to,
+    To/Cc/Bcc and internetMessageId (a record that cannot be read: itself, so any change counts)."""
     try:
         value = json.loads(record)
     except (TypeError, ValueError):
         return record
     if not isinstance(value, dict):
         return record
-    return [value.get(k) for k in ("from", "to", "cc", "bcc", "internet_message_id")]
+    return [value.get(k) for k in ("from", "sender", "reply_to", "to", "cc", "bcc",
+                                   "internet_message_id")]
 # A purge's copies (``MailCaptureStore.copies_of``): the internet message ids of the messages
 # in ``temp.copy_pairs``, then every message holding one of them, in any mailbox (a scan of
 # the records: run only when a purge names a message).
@@ -406,36 +381,17 @@ _COPIES = ("SELECT b, m FROM temp.copy_pairs WHERE EXISTS (SELECT 1 FROM message
 _MAILBOX_ROWS = ("SELECT m.*, d.department AS department, d.listed_at AS listed_at FROM "
                  "mailboxes m LEFT JOIN mailbox_directory d ON d.mailbox_id=m.mailbox_id "
                  "ORDER BY m.mailbox_id")
-# A message row ``{0}`` naming an address the last purge could not decide, in its sender
-# or a To/Cc/Bcc recipient (``undecided_addresses``; the purge's own fields, trimmed and
-# lowered). The address set is read once per statement (an uncorrelated ``IN``).
-_NAMES_UNDECIDED = (
-    "(lower(trim(coalesce(json_extract({0}.record, '$.from'), ''))) IN "
-    "(SELECT address FROM undecided_addresses)" + "".join(
-        " OR EXISTS (SELECT 1 FROM json_each({0}.record, '$.%s') j WHERE "
-        "lower(trim(j.value)) IN (SELECT address FROM undecided_addresses))" % field
-        for field in ("to", "cc", "bcc")) + ")")
-
-
 def undecided_free_sql(db: sqlite3.Connection, alias: str = "messages") -> str:
-    """SQL true for a row ``alias`` of ``messages`` no reader is withheld for an
-    undecided address: none in its sender or recipients names an address the last
-    capture purge could not decide (``MailCaptureStore.purge_withheld``: a list whose
-    members cannot all be read and confirmed, so an excluded person may be on it). Every
-    read of captured messages for a reader, or for anything derived from them, ands it
-    in. ``1`` when no address is undecided (none recorded, or a store no purge has
-    decided yet); a store that cannot be read fails the read (the error raised)."""
+    """SQL true for a row ``alias`` of ``messages`` no reader is withheld for an undecided
+    address: always. A message naming an
+    address the last purge could not decide (``undecided_addresses``: a list an excluded
+    person may be on) was withheld from every reader until 2026-12-08; who a message was
+    sent to never withholds it now. The many reads that and it in keep one place to say
+    so; ``db`` and ``alias`` are taken for them."""
+    del db
     if not alias.isidentifier():
         raise ValueError("alias")
-    try:
-        held = db.execute("SELECT 1 FROM undecided_addresses LIMIT 1").fetchone()
-    except sqlite3.OperationalError as exc:
-        if "no such table" not in str(exc):
-            raise
-        return "1"
-    if held is None:
-        return "1"
-    return "NOT " + _NAMES_UNDECIDED.format(alias)
+    return "1"
 
 
 _ENV_GUARD: dict[str, Any] = {}
@@ -835,7 +791,7 @@ class MailCaptureStore:
 
     def _measure_keys_bytes(self) -> int:
         """The pages ``message_keys`` and its index take (``dbstat``, those two b-trees
-        only; measured once per process and after each purge fills it); 0 when unknown."""
+        only, cached until the next key refresh). Return 0 when unknown."""
         try:
             row = self.db.execute(
                 "SELECT COALESCE(SUM(pgsize), 0) FROM dbstat WHERE aggregate=TRUE AND name "
@@ -891,9 +847,8 @@ class MailCaptureStore:
         return dict(row) if row else None
 
     def _latest(self, handle: str, *, readable: bool = False) -> sqlite3.Row | None:
-        """The highest version row of ``handle``. ``readable``: None when that row names an
-        address the last purge could not decide (``undecided_free_sql``): every reader's
-        read of a message or attachment goes through here."""
+        """The highest version row of ``handle`` (``readable``: as every reader's read of a
+        message or attachment takes it, ``undecided_free_sql``)."""
         if not readable:
             return self.db.execute("SELECT * FROM messages WHERE l1_handle=? "
                                    "ORDER BY version_id DESC LIMIT 1", (handle,)).fetchone()
@@ -2013,9 +1968,11 @@ class MailCaptureStore:
                 "SELECT 1 FROM people_withheld LIMIT 1").fetchone() is None:
             return []
         if indexed:
+            # Keep SQLite on the remembered keys first. Starting at messages scans
+            # every version and pins the WAL throughout a concurrent capture.
             return sorted({(b, m) for b, m in self.db.execute(
-                "SELECT DISTINCT m.mailbox_id, m.message_id FROM people_withheld w JOIN "
-                "message_keys k ON k.message_key=w.message_key JOIN messages m ON "
+                "SELECT DISTINCT m.mailbox_id, m.message_id FROM people_withheld w CROSS JOIN "
+                "message_keys k ON k.message_key=w.message_key CROSS JOIN messages m ON "
                 "m.version_id=k.version_id")})
         self.db.create_function("plx_message_key", 1, withheld_message_key,
                                 deterministic=True)
@@ -2384,77 +2341,61 @@ class MailCaptureStore:
         return {"mailboxes": boxes, "items": len(versions) + len(attachments),
                 "handles": handles}
 
+    @contextmanager
+    def purge_slot(self, spent: Callable[[], bool]) -> Iterator[bool]:
+        """Serialize the store-wide purge before taking any SQLite snapshot.
+
+        The regular and priority children share the same message key index. A second
+        purge seeing its state cleared during a rebuild would scan the entire store
+        and pin that rebuild's WAL, then start its own rebuild. The file stays in
+        place between runs. Closing it releases the lock even on a failed purge.
+        """
+        if self.db.in_transaction:
+            raise CaptureError("mail_purge_inside_transaction")
+        directory = self.root / "mailbox-locks"
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with open(directory / "purge.lock", "a+b") as handle:
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if spent():
+                        yield False
+                        return
+                    time.sleep(0.25)
+                    if spent():
+                        yield False
+                        return
+            yield True
+
     def purge_withheld(self, people: PeopleExclusion, *, full: bool = False
                        ) -> dict[str, int]:
-        """Delete what the exclusion withholds (a capture run, its guard prepared): each
-        withheld mailbox whole, and in every other mailbox each message (every version)
-        whose sender or To/Cc/Bcc recipient is an excluded person (the guard bound), with
-        every other mailbox's copy of a message whose Bcc names one (only the sender's
-        copy carries Bcc), and every copy of a message remembered as withheld, their
-        attachments, attachment text readings and events; then every blob nothing
+        """Delete the mailboxes the capture may not keep (a capture run, its guard
+        prepared): each mailbox the guard excludes (none for the mail capture's guard,
+        ``people_capture.capture_guard``) or the HR / payroll deny list names, whole, with
+        their attachments, attachment text readings and events; then every blob nothing
         references any more, with its file. Nothing is deleted on a guard or deny list that
         cannot decide. Returns the ``PURGE_COUNTS``.
 
-        Incremental (``_PURGE_STATE``): the message records are read whole only when the
-        exclusion differs from the one the last purge ran under (``purge_digest``), on the
-        first purge, on ``full``, and whenever the recorded state cannot be read or does not
-        hold (fail closed). Otherwise only the versions stored since the last purge
-        (``version_id`` is AUTOINCREMENT: never reused) are read for addresses, every
-        address held undecided is decided again (one now excluded: the whole store is
-        read), and remembered messages are found through ``message_keys``. Mailboxes are
-        always decided whole (one row each)."""
+        Who sent, received or was copied on a message never deletes it, and no address is
+        held undecided (owner 2026-12-13, "don't keep any mail out"): until 2026-12-14 this
+        purge also deleted, in every mailbox, each message naming an excluded person, every
+        copy of one remembered in ``people_withheld``, and withheld mail to an address it
+        could not decide (``undecided_addresses``, emptied here). ``people_withheld`` stays
+        as the record of what was dropped (``scripts/partners_recapture.py``); nothing reads
+        it to withhold. ``full`` is accepted for the callers and decides nothing: mailboxes
+        are always decided whole (one row each)."""
+        del full
         counts = dict.fromkeys(PURGE_COUNTS, 0)
+        self._record_undecided(set())
+        self.purge_undecided = 0
         withholds = self._withholds(people, undecided=False) if _usable(people) else None
         if withholds is None:
             return counts
-        db = self.db
-        digest = _purge_digest(people)
-        top = self._version_mark()
-        since = None if full else self._purge_since(digest, top)
-        boxes = [row["mailbox_id"] for row in db.execute(_MAILBOX_ROWS) if withholds(row)]
-        addresses: list[str] = []
-        undecided = 0
-        undecided_found: set[str] = set()
-        if people.bound:
-            scoped = "" if since is None else f" WHERE messages.version_id > {int(since)}"
-            found = [a for (a,) in db.execute(
-                "SELECT DISTINCT lower(json_extract(record, '$.from')) FROM messages" + scoped
-                + " UNION SELECT DISTINCT lower(j.value) FROM messages, json_each("
-                "messages.record, '$.to') j" + scoped + " UNION SELECT DISTINCT lower(j.value) "
-                "FROM messages, json_each(messages.record, '$.cc') j" + scoped + " UNION "
-                "SELECT DISTINCT lower(j.value) FROM messages, json_each(messages.record, "
-                "'$.bcc') j" + scoped)]
-            held = set()
-            if since is not None and self._has_table("undecided_addresses"):
-                # every address held undecided is decided again on each run
-                held = {a for (a,) in db.execute("SELECT address FROM undecided_addresses")}
-            for address in dict.fromkeys([*found, *sorted(held)]):
-                if not isinstance(address, str):
-                    continue
-                try:
-                    if people.is_excluded(address):
-                        if address in held:
-                            # held undecided until now, so never purged: its mail may be
-                            # anywhere in the store
-                            return self.purge_withheld(people, full=True)
-                        addresses.append(address)
-                except ExclusionUnavailable:
-                    # A list whose members cannot all be read and confirmed (or, with no
-                    # complete groups listing, an address that may be one): undecided, so
-                    # nothing is deleted on it. Raised here it failed every capture run
-                    # (2026-11-12: one hidden-membership list in the store stopped mail
-                    # capture for the day); the capture holds new mail to it by id.
-                    undecided += 1
-                    undecided_found.add(address.strip(" "))   # as SQL trim()
-            self._record_undecided(undecided_found)
-        self.purge_undecided = undecided
-        # every copy of a message remembered as withheld (stored in a mailbox before the
-        # copy that showed the excluded person was read)
-        self._key_messages(since, top)
-        remembered = self.remembered_copies(indexed=True)
-        if boxes or addresses or remembered:
-            counts = self._purge(boxes, addresses, remembered, since=since, keyed=True)
-        self._save_purge_state(digest, top)
+        boxes = [row["mailbox_id"] for row in self.db.execute(_MAILBOX_ROWS) if withholds(row)]
+        if boxes:
+            counts = self._purge(boxes, [], [])
         return counts
 
     def _version_mark(self) -> int:
@@ -2475,76 +2416,9 @@ class MailCaptureStore:
             return 0
         return self.db.execute("SELECT COUNT(*) FROM undecided_addresses").fetchone()[0]
 
-    def _purge_since(self, digest: str | None, top: int) -> int | None:
-        """The ``version_id`` the last purge read the store through under this same
-        exclusion; None (read the whole store) when there is none, it cannot be read, it
-        was made under another exclusion or schema, or the key table it relies on is
-        missing or ahead of the store."""
-        if digest is None or not self._has_table("message_keys"):
-            return None
-        try:
-            row = self.db.execute("SELECT value FROM meta WHERE key=?",
-                                  (_PURGE_STATE,)).fetchone()
-            state = json.loads(row[0]) if row else None
-        except (sqlite3.Error, TypeError, ValueError):
-            return None
-        if not isinstance(state, dict) or state.get("v") != 1 \
-                or state.get("digest") != digest:
-            return None
-        if state.get("undecided") != self._undecided_count():
-            return None   # the held undecided addresses are not the ones it left
-        through = state.get("through")
-        if type(through) is not int or not 0 <= through <= top:
-            return None
-        keyed = self.db.execute("SELECT MAX(version_id) FROM message_keys").fetchone()[0]
-        if keyed is not None and keyed > through:
-            return None
-        return through
-
-    def _save_purge_state(self, digest: str | None, top: int) -> None:
-        with self.db:
-            if digest is None:
-                self.db.execute("DELETE FROM meta WHERE key=?", (_PURGE_STATE,))
-                return
-            self.db.execute(
-                "INSERT INTO meta VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET "
-                "value=excluded.value",
-                (_PURGE_STATE, json.dumps({"v": 1, "digest": digest, "through": top,
-                                           "undecided": self._undecided_count()})))
-
     def forget_purge_state(self) -> None:
         """The next purge reads the whole store (a stored record was rewritten)."""
         self.db.execute("DELETE FROM meta WHERE key=?", (_PURGE_STATE,))
-
-    def _key_messages(self, since: int | None, top: int) -> None:
-        """Keep ``message_keys`` for every stored version after ``since`` (None: rebuilt
-        for the whole store) through ``top``."""
-        db = self.db
-        with db:
-            db.execute(_MESSAGE_KEYS_DDL)
-            db.execute(_MESSAGE_KEYS_INDEX)
-            if since is None:
-                # a rebuild: no state survives to trust the table half-filled
-                db.execute("DELETE FROM meta WHERE key=?", (_PURGE_STATE,))
-                db.execute("DELETE FROM message_keys")
-            else:
-                db.execute("DELETE FROM message_keys WHERE version_id > ?", (since,))
-        # one short write transaction per chunk: other writers are never held for the
-        # length of a whole-store read (a partial table is never trusted: ``_purge_since``)
-        last = since or 0
-        while True:
-            rows = db.execute(
-                "SELECT version_id, json_extract(record, '$.internet_message_id') FROM "
-                "messages WHERE version_id > ? AND version_id <= ? ORDER BY version_id "
-                "LIMIT 5000", (last, top)).fetchall()
-            if not rows:
-                break
-            last = rows[-1][0]
-            with db:
-                db.executemany("INSERT OR REPLACE INTO message_keys VALUES (?, ?)",
-                               [(v, k) for v, k in ((v, withheld_message_key(i))
-                                                    for v, i in rows) if k])
-        self._keys_bytes = self._measure_keys_bytes()
 
     def _record_undecided(self, found: set[str]) -> None:
         """Keep exactly ``found`` (lowered, trimmed) as the addresses every reader withholds
@@ -2658,6 +2532,12 @@ class MailCaptureStore:
                         "SELECT DISTINCT mailbox_id, message_id FROM messages WHERE "
                         + window + "(EXISTS ("
                         + named.format("lower(json_extract(record, '$.from'))") + ")"
+                        # whoever sent it on another's behalf, and a reply-to address
+                        + " OR EXISTS (" + named.format(
+                            "lower(json_extract(record, '$.sender'))") + ")"
+                        + " OR EXISTS (SELECT 1 FROM json_each(messages.record, "
+                        "'$.reply_to') j WHERE EXISTS (" + named.format(
+                            "lower(json_extract(j.value, '$.address'))") + "))"
                         + listed.format("to") + listed.format("cc") + ")").fetchall()
                 # Bcc is on the sender's copy only: every copy of such a message goes too.
                 db.execute("CREATE TEMP TABLE IF NOT EXISTS copy_pairs (b TEXT, m TEXT, "
@@ -2822,7 +2702,7 @@ class MailCaptureStore:
     def messages(self, actor: Actor, audience: LiveSourceAudience, *,
                  as_known_at: str | None = None, include_body: bool = False,
                  internal_domains: Iterable[str] = (), limit: int = 100,
-                 offset: int = 0) -> dict[str, Any]:
+                 offset: int = 0, _include_total: bool = True) -> dict[str, Any]:
         """Captured message versions this reader may see (current, or as known at a
         time), newest received first. Every source text field is an untrusted-text
         envelope (tool output)."""
@@ -2836,8 +2716,12 @@ class MailCaptureStore:
         clause, params = self._as_of(as_known_at)
         marks = ",".join("?" * len(visible))
         where = f"mailbox_id IN ({marks}) AND {clause} AND {undecided_free_sql(self.db)}"
-        total = self.db.execute(f"SELECT COUNT(*) FROM messages WHERE {where}",
-                                (*visible, *params)).fetchone()[0]
+        # The host's resolve check consumes only items. Its withheld-actor
+        # leak check still requires the full total, even beyond this page.
+        total = None
+        if _include_total:
+            total = self.db.execute(f"SELECT COUNT(*) FROM messages WHERE {where}",
+                                    (*visible, *params)).fetchone()[0]
         rows = self.db.execute(
             f"SELECT * FROM messages WHERE {where} ORDER BY "
             "json_extract(record, '$.received_at') DESC, version_id LIMIT ? OFFSET ?",
@@ -3120,55 +3004,10 @@ class MailCaptureStore:
             (mailbox, *addresses, *addresses, *addresses)).fetchone()
         return found is not None
 
-    def _carried_verdict(self, row: Mapping[str, Any], people: Any) -> Any:
-        """The people exclusion's verdict now on the mail a stored attachment carries
-        (``carried_mail.stored_verdict``: the kept walk, else the bytes; the caller's
-        guard, else the store's, else the environment's; anything undecided withheld)."""
-        from . import carried_mail
-        try:
-            guard = people if people is not None else (
-                self.people if self.people is not None else _env_people())
-            kept = self.carried_walk(row.get("content_sha256"), carried_mail.code())
-        except MemoryError:
-            raise
-        except Exception:  # noqa: BLE001 - no guard or kept walk to read: withheld whole
-            return carried_mail.WHOLE
-        return carried_mail.stored_verdict(self.blobs, row, guard, self.root.parent, kept)
-
-    def carried_withholds(self, handle: Any, people: Any = None) -> bool:
-        """Whether a mail attachment citation (a page of it, or a member of it) is
-        withheld from every reader for the mail it carries (DOC-008: the attachment when
-        any mail it carries is not cleared, a member when it is such a mail or under one;
-        :meth:`_carried_verdict`), so a gate deciding on the rows alone (a search's)
-        withholds what :meth:`resolve` withholds. False for any other citation; an
-        attachment the store does not hold: True."""
-        if not isinstance(handle, str) or "#" not in handle:
-            return False
-        base = cited_page(handle)[0]
-        member = split_member(base)
-        attachment = base if member is None else member[0]
-        if not is_mail_attachment_citation(attachment):
-            return False
-        found = self.db.execute("SELECT metadata, content_sha256 FROM attachments WHERE "
-                                "l1_handle=?", (attachment,)).fetchone()
-        if found is None:
-            return True
-        row = {**json.loads(found["metadata"]), "content_sha256": found["content_sha256"]}
-        if member is None:
-            return bool(self._carried_verdict(row, people).withheld)
-        return self._member_withheld(row, member[1], people)
-
-    def _member_withheld(self, row: Mapping[str, Any], path: str, people: Any) -> bool:
-        """Whether a member of a captured container is withheld from every reader for the
-        mail it carries (:meth:`_carried_verdict`)."""
-        if not isinstance(row.get("content_sha256"), str):
-            return True
-        return self._carried_verdict(row, people).withholds(path)
-
     def resolve(self, handle: Any, actor: Actor, audience: LiveSourceAudience, *,
                 text: bool = False, text_version: Any = None,
                 page_exists: bool = False, mailboxes: Iterable[str] | None = None,
-                people: Any = None, _whole: bool = True) -> dict[str, Any] | None:
+                people: Any = None) -> dict[str, Any] | None:
         """The captured row an L1 handle names, offline, for a reader who may see its
         mailbox; ``None`` when not visible or never captured (indistinguishable).
         Shape for ``claim_checks`` rows: ``{"relation", "l1_handle", "lineage",
@@ -3180,12 +3019,8 @@ class MailCaptureStore:
         text does not have), so a cited span is checkable. A member of a captured
         zip/.msg/.eml attachment (``&member=<path>&member_sha256=<hex>``) resolves for a
         reader who may see the attachment, as that member.
-        DOC-008: an attachment carrying mail the people exclusion does not clear now (an
-        excluded person's, one it cannot decide, or any when the list cannot be read)
-        resolves for nobody, its pages and text with it, so neither a citation nor a
-        search hit (the item gate resolves it) serves it; a member resolves unless it is
-        such a mail or under one (``_whole=False``: the container gate of a member,
-        internal).
+        An attachment carrying someone's mail (a forwarded .eml or .msg) resolves as any
+        other attachment: whose mail it carries decides nothing (DOC-008's withholding retired 2026-12-08).
         Machine-only: values are raw (claim_checks compares them); anything shown
         to a model goes through ``messages`` (untrusted-text envelopes).
 
@@ -3215,11 +3050,9 @@ class MailCaptureStore:
             # A member of a captured zip/.msg/.eml attachment
             # (``integrations.captured_text``): visible with its attachment.
             container, path, digest = member
-            view = self.resolve(container, actor, audience, people=people, _whole=False)
+            view = self.resolve(container, actor, audience, people=people)
             if view is None or view["relation"] != "graph-mail.attachment":
                 return None
-            if self._member_withheld(view["row"], path, people):
-                return None   # DOC-008: carried mail the exclusion does not clear
             row = {"container": container, "path": path, "content_sha256": digest}
             if text or page is not None:
                 found = member_view(self.blobs, view["row"], path, digest, page)
@@ -3245,8 +3078,6 @@ class MailCaptureStore:
             if message is None:
                 return None
             row = {**json.loads(found["metadata"]), "content_sha256": found["content_sha256"]}
-            if _whole and self._carried_verdict(row, people).withheld:
-                return None   # DOC-008: it carries mail the exclusion does not clear now
             if text:
                 chain = self.text_chain(base)
                 reading = (chain[-1] if text_version is None else next(
@@ -3998,9 +3829,11 @@ class _OcrQueue:
         if not force and (len(self._pending) >= OCR_REFILL_PER_WORKER * self._workers
                           or time.monotonic() < self._refilled_at + OCR_REFILL_SECONDS):
             return 0
-        self._refilled_at = time.monotonic()
-        if not self._backlog_left:   # a reading checks the budget as it starts (_read)
+        # Even a forced startup refill can arrive after a long purge or drain.
+        # Check before the backlog scan, while leaving its resume cursor untouched.
+        if not self._backlog_left or self._spent():
             return 0
+        self._refilled_at = time.monotonic()
         queued = self.counts["queued"]
         rows, self._cursor = self.store.text_unread_page(None, None, OCR_BACKLOG_PER_RUN,
                                                          self._cursor)
@@ -4405,11 +4238,28 @@ def apply_fetched_pass(store: MailCaptureStore, reader: Any, actor: Actor,
         counts["gpu_ocr"] = apply_gpu_ocr_pass(
             store, fetch_dir, held, deadline=min(deadline, monotonic() + budget_seconds
                                                  * GPU_OCR_SHARE), monotonic=monotonic)
-    # The stored plan is walked after this one: it keeps at least half the budget, so a
-    # long fetched list never starves it (the stored plan went unread a whole day, 11-15).
+    # A mail drain can arrive well before the scheduled half-budget handoff.
+    # If fetched had the only turn, give stored the first turn next time. Neither
+    # walk loses its position, and the GPU pass and people guard still go first.
     walk_deadline = deadline
-    if readings is not None and _has_stored_plan(fetch_dir):
-        walk_deadline = monotonic() + budget_seconds / 2
+    has_stored = readings is not None and _has_stored_plan(fetch_dir)
+    if has_stored:
+        now = monotonic()
+        if now >= deadline:
+            fetch.close()
+            counts["budget_spent"] = 1
+            return counts
+        first_deadline = min(deadline, now + budget_seconds / 2)
+        if store.walk_cursor("stored_due"):
+            counts["stored"] = apply_stored_pass(store, fetch_dir, readings, held,
+                                                 deadline=first_deadline, monotonic=monotonic)
+            store.save_walk_cursor("stored_due", None)
+            if monotonic() >= deadline:
+                fetch.close()
+                counts["budget_spent"] = 1
+                return counts
+        else:
+            walk_deadline = first_deadline
     capture = MailCapture(store, reader, actor, workers=1, defer_ocr=True)
     marks = ",".join("?" * len(APPLIABLE))
     # Resume after the last row walked (``walk_cursor``), in the walk's own order.
@@ -4489,9 +4339,13 @@ def apply_fetched_pass(store: MailCaptureStore, reader: Any, actor: Actor,
     elif last is not None:
         store.save_walk_cursor("fetched", last)
     counts["remaining"] = remaining_deferred(store, monotonic)
-    if readings is not None and monotonic() < deadline:
-        counts["stored"] = apply_stored_pass(store, fetch_dir, readings, held,
-                                             deadline=deadline, monotonic=monotonic)
+    if readings is not None and "stored" not in counts:
+        if monotonic() < deadline:
+            counts["stored"] = apply_stored_pass(store, fetch_dir, readings, held,
+                                                 deadline=deadline, monotonic=monotonic)
+        elif has_stored:
+            store.save_walk_cursor("stored_due", [1])
+            counts["budget_spent"] = 1
     if readings is not None and monotonic() < deadline:
         counts["recapped"] = apply_recapped_pass(store, readings, held, deadline=deadline,
                                                  monotonic=monotonic)
@@ -4505,6 +4359,9 @@ GPU_OCR_SHARE = 1 / 3
 # the new text version (``image_ocr_gpu.engine_key``; the key's model, revision, prompt and
 # bounds are in ``image-ocr-gpu.sqlite``'s readings and the worker's hello).
 GPU_OCR_EVENT = "text_engine:gpu_ocr:"
+# The event of an attachment whose GPU text stopped at the model's token bound: the text
+# is what was read, the rest of the page is not in it (queue 1209 #4: kept, never thrown away).
+GPU_OCR_CUT_EVENT = "text_cut:gpu_token_bound"
 
 
 def _gpu_ocr_window(state_dir: Any) -> str | None:
@@ -4529,8 +4386,9 @@ def apply_gpu_ocr_pass(store: MailCaptureStore, fetch_dir: str | Path, held: set
     present only when an operator ran that pass there) as new text versions
     (``fill_text``: the tesseract reading stays as the earlier version, its citations
     resolve). Only readings of the configured engine (``image_ocr_gpu.engine_key``), and
-    never a worse one: a whole reading replaces an ``extracted_ocr`` or ``ocr_no_text``
-    image; a reading cut at the token bound only an ``ocr_no_text`` one; a GPU ``no_text``
+    never a worse one: a whole reading replaces an ``extracted_ocr``, ``ocr_no_text``,
+    ``unsupported`` or OCR-failed image; a reading cut at the token bound only one without
+    text (named by ``GPU_OCR_CUT_EVENT``); a GPU ``no_text``
     or ``unreadable`` answer nothing (a model's false blank never erases text). Each
     attachment of a current message version with those bytes, an OCR image type and one
     of those statuses, in a mailbox the exclusion does not withhold now (``held``); one
@@ -4583,7 +4441,11 @@ def apply_gpu_ocr_pass(store: MailCaptureStore, fetch_dir: str | Path, held: set
             if status != "text" or not isinstance(text, str) or not text.strip():
                 counts["kept"] += 1
                 continue
-            replaces = ("ocr_no_text",) if truncated else (TEXT_OCR, "ocr_no_text")
+            # a reading cut at the token bound is kept wherever there was no text (never
+            # read, read blank, an OCR failure: partial text beats none), its cut named on
+            # the attachment (``GPU_OCR_CUT_EVENT``); a whole one replaces tesseract's too
+            unread = ("ocr_no_text", "unsupported")
+            replaces = unread if truncated else (TEXT_OCR, *unread)
             text_sha = sha256(text.encode("utf-8")).hexdigest()
             targets = []
             for at in store.db.execute(
@@ -4592,7 +4454,8 @@ def apply_gpu_ocr_pass(store: MailCaptureStore, fetch_dir: str | Path, held: set
                     "m.l1_handle=a.message_handle AND m.superseded_at IS NULL WHERE "
                     "a.content_sha256=? AND a.content_status='captured' AND "
                     "a.l1_handle IS NOT NULL", (sha,)):
-                if at["text_status"] not in replaces:
+                if at["text_status"] not in replaces and \
+                        ocr_failure_cause(at["text_status"]) is None:
                     continue
                 meta = json.loads(at["metadata"])
                 if not _ocr_image(str(meta.get("name") or ""),
@@ -4614,6 +4477,9 @@ def apply_gpu_ocr_pass(store: MailCaptureStore, fetch_dir: str | Path, held: set
                     with store.db:
                         store.db.execute("INSERT INTO message_events VALUES (?,?,?)",
                                          (handle, GPU_OCR_EVENT + key, store.now()))
+                        if truncated:
+                            store.db.execute("INSERT INTO message_events VALUES (?,?,?)",
+                                             (handle, GPU_OCR_CUT_EVENT, store.now()))
             counts["applied"] += 1
             counts["attachments_filled"] += len(targets)
         else:
@@ -4697,6 +4563,66 @@ _STORED_APPLY = {"unsupported": (TEXT_OCR, "ocr_no_text"),
 _DOC_WAS = ("ocr_deferred", "failed", "no_text", "unsupported", OCR_PENDING,
             "extraction_timed_out", "exceeds_bound")
 _DOC_APPLY = (TEXT_EXTRACTED, TEXT_OCR)
+# A file an earlier reader could not read, read again by today's (kind ``reread``,
+# ``attach_fetch.REREAD_KIND``): any reading that says something replaces the old status
+# (text, no text, a terminal class such as ``binary_no_text``); the same ``unsupported`` /
+# ``failed`` again, or an extraction gap (timed out, crashed), leaves it as it is.
+_REREAD_WAS = ("unsupported", "failed")
+
+
+def _reread_applies(status: Any) -> bool:
+    from .capture_mail_extract import EXTRACTION_GAPS
+    return isinstance(status, str) and status not in (*_REREAD_WAS, *EXTRACTION_GAPS)
+
+
+def _stored_walk(db: sqlite3.Connection, after: list[Any] | None
+                 ) -> Iterator[tuple[sqlite3.Row, tuple[int, int, int]]]:
+    """Resume the priority walk, including rows appended behind its cursor.
+
+    StoredPlan only appends. The third cursor field tracks additions separately so a
+    drain while handling a new batch preserves the interrupted walk's position.
+    Older two-field cursors predate this watermark. Rows added after that cursor
+    was saved necessarily have larger rowids than the row it names.
+    """
+    columns = "SELECT rowid AS rid, priority, read_key, content_sha256, kind FROM stored"
+    through = db.execute("SELECT coalesce(max(rowid), 0) FROM stored").fetchone()[0]
+    where, params = "", []
+    if after is not None and len(after) in (2, 3):
+        priority, rid = after[:2]
+        seen = after[2] if len(after) == 3 else rid
+        for row in db.execute(columns + " WHERE rowid > ? AND rowid <= ? AND priority < ? "
+                              "ORDER BY rowid", (seen, through, priority)):
+            yield row, (priority, rid, row["rid"])
+        where, params = " AND (priority > ? OR (priority = ? AND rowid > ?))", [
+            priority, priority, rid]
+    for row in db.execute(columns + " WHERE rowid <= ?" + where + " ORDER BY priority, rowid",
+                          [through, *params]):
+        yield row, (row["priority"], row["rid"], through)
+
+
+class _RereadCandidates:
+    """Index eligible rowids by reading key for one checkpoint interval.
+
+    Many filenames can share the same bytes. Only the first lookup of a digest
+    should visit every copy. A separate writer can add candidates, so discard
+    hints on external commits. This walk itself only moves rereads out of the
+    eligible statuses. Every hit still goes through the full current-row query.
+    """
+
+    def __init__(self) -> None:
+        self.version: int | None = None
+        self.groups: dict[str, dict[str, list[int]]] = {}
+
+    def lookup(self, db: sqlite3.Connection, digest: str, key: str
+               ) -> tuple[dict[str, list[int]] | None, list[int] | None]:
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        if version != self.version:
+            self.groups.clear()
+            self.version = version
+        if digest in self.groups:
+            return None, self.groups[digest].get(key, [])
+        self.groups[digest] = {}
+        return self.groups[digest], None
 
 
 def apply_stored_pass(store: MailCaptureStore, fetch_dir: str | Path, readings: Any,
@@ -4719,49 +4645,64 @@ def apply_stored_pass(store: MailCaptureStore, fetch_dir: str | Path, readings: 
     # Resume after the last row walked (``walk_cursor``): a run is drained every few
     # minutes, and from the top it never got past the plan's first rows (CAP-L177).
     after = store.walk_cursor("stored")
-    where, params = "", []
-    if after is not None and len(after) == 2:
-        where, params = " WHERE priority > ? OR (priority = ? AND rowid > ?)", \
-            [after[0], after[0], after[1]]
+    if after is not None and len(after) in (2, 3):
         counts["resumed"] = 1
+    candidates = _RereadCandidates()
     walked, last, lapped = 0, None, False
     try:
-        for row in plan.db.execute("SELECT rowid AS rid, priority, read_key, content_sha256, "
-                                   f"kind FROM stored{where} ORDER BY priority, rowid",
-                                   params):
+        for row, position in _stored_walk(plan.db, after):
             if monotonic() >= deadline:
                 counts["budget_spent"] = 1
                 break
             if last is not None and walked % WALK_SAVE_EVERY == 0:
                 store.save_walk_cursor("stored", last)
+                candidates.groups.clear()
             walked += 1
-            last = (row["priority"], row["rid"])
+            last = position
             reading = readings.get(row["read_key"])
             if reading is None or reading["sha256"] != row["content_sha256"]:
                 continue
             doc = row["kind"] == "doc"
-            was = None if doc else by_kind.get(row["kind"])
+            reread = row["kind"] == "reread"
+            was = None if doc or reread else by_kind.get(row["kind"])
             if doc:
                 if reading["text_status"] not in _DOC_APPLY or not reading["text"]:
+                    counts["not_applicable"] += 1
+                    continue
+            elif reread:
+                if not _reread_applies(reading["text_status"]):
                     counts["not_applicable"] += 1
                     continue
             elif was is None or reading["text_status"] not in _STORED_APPLY[was]:
                 counts["not_applicable"] += 1
                 continue
             from_status = (f"+a.text_status IN ({','.join('?' * len(_DOC_WAS))}) OR "
-                           "+a.text_status LIKE 'ocr_failed%'") if doc else "+a.text_status=?"
+                           "+a.text_status LIKE 'ocr_failed%'") if doc else \
+                f"+a.text_status IN ({','.join('?' * len(_REREAD_WAS))})" if reread else \
+                "+a.text_status=?"
             targets = []
             # ``+``: by the digest's index (a few rows), never the text-status one: the
             # planner (no statistics) took it, a scan of every ``unsupported`` attachment
             # (~1.08M on the live store) per plan row, 13-100 s each: the stalled DI-05.
+            group, ids = candidates.lookup(store.db, row["content_sha256"], row["read_key"]) \
+                if reread else (None, None)
+            if ids == []:
+                continue
+            # NOT INDEXED forces a rowid lookup instead of a scan of the
+            # content_status index for all captured attachments.
+            source = "attachments a" if ids is None else "attachments a NOT INDEXED"
+            restrict = "" if ids is None else "a.rowid IN (SELECT value FROM json_each(?)) AND "
             for at in store.db.execute(
-                    "SELECT a.l1_handle, a.metadata, a.mailbox_id FROM attachments a JOIN "
+                    f"SELECT a.rowid, a.l1_handle, a.metadata, a.mailbox_id FROM {source} JOIN "
                     "messages m ON m.l1_handle=a.message_handle AND m.superseded_at IS NULL "
-                    "WHERE a.content_sha256=? AND a.content_status='captured' AND "
+                    f"WHERE {restrict}a.content_sha256=? AND a.content_status='captured' AND "
                     f"({from_status}) AND a.l1_handle IS NOT NULL",
-                    (row["content_sha256"], *(_DOC_WAS if doc else (was,)))):
-                if read_key(row["content_sha256"], json.loads(at["metadata"])) != \
-                        row["read_key"]:
+                    (*(() if ids is None else (json.dumps(ids),)), row["content_sha256"],
+                     *(_DOC_WAS if doc else _REREAD_WAS if reread else (was,)))):
+                key = read_key(row["content_sha256"], json.loads(at["metadata"]))
+                if group is not None:
+                    group.setdefault(key, []).append(at["rowid"])
+                if key != row["read_key"]:
                     continue   # the same bytes under another type or name: its own reading
                 if str(at["mailbox_id"]).lower() in held:
                     counts["withheld"] += 1
@@ -5345,29 +5286,14 @@ class MailCapture:
         """One attachment, store side: bytes pinned by SHA-256, its text stored, counted;
         its original settled once its row is written (``_settle_new``)."""
         readings, hold = entry.pop("readings", None), entry.pop("hold_ocr", False)
+        # An attachment that carries mail (a forwarded .eml/.msg, a zip of them) is stored
+        # like any other whoever that mail names (owner 2026-12-13; DOC-008's withholding
+        # of it ended 2026-12-14): the walk of what it carries is kept for search.
         if entry.pop("reused", False):
-            withheld = self._reused_withholds(entry)
-            if withheld is not None:
-                # DOC-008: a container stored before (another version of the message)
-                # is stored again only when what it carries is cleared now
-                for key in ("text_status", "content_sha256", "text_sha256"):
-                    entry.pop(key, None)
-                entry["content_status"] = withheld
-                counts["people_dropped" if withheld == ATTACHMENT_EXCLUDED
-                       else "people_undecided"] += 1
-                return entry
             counts["attachments_reused"] += 1
         elif "content" in entry:
             content, read, text = entry.pop("content"), entry.pop("read"), entry.pop("text")
-            withheld, walked = self._carries_withheld_mail(content, read)
-            if withheld is not None:
-                # DOC-008: an attachment carrying an excluded person's mail (or one the
-                # guard cannot clear) is never stored: no bytes, text or readings
-                entry.pop("text_status", None)
-                entry["content_status"] = withheld
-                counts["people_dropped" if withheld == ATTACHMENT_EXCLUDED
-                       else "people_undecided"] += 1
-                return entry
+            walked = self._carried_walk(content, read)
             try:
                 digest = self.store.put_blob(content, read["content_sha256"])
             except CaptureError as exc:
@@ -5393,24 +5319,13 @@ class MailCapture:
                                                       entry["content_sha256"])
         return entry
 
-    def _carries_withheld_mail(self, content: bytes, read: Mapping[str, Any]
-                               ) -> tuple[str | None, Any]:
-        """(the content status an attachment is withheld under for the mail it carries
-        (``integrations.carried_mail``, with the reader's people guard): excluded, or not
-        cleared; None when it carries none or only cleared mail, the walk of what it
-        carries: None when it is no container)."""
+    @staticmethod
+    def _carried_walk(content: bytes, read: Mapping[str, Any]) -> Any:
+        """What an attachment carries (``integrations.carried_mail.walk``): None when it is
+        no container."""
         from . import carried_mail
-        walked = carried_mail.walk(content, str(read.get("name") or ""),
-                                   read.get("content_type"))
-        return self._carried_status(walked), walked
-
-    def _carried_status(self, walked: Any) -> str | None:
-        from . import carried_mail
-        found = carried_mail.decided(walked, getattr(self.reader, "people", None))
-        if found.state == carried_mail.CLEAR:
-            return None
-        return (ATTACHMENT_EXCLUDED if found.state == carried_mail.EXCLUDED
-                else ATTACHMENT_CARRIED_UNDECIDED)
+        return carried_mail.walk(content, str(read.get("name") or ""),
+                                 read.get("content_type"))
 
     def _carried_code(self) -> str:
         found = getattr(self, "_carried_code_value", None)
@@ -5418,36 +5333,6 @@ class MailCapture:
             from . import carried_mail
             found = self._carried_code_value = carried_mail.code()
         return found
-
-    def _reused_withholds(self, entry: Mapping[str, Any]) -> str | None:
-        """:meth:`_carries_withheld_mail` of an attachment stored before, by its kept
-        walk, else its stored bytes (walked once and kept); bytes the store no longer
-        holds were no container (a container's original is never dropped) unless its
-        name or type says it is a mail."""
-        from . import carried_mail
-        digest, meta = entry.get("content_sha256"), entry.get("metadata") or {}
-        name, hint = str(meta.get("name") or ""), meta.get("content_type")
-        if not isinstance(digest, str):
-            return None
-        code = self._carried_code()
-        kept = self.store.carried_walk(digest, code)
-        if kept is not None:
-            return self._carried_status(kept[0])
-        head = self.store.blob_head(digest)
-        if head is None:
-            return (ATTACHMENT_CARRIED_UNDECIDED if carried_mail.may_carry(b"", name, hint)
-                    else None)
-        if not carried_mail.may_carry(head, name, hint):
-            return None
-        try:
-            content = self.store.blob(digest)
-        except (OSError, CaptureError):
-            return ATTACHMENT_CARRIED_UNDECIDED
-        walked = carried_mail.walk(content, name, hint)
-        status = self._carried_status(walked)
-        if status is None:
-            self.store.keep_carried([(digest, walked)], code)
-        return status
 
     def _fetch_attachment(self, mailbox_id: str, message: Mapping[str, Any],
                           meta: Mapping[str, Any], counts: dict[str, int],
@@ -5503,10 +5388,6 @@ class MailCapture:
             full = self.reader.get_message(self.actor, mailbox_id, message_id,
                                            include_body=True, max_body_chars=MAX_BODY_CHARS,
                                            expected_folder_id=folder_id)
-        except PeopleExcluded as exc:
-            # the full read shows an excluded person (a Bcc the listing did not carry):
-            # never stored, and every mailbox's copy is kept out (``remember_withheld``)
-            return None, "excluded:" + (getattr(exc, "message_key", None) or "")
         except NotVisible:
             return None, "vanished"
         except SourceUnavailable as exc:
@@ -5523,16 +5404,7 @@ class MailCapture:
         full, body_status = self._read_message(mailbox_id, folder_id, item["id"])
         if body_status == "vanished":
             return {"vanished": True}
-        if body_status.startswith("excluded:"):
-            return {"excluded": True, "message_key": body_status[len("excluded:"):] or None}
-        if full is not None:
-            full = {k: v for k, v in full.items() if k != BCC_UNREAD}
-        elif item.get(BCC_UNREAD):
-            # the listing never carried its Bcc and the full read failed: undecided, held
-            # by id and read again (``_retry_undecided``), never stored from the listing
-            return {"undecided": True, "mailbox_id": mailbox_id, "message_id": item["id"]}
-        record = full if full is not None else {k: v for k, v in item.items()
-                                                if k != BCC_UNREAD}
+        record = full if full is not None else dict(item)
         fetched: dict[str, Any] = {"full": full, "record": record, "body_status": body_status}
         if record.get("has_attachments"):
             try:
@@ -5553,21 +5425,10 @@ class MailCapture:
         if fetched.get("vanished"):
             counts["vanished"] += 1  # moved or deleted since the page; delta reports it
             return
-        if fetched.get("excluded"):
-            counts["people_dropped"] += 1   # never recorded, stored or indexed
-            self.store.remember_withheld([fetched.get("message_key")])
-            return
-        if fetched.get("undecided"):
-            counts["people_undecided"] += 1
-            self.store.hold_undecided(fetched["mailbox_id"], folder_id,
-                                      [fetched["message_id"]])
-            return
+        # who sent, received or was copied on a message never keeps it out (owner
+        # 2026-12-13); ``people_withheld`` is a record of what was dropped before, read by
+        # nothing that stores
         record = fetched["record"]
-        if self.store.is_withheld(record.get("internet_message_id")):
-            # another mailbox's copy showed an excluded person (only the sender's copy
-            # carries Bcc): no copy is stored anywhere
-            counts["people_dropped"] += 1
-            return
         counts["bodies_unavailable" if fetched["full"] is None else "bodies_captured"] += 1
         if self._observed(self.store.observe(record["citation"], folder_id), counts):
             return
@@ -5861,22 +5722,16 @@ class MailCapture:
     def _retry_undecided(self, mailbox_id: str, folder_id: str,
                          counts: dict[str, int]) -> None:
         """Re-read up to ``UNDECIDED_RETRIES`` held messages of this folder (one GET each,
-        no folder re-read; the least recently tried first): decided and cleared, it is
-        captured; excluded, or gone from this folder, it is dropped for good; still
-        undecided, it stays held. A source failure ends the pass. Run whether or not the
-        guard has a groups listing: a message held because its listing carried no Bcc and
-        its full read failed is decided by the next full read that succeeds."""
+        no folder re-read; the least recently tried first) and capture each one still
+        there; one gone from this folder is cleared. A source failure ends the pass. Since
+        2026-12-14 nothing is held for who a message names (owner 2026-12-13); this drains
+        what was held before (``people_undecided``)."""
         for message_id in self.store.undecided(mailbox_id, folder_id, UNDECIDED_RETRIES):
             try:
                 record = self.reader.get_message(self.actor, mailbox_id, message_id,
                                                  expected_folder_id=folder_id)
             except ExclusionUnavailable:
                 self.store.tried_undecided(mailbox_id, message_id)
-                continue
-            except PeopleExcluded as exc:
-                counts["people_dropped"] += 1   # never recorded, stored or indexed
-                self.store.remember_withheld([getattr(exc, "message_key", None)])
-                self.store.clear_undecided(mailbox_id, [message_id])
                 continue
             except NotVisible:
                 # gone, or moved (the other folder's round lists it again)
@@ -6742,9 +6597,21 @@ class MailCapture:
         if _usable(people):
             if self.store.people is None:
                 self.store.people = people
-            purged = self.store.purge_withheld(people)
-            # The listing the guard was just bound with, for offline readers.
-            self.store.record_tenant_listing(people)
+            # One slot includes the fallback to a full purge and publishing the listing.
+            with self.store.purge_slot(self._budget_spent) as acquired:
+                if not acquired:
+                    return {"mailboxes": [
+                        {"index": i, "folders": [], "folders_bound": len(folders),
+                         "status": TIME_BUDGET, "complete": False}
+                        for i, (_, folders) in enumerate(scope.mailboxes)],
+                        "directory": TIME_BUDGET if scope.all_mailboxes else None,
+                        "mailboxes_listed": 0, "mailboxes_excluded": 0, "people_excluded": 0,
+                        "purged": purged, "complete": False, "complete_bound": 0,
+                        "bound_total": sum(len(f) for _, f in scope.mailboxes),
+                        "incomplete_reasons": [TIME_BUDGET], "purge_wait_cut": True}
+                purged = self.store.purge_withheld(people)
+                # The listing the guard was just bound with, for offline readers.
+                self.store.record_tenant_listing(people)
         targets: list[tuple[str, tuple[str, ...]]] = list(scope.mailboxes)
         directory_status = None
         excluded = 0
@@ -7357,7 +7224,7 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
     try:
         api, transport = build_graph(environ, sender=sender,
                                      retry=BoundedBackoff(sleep=sleep, budget_seconds=60),
-                                     capture=True)
+                                     capture="mail")
         reader = GraphMailReader(api, audience)
         store.people = reader.people   # every read below applies this run's exclusion
         actor = Actor(audience.tenant, frozenset({args.principal}), "restricted")
@@ -7389,6 +7256,12 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
                                if isinstance(v, int)}
             refused.append(refused_parts(run))
             last_run = run
+            if run.get("purge_wait_cut"):
+                # Don't start a read-back or measure the store under the other purge.
+                report = _drained_report(runs, run, transport, store, carried, refused,
+                                         skip_store_bytes=True)
+                report.update(drained=drain.requested(), read_back="skipped", purge_wait_cut=True)
+                return report
             if drain.requested():   # the host asked this child to stop: no further run
                 break
         if drain.requested():
@@ -7415,7 +7288,8 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         try:
             with (deadline_queries(store.db, deadline) if deadline is not None
                   else contextlib.nullcontext()):
-                view = store.messages(actor, audience, limit=1000)
+                view = store.messages(actor, audience, limit=1000,
+                                      _include_total=not getattr(args, "runs_only", False))
                 resolved = sum(1 for item in within(view["items"])
                                if store.resolve(item["l1_handle"], actor, audience)
                                is not None)

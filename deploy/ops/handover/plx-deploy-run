@@ -1,0 +1,62 @@
+#!/bin/bash
+# The deploy pipeline's one root command after the handover (deploy/ops/handover/handover.py
+# installs it root:root 0755 at /usr/local/sbin/plx-deploy-run with deploy_mirror.py beside it
+# in /usr/local/lib/plx-deploy, and sudoers lets only the plx-deploy user run it without a
+# password). It runs the serving release's own plx-release (sealed: root-owned) with the host
+# settings in /etc/plx/deploy.env (root's), and only:
+#
+#   plx-deploy-run status
+#   plx-deploy-run build <40-hex SHA>     the SHA must be on main of the pinned upstream
+#                                         (PLX_DEPLOY_MIRROR_URL in deploy.env), fetched into
+#                                         root's bare mirror /var/lib/plx-deploy-mirror/repo.git; the
+#                                         agent's checkout is never read
+#   plx-deploy-run migrate <release id>
+#   plx-deploy-run switch <release id>
+#   plx-deploy-run restart [--with-ingest]
+#   plx-deploy-run rollback
+#
+# Anything else is refused (exit 2). Every call is logged to the system log and
+# /var/log/plx-deploy-run.log with who asked. No setting comes from the caller's environment.
+set -euo pipefail
+umask 022
+die() { echo "plx-deploy-run: $*" >&2; logger -t plx-deploy-run "refused: $*" || true; exit 2; }
+[ "$(id -u)" = 0 ] || die "run through sudo"
+CALLER=${SUDO_USER:-root}
+ENV_FILE=/etc/plx/deploy.env
+RELEASES=/data/plx-releases
+LOG=/var/log/plx-deploy-run.log
+MIRROR=/var/lib/plx-deploy-mirror/repo.git          # root's bare mirror of main (deploy_mirror.py)
+CHECK=/usr/local/lib/plx-deploy/deploy_mirror.py
+[ -f "$CHECK" ] && [ "$(stat -c %U "$CHECK")" = root ] && [ -z "$(find "$CHECK" -perm /022)" ] \
+  || die "$CHECK missing or not root's"
+# a clean environment for every program below: no caller variable, no system/global git config
+CLEAN=(env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C
+       GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0)
+id_ok() { [[ $1 =~ ^[0-9a-f]{6,40}(-[A-Za-z0-9]+)?$ ]]; }
+verb=${1:-}; shift || true
+case $verb in
+  status|rollback) [ $# = 0 ] || die "$verb takes no argument" ;;
+  build)
+    [ $# = 1 ] && [[ $1 =~ ^[0-9a-f]{40}$ ]] || die "build takes one full 40-hex commit SHA"
+    # the settings, the mirror synced from the pinned URL, and the SHA on its main
+    why=$("${CLEAN[@]}" /usr/bin/python3 -I -B "$CHECK" check --env "$ENV_FILE" --sha "$1" 2>&1) \
+      || die "${why#deploy_mirror: }" ;;
+  migrate|switch) [ $# = 1 ] && id_ok "$1" || die "$verb takes one release id" ;;
+  restart) [ $# = 0 ] || { [ $# = 1 ] && [ "$1" = --with-ingest ]; } || die "restart [--with-ingest]" ;;
+  *) die "unknown verb '${verb}': status, build, migrate, switch, restart, rollback" ;;
+esac
+if [ "$verb" != build ]; then
+  why=$("${CLEAN[@]}" /usr/bin/python3 -I -B "$CHECK" settings --env "$ENV_FILE" 2>&1) \
+    || die "${why#deploy_mirror: }"
+fi
+tool=$(readlink -f "$RELEASES/current")/deploy/release/plx-release
+[ -x "$tool" ] && [ "$(stat -c %U "$tool")" = root ] || die "$tool missing or not sealed"
+[ -z "$(find "$tool" -perm /022)" ] || die "$tool is writable by others"
+line="$(date -u +%FT%TZ) $CALLER $verb $*"
+echo "$line" >> "$LOG"; logger -t plx-deploy-run "$line" || true
+rc=0
+# PLX_REPO is the mirror; deploy.env must say the same (deploy_mirror.py checks it), because
+# deploy/lib.sh reads deploy.env after this
+"${CLEAN[@]}" PLX_DEPLOY_ENV="$ENV_FILE" PLX_REPO="$MIRROR" "$tool" "$verb" "$@" || rc=$?
+echo "$(date -u +%FT%TZ) $CALLER $verb exit $rc" >> "$LOG"
+exit $rc

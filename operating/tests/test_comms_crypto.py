@@ -271,7 +271,6 @@ class CensusTest(unittest.TestCase):
         "operating.pg.comms_search": "the guarded views; one handle check",
         "operating.pg.mail_calendar": "writes meetings; its attachment read takes no name",
         "operating.search.oldmail_leg": "handles and door columns",
-        "operating.meeting_brief_door": "the person views",
         "operating.read_ceiling": "the guarded views (plx.sql)",
         "operating.pg.sql_views": "makes the views",
         "operating.pg.sql_narrow": "handles and word-index lookup; gated through guarded view",
@@ -282,6 +281,8 @@ class CensusTest(unittest.TestCase):
         "operating.record_quality": "handles and timestamps only",
         "operating.ontology_tools_sql": "handle and object_ids joins only; comms text read via guarded views",
         "operator_api.briefs": "one handle and exclusion check (no comms column)",
+        "operating.autopilot_decide": "handles with the is_bulk / author_kind flags only",
+        "operating.known_domains": "sender_domain and domains (not comms columns) only",
     }
 
     def test_every_direct_reader_of_the_message_tables_opens_them_or_is_listed(self):

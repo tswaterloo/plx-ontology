@@ -1200,6 +1200,22 @@ class AudienceTests(CaptureCase):
                           graph_read.mail_citation(BOX_B, "MSG-B1", "CKB-1")
                           + f"#attachment=ATT-B&sha256={sha256(b'finance bytes').hexdigest()}"]
 
+    def test_read_back_page_preserves_grants_without_count(self):
+        audience = reader_audience()
+        expected = self.store.messages(READER_A, audience, limit=1000)
+        self.assertEqual(expected["total"], 1)
+        statements = []
+        self.store.db.set_trace_callback(statements.append)
+        try:
+            page = self.store.messages(READER_A, audience, limit=1000, _include_total=False)
+            denied = self.store.messages(OUTSIDER, audience, limit=1000, _include_total=False)
+        finally:
+            self.store.db.set_trace_callback(None)
+        self.assertEqual(page, {**expected, "total": None})
+        self.assertEqual(denied["items"], [])
+        self.assertFalse(any("SELECT COUNT(*) FROM MESSAGES WHERE MAILBOX_ID IN" in sql.upper()
+                             for sql in statements))
+
     def test_withheld_mailbox_leaks_nothing(self):
         audience = reader_audience()
         # staff:orders sees mailbox A only; mailbox B contributes nothing at all.
@@ -1861,7 +1877,17 @@ class ScopeAndCliTests(unittest.TestCase):
                         if patch_heavy:
                             raise AssertionError("store-wide counts read")
                     return real(store, actor, audience_)
+                pages = []
+                messages = capture_mail.MailCaptureStore.messages
+
+                def observed(store, actor, audience_, **kwargs):
+                    pages.append((capture_mail.CAPTURE_PRINCIPAL in actor.principals,
+                                  kwargs.get("_include_total", True)))
+                    return messages(store, actor, audience_, **kwargs)
+
                 with contextlib.redirect_stdout(out), \
+                        unittest.mock.patch.object(capture_mail.MailCaptureStore,
+                                                   "messages", observed), \
                         unittest.mock.patch.object(MailScope, "builtin", lambda: SYNTHETIC), \
                         unittest.mock.patch.object(capture_mail.MailCaptureStore,
                                                    "completeness", guarded):
@@ -1870,6 +1896,7 @@ class ScopeAndCliTests(unittest.TestCase):
                                             "--live-audience", str(audience), "--runs", "1",
                                             *extra], environ=ENV, sender=graph)
             self.assertEqual(code, 0, out.getvalue())
+            self.assertEqual(pages, [(True, not patch_heavy), (False, True)])
             return json.loads(out.getvalue()), calls
 
         full, full_calls = run([], False)

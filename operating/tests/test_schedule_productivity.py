@@ -8,6 +8,7 @@ from operating.schedule_productivity import (
     MC_GOALS_URL,
     PAST_DATE_NOT_LATE_SAYS,
     build_inbound,
+    build_progress,
     build_runs,
     build_schedule_productivity_overview,
     learn_production_departments,
@@ -44,7 +45,7 @@ class TestScheduleProductivityBuilder(unittest.TestCase):
         self.assertEqual(ov.open_backlog.applied_usd_to_cad_rate, "1.250000")
         self.assertEqual(ov.open_backlog.fx_rate_as_of, "2026-12-01")
 
-    def test_excludes_pilot_pos_and_pilot_fx_rates(self) -> None:
+    def test_reads_pilot_pos_and_pilot_fx_rates_like_any_other(self) -> None:
         as_of = date(2026, 12, 2)
         ov = build_schedule_productivity_overview(
             as_of=as_of,
@@ -96,10 +97,11 @@ class TestScheduleProductivityBuilder(unittest.TestCase):
             ],
         )
         po_ids = [b.blocker_id for b in ov.blockers if b.category == "material_po"]
-        self.assertEqual(po_ids, ["po:PO-902"])
-        self.assertEqual(ov.open_backlog.applied_usd_to_cad_rate, "1.250000")
-        self.assertEqual(ov.open_backlog.functional_cad_amount, "1250.00")
-        self.assertTrue(any("pilot" in n.lower() for n in ov.data_notes))
+        self.assertEqual(po_ids, ["po:PO-902", "po:PO-901"])   # a pilot PO is read like any other
+        # the newest stated rate applies, a pilot row's included (nothing is excluded by class)
+        self.assertEqual(ov.open_backlog.applied_usd_to_cad_rate, "9.990000")
+        self.assertEqual(ov.open_backlog.functional_cad_amount, "9990.00")
+        self.assertFalse(any("pilot" in n.lower() for n in ov.data_notes))   # nothing is excluded
 
     def test_currency_order_and_honest_missing_fx_rate(self) -> None:
         as_of = date(2026, 12, 2)
@@ -361,7 +363,7 @@ class TestScheduleProductivityBuilder(unittest.TestCase):
             ],
         )
         self.assertEqual(ov.open_backlog.nothing_outstanding_count, 1)
-        self.assertEqual(ov.open_backlog.stale_orders_count, 1)
+        self.assertEqual(ov.open_backlog.stale_orders_count, 0)   # 12-08: no stale verdict
         self.assertEqual(ov.open_backlog.past_required_date_count, 2)
         late_ids = [b.blocker_id for b in ov.blockers if b.category == "late_order"]
         stale_ids = [b.blocker_id for b in ov.stale_blockers if b.category == "late_order"]
@@ -574,6 +576,36 @@ class ScheduleJesseViewTest(unittest.TestCase):
             self.assertEqual(summary.this_week, n)
             self.assertTrue(all(r.batch_code for r in runs))
 
+    def test_a_run_whose_copies_disagree_is_kept_and_said(self) -> None:
+        """Review 12-09: an assembly order whose Portal and FileMaker copies state two codes
+        or statuses has neither (none chosen); it stays a run, said as its copies state it,
+        and a realized-by-one-copy run is said beside runs done, never counted under it."""
+        for n in (1, 10, 60):
+            # a view built before 12-09 left the code and status empty; one built since
+            # shows every copy's text joined (owner 12-09): "Cancelled / Released" is no
+            # one status, never read as cancelled
+            rows = [self._run(None if i % 2 else f"M{i} / MO-{i}", "2026-12-03",
+                              handle=f"api://ao/x{i}",
+                              status=None if i % 2 else "Cancelled / Released",
+                              batch_handle=f"h{i}",
+                              code_disagree=f"systems disagree: filemaker MO-{i} vs portal M{i}",
+                              status_disagree="systems disagree: filemaker Realized vs "
+                                              "portal Released") for i in range(n)]
+            rows.append(self._run(None, "2026-12-03", handle="api://ao/none"))  # no code at all
+            runs, summary = build_runs(rows, [], self.AS_OF)
+            self.assertEqual(len(runs), n)
+            self.assertEqual({r.code for r in runs},
+                             {f"systems disagree: filemaker MO-{i} vs portal M{i}"
+                              for i in range(n)})
+            self.assertTrue(all(r.status.startswith("systems disagree: filemaker Realized")
+                                for r in runs))
+            self.assertEqual(summary.this_week, n)
+        progress = build_progress({"runs_done_7d": 4, "runs_disputed_7d": 3})
+        self.assertEqual(progress.runs_done_7d, 4)
+        self.assertIn("3 more runs", progress.note)
+        self.assertIn("systems disagree", progress.note)
+        self.assertIsNone(build_progress({"runs_done_7d": 4, "runs_disputed_7d": 0}).note)
+
     def test_an_open_order_past_its_date_the_late_measure_does_not_count_is_said(self) -> None:
         """Marked rows: an order open_orders counts, past its required date, that late_orders
         does not count is listed nowhere as late, so its number is said beside the late figure
@@ -638,10 +670,10 @@ class ScheduleJesseViewTest(unittest.TestCase):
         self.assertEqual(ov.orders[0].open_url, "/order/W-1")
 
     def test_an_orders_staleness_is_the_views_open_state_on_either_layout(self) -> None:
-        """12-05: a row of the rebuilt order view (it carries ``undated``) is stale only when
-        its open_state says so, never by an age of the page's own; a row of a table built
-        before the rebuild (no ``undated``: its open_state calls every undated order live)
-        keeps the page's old age cut."""
+        """12-08: the order view calls nothing stale; a row of the rebuilt view (it carries
+        ``undated``) is never folded away for its open_state (a stored "stale" is still owed);
+        a row of a table built before the rebuild (no ``undated``) keeps the page's old age
+        cut."""
         old = {"status": "open", "of_record": True, "order_date": "2026-06-01",
                "required_date_note": "no_required_date", "last_activity": "2026-07-01"}
         ov = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=[
@@ -650,9 +682,9 @@ class ScheduleJesseViewTest(unittest.TestCase):
             dict(old, order_number="O-1", open_state="live")])
         self.assertEqual(sorted((o.order_number, o.risk, o.stale) for o in ov.orders),
                          [("L-1", "undated", False), ("O-1", "undated", True),
-                          ("S-1", "undated", True)])
+                          ("S-1", "undated", False)])
         self.assertEqual((ov.open_backlog.active_count, ov.open_backlog.undated_active_count),
-                         (1, 1))
+                         (2, 2))
 
     def test_late_orders_follow_the_measure_not_a_page_rule(self) -> None:
         """One definition (12-02: Home said 35, the Schedule 29; 12-04: plx.production listed
@@ -687,7 +719,8 @@ class ScheduleJesseViewTest(unittest.TestCase):
                 dict(base, order_number="O-4", open_state="stale", of_record=True, counted_open=False)]
         ob = build_schedule_productivity_overview(as_of=self.AS_OF, sales_orders=rows).open_backlog
         self.assertEqual(ob.open_orders_count, 2)
-        self.assertEqual((ob.stale_orders_count, ob.nothing_outstanding_count), (1, 1))
+        # 12-08: nothing is counted stale any more; nothing owed is the stated fact
+        self.assertEqual((ob.stale_orders_count, ob.nothing_outstanding_count), (0, 1))
 
     def test_loader_marks_rows_with_the_measures(self) -> None:
         from operating import measures as ms
@@ -744,12 +777,14 @@ class ScheduleJesseViewTest(unittest.TestCase):
              {"receipt_number": "RC-T", "received_date": "2026-12-01", "pilot": True}],
             self.AS_OF,
         )
-        self.assertEqual([p.po_number for p in inbound.pos], ["PO-LATE", "PO-SOON", "PO-NODATE"])
-        self.assertEqual((inbound.open_pos, inbound.late, inbound.due_in_window, inbound.no_date), (3, 1, 1, 1))
+        # a pilot PO is read like any other (its class says so); only a test one is left out
+        self.assertEqual([p.po_number for p in inbound.pos],
+                         ["PO-LATE", "PO-SOON", "PO-TEST", "PO-NODATE"])
+        self.assertEqual((inbound.open_pos, inbound.late, inbound.due_in_window, inbound.no_date), (4, 1, 1, 2))
         self.assertEqual(inbound.pos[1].expected_basis, "requested")
         self.assertEqual(inbound.pos[1].days_to_expected, 6)
-        self.assertEqual([r.receipt_number for r in inbound.receipts], ["RC-1"])
-        self.assertEqual(inbound.receipts[0].system, "FileMaker")
+        self.assertEqual([r.receipt_number for r in inbound.receipts], ["RC-T", "RC-1"])
+        self.assertEqual(inbound.receipts[1].system, "FileMaker")
 
 
 class GuardedColumnsTest(unittest.TestCase):

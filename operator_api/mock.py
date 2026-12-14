@@ -674,7 +674,40 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         self._recent: dict[str, list[m.RecentQuestion]] = {}
         self._feedback: list[dict[str, Any]] = []
         self._kept: dict[str, dict[str, Any]] = {}   # answer_id -> what feedback attaches
+        self._upcoming_cache: tuple[str, m.UpcomingMeetings] | None = None
         self._lock = threading.Lock()
+
+    def warm_startup(self) -> None:
+        """Pre-warm demo calendar and lazy Home helpers so the first cold request is instant."""
+        self._upcoming_cached()
+        try:
+            self._briefing(False)
+        except Exception:  # noqa: BLE001 - optional cold-start warmup
+            pass
+
+    def warm_cold_paths(self) -> None:
+        """Background startup pass warming mock read paths and Pydantic v2 serializers."""
+        try:
+            from .auth import fixture_identity
+            w = Reader(fixture_identity("plx", ["staff:demo"])(), "mock", "", None)
+            for fn in (
+                lambda: self.home(w),
+                lambda: self.home_needs(w),
+                lambda: self.sidebar(w),
+                lambda: self.briefing(w, since_visit=True),
+                lambda: self.suggestions(w),
+                lambda: self.autopilot_area(w),
+                lambda: self.templates_list(w),
+                lambda: self.records_list(w, view="purchase_orders", limit=25),
+            ):
+                try:
+                    res = fn()
+                    if hasattr(res, "model_dump_json"):
+                        res.model_dump_json(by_alias=True)
+                except Exception:  # noqa: BLE001 - best-effort warmup
+                    pass
+        except Exception:  # noqa: BLE001 - best-effort warmup
+            pass
 
     def me(self, reader: Reader) -> m.Me:
         s = reader.session
@@ -689,7 +722,8 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
             time.sleep(self.step_delay)
 
     def ask(self, reader: Reader, request: m.AskRequest, *, cache: Any = None,
-            quiet: bool = False, run_settings: Any = None) -> Iterator[tuple[str, Any]]:
+            quiet: bool = False, run_settings: Any = None,
+            tile: "bool | str" = False) -> Iterator[tuple[str, Any]]:
         started = time.perf_counter()
 
         def ms() -> int:
@@ -1205,11 +1239,20 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
                               title="Order line priced below cost", age_days=1,
                               waiting_on="SALES")])
 
-    def upcoming_meetings(self, reader: Reader) -> m.UpcomingMeetings:
-        """The demo calendar (``mock_meetings``) through the real reader."""
+    def _upcoming_cached(self) -> m.UpcomingMeetings:
+        day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        cached = self._upcoming_cache
+        if cached is not None and cached[0] == day:
+            return cached[1]
         from . import mock_meetings
         from .briefs import upcoming_entry
-        return m.UpcomingMeetings(meetings=[upcoming_entry(e) for e in mock_meetings.upcoming()])
+        built = m.UpcomingMeetings(meetings=[upcoming_entry(e) for e in mock_meetings.upcoming()])
+        self._upcoming_cache = (day, built)
+        return built
+
+    def upcoming_meetings(self, reader: Reader) -> m.UpcomingMeetings:
+        """The demo calendar (``mock_meetings``) through the real reader."""
+        return self._upcoming_cached()
 
     def approvals_queue(self, reader: Reader) -> m.ApprovalsQueue:
         return m.ApprovalsQueue(as_of="2026-01-05", total=0, sent=0, writes=0)
@@ -1257,23 +1300,6 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
         return m.MyActionItems(person=person, items=mf.my_items(
             mf.FollowUps(self.state_dir, self.meeting_people), _viewer(reader, frozenset()), person))
 
-    def meeting_brief(self, reader: Reader, object_type: str, object_id: str) -> m.Brief:
-        """The demo calendar's prep brief (``mock_meetings``) through the real builder."""
-        from . import mock_meetings
-        from .briefs import brief_model
-        from .errors import UserFacing
-        raw = mock_meetings.brief(object_id) if object_type in ("CalendarEvent", "Customer",
-                                                                 "Supplier") else None
-        if raw is None:
-            raise UserFacing("not_found", "That record is not one you can open.", 404)
-        return brief_model(raw)
-
-    def weekly_review(self, reader: Reader, week: Any, **_ahead: Any) -> m.Brief:
-        """A synthetic finished week (``mock_meetings.weekly``) in the builder's own shape."""
-        from . import mock_meetings
-        from .briefs import LATE_ROWS, brief_model, late_from_home
-        return late_from_home(brief_model(mock_meetings.weekly(week)),
-                              lambda: self.late_list(reader, limit=LATE_ROWS))
 
     def finding_card(self, reader: Reader, ref: str) -> Optional[dict[str, Any]]:
         """The demo data-health finding as an assign-only card (nothing else is offered)."""
@@ -1305,8 +1331,9 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
             return {"object": {"display": {"untrusted_text": number,
                                            "origin": {"citation": cited}}}, "values": []}
 
-        return ap.build(gap, str(item.get("event_type") or ""), call=call, held=(),
-                        environ={}, owner_links={})
+        # the demo has no drafting model: the playbook says so, never a fixed sentence
+        return ap.write_texts(ap.build(gap, str(item.get("event_type") or ""), call=call,
+                                       held=(), environ={}, owner_links={}), None, None)
 
     def suggestions(self, reader: Reader) -> m.Suggestions:
         """Demo suggestions built by the real composer (``operating.proactive_suggestions``)
@@ -1607,6 +1634,10 @@ class MockBackend(TemplatesMixin, BriefEmailMixin, ActionsMixin, WriteIntentsMix
             }
             for spec in digests.CATALOG
         ]
+
+    def events_mark(self) -> Optional[str]:
+        """Fixture backend has no Postgres delta store; skip lazy ontology_reader import on /api/events."""
+        return None
 
     def recurring_list(self, reader: Reader) -> list[dict[str, Any]]:
         """Mock recurring instructions (empty in fixture mode)."""

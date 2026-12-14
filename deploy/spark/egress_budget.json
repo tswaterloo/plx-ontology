@@ -1,10 +1,13 @@
 {
   "why": "Every byte the box (AWS EC2, enp39s0) sends out costs $0.09/GB. 12-04/05 a relay that let Spark runs read the box's Postgres, two WAL streams and a warm-up reading the Spark standby cost ~$50-270/day. Every unit that moves data from the box to a Spark (the Petra tailnet: ts-petra/ssh_config, SOCKS 127.0.0.1:1055, spark_run.sh, spark_test.sh, the off-box copy) is listed here with its budget; tests/test_egress_budget.py fails a unit that is not, and deploy/ops/egress/egress_meter.py measures each against its budget hourly. kill=true only for a path whose bytes are not owed (a read path that ran away before): the kill switch may stop it when it is over its own budget and the box is over the kill line. Every scheduled job is kill=false: its bytes are needed anyway, a kill only delays them (alarm only). A plx- service that sends to the Sparks without an entry is alarmed, not killed (the ratchet test keeps the list whole); only ad-hoc senders (a session's ssh/rsync) are ended. Spark runs NEVER read the box's Postgres: they read their Spark's standby.",
   "price_usd_per_gb": 0.09,
+  "judge_day_rule": "\"judge\": \"day\" = a listed scheduled job that sends its bytes in one nightly run: held to its own budget_gb_day over the last 24 h and left out of the 15-min box pace the alarm reads; every other sender keeps the pace rule (egress_meter.judged_by_day)",
   "alarm_usd_per_day": 5.0,
   "alarm_minutes": 15,
   "kill_usd_per_day": 15.0,
   "kill_minutes": 10,
+  "resume_after_minutes": 30,
+  "resume_why": "a kill is a pause: a service the kill switch stopped is started again once the 10-minute pace has stayed under kill_usd_per_day this long (12-13/14 plx-ask-standby-tunnel stayed stopped for hours; the Ask read the box primary). 30 min = three kill windows, so a box still near the line does not flap the unit every few minutes",
   "paths": {
     "plx-spark-standby-tunnel@.service": {
       "budget_gb_day": 45,
@@ -23,14 +26,16 @@
       "what": "daily off-box copy of the backups to sb4ec (content-addressed: unchanged pieces are not sent; measured 12-04: 65.9 GB)"
     },
     "plx-offbox-restic.service": {
-      "budget_gb_day": 10,
+      "budget_gb_day": 40,
       "kill": false,
-      "what": "off-box copy, deduplicated (restic, deploy/backup/offbox_restic.py): only changed chunks; the first run seeds the repository (~83 GB once)"
+      "what": "off-box copy, deduplicated (restic, deploy/backup/offbox_restic.py), upload-limited to 439 KiB/s = 38.9 GB/day ($3.50/day at $0.09/GB: the $5/day target minus ~$1.50 other); the ~83 GB first seed takes ~2.1 days at the limit, then steady nights send a few GB. 40 = the limit: over it means the limit is not applied",
+      "judge": "day"
     },
     "plx-restore-test.service": {
-      "budget_gb_day": 10,
+      "budget_gb_day": 12.5,
       "kill": false,
-      "what": "nightly restore test of the Postgres dump: streams the ~8.6 GB dump to sb4ec's throwaway Postgres (spark_restore.py; avoidable once it restores from the off-box copy on the Spark side)"
+      "what": "nightly restore test of the Postgres dump: budget = the measured nightly size x 1.3 (12-10: 9.61 GB sent for the 9.59 GB dump of set 20261210T201616Z; 9.61 x 1.3 = 12.5 GB/day; above it alarms); streams the ~8.6 GB dump to sb4ec's throwaway Postgres (spark_restore.py; avoidable once it restores from the off-box copy on the Spark side)",
+      "judge": "day"
     },
     "plx-backup.service": {
       "budget_gb_day": 0.1,
@@ -40,7 +45,7 @@
     "plx-offbox-restore-test.service": {
       "budget_gb_day": 0.1,
       "kill": false,
-      "what": "restore test of the off-box copy (runs on the Spark; commands only)"
+      "what": "restore test of the off-box restic copy: restic check and a sample restore read from the Spark into the box (AWS ingress); the box sends commands only"
     },
     "plx-physical-backup.service": {
       "budget_gb_day": 0.1,
@@ -102,11 +107,6 @@
       "kill": false,
       "what": "spark_run job: ships its inputs, reads the Spark's standby"
     },
-    "plx-assist-nightly.service": {
-      "budget_gb_day": 0.5,
-      "kill": false,
-      "what": "spark_run job"
-    },
     "plx-comm-text.service": {
       "budget_gb_day": 0.5,
       "kill": false,
@@ -122,17 +122,12 @@
       "kill": false,
       "what": "spark_run job"
     },
-    "plx-own-issued.service": {
+    "plx-document-readings.service": {
       "budget_gb_day": 0.5,
       "kill": false,
       "what": "spark_run job"
     },
     "plx-plan-resident@.service": {
-      "budget_gb_day": 0.5,
-      "kill": false,
-      "what": "spark_run job"
-    },
-    "plx-precedence-measure.service": {
       "budget_gb_day": 0.5,
       "kill": false,
       "what": "spark_run job"
@@ -186,6 +181,11 @@
       "budget_gb_day": 0.05,
       "kill": false,
       "what": "host-only: the Sparks' usage metering to the box (reverse; data comes in)"
+    },
+    "plx-plaintext-meter.service": {
+      "budget_gb_day": 0.05,
+      "kill": false,
+      "what": "spark_run job (nightly plaintext meter: ships only the command, reads the Spark's standby, the report comes back) + one ssh file probe per Spark"
     }
   }
 }

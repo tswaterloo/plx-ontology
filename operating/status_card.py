@@ -126,11 +126,11 @@ def party_types() -> frozenset[str]:
     return frozenset((ordered & billed) - orders)
 
 
-@functools.lru_cache(maxsize=1)
 def _departments() -> dict[str, str]:
-    from .employee_permissions import PORTAL_DEPARTMENT_CODES
-    return {code: ("IT" if name == "it" else name.title().replace(" And ", " and "))
-            for name, code in PORTAL_DEPARTMENT_CODES.items()}
+    """Portal department code -> the Portal's name for it (its ``app_department`` catalogue,
+    ``operating.portal_departments``; {} and logged when unreadable)."""
+    from . import portal_departments
+    return portal_departments.names()
 
 
 def who_words(codes: Iterable[str]) -> list[str]:
@@ -1057,7 +1057,8 @@ def internal_codes(result: Mapping[str, Any]) -> list[str]:
     codes = sorted(code for code, name in _departments().items() if code != name)
     pattern = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b|\bplx\.[a-z]|"
                          r"\b[A-Z][A-Za-z0-9]+:[a-z_]+\.|\b[A-Z][a-z]+[A-Z][A-Za-z]*\.[a-z]|"
-                         r"\b(?:" + "|".join(map(re.escape, codes)) + r")\b")
+                         + (r"\b(?:" + "|".join(map(re.escape, codes)) + r")\b" if codes
+                          else r"(?!)"))
     return sorted({m.group(0) for text in _texts(result) for m in pattern.finditer(text)})
 
 

@@ -455,6 +455,9 @@ _ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 GATE_PEOPLE = ("requestedBy", "decidedBy")
 TASK_PEOPLE = ("assignee", "coassignees", "accountableOwner", "reporter")
+# whose work the task is: their own data, decided by ``identity_clear``; everyone else a gate
+# names (requester, decider, reporter, an address in its text) only took part
+TASK_OWNERS = ("assignee", "coassignees", "accountableOwner", "addressee")
 
 
 def mc_clear(people: Any, unit: str, gate: Mapping[str, Any],
@@ -476,8 +479,11 @@ def mc_clear(people: Any, unit: str, gate: Mapping[str, Any],
 
 def _named_clear(people: Any, rows: Any) -> bool:
     """Every person the rows name (their ``fields``, and every address anywhere in each
-    row) is cleared (``person_clear``); a person field of another shape: undecided."""
+    row) is cleared (``person_clear``); a person field of another shape: undecided. The
+    task's owners (``TASK_OWNERS``) are decided as their own data (``identity_clear``);
+    who else is named only took part (``participant_clear``)."""
     named: set[str] = set()
+    owners: set[str] = set()
     for row, fields in rows:
         for field in fields:
             value = row.get(field)
@@ -487,28 +493,32 @@ def _named_clear(people: Any, rows: Any) -> bool:
                 if not isinstance(one, str):
                     return False          # a person field of another shape: undecided
                 named.add(one.strip().lower())
+                if field in TASK_OWNERS:
+                    owners.add(one.strip().lower())
         named.update(a.lower() for a in _ADDRESS.findall(json.dumps(row, default=str)))
     named.discard("")
-    return all(person_clear(people, who) for who in sorted(named))
+    return all(person_clear(people, who, own=who in owners) for who in sorted(named))
 
 
-def person_clear(people: Any, value: str) -> bool:
-    """One named person: an address or object id as ``identity_clear`` decides it; a bare
+def person_clear(people: Any, value: str, *, own: bool = False) -> bool:
+    """One named person: an address or object id as ``identity_clear`` decides it (``own``:
+    the data's owner) or ``participant_clear`` (who only took part); a bare
     handle (MC's ``vince``) is the directory's addresses with that local part, each of
     which must clear; a handle no address has is undecided (withheld). A value written
     ``@vince`` (or ``vince@host`` with no dot in the domain) is a handle, never an outside
     address."""
+    decide = people.identity_clear if own else people.participant_clear
     if value.startswith("@") or ("@" in value and "." not in value.rsplit("@", 1)[1]):
         value = value.lstrip("@").split("@", 1)[0]
         if not value:
             return False                  # nobody named: undecided
     elif "@" in value:
-        return bool(people.identity_clear(value))
+        return bool(decide(value))
     directory = getattr(people, "directory", None) or {}
     matches = [a for a in directory if str(a).lower().split("@", 1)[0] == value]
     if matches:
-        return all(people.identity_clear(a) for a in matches)
-    return bool(people.identity_clear(value))   # an object id decides; anything else no
+        return all(decide(a) for a in matches)
+    return bool(decide(value))   # an object id decides; anything else no
 
 
 def project(state_dir: Path, work: Path, keys: Mapping[str, list[tuple[str, str]]],
@@ -614,14 +624,20 @@ def cycle(state_dir: Path, st: Any, queue: Any, people: Any, registry: Mapping[s
         fast = _Store(store, threads=1, file_only=True)
         # a question's event is filled from the MC capture (``_question_event``)
         fast.autopilot_mc = getattr(st, "autopilot_mc", None)
+        # the scratch store has no text index: a message's words are read from the Teams
+        # capture subset it was projected from (``autopilot_events.capture_texts``)
+        if keys.get("teams"):
+            fast.teams_capture = work / "teams.db"
         try:
             limits = {**registry["limits"], "cycle_seconds": CYCLE_SECONDS}
-            from .chat_ask_model import from_environ as chat_ask_judge
+            from . import autopilot_propose
             out = ap.run_cycle(st, queue, ids, people=people,
                                registry={**registry, "limits": limits}, gate=gate, now=now,
                                read_work_log=True, event_queue=True, horizon=horizon,
                                discover_store=fast, due=False, settle_items=False,
-                               environ=environ, ask_judge=chat_ask_judge(environ))
+                               environ=environ,
+                               proposer=autopilot_propose.from_environ(
+                                   environ, state_dir=state_dir))
         finally:
             fast.close()
     except Exception as error:  # noqa: BLE001 - a batch that fails is retried, then left
@@ -738,9 +754,11 @@ def run(state_dir: Path, st: Any, queue: Any, people: Any, registry: Mapping[str
 
 def alarm_checks(state_dir: Path, now: datetime) -> list[dict[str, Any]]:
     """The continuous consumer's restart loop (``restart_check``), the feed's own two
-    alarms (``feed_checks``) and the settle pass's failed checks (``settle_checks``)."""
+    alarms (``feed_checks``), the settle pass's failed checks (``settle_checks``) and the
+    model pass's and the plumbing limits' (``autopilot_propose.checks``)."""
+    from . import autopilot_propose
     return restart_check(state_dir) + feed_checks(state_dir, now) + \
-        settle_checks(state_dir, now)
+        settle_checks(state_dir, now) + autopilot_propose.checks(state_dir, now)
 
 
 def settle_checks(state_dir: Path, now: datetime) -> list[dict[str, Any]]:

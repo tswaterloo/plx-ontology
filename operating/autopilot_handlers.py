@@ -822,6 +822,9 @@ def customers_own(ctx: Ctx, records: Sequence[str], want: str) -> list[str]:
 
 
 def h_answer_request(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A customer asks for an order's status or its documents: the orders the message names
+    (through its invoices and shipments too) with their current state and documents, and a
+    drafted answer. Nothing is sent."""
     named = _records_named(ctx, event)
     orders = [o for o in named if o.startswith("SalesOrder:")]
     for inv in (o for o in named if o.startswith("SalesInvoice:")):
@@ -881,6 +884,8 @@ def h_answer_request(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def h_delay_impact(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A supplier delay or shortage: the purchase orders it names, the customer orders it
+    holds up and the options, for the person to decide. Nothing is written or sent."""
     pos = [o for o in event.get("records") or () if o.startswith("PurchaseOrder:")]
     pos += [o for o in identified(ctx, event.get("subject", ""), event.get("text", ""))
             if o.startswith("PurchaseOrder:")]
@@ -945,6 +950,9 @@ def h_delay_impact(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def h_approval(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """An approval asked of the person (in Mission Control or in a message): what is asked,
+    its task and earlier requests, the evidence, and a recommendation. The decision is
+    theirs."""
     from . import proactive_threads as pt
     out: dict[str, Any] = {"gaps": [], "evidence": []}
     if event.get("object_type") == "MCApproval":
@@ -1018,6 +1026,8 @@ def h_approval(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def h_task(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A task assigned to the person: the orders it names with their current state, as the
+    answer it asks for. Nothing is written."""
     f = event.get("fields") or {}
     text = f"{f.get('title', '')}\n{f.get('description', '')}"
     probe = {"subject": f.get("title", ""), "text": f.get("description", ""), "records": []}
@@ -1079,6 +1089,9 @@ def h_question(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def h_ledger(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A question about an invoice or a payment: the invoices the message names (or its
+    orders' invoices) with their amounts, dates and what is still open, and a drafted
+    answer. Nothing is sent."""
     named = identified(ctx, event.get("subject", ""), event.get("text", ""))
     invs = [o for o in [*(event.get("records") or ()), *named] if o.startswith("SalesInvoice:")]
     for order in (o for o in named if o.startswith("SalesOrder:")):
@@ -1130,6 +1143,8 @@ def h_ledger(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def h_qc(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A batch held or failed in QC: the customer orders it holds up and what is needed to
+    release it. Nothing is written."""
     f = event.get("fields") or {}
     oid = event["object_id"]
     orders: list[str] = []
@@ -1270,6 +1285,11 @@ def _work(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]]:
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_work as aw
         return getattr(aw, name)(ctx, event)
+    run.target = ("operating.autopilot_work", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_work as aw
+        return getattr(aw, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1278,6 +1298,11 @@ def _waits(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]]:
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_waits as aw
         return getattr(aw, name)(ctx, event)
+    run.target = ("operating.autopilot_waits", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_waits as aw
+        return getattr(aw, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1286,6 +1311,11 @@ def _message_work(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_message_work as mw
         return getattr(mw, name)(ctx, event)
+    run.target = ("operating.autopilot_message_work", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_message_work as mw
+        return getattr(mw, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1294,6 +1324,11 @@ def _receivables(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_receivables as ar
         return getattr(ar, name)(ctx, event)
+    run.target = ("operating.autopilot_receivables", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_receivables as ar
+        return getattr(ar, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1302,6 +1337,11 @@ def _qc_entry(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]]:
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_qc_entry as qc
         return getattr(qc, name)(ctx, event)
+    run.target = ("operating.autopilot_qc_entry", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_qc_entry as qc
+        return getattr(qc, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1310,6 +1350,11 @@ def _payables(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]]:
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_payables as pay
         return getattr(pay, name)(ctx, event)
+    run.target = ("operating.autopilot_payables", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_payables as pay
+        return getattr(pay, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
@@ -1318,16 +1363,32 @@ def _collections(name: str) -> Callable[[Ctx, Mapping[str, Any]], dict[str, Any]
     def run(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
         from . import autopilot_collections as ac
         return getattr(ac, name)(ctx, event)
+    run.target = ("operating.autopilot_collections", name)  # type: ignore[attr-defined]
+    def resolve() -> Any:   # the function itself (its docstring: ``autopilot_decide``)
+        from . import autopilot_collections as ac
+        return getattr(ac, name)
+    run.resolve = resolve  # type: ignore[attr-defined]
     run.__name__ = name
     return run
 
 
 def h_job(ctx: Ctx, event: Mapping[str, Any]) -> dict[str, Any]:
-    """The system work an event calls for: the model decides it (``autopilot_jobs``, run by
-    the cycle for a ``"draft": "job"`` autopilot); the handler only names the event."""
+    """The system changes an event calls for (records to create or update in Business
+    Central, the Portal or Mission Control, and the messages that go with them), each found
+    and checked with the Ask's tools as the person and proposed for them to review and confirm
+    one by one. Nothing is written before they confirm.
+
+    The model decides the changes (``autopilot_jobs``, run by the cycle for a ``"draft":
+    "job"`` autopilot); the handler only names the event."""
     what = str(event.get("subject") or (event.get("fields") or {}).get("title") or "")
     return {"kind": "job", "summary": what}
 
+
+# the handlers whose prepared work carries a system write for the person to confirm (a
+# ``write`` such as the Business Central sales order, or the job's proposed changes); every
+# other handler prepares a draft, an answer or an entry to key, nothing written. Plumbing: the
+# open decider (``autopilot_decide``) has the strong model read work that would prepare one
+PREPARES_WRITES = frozenset({"order_entry", "job"})
 
 HANDLERS: dict[str, Callable[[Ctx, Mapping[str, Any]], dict[str, Any]]] = {
     "order_entry": _work("h_order_entry"), "po_followup": _work("h_po_followup"),
@@ -1359,13 +1420,16 @@ def meeting_cleared(event: Mapping[str, Any], people: Any) -> Optional[str]:
     if event.get("event_type") != "meeting.ended":
         return None
 
-    def clear(who: Any) -> bool:
+    def clear(who: Any, own: bool) -> bool:
         try:
-            return bool(people.identity_clear(str(who or "")))
+            decide = people.identity_clear if own else people.participant_clear
+            return bool(decide(str(who or "")))
         except Exception:  # noqa: BLE001 - undecidable: not clear
             return False
-    named = [event.get("mailbox"), event.get("organizer"), *(event.get("attendees") or ())]
-    if people is None or not all(clear(n) for n in named):
+    # the calendar's person is the owner of what is read; organizer and attendees took part
+    named = [(event.get("mailbox"), True), (event.get("organizer"), False),
+             *((a, False) for a in event.get("attendees") or ())]
+    if people is None or not all(clear(n, own) for n, own in named):
         return "participants_not_cleared"
     return None
 

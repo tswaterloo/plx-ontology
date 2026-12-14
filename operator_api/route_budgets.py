@@ -60,6 +60,7 @@ ROUTES: dict[str, Budget] = {
     "/api/assist/learning-health": Budget("local", 20),
     "/api/templates/repo": Budget("local", 20),
     "/api/brand-kit": Budget("local", 20),
+    "/api/batch": Budget("local", 60),
     # one read through the door
     "/api/biz/page": Budget("door", 60, None, (38, 412)),
     "/api/projects": Budget("door", 60),
@@ -129,6 +130,13 @@ ROUTES: dict[str, Budget] = {
     "/api/brief/meetings": _c(6, (67, 1763)),
     "/api/late": _c(6, (68, 1294)),
     "/api/team": _c(6, (127, 702)),
+    "/api/adoption": _c(6),                    # the owner's per-person adoption counts
+    "/api/alerts/audience": _c(5),             # the person's alert types (their watch store)
+    "/api/notebook": _c(5),                    # the data notebook as the reader may read it
+    "/api/people/notes": _c(5),                # what is noted about a person, as readable
+    "/api/tiles": _c(7),                       # the person's tiles with their pinned answers
+    "/api/tiles/{tile_id}": _c(7),
+    "/api/tiles/{tile_id}/shares": _c(7),
     "/api/team/{key}": _c(6, (752, 22940)),
     "/api/labour": _c(6, (101, 237)),
     "/api/workload": _c(6, (84, 411)),
@@ -159,7 +167,6 @@ ROUTES: dict[str, Budget] = {
     "/api/insights/pages/{page_id}": _c(7),
     "/api/insights/{insight_id}": _c(7, (22, 148)),
     "/api/insights/all/stream": _c(7, (3, 25)),
-    "/api/insights/{insight_id}/why": _c(7),
     "/api/insight-news": _c(7, (47, 196)),
     "/api/history/{object_type}/{object_id:path}": _c(7, (699, 2572)),
     "/api/label-changes/{object_id:path}": _c(7, (11069, 11069)),
@@ -169,19 +176,30 @@ ROUTES: dict[str, Budget] = {
     # reader's host's item gate (``operator_api.file_finder``)
     "/api/files": _c(7),
     "/api/source/records": _c(7, (371, 757)),
+    # the in-app viewer: a cited message's conversation through the reader's door, and a
+    # file laid out in place (``operator_api.source_viewer``)
+    "/api/source/conversation": _c(7),
     "/api/suggest": _c(7, (307, 1216)),
     "/api/templates": _c(7, (37, 259)),
     "/api/templates/answer-bank": _c(7, (11, 1524)),
     "/api/templates/learned": _c(7, (7, 705)),
     "/api/templates/suggest": _c(7),
     "/api/sharepoint/folders": _c(7),
+    # the SharePoint directory as captured (indexed capture reads) and a folder read live
+    # before a save (``operator_api.sharepoint_save``)
+    "/api/sharepoint/browse": _c(7),
+    "/api/sharepoint/check": _c(7),
     # bytes, not pages
     "/api/instruct/files/{file_id}": Budget("file", None),
-    "/api/instruct/files/{file_id}/preview": Budget("file", None),
     "/api/instruct/files/{file_id}/report": Budget("file", None),
     "/api/instruct/files/{file_id}/report.html": Budget("file", None),
+    "/api/instruct/files/{file_id}/artifact.html": Budget("file", None),
     "/api/instruct/files/{file_id}/report.{fmt}": Budget("file", None),
     "/api/files/original": Budget("file", None),
+    "/api/files/pages": Budget("file", None),
+    "/api/files/pages/{page}": Budget("file", None),
+    "/api/files/grid": Budget("file", None),
+    "/api/files/grid/rows": Budget("file", None),
     "/api/instruct/uploads/{upload_id}": Budget("file", None),
     # another system calls it
     "/api/teams/callback": Budget("external", None),

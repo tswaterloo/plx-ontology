@@ -74,8 +74,7 @@ class GenieMcpTests(unittest.TestCase):
         self.assertEqual(
             names,
             [
-                "genie_list_measures",
-                "genie_run_measure",
+                "genie_sql",
                 "genie_list_views",
                 "genie_space_context",
                 "plx.purchase_order_package",
@@ -88,20 +87,16 @@ class GenieMcpTests(unittest.TestCase):
         res_list = _rpc(client, "resources/list")
         self.assertEqual(res_list.status_code, 200)
         uris = [r["uri"] for r in res_list.json()["result"]["resources"]]
-        self.assertIn("genie://measures", uris)
+        # no formula catalogue (owner 12-08): Genie reasons over the data with genie_sql
+        self.assertNotIn("genie://measures", uris)
         self.assertIn("genie://space", uris)
-
-        res_read = _rpc(client, "resources/read", {"uri": "genie://measures"})
-        self.assertEqual(res_read.status_code, 200)
-        contents = res_read.json()["result"]["contents"]
-        self.assertEqual(len(contents), 1)
-        parsed = json.loads(contents[0]["text"])
-        self.assertIn("measures", parsed)
+        gone = _rpc(client, "resources/read", {"uri": "genie://measures"})
+        self.assertEqual(gone.json()["error"]["code"], -32602)
 
         space_read = _rpc(client, "resources/read", {"uri": "genie://space"})
         self.assertEqual(space_read.status_code, 200)
         space_parsed = json.loads(space_read.json()["result"]["contents"][0]["text"])
-        self.assertIn("measures_count", space_parsed)
+        self.assertNotIn("measures_count", space_parsed)
         self.assertIn("sample_questions", space_parsed)
         self.assertIn("instructions", space_parsed)
 
@@ -139,32 +134,25 @@ class GenieMcpTests(unittest.TestCase):
         self.assertIsInstance(data["sample_questions"], list)
         self.assertGreaterEqual(data["views_count"], 0)
 
-    def test_genie_list_measures_and_views(self) -> None:
+    def test_no_measure_tool_and_the_views_are_listed(self) -> None:
         client = _signed_in()
-        m_resp = _rpc(client, "tools/call", {"name": "genie_list_measures", "arguments": {}})
-        self.assertEqual(m_resp.status_code, 200)
-        m_data = json.loads(m_resp.json()["result"]["content"][0]["text"])
-        self.assertIn("measures", m_data)
+        for gone in ("genie_list_measures", "genie_run_measure"):
+            m_resp = _rpc(client, "tools/call", {"name": gone, "arguments": {}})
+            self.assertEqual(m_resp.json()["error"]["code"], -32601)
 
         v_resp = _rpc(client, "tools/call", {"name": "genie_list_views", "arguments": {}})
         self.assertEqual(v_resp.status_code, 200)
         v_data = json.loads(v_resp.json()["result"]["content"][0]["text"])
         self.assertIn("views", v_data)
 
-    def test_genie_run_measure_uses_reader_worker(self) -> None:
+    def test_genie_sql_runs_the_callers_statement_as_the_reader(self) -> None:
         backend = MockBackend()
         calls: list[tuple[str, dict]] = []
 
         class _FakeView:
             def _call(self, tool: str, arguments: dict) -> dict:
                 calls.append((tool, dict(arguments)))
-                return {
-                    "rows": [{"value": 42}],
-                    "sql": "SELECT 42 AS value",
-                    "scope": "reads biz.sales_invoices; where status = 'posted'",
-                    "measure": {"id": "revenue", "sql": "SELECT secret FROM biz.sales_invoices"},
-                    "citations": ["m1"],
-                }
+                return {"rows": [{"value": 42}], "sql": arguments.get("sql"), "citations": ["m1"]}
 
         class _FakeWorker:
             def __init__(self) -> None:
@@ -188,29 +176,23 @@ class GenieMcpTests(unittest.TestCase):
             client,
             "tools/call",
             {
-                "name": "genie_run_measure",
-                "arguments": {"id": "revenue", "period": "2026-10", "by": "region", "where": {"tier": "A"}},
+                "name": "genie_sql",
+                "arguments": {"sql": "SELECT 42 AS value", "measure": "revenue"},
             },
         )
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(len(worker.readers), 1)
         self.assertEqual(
             calls,
-            [("plx.sql", {"measure": "revenue", "period": "2026-10", "by": "region", "filter": {"tier": "A"}})],
+            [("plx.sql", {"sql": "SELECT 42 AS value"})],   # never a catalogue measure
         )
         result = resp.json()["result"]
         self.assertFalse(result["isError"])
         payload = json.loads(result["content"][0]["text"])
         self.assertEqual(payload["rows"], [{"value": 42}])
-        self.assertEqual(payload["measure"], {"id": "revenue"})
-        self.assertIn("as_of", payload)
-        # 12-02 walk: a forecast / read through here sent the governed statement to a reader who
-        # is not the builder; the figures stay, the statement does not (as the dashboard list)
-        self.assertNotIn("sql", payload)
-        self.assertNotIn("scope", payload)
-        self.assertNotIn("SELECT", result["content"][0]["text"])
+        self.assertEqual(payload["sql"], "SELECT 42 AS value")   # the caller's own statement
 
-    def test_genie_run_measure_marks_sql_errors(self) -> None:
+    def test_genie_sql_marks_sql_errors(self) -> None:
         backend = MockBackend()
 
         class _ErrView:
@@ -230,7 +212,7 @@ class GenieMcpTests(unittest.TestCase):
         client = TestClient(app, base_url="http://testserver")
         assert client.post("/api/auth/dev-login", json={}).status_code == 200
 
-        resp = _rpc(client, "tools/call", {"name": "genie_run_measure", "arguments": {"id": "secret"}})
+        resp = _rpc(client, "tools/call", {"name": "genie_sql", "arguments": {"sql": "SELECT secret FROM x"}})
         self.assertEqual(resp.status_code, 200)
         result = resp.json()["result"]
         self.assertTrue(result["isError"])
@@ -247,49 +229,6 @@ class GenieMcpTests(unittest.TestCase):
         bad_method = _rpc(client, "tools/write", {})
         self.assertEqual(bad_method.status_code, 200)
         self.assertEqual(bad_method.json()["error"]["code"], -32601)
-
-    def test_genie_run_measure_forwards_why_forecast_and_unusual(self) -> None:
-        backend = MockBackend()
-        calls: list[tuple[str, dict]] = []
-
-        class _FakeView:
-            def _call(self, tool: str, arguments: dict) -> dict:
-                calls.append((tool, dict(arguments)))
-                return {"rows": [{"month": "2026-12", "value": 99}], "sql": "SELECT 99"}
-
-        class _FakeWorker:
-            def run(self, reader, fn, *, timeout=None):
-                return fn(_FakeView())
-
-        backend.reads = _FakeWorker()  # type: ignore[attr-defined]
-        app = create_app(
-            backend,
-            DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
-            secure_cookie=False,
-        )
-        client = TestClient(app, base_url="http://testserver")
-        assert client.post("/api/auth/dev-login", json={}).status_code == 200
-
-        tools_resp = _rpc(client, "tools/list")
-        run_tool = next(t for t in tools_resp.json()["result"]["tools"] if t["name"] == "genie_run_measure")
-        props = run_tool["inputSchema"]["properties"]
-        for key in ("why", "forecast", "unusual"):
-            self.assertIn(key, props)
-
-        resp = _rpc(
-            client,
-            "tools/call",
-            {
-                "name": "genie_run_measure",
-                "arguments": {"id": "revenue", "why": True, "unusual": True, "forecast": 3},
-            },
-        )
-        self.assertEqual(resp.status_code, 200)
-        self.assertFalse(resp.json()["result"]["isError"])
-        self.assertEqual(
-            calls,
-            [("plx.sql", {"measure": "revenue", "why": True, "unusual": True, "forecast": 3})],
-        )
 
     def test_genie_list_views_uses_reader_door_worker(self) -> None:
         backend = MockBackend()
@@ -408,7 +347,7 @@ class GenieMcpTests(unittest.TestCase):
 
         for tool_name, arguments in (
             ("genie_list_views", {}),
-            ("genie_run_measure", {"id": "revenue"}),
+            ("genie_sql", {"sql": "SELECT 1"}),
             ("plx.purchase_order_package", {"po": "PO7712"}),
         ):
             with self.assertLogs("operator_api.genie_mcp", "WARNING") as logs:
@@ -423,7 +362,7 @@ class GenieMcpTests(unittest.TestCase):
             self.assertIn(secret_msg, " ".join(logs.output))
 
         # Explicit parameter validation and UserFacing errors stay structured and safe
-        bad_param = _rpc(client, "tools/call", {"name": "genie_run_measure", "arguments": {"id": "   "}})
+        bad_param = _rpc(client, "tools/call", {"name": "genie_sql", "arguments": {"measure": "revenue"}})
         self.assertEqual(bad_param.status_code, 200)
         bad_payload = json.loads(bad_param.json()["result"]["content"][0]["text"])
         self.assertEqual(bad_payload["code"], "invalid_params")

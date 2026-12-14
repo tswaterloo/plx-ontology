@@ -14,7 +14,7 @@ User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=/data/venv/bin/python3 -m operating.labour_hours build --state-dir ${PLX_INGEST_STATE} --out ${PLX_INGEST_STATE}/labour/labour.db

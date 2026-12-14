@@ -88,12 +88,15 @@ class LateFamilyTest(unittest.TestCase):
         family opens with the same ``base`` CTE and judges stale by the same text, so the groups
         add up to the lists' totals (12-06: a card said 43 where its list could page 9)."""
         from operating import page_reads as pr
-        for family in ("late_po", "alerts_late_po"):
+        for family in ("late_po",):
             count = pr.QUERIES[f"{family}_count"].sql
             cte = count[:count.index("SELECT count(DISTINCT")]
             groups = pr.QUERIES[f"{family}_buckets"]
             self.assertTrue(groups.sql.startswith(cte), family)
-            self.assertIn(pr.STALE + " IS TRUE AS stale", groups.sql)
+            self.assertIn(pr.QUIET + " IS TRUE AS stale", groups.sql)
+            # 12-08: quiet is a sub-count, never subtracted from the count or the list
+            self.assertNotIn(pr.QUIET, count)
+            self.assertNotIn(pr.QUIET, pr.QUERIES[f"{family}_list"].sql)
             self.assertEqual(groups.params, pr.QUERIES[f"{family}_count"].params)
             self.assertIn("GROUP BY 1, 2", groups.sql)
 
@@ -119,7 +122,7 @@ class GuardedRecordsTest(unittest.TestCase):
         unfenced = re.compile(r"FROM records ([a-z_]+) WHERE \1\.handle = [a-z_]+\.handle AND")
         bad = sorted(n for n, q in pr.QUERIES.items() if unfenced.search(q.text()))
         self.assertEqual(bad, [])
-        self.assertIn("WHERE r.handle = p.handle OFFSET 0", pr.STALE_CORE)
+        self.assertIn("WHERE r.handle = p.handle OFFSET 0", pr.QUIET_CORE)
 
 
 class _Cur:
@@ -237,25 +240,10 @@ class ChokePointsTest(unittest.TestCase):
             pass   # nothing was read for the comparison: the statement sent is what is checked
         _no_whole_row_read(self, pg.ran())
 
-    def test_an_alert_rules_text_reads_plain_columns(self):
-        from operating.pg import alerts
-        for name, rule in alerts.RULES.items():
-            raw = alerts.rule_sql(rule, "biz", "2026-12-06")
-            if "to_jsonb(" not in raw:
-                continue
-            pg = _Pg(raw)
-            got = alerts.rule_sql_on(pg, rule, "biz", "2026-12-06")
-            # a read left names the row of a CTE (its columns are the query's own), never a table
-            # of the schema: judged in the scope the read is in
-            for scope in _scopes(got):
-                names = rr.relations(scope)
-                for alias in re.findall(r"to_jsonb\(\s*([a-z_][a-z0-9_]*)\s*\)\s*(?:->>|\?)", scope):
-                    self.assertTrue(names.get(alias, set()) <= rr.ctes(raw), (name, alias))
-
     def test_the_numbers_check_reads_plain_columns(self):
-        from operating.measures import pilot_or_test_sql
+        from operating.measures import test_record_sql
         from operating.numbers_check import Db
-        sql = "SELECT 1 FROM biz.sales_invoices WHERE NOT " + pilot_or_test_sql("sales_invoices")
+        sql = "SELECT 1 FROM biz.sales_invoices WHERE NOT " + test_record_sql("sales_invoices")
         db = Db("postgresql:///none")
         db.conn = pg = _Pg(sql)
         db.q(sql)
@@ -270,8 +258,8 @@ class ChokePointsTest(unittest.TestCase):
 
     def test_the_schedule_read_reads_plain_columns(self):
         from operating import schedule_productivity as sp
-        from operating.measures import pilot_or_test_sql
-        sql = f"SELECT 1 FROM biz.shipments WHERE NOT {pilot_or_test_sql('shipments')}"
+        from operating.measures import test_record_sql
+        sql = f"SELECT 1 FROM biz.shipments WHERE NOT {test_record_sql('shipments')}"
         pg = _Pg(sql)
         sp._fetch_dicts(pg, sql)
         _no_whole_row_read(self, pg.ran())
@@ -312,21 +300,6 @@ class RenderedSqlTest(unittest.TestCase):
                 if _LEFT.search(rr.resolve(sql, _catalog_for(sql))):
                     left[mid] = t[:80]
         self.assertEqual(left, {})
-
-    def test_no_insights_builtin_keeps_one(self):
-        import json
-        from pathlib import Path
-        from operating import measures as M
-        raw = json.loads((Path(__file__).resolve().parents[2] / "operator_api"
-                          / "insights_builtin.json").read_text())
-        items = raw if isinstance(raw, list) else next(v for v in raw.values() if isinstance(v, list))
-        left = []
-        for e in items:
-            sql = M.fill(str(e.get("sql") or ""))
-            if _LEFT.search(rr.resolve(sql, _catalog_for(sql))):
-                left.append(e.get("id"))
-        self.assertEqual(left, [])
-
 
 if __name__ == "__main__":
     unittest.main()

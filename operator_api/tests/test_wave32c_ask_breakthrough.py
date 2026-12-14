@@ -226,15 +226,16 @@ class TestWave32cMeasureAndPackageErgonomics(unittest.TestCase):
             self.assertEqual(measures.version(m), m["version"], mid)
         self.assertIn("customer_handle", base["order_value_booked"]["dimensions"])
         self.assertIn("customer_handle", base["order_value_booked"]["definition"])
-        self.assertIn("open_state='live'", base["open_orders"]["definition"])
+        self.assertIn("open_state outstanding", base["open_orders"]["definition"])
+        self.assertNotIn("'live'", base["open_orders"]["definition"])
         self.assertIn("Realized", base["batches_on_hold"]["definition"])
         self.assertIn("365", base["batches_on_hold"]["definition"])
-        # 12-05 convention (988c024dc9): a BC pilot order is left out unless asked for, said in
-        # the definition's words and as the measure's bc_pilot parameter (off), never as a
-        # filter of its own
-        self.assertIn("Business Central pilot orders are left out unless asked for",
+        # 12-09 convention: a BC pilot order is counted (flagged as pilot), said in the
+        # definition's words and as the measure's bc_pilot parameter (on), never as a filter
+        # of its own
+        self.assertIn("Business Central pilot orders are counted in",
                       base["purchases_ordered"]["definition"])
-        self.assertFalse({p["id"]: p for p in measures.parameters_of(
+        self.assertTrue({p["id"]: p for p in measures.parameters_of(
             base["purchases_ordered"])}["bc_pilot"]["default"])
         self.assertNotIn("NOT pilot", base["purchases_ordered"]["definition"])
 

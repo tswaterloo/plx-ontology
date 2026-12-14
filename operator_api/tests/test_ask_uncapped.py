@@ -29,7 +29,9 @@ class PromptStatesDataNotMethod(unittest.TestCase):
     def test_prompt_holds_no_definitions_measures_or_recipes(self) -> None:
         prompt = sa.system_prompt()
         self.assertIn(sa.DATA, prompt)
-        self.assertIn("Cleaned views", prompt)
+        self.assertNotIn("Cleaned views", prompt)
+        self.assertIn("The source systems (plx.sql, schema.relation)", prompt)
+        self.assertIn("The captures (plx.sql, bare names)", prompt)
         # no measure catalogue, no definitions, no routing words, no step method
         self.assertNotIn("Definitions:", prompt)
         self.assertNotIn("Measures (plx.sql", prompt)
@@ -232,6 +234,25 @@ class AssumptionsAreShown(unittest.TestCase):
                     "```assumptions\n{\"other\": [\"x\"]}\n```"):
             self.assertEqual(ask_blocks.take_assumptions("A.\n" + bad), ("A.\n" + bad, []))
 
+    def test_why_this_answer_is_the_models_own_and_reaches_the_extras(self) -> None:
+        """Owner 12-09: why this answer, in the model's words, beside its assumptions; asked
+        of the Ask only (a draft or job session prints no extras)."""
+        from operator_api import ask_blocks
+        from operator_api import models as m
+        self.assertIn(ask_blocks.WHY_LINE, sa.system_prompt())
+        self.assertNotIn(ask_blocks.WHY_LINE, sa.system_prompt(blocks=False))
+        text = ("Chase Azelis first.\n```why\n[\"Only late item blocking a customer order\"]\n```\n"
+                "```assumptions\n[\"About 1 kg per litre\"]\n```\n")
+        made = sa.compose(text, [], [])
+        self.assertEqual(made.text, "Chase Azelis first.")
+        self.assertEqual(made.why, ["Only late item blocking a customer order"])
+        extras = m.AnswerExtras(**sa._with_assumptions(None, made.assumptions, made.why))
+        self.assertEqual((extras.why, extras.assumptions),
+                         (["Only late item blocking a customer order"], ["About 1 kg per litre"]))
+        self.assertEqual(m.AnswerExtras(**sa._with_assumptions(None, [], ["W"])).assumptions, [])
+        bad = "```why\nnot json\n```"
+        self.assertEqual(ask_blocks.take_why("A.\n" + bad), ("A.\n" + bad, []))
+
 
 
 class LivePrimaryIsProtected(unittest.TestCase):
@@ -296,8 +317,10 @@ class LivePrimaryIsProtected(unittest.TestCase):
         self.assertGreater(serving.ASK_TIMEOUT_SECONDS, sa.SECONDS)
         self.assertLess(search.OUTER_TIMEOUT_DEFAULT_SECONDS, sa.SECONDS)
 
-    def test_facts_state_links_not_advice(self) -> None:
-        self.assertIn("stock.product_handle = sales_order_lines.product_handle", sa.FACTS)
+    def test_facts_state_capture_grain_and_time_not_join_advice(self) -> None:
+        self.assertIn("emails is one row per message", sa.FACTS)
+        self.assertIn("teams_messages.created_at", sa.FACTS)
+        self.assertNotIn("stock.product_handle = sales_order_lines.product_handle", sa.FACTS)
         self.assertNotIn("LEFT JOIN", sa.FACTS)
 
 

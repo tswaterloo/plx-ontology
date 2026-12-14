@@ -184,6 +184,131 @@ class WholePeriodTest(unittest.TestCase):
         self.assertTrue(any(g["reason"] == "cursor_repeated" for g in got["gaps"]))
         self.assertEqual(got["rollup"]["matched"], 1)
 
+    def test_attachment_gap_survives_a_finished_word_list_without_replaying_it(self):
+        calls = []
+
+        def first(wanted):
+            calls.append(wanted.get("cursor"))
+            if wanted.get("cursor"):
+                self.assertEqual(wanted["cursor"], "c1:1")
+                return {"documents": [mail(2)], "searched": {"sources": ["graph_mail"]},
+                        "gaps": [], "completeness": {"complete": True, "truncated": False,
+                                                     "returned": 1}}
+            return s._merged([{
+                "documents": [mail(1)], "searched": {"sources": ["graph_mail"]},
+                "gaps": [{"state": "unknown", "reason": "attachment_timeout",
+                          "subject": "graph_mail", "detail": "Attachment text search timed out."}],
+                "completeness": {"complete": False, "truncated": True, "returned": 1,
+                                 "reason": "page_cap", "next_cursor": "c1:1",
+                                 "continue": [{"cursor": "c1:1"}, {"cursor": "a1:start"}]}},
+                {"documents": [], "searched": {"sources": ["teams"]}}])
+
+        h = host({s.COMMS_SEARCH: first, s.DOCUMENTS: lambda wanted: {"documents": []},
+                  s.RECORDS_SEARCH: lambda wanted: {"documents": []}})
+        got = h._call(s.TOOL_NAME, {"query": "widget", "since": "2026-08-01",
+                                     "sources": ["graph_mail", "teams"]})
+        self.assertEqual(calls, [None, "c1:1"])
+        self.assertEqual(validate(got, CONTRACT["tools"][s.TOOL_NAME]["output"], root=CONTRACT), [])
+        self.assertEqual(got["rollup"]["matched"], 2)
+        self.assertEqual(got["rollup"]["read"], w.READ_FAILED)
+        self.assertEqual(got["rollup"]["widened_more"][0]["cursor"], "a1:start")
+        self.assertFalse(got["completeness"]["complete"])
+        self.assertEqual(got["completeness"]["reason"], "attachment_timeout")
+        self.assertNotIn("total", got["completeness"])
+        self.assertNotIn("coverage", got)
+
+    def test_failed_source_survives_successful_sibling_cursor_and_optional_gaps(self):
+        notices = [{"state": "unknown", "reason": "search_partial", "subject": f"ranking {i}",
+                    "detail": "Optional ranking unavailable."} for i in range(w.GAPS_MOST)]
+        for failure in (s._timeout_result(["sharepoint"], 1),
+                        s._docs_gap(["original"], "not_ready", "Unavailable")):
+            calls = []
+
+            def run(wanted):
+                calls.append(wanted.get("cursor"))
+                if wanted.get("cursor"):
+                    return {"documents": [mail(2)], "searched": {"sources": ["graph_mail"]},
+                            "gaps": [], "completeness": {"complete": True, "returned": 1,
+                                                         "truncated": False}}
+                mixed = s._merged([{"documents": [mail(1)], "gaps": notices,
+                                    "searched": {"sources": ["graph_mail"]},
+                                    "completeness": {"complete": False, "truncated": True,
+                                                     "returned": 1, "total": 2, "reason": "page_cap",
+                                                     "next_cursor": "c1:1"}}, failure])
+                self.assertNotIn("total", mixed["completeness"])
+                return mixed
+
+            args = {"query": "widget", "since": "2026-08-01"}
+            got = s.with_coverage(w.answer(run, args, w.Gathered(), lambda _: True), args)
+            self.assertEqual(calls, [None, "c1:1"])
+            self.assertEqual(validate(got, CONTRACT["tools"][s.TOOL_NAME]["output"], root=CONTRACT), [])
+            self.assertFalse(got["completeness"]["complete"])
+            self.assertEqual(got["completeness"]["reason"], failure["gaps"][0]["reason"])
+            self.assertEqual(got.get("timed_out_sources"), failure.get("timed_out_sources"))
+            self.assertNotIn("coverage", got)
+            self.assertNotIn("total", got["completeness"])
+            self.assertEqual(got["rollup"]["read"], w.READ_FAILED)
+            self.assertEqual(got["rollup"]["matched"], 2)
+            self.assertIn(failure["gaps"][0], got["gaps"])
+
+    def test_source_stopped_without_cursor_does_not_hide_another_list(self):
+        stopped = {"documents": [], "searched": {"sources": ["original"]},
+                   "completeness": {"complete": False, "truncated": True, "returned": 0,
+                                    "reason": "scan_cap"}}
+        paged = {"documents": [mail(1)], "searched": {"sources": ["graph_mail"]},
+                 "completeness": {"complete": False, "truncated": True, "returned": 1,
+                                  "reason": "page_cap", "next_cursor": "c1:1"}}
+        for legs in ([stopped, paged], [paged, stopped]):
+            mixed = s._merged(legs)
+            self.assertEqual(s.continuations(mixed["completeness"]), ["c1:1"])
+            self.assertEqual(mixed["completeness"]["reason"], "scan_cap")
+            self.assertNotIn("coverage", s.with_coverage(mixed, {}))
+
+            def run(wanted):
+                if not wanted.get("cursor"):
+                    return mixed
+                self.assertEqual(wanted["cursor"], "c1:1")
+                return {"documents": [mail(2)], "searched": {"sources": ["graph_mail"]},
+                        "completeness": {"complete": True, "truncated": False, "returned": 1}}
+
+            held = w.Gathered()
+            first = s.with_coverage(w.answer(run, {}, held, lambda r: r["rollup"]["lines"]["to"] <= 1), {})
+            cursor = first["rollup"]["next"]
+            more = {"cursor": cursor}
+            last = s.with_coverage(w.continued(more, held, lambda _: True), more)
+            for got in (first, last):
+                self.assertEqual(got["rollup"]["read"], w.READ_FAILED)
+                self.assertEqual(got["rollup"]["matched"], 2)
+                self.assertNotIn("coverage", got)
+                self.assertNotIn("total", got["completeness"])
+                self.assertFalse(got["completeness"]["complete"])
+            self.assertEqual(s.continuations(first["completeness"]), [cursor])
+            self.assertEqual(last["completeness"]["reason"], "scan_cap")
+
+    def test_later_partial_read_persists_but_optional_warnings_leave_counts_alone(self):
+        for reason in ("query_failed", "query_timeout", "search_partial", "snippets_shortened"):
+            def run(wanted):
+                if not wanted.get("cursor"):
+                    return {"documents": [mail(1)], "searched": {"sources": ["graph_mail"]},
+                            "gaps": [], "completeness": {"complete": False, "truncated": True,
+                                                         "reason": "page_cap", "next_cursor": "c1:1"}}
+                return {"documents": [mail(2)], "searched": {"sources": ["graph_mail"]},
+                        "gaps": [{"state": "unknown", "reason": reason,
+                                  "subject": "graph_mail", "detail": "Search note."}],
+                        "completeness": {"complete": True, "truncated": False, "returned": 1}}
+
+            got = s.with_coverage(w.answer(run, {}, w.Gathered(), lambda _: True), {})
+            self.assertEqual(got["gaps"][0]["reason"], reason)
+            if reason in ("query_failed", "query_timeout"):
+                self.assertFalse(got["completeness"]["complete"])
+                self.assertNotIn("coverage", got)
+                self.assertNotIn("total", got["completeness"])
+                self.assertEqual(got["rollup"]["read"], w.READ_FAILED)
+            else:
+                self.assertTrue(got["completeness"]["complete"])
+                self.assertEqual(got["coverage"]["matched"], 2)
+                self.assertEqual(got["rollup"]["read"], w.READ_ALL)
+
     def test_a_widened_stream_is_not_followed_and_stays_readable(self):
         def first(wanted):
             if wanted.get("cursor"):

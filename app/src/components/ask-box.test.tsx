@@ -53,6 +53,26 @@ describe("mentionAt", () => {
   });
 });
 
+describe("AskBox: the last question back with Up (12-09 walk)", () => {
+  it("Up in the empty box puts the last question back to change; never over text being written", () => {
+    render(<AskBox onSubmit={vi.fn()} recall="Which 5 suppliers did we spend the most with?" />);
+    const box = screen.getByRole("combobox", { name: "Ask a question" }) as HTMLTextAreaElement;
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box.value).toBe("Which 5 suppliers did we spend the most with?");
+    fireEvent.change(box, { target: { value: "" } });
+    type(box, "and last year?");
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box.value).toBe("and last year?");
+  });
+
+  it("with nothing asked yet, Up does nothing", () => {
+    render(<AskBox onSubmit={vi.fn()} />);
+    const box = screen.getByRole("combobox", { name: "Ask a question" }) as HTMLTextAreaElement;
+    fireEvent.keyDown(box, { key: "ArrowUp" });
+    expect(box.value).toBe("");
+  });
+});
+
 describe("AskBox autocomplete", () => {
   it("debounces: fast typing makes one request, for the latest word", async () => {
     render(<AskBox onSubmit={vi.fn()} />);
@@ -447,4 +467,72 @@ describe("AskBox autocomplete", () => {
     fireEvent.click(screen.getByTestId("ask-mode-auto"));
     expect(states[states.length - 1]?.mode).toBe("auto");
   });
+  it("keeps follow-up suggestions in the interactive row for pointer selection and dismissal", async () => {
+    vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+    render(<AskBox size="md" inlineComposer dropUp onSubmit={vi.fn()}
+      optionality={DEFAULT_OPTIONALITY_STATE} onOptionalityChange={vi.fn()} />);
+    const box = screen.getByRole("combobox");
+    type(box, "/");
+    expect(screen.getByTestId("skills-menu")).not.toBeVisible();
+    type(box, "@northbya");
+    await flush();
+    const list = screen.getByTestId("suggestions");
+    expect(list).toBeVisible();
+    expect(list.closest(".ask-composer-row")).toContainElement(box);
+    fireEvent.blur(box);
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
+    expect(list).not.toBeVisible();
+    type(box, "@north");
+    await flush();
+    fireEvent.mouseDown(screen.getByRole("option", { name: /Northbay Soap/ }));
+    expect(list).not.toBeVisible();
+    expect((box as HTMLTextAreaElement).value).toContain("Northbay Soap");
+  });
+
+  it.each(["lg", "md"] as const)("attaches the live glass surface to the inline %s composer", (size) => {
+    vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+    const { rerender } = render(<AskBox size={size} inlineComposer onSubmit={vi.fn()}
+      optionality={DEFAULT_OPTIONALITY_STATE} onOptionalityChange={vi.fn()} />);
+    const form = screen.getByTestId("ask-composer-form");
+    expect(form).toHaveAttribute("data-inline-composer");
+    expect(form).toHaveClass("liquid-glass-surface", "rounded-2xl");
+    expect(form).toHaveAttribute("data-liquid-glass");
+    expect(form).toHaveAttribute("data-lg-surface", "1");
+    rerender(<AskBox size="sm" onSubmit={vi.fn()} />);
+    expect(form).not.toHaveAttribute("data-inline-composer");
+    expect(form).not.toHaveAttribute("data-liquid-glass");
+  });
+
+  it("keeps the desktop field between Tools and Scope and exposes a chosen mode", () => {
+    function Desktop() {
+      const [opt, setOpt] = useState<AskOptionalityState>(DEFAULT_OPTIONALITY_STATE);
+      return <AskBox inlineComposer attachable onSubmit={vi.fn()} placeholder="Ask a follow-up"
+        optionality={opt} onOptionalityChange={setOpt}
+        scopes={[{ id: "all", label: "All Petra", hint: "All departments" }]} onScopeChange={vi.fn()} />;
+    }
+    // Match the timeout-backed animation frame in this suite when switching modes.
+    vi.stubGlobal("cancelAnimationFrame", clearTimeout);
+    const { unmount } = render(<Desktop />);
+    const field = screen.getByRole("combobox");
+    const tools = screen.getByRole("button", { name: "Tools and options" });
+    const scope = screen.getByRole("button", { name: "Scope: All Petra" });
+    expect(field).toHaveAttribute("rows", "1");
+    expect(tools.nextElementSibling).toBe(field);
+    expect(field.nextElementSibling).toBe(scope);
+    expect(scope.textContent).toBe("All Petra");
+    expect(screen.queryByTestId("ask-mode-trigger")).toBeNull();
+    fireEvent.click(tools);
+    expect(screen.getByTestId("tools-attach-btn")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /Response mode Auto/ }));
+    fireEvent.click(screen.getByTestId("ask-mode-deep"));
+    expect(screen.getByTestId("ask-mode-trigger")).toBeVisible();
+    fireEvent.click(screen.getByTestId("ask-mode-trigger"));
+    fireEvent.click(screen.getByTestId("ask-mode-auto"));
+    expect(screen.queryByTestId("ask-mode-trigger")).toBeNull();
+    expect(screen.getByTestId("ask-voice-mic")).toBeVisible();
+    type(field, "First line\nSecond line");
+    expect(screen.getByRole("button", { name: "Ask" })).toBeEnabled();
+    unmount();
+  });
+
 });

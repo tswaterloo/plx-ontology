@@ -14,7 +14,7 @@ import { Pending } from "@/components/ui/skeleton";
 import { SidebarPinButton } from "@/components/ui/sidebar-pin-button";
 import { Toolbar, ToolbarButton } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
-import { getActionStates, getLateList, getSuggestions, prefetchBizPage, prefetchRecord } from "@/lib/api";
+import { askPanel, getActionStates, getLateList, getSuggestions, prefetchBizPage, prefetchRecord } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { noticeKind, plainError } from "@/lib/errors";
 import { listShown } from "@/lib/eta";
@@ -22,7 +22,7 @@ import { doorKey, formatDate, formatMoney, objectHref, plural, recordLabel, safe
 import { hoverPrefetchProps } from "@/lib/prefetch";
 import { bucketParts, chaseOf, DAY_BANDS, DEC, inDayBand, inStateBand, lateTotals, matches, readAllLate, sortLate, STATE_BANDS, supplierCounts, VALUE_BANDS, type Chase, type DayBand, type LateBucket, type LateFilter, type PoDating, type SortKey, type StateBand, type ValueBand } from "@/lib/late";
 import { useListKeys } from "@/lib/list-keys";
-import type { ActionResult, LatePo, ProactiveSuggestion } from "@/lib/types";
+import type { ActionResult, LatePo, PanelAnswer, ProactiveSuggestion } from "@/lib/types";
 
 const PAGE = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -54,6 +54,7 @@ function lateRow(p: LatePo, suggestion?: ProactiveSuggestion): QueueRow {
 const BAND_SHORT: Record<DayBand, string> = { all: "All", d30: "≤ 30 d", d90: "31–90 d", dmore: "> 90 d" };
 
 const SORTS: { key: SortKey; label: string }[] = [
+  { key: "answer", label: "Most urgent" },
   { key: "days", label: "Days late" },
   { key: "value", label: "Value" },
   { key: "supplier", label: "Supplier" },
@@ -63,7 +64,7 @@ const SORTS: { key: SortKey; label: string }[] = [
 
 /** Whether the sort runs largest or latest first (days late and value do unless flipped). */
 function falling(s: { key: SortKey; desc: boolean }): boolean {
-  return (s.key === "days" || s.key === "value") !== s.desc;
+  return (s.key === "days" || s.key === "value" || s.key === "answer") !== s.desc;
 }
 
 function useDesktop() {
@@ -168,11 +169,11 @@ function Row({
       >
         <a
           href={href}
-          {...hoverPrefetchProps(`late-po:${po.object_id}`, () => {
+          {...((po.sources ?? []).length > 0 ? hoverPrefetchProps(`late-po:${po.object_id}`, () => {
             const dk = doorKey(href, "PurchaseOrder", po.object_id);
             if (dk) prefetchBizPage?.(dk.kind, dk);
             prefetchRecord?.("PurchaseOrder", po.object_id);
-          })}
+          }) : {})}
           onClick={(e) => {
             if (!onPick || e.metaKey || e.ctrlKey || e.shiftKey) return;
             e.preventDefault();
@@ -223,6 +224,7 @@ function Row({
         <div className="mt-0.5 flex shrink-0 items-center gap-0.5">
           <Link
             href={href}
+            prefetch={false}
             aria-label={`Open ${recordLabel("PurchaseOrder", po.label)}`}
             title="Open PO"
             className="hidden size-6 shrink-0 items-center justify-center rounded-sm text-faint opacity-0 transition-opacity duration-150 hover:bg-hover hover:text-fg focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 group-hover:opacity-100 sm:inline-flex"
@@ -300,6 +302,9 @@ export function LateView() {
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState<LateFilter>({ supplier: null, days: "all", value: "all", state: "all" });
   const [sort, setSort] = useState<{ key: SortKey; desc: boolean }>({ key: "days", desc: false });
+  const [answer, setAnswer] = useState<PanelAnswer | null>(null);
+  const [asking, setAsking] = useState(false);
+  const [askFailed, setAskFailed] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [suggestions, setSuggestions] = useState<ProactiveSuggestion[]>([]);
   const [states, setStates] = useState<Record<string, ActionResult>>({});
@@ -329,6 +334,9 @@ export function LateView() {
       setStaleTotal(all.staleTotal);
       setDating(all.dating);
       setBuckets(all.buckets);
+      setAnswer(all.answer);
+      // the model's own order first when the list is its answer (most urgent first)
+      if (all.answer) setSort((cur) => (cur.key === "days" && !cur.desc ? { key: "answer", desc: false } : cur));
       setStaleItems(null);
     })()
       .catch((e) => {
@@ -342,6 +350,18 @@ export function LateView() {
     return () => c.abort();
   }, []);
   useEffect(() => load(false), [load]);
+  // a list being worked out by the model lands in the background: read again until it is in
+  useEffect(() => {
+    if (answer?.status !== "asking") return;
+    const t = window.setTimeout(() => load(true), 5000);
+    return () => window.clearTimeout(t);
+  }, [answer, load]);
+  const askAgain = useCallback(async () => {
+    if (!answer) return;
+    setAsking(true);
+    setAskFailed(null);
+    try { await askPanel(answer.panel); load(true); } catch (e) { setAskFailed(plainError(e)); } finally { setAsking(false); }
+  }, [answer, load]);
   useEffect(() => {
     if (!statusNote) return;
     const t = window.setTimeout(() => setStatusNote(null), 5000);
@@ -534,7 +554,7 @@ export function LateView() {
           )}
           <span className="flex shrink-0 items-center gap-1">
             <Pick label="Sort by" value={sort.key} onChange={(v) => setSort({ key: v as SortKey, desc: false })} className="w-[7.25rem]">
-              {SORTS.map((s) => (
+              {SORTS.filter((s) => s.key !== "answer" || answer).map((s) => (
                 <option key={s.key} value={s.key}>
                   {s.label}
                 </option>
@@ -626,6 +646,20 @@ export function LateView() {
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto" data-testid="late-all">
         <div ref={desktop ? undefined : phoneRef} className="mx-auto w-full max-w-[1080px] space-y-5 px-5 py-5 pb-12 sm:px-6">
           <StaleNote since={staleSince} />
+          {answer && (
+            <p className="text-[12.5px] text-muted" data-testid="late-answer" title={answer.question}>
+              {answer.status === "ready" ? (answer.asked_at ? `The model's answer, worked out ${formatDate(answer.asked_at, { short: true })}. ` : "The model's answer. ") : `${answer.note ?? ""} `}
+              {answer.left_out && answer.left_out.length > 0 && `Not matched to a record: ${answer.left_out.join(", ")}. `}
+              {answer.matched_many && answer.matched_many.length > 0 && `Matched more than one record, so not linked: ${answer.matched_many.join(", ")}. `}
+              {answer.status !== "asking" && (
+                <button type="button" disabled={asking} onClick={() => void askAgain()} className="font-medium text-accent hover:underline disabled:opacity-60 cursor-pointer">
+                  {asking ? "Asking…" : answer.status === "not_asked" ? "Ask" : "Ask again"}
+                </button>
+              )}
+              {answer.status === "ready" && <> · <Link href={`/insights?i=${encodeURIComponent(answer.panel)}`} prefetch={false} className="font-medium text-accent hover:underline">How it was worked out</Link></>}
+              {askFailed && <span className="block text-risk">{askFailed}</span>}
+            </p>
+          )}
           {statusNote && (
             <div role="status" className="flex items-center justify-between gap-2 rounded-md border border-border bg-surface/60 px-3 py-2 text-[12.5px] text-fg">
               <span className="flex min-w-0 items-center gap-2">
@@ -649,12 +683,14 @@ export function LateView() {
             <LoadProblem message={error} busy={busy} onRetry={() => load(false)} />
           ) : total === null ? (
             <ListSkeleton />
-          ) : items.length === 0 ? (
+          ) : items.length === 0 && answer && answer.status !== "ready" ? null : items.length === 0 ? (
             <div className="rounded-[12px] border border-border/60 bg-surface/50 px-6 py-12 text-center">
-              <p className="text-[14px] font-medium text-fg">{staleTotal ? "No late POs that show signs of life." : "No late POs."}</p>
-              <p className="mt-1 text-[12.5px] text-muted">
-                Open purchase orders past their expected date appear here: the needed-by date, else the supplier's latest date.
-              </p>
+              <p className="text-[14px] font-medium text-fg">{answer ? "The answer lists no purchase orders worth chasing." : staleTotal ? "No late POs that show signs of life." : "No late POs."}</p>
+              {!answer && (
+                <p className="mt-1 text-[12.5px] text-muted">
+                  Open purchase orders past their expected date appear here: the needed-by date, else the supplier's latest date.
+                </p>
+              )}
               {dating && <p className="mt-1 text-[12.5px] text-muted" data-testid="late-po-dating">{dating.words}</p>}
             </div>
           ) : (

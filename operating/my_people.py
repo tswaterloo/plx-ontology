@@ -65,7 +65,7 @@ def _guard(people: Any, me: str) -> Optional[Callable[[str], bool]]:
     def clear(address: str) -> bool:
         address = address.lower()
         try:
-            return bool(people.identity_clear(directory.get(address, address)))
+            return bool(people.participant_clear(directory.get(address, address)))
         except Exception:  # noqa: BLE001
             return False
     return clear

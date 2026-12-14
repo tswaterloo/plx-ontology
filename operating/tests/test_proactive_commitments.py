@@ -164,7 +164,7 @@ class Commitments(Engine):
         promised = mail(w, so, day(10), n=1)                       # Friday after it: missed
         mail(w, so, day(10), mailbox="00000000-0000-4000-8000-0000000000b2", n=1)   # copy
         mail(w, so, day(10), mailbox=EXCLUDED_OID, n=2)             # excluded mailbox
-        mail(w, so, day(10), to=("boss@synth-tenant.example",), n=3)   # excluded person on it
+        mail(w, so, day(10), to=("boss@synth-tenant.example",), n=3)   # excluded person on it: an internal mail
         mail(w, so, day(10), to=(OURS,), n=4)                       # ours only
         mail(w, so, day(10), sender=CUSTOMER_MAIL, to=(OURS,), n=5)    # the customer's
         summary = self.run_rules(w)
@@ -185,8 +185,8 @@ class Commitments(Engine):
         self.assertNotIn("Thanks for the order", json.dumps(gap))
         skipped = summary["not_evaluated"][pcm.COMMITMENTS]
         self.assertEqual(skipped.get("message_not_cleared"), 1)
-        self.assertEqual(skipped.get("participants_not_cleared"), 1)
-        self.assertEqual(skipped.get("internal_only"), 1)
+        self.assertIsNone(skipped.get("participants_not_cleared"))   # who took part decides nothing
+        self.assertEqual(skipped.get("internal_only"), 2)   # ours only, and to the excluded person
 
     def test_a_promise_due_today_is_due_and_one_answered_later_is_met(self):
         w = World()

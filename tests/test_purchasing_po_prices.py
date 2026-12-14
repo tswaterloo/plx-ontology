@@ -192,8 +192,8 @@ class RawSagePoMoneyTest(unittest.TestCase):
 
 
 class PurchasingGrantTest(unittest.TestCase):
-    """The live host grants purchasing_prices to staff:purchasing only: Portal PROC members or
-    an Entra job title naming purchas/procure/buyer/sourcing, never an excluded person."""
+    """The live host grants purchasing_prices to staff:purchasing only: Portal PROC members
+    (the Entra job-title keyword path is removed, 12-09)."""
 
     HOST = ROOT / "examples/host.live-check.json"
     POLICY = ROOT / "examples/employee_permission_policy.example.json"
@@ -220,7 +220,7 @@ class PurchasingGrantTest(unittest.TestCase):
         self.assertEqual(self.probe.grant_basis(self.host, self.policy)["department_code"],
                          "PROC")
         rule = EmployeePermissionPolicy.from_json(self.policy).rules["staff:purchasing"]
-        self.assertEqual(rule.entra_job_title_keywords, set(self.probe.KEYWORDS))
+        self.assertFalse(hasattr(rule, "entra_job_title_keywords"))
         self.assertEqual(rule.entra_departments, frozenset())
 
     def test_a_grant_not_resting_on_procurement_fails_closed(self):
@@ -235,9 +235,8 @@ class PurchasingGrantTest(unittest.TestCase):
                 (self.host, self._policy(data_key="operations.sales")),
                 (self.host, self._policy(department_ids=[])),
                 (self.host, self._policy(entra_departments=["Procurement"]))],
-            "job_title_keywords_differ": [
-                (self.host, self._policy(entra_job_title_keywords=["purchas"])),
-                (self.host, self._policy(entra_job_title_keywords=None))]}
+            "job_title_keywords_retired": [
+                (self.host, self._policy(entra_job_title_keywords=["purchas"]))]}
         for code, cases in broken.items():
             for host, policy in cases:
                 with self.subTest(code), self.assertRaises(ValueError) as caught:
@@ -264,49 +263,7 @@ class PurchasingGrantTest(unittest.TestCase):
             self.assertEqual(self.probe.count_members(depts, rows)["members"], n)
         self.assertFalse(self.probe.count_members(depts[1:], [])["department_found"])
 
-    def _graph(self, titles, *, complete=True):
-        from integrations.http import SourceUnavailable
-        users = [{"id": oid, "accountEnabled": i % 7 != 6, "jobTitle": title}
-                 for i, (oid, title) in enumerate(zip(self.OIDS, titles))]
-
-        class Api:
-            urls: list = []
-
-            def get_pages(self, url, *, max_pages, max_items):
-                self.urls.append(url)
-                return users, {"complete": complete}
-
-            def get_all_pages(self, url, **_):
-                self.urls.append(url)
-                if not complete:
-                    raise SourceUnavailable("listing incomplete")
-                return users, {"complete": True}
-        return Api()
-
-    def test_job_title_counts_and_exclusion_across_n_1_10_60(self):
-        from integrations.graph_directory import count_job_titles
-        from integrations.people_exclusion import PeopleExclusion
-        from integrations.http import SourceUnavailable
-        for n in (1, 10, 60):
-            titles = [("Buyer", "Outsourcing Lead", None, "Purchasing Manager", "")[i % 5]
-                      for i in range(n)]
-            enabled = [i for i in range(n) if i % 7 != 6]
-            matches = [i for i in enabled if i % 5 in (0, 3)]
-            guard = PeopleExclusion([self.OIDS[matches[0]]])
-            api = self._graph(titles)
-            got = count_job_titles(api, self.probe.KEYWORDS, guard)
-            self.assertEqual(got, {"enabled_users": len(enabled),
-                                   "job_title_matches": len(matches), "job_title_excluded": 1,
-                                   "job_title_members": len(matches) - 1}, n)
-            self.assertIn("jobTitle", api.urls[-1])
-        with self.assertRaises(SourceUnavailable):
-            count_job_titles(self._graph(["Buyer"], complete=False), self.probe.KEYWORDS,
-                             PeopleExclusion([self.OIDS[0]]))
-        with self.assertRaises(Exception):   # no usable exclusion: nothing is counted
-            count_job_titles(self._graph(["Buyer"]), self.probe.KEYWORDS, PeopleExclusion())
-
     def test_probe_output_meets_its_live_check_spec(self):
-        from integrations.people_exclusion import PeopleExclusion
         from verify import live_verify as lv
         spec = json.loads(self.SPEC.read_text("utf-8"))
         lv.validate_spec(spec)
@@ -320,24 +277,12 @@ class PurchasingGrantTest(unittest.TestCase):
                     return {"rows": [{"id": "d1", "code": "PROC", "is_active": True}]}
                 return {"rows": [{"department_id": "d1", "user_id": f"u{i}"}
                                  for i in range(self.members)]}
-        guard = PeopleExclusion([self.OIDS[0]])
-        # The 2026-10-27 reading: PROC empty, two titled people.
-        passing = self.probe.run({}, Client(0), self._graph(["Buyer", "x", "Sourcing Lead",
-                                                             "Procurement"]), guard)
+        passing = self.probe.run({}, Client(2))
         self.assertEqual(lv.check_expectations(spec, 0, passing), [])
-        self.assertEqual((passing["members"], passing["job_title_matches"],
-                          passing["job_title_excluded"], passing["holders_at_least"]),
-                         (0, 3, 1, 2))
-        text = json.dumps(passing)
-        for secret in ("u0", "Buyer", "Sourcing Lead", self.OIDS[1]):
-            self.assertNotIn(secret, text)   # counts only
-        blocked = {
-            "portal_api_unset": self.probe.run({}, None, self._graph(["Buyer"]), guard),
-            "graph_unset": self.probe.run({}, Client(3), None, guard),
-            "excluded_people_oids_absent": self.probe.run({}, Client(3), self._graph(["Buyer"]),
-                                                          PeopleExclusion()),
-            "purchasing_holders_none": self.probe.run({}, Client(0), self._graph(["Clerk"]),
-                                                      guard)}
+        self.assertEqual(passing["members"], 2)
+        self.assertNotIn("u0", json.dumps(passing))   # counts only
+        blocked = {"portal_api_unset": self.probe.run({}, None),
+                   "purchasing_holders_none": self.probe.run({}, Client(0))}
         for code, doc in blocked.items():
             self.assertEqual(doc["blocked_reason"], code)
             self.assertTrue(lv.check_expectations(spec, 0, doc), code)

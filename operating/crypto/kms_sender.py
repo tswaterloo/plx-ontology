@@ -8,6 +8,9 @@ the EC2 instance metadata service, nothing else.
   GenerateDataKey, Decrypt, ReEncrypt; the caller signs it with SigV4);
 * ``POST`` to ``SECRETS_URL_PREFIX`` + ``<region>.amazonaws.com/`` (the Secrets Manager JSON API;
   its caller sends only ``secretsmanager.GetSecretValue``, SigV4 signed);
+* ``POST`` to ``STS_URL_PREFIX`` + ``<region>.amazonaws.com/`` with a body that is an STS
+  ``AssumeRole`` call only (the crypto service assumes the Restricted role per grant, with the
+  grant id as a session tag; ``operating.crypto_service.grants``);
 * ``PUT`` of ``IMDS_URL_BASE`` + ``api/token`` (the IMDSv2 session token);
 * ``GET`` of ``IMDS_URL_BASE`` + ``meta-data/iam/security-credentials/[<role>]`` (the instance
   role's temporary credentials);
@@ -32,6 +35,8 @@ import urllib.request
 KMS_URL_PREFIX = "https://kms."
 SECRETS_URL_PREFIX = "https://secretsmanager."
 SECRETS_READ_TARGET = "secretsmanager.GetSecretValue"
+STS_URL_PREFIX = "https://sts."
+STS_ASSUME_BODY = b"Action=AssumeRole&"
 IMDS_URL_BASE = "http://169.254.169.254/latest/"
 LOOPBACK_URL_PREFIX = "http://127.0.0.1:"
 FAKE_AWS_FLAG = "PLX_CRYPTO_FAKE_AWS"
@@ -47,7 +52,7 @@ def allowed(method: str, url: str) -> bool:
     parts = urllib.parse.urlsplit(url)
     if parts.query or parts.fragment or parts.username or parts.password:
         return False
-    for prefix in (KMS_URL_PREFIX, SECRETS_URL_PREFIX):
+    for prefix in (KMS_URL_PREFIX, SECRETS_URL_PREFIX, STS_URL_PREFIX):
         if url.startswith(prefix):
             service = prefix.split("//", 1)[1]
             host = parts.hostname or ""
@@ -82,6 +87,8 @@ def send_aws(method: str, url: str, headers: Mapping[str, str], body: Optional[b
     if url.startswith(SECRETS_URL_PREFIX) and {k.lower(): v for k, v in headers.items()}.get(
             "x-amz-target") != SECRETS_READ_TARGET:
         raise SenderRefused("Secrets Manager: only GetSecretValue is sent")
+    if url.startswith(STS_URL_PREFIX) and not (body or b"").startswith(STS_ASSUME_BODY):
+        raise SenderRefused("STS: only AssumeRole is sent")
     request = urllib.request.Request(url, data=body, headers=dict(headers), method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
     try:

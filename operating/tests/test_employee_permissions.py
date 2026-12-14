@@ -33,6 +33,9 @@ from operating.employee_permissions import (
 ROOT = Path(__file__).resolve().parents[2]
 PORTAL_COMMIT = portal.PORTAL_SOURCE.split("@", 1)[1]
 PORTAL_REPO_ENV = "PLX_PORTAL_REPO"
+# doc_metadata_taxonomy's pins: file-clearance.ts@790256c, qc-document-categories.ts@1d3eaf2
+FILE_CLEARANCE_COMMIT = "790256ca43d00eae190067d1e83eda1e1a6e40b6"
+QC_CATEGORIES_COMMIT = "1d3eaf22a580cfa88bd348de8a4b4632ae8c1462"
 
 
 def _has_commit(repo: Path, commit: str) -> bool:
@@ -474,101 +477,39 @@ class PortalRoleTests(unittest.TestCase):
 
 
 DEPT_PROC = "cmdeptproc001"
-KEYWORDS = ["purchas", "procure", "buyer", "sourcing"]
-
-
-class JobTitleTests(unittest.TestCase):
-    """staff:purchasing = Portal PROC members OR an Entra job title naming a keyword, never
-    an excluded person (entra_job_title_keywords)."""
+class JobTitleRetiredTests(unittest.TestCase):
+    """staff:purchasing = Portal PROC members only (12-09: the Entra job-title keyword path is
+    removed; no word list decides who someone is). A policy still declaring keywords is
+    refused whole (fail closed); a directory title naming purchasing grants nothing."""
 
     POLICY = {**POLICY, "principals": {**POLICY["principals"], "staff:purchasing": rule(
-        "VIEW_OPERATIONS", "operations.procurement", [DEPT_PROC],
-        entra_job_title_keywords=KEYWORDS)}}
+        "VIEW_OPERATIONS", "operations.procurement", [DEPT_PROC])}}
     SCOPES = ALL_SCOPES + (portal.ScopeRule("DATA", "operations.procurement", "ALLOW"),)
 
-    def entitlement(self, title=None, *, exclusion="clear", departments=(DEPT_OPS,),
-                    directory=True):
+    def entitlement(self, title, departments):
         from integrations.people_exclusion import PeopleExclusion
-        guard = {"clear": PeopleExclusion(["cccccccc-0000-4000-8000-000000000009"]),
-                 "excluded": PeopleExclusion([OID]), "none": None}[exclusion]
         user = portal_user(department_ids=frozenset(departments), scopes=self.SCOPES)
-        policy = EmployeePermissionPolicy.from_json(self.POLICY)
-        if directory:
-            read = directory_read(**({} if title is None else {"job_title": title}))
-            res = EmployeePermissionResolver(policy, Calls(user), directory=Calls(read),
-                                             people_exclusion=guard)
-        else:
-            res = EmployeePermissionResolver(policy, Calls(user), Calls(member(QA_GROUP)),
-                                             people_exclusion=guard)
-        got = res.resolve(EMPLOYEE)
-        [decision] = [d for d in got.decisions if d.principal == "staff:purchasing"]
-        return got, decision
+        res = EmployeePermissionResolver(
+            EmployeePermissionPolicy.from_json(self.POLICY), Calls(user),
+            directory=Calls(directory_read(job_title=title)),
+            people_exclusion=PeopleExclusion(["cccccccc-0000-4000-8000-000000000009"]))
+        return res.resolve(EMPLOYEE)
 
-    def test_a_matching_title_holds_staff_purchasing_without_the_department(self):
-        for title in ("Purchasing Manager", "Senior BUYER", "Procurement Lead",
-                      "Strategic Sourcing / Planning"):
-            with self.subTest(title):
-                got, decision = self.entitlement(title)
-                self.assertIn("staff:purchasing", held(got))
-                self.assertEqual(decision.entra_job_title, "member")
-                # Counts and enums only: the title itself is never carried.
-                self.assertNotIn(title, json.dumps(got.notes))
-
-    def test_a_title_naming_no_keyword_holds_nothing(self):
-        for title in ("Outsourcing Coordinator", "Production Supervisor", "Rebuyer?"):
-            with self.subTest(title):
-                got, decision = self.entitlement(title)
-                self.assertNotIn("staff:purchasing", held(got))
-                self.assertEqual(decision.entra_job_title, "not_member")
-
-    def test_an_excluded_person_holds_nothing_by_title_or_department(self):
-        for departments in ((DEPT_OPS,), (DEPT_OPS, DEPT_PROC)):
-            with self.subTest(departments=departments):
-                got, decision = self.entitlement("Buyer", exclusion="excluded",
-                                                 departments=departments)
-                self.assertNotIn("staff:purchasing", held(got))
-                self.assertEqual(decision.entra_job_title, "excluded")
-                self.assertIn("staff:operations", held(got))   # other principals stand
-
-    def test_no_title_attribute_or_no_directory_grants_nothing_by_title(self):
-        got, decision = self.entitlement("")            # Graph returned no jobTitle
-        self.assertNotIn("staff:purchasing", held(got))
-        self.assertEqual(decision.entra_job_title, "not_member")
-        got, decision = self.entitlement(directory=False)   # no directory read at all
-        self.assertNotIn("staff:purchasing", held(got))
-        self.assertEqual(decision.entra_job_title, "unavailable")
-
-    def test_without_a_usable_exclusion_only_the_portal_department_grants(self):
-        got, decision = self.entitlement("Buyer", exclusion="none")
-        self.assertNotIn("staff:purchasing", held(got))
-        self.assertEqual(decision.entra_job_title, "exclusion_unavailable")
-        got, _ = self.entitlement(None, exclusion="none", departments=(DEPT_PROC,))
-        self.assertIn("staff:purchasing", held(got))
-
-    def test_the_title_never_stands_in_for_the_access_level_or_the_data_scope(self):
-        from integrations.people_exclusion import PeopleExclusion
-        policy = EmployeePermissionPolicy.from_json(self.POLICY)
-        guard = PeopleExclusion(["cccccccc-0000-4000-8000-000000000009"])
-        for user in (portal_user(department_ids=frozenset({DEPT_OPS}), scopes=ALL_SCOPES),
-                     portal_user(access_level="L1", department_ids=frozenset({DEPT_OPS}),
-                                 scopes=self.SCOPES)):
-            res = EmployeePermissionResolver(
-                policy, Calls(user), directory=Calls(directory_read(job_title="Buyer")),
-                people_exclusion=guard)
-            got = res.resolve(EMPLOYEE)
-            self.assertNotIn("staff:purchasing", set(got.actor.principals) if got.actor
-                             else set())
-
-    def test_malformed_keywords_fail_closed(self):
-        for bad in (["Buyer"], ["buy*"], ["by"], "buyer", [3]):
-            with self.subTest(bad), self.assertRaises(ValueError):
+    def test_a_policy_declaring_job_title_keywords_is_refused(self):
+        for value in (["purchas"], [], "buyer"):
+            with self.subTest(value), self.assertRaises(ValueError):
                 EmployeePermissionPolicy.from_json({**self.POLICY, "principals": {
                     "staff:purchasing": rule("VIEW_OPERATIONS", "operations.procurement",
-                                             [DEPT_PROC], entra_job_title_keywords=bad)}})
-        with self.assertRaises(ValueError):   # a title only stands in for a department
-            EmployeePermissionPolicy.from_json({**self.POLICY, "principals": {
-                "staff:purchasing": rule("VIEW_OPERATIONS", "operations.procurement", [],
-                                         entra_job_title_keywords=KEYWORDS)}})
+                                             [DEPT_PROC], entra_job_title_keywords=value)}})
+
+    def test_a_title_grants_nothing_and_the_portal_department_still_does(self):
+        for title in ("Purchasing Manager", "Senior BUYER", "Procurement Lead", ""):
+            with self.subTest(title):
+                self.assertNotIn("staff:purchasing",
+                                 held(self.entitlement(title, (DEPT_OPS,))))
+                got = self.entitlement(title, (DEPT_PROC,))
+                self.assertIn("staff:purchasing", held(got))
+                self.assertFalse([n for n in got.notes if "job_title" in n])
 
 
 class EntraGroupTests(unittest.TestCase):
@@ -904,16 +845,18 @@ class FileClearanceTests(unittest.TestCase):
     BC_DRIVE = "b!business-central"
 
     def entitlement(self, department, role="STAFF", portal_access=None, *, codes=None):
-        from operating.employee_permissions import PORTAL_DEPARTMENT_CODES, EntraDirectoryRead
+        from operating.employee_permissions import EntraDirectoryRead
+        from operating.tests import portal_departments_fixture as fixture
         if codes is None:   # the Portal confirms the department Entra names
-            codes = {PORTAL_DEPARTMENT_CODES.get(department.strip().casefold(), "NONE")}
+            codes = {fixture.CATALOGUE.resolve(department).code or "NONE"}
         policy = {**POLICY, "library_security_classes": {self.BC_DRIVE: "BUSINESS_CENTRAL"}}
         return EmployeePermissionResolver(
             EmployeePermissionPolicy.from_json(policy),
             portal_access or Calls(portal_user(role, clearance_departments=codes)),
             directory=lambda principal: EntraDirectoryRead(
                 "read", OID, department=department, source="graph:directory@fixture",
-                read_at="2026-10-01T09:00:00Z")).resolve(EMPLOYEE)
+                read_at="2026-10-01T09:00:00Z"),
+            departments=fixture.provider).resolve(EMPLOYEE)
 
     def test_class_readers_follow_the_department_never_the_role(self):
         def record(drive="b!quality", category=None, etag='"{F},1"', snapshot_etag=None):
@@ -1384,12 +1327,20 @@ class PortalMirrorDriftTests(unittest.TestCase):
     """The mirrored matrices equal the Portal source at the pinned commit."""
 
     def portal_file(self, path: str) -> str:
+        """``path`` at the commit the Workbench read it at (``PORTAL_REREAD``, the department
+        aliases' own pin, else ``PORTAL_SOURCE``'s)."""
+        from operating import portal_departments
         repo = find_portal_repo()
         if repo is None:
             self.skipTest(f"no Portal clone with {PORTAL_COMMIT[:12]}: set ${PORTAL_REPO_ENV}")
+        commit = {portal_departments.ALIASES_PATH:
+                  portal_departments.ALIASES_SOURCE.split("@", 1)[1].split(":", 1)[0],
+                  "portal/src/lib/auth/file-clearance.ts": FILE_CLEARANCE_COMMIT,
+                  "portal/src/lib/attachments/qc-document-categories.ts": QC_CATEGORIES_COMMIT,
+                  }.get(path) or portal.PORTAL_REREAD.get(path, PORTAL_COMMIT)
         try:
             return subprocess.run(["git", "-C", str(repo), "show",
-                                   f"{PORTAL_COMMIT}:{path}"], check=True,
+                                   f"{commit}:{path}"], check=True,
                                   capture_output=True, text=True, timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             self.skipTest("Portal checkout at the pinned commit is not available")
@@ -1416,49 +1367,11 @@ class PortalMirrorDriftTests(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as alone:
                     self.assertIsNone(find_portal_repo(Path(alone) / "x", {}))
 
-    def test_role_permission_matrix_matches_roles_ts(self):
-        source = self.portal_file("portal/src/lib/auth/roles.ts")
-        block = source.split("const ROLE_PERMISSIONS", 1)[1].split("\n};", 1)[0]
-        found = {}
-        for role, body in re.findall(r"\n  (\w+): new Set\(\[(.*?)\]\)", block, re.S):
-            body = re.sub(r"//[^\n]*", "", body)
-            found[role] = (set(portal.PERMISSIONS) if "Object.values(PERMISSIONS)" in body
-                           else set(re.findall(r"PERMISSIONS\.(\w+)", body)))
-        self.assertEqual(found, {r: set(p) for r, p in portal.ROLE_PERMISSIONS.items()})
-        declared = re.findall(r"^  (\w+): \"\1\",$",
-                              source.split("export const PERMISSIONS", 1)[1].split("} as const",
-                                                                                    1)[0], re.M)
-        self.assertEqual(tuple(declared), portal.PERMISSIONS)
-        levels = dict(re.findall(r"^  (\w+): (\d),$", source.split("const ROLE_LEVEL", 1)[1]
-                                 .split("};", 1)[0], re.M))
-        self.assertEqual({k: int(v) for k, v in levels.items()}, portal.ROLE_LEVEL)
-
-    def test_capability_registry_and_bootstrap_match_rbac_policy_ts(self):
-        source = self.portal_file("portal/src/lib/auth/rbac-policy.ts")
-        presets = {"OWNED_SCOPES": portal.ScopeRequirements(False, True, True, True),
-                   "SCOPED": portal.ScopeRequirements(True, True, True, False),
-                   "GLOBAL": portal.ScopeRequirements(False, False, False, False)}
-        found = {name: portal.CapabilityDefinition(level, presets[preset], not no_elevate)
-                 for name, level, preset, no_elevate in re.findall(
-                     r"^  (\w+): capability\(\"(L\d)\", (\w+)(, false)?\),$", source, re.M)}
-        self.assertEqual(found, portal.CAPABILITY_REGISTRY)
-        bootstrap = dict(re.findall(r"^  (\w+): \"(L\d)\",$", source.split(
-            "LEGACY_ROLE_BOOTSTRAP", 1)[1].split("} as const", 1)[0], re.M))
-        self.assertEqual(bootstrap, portal.LEGACY_ROLE_BOOTSTRAP)
-        self.assertIn(f'POLICY_VERSION = "{portal.POLICY_VERSION}"', source)
-        for preset, flags in (("OWNED_SCOPES", "false, true, true, true"),
-                              ("SCOPED", "true, true, true, false"),
-                              ("GLOBAL", "false, false, false, false")):
-            body = source.split(f"const {preset} = {{", 1)[1].split("}", 1)[0]
-            values = ", ".join(re.findall(r": (true|false)", body))
-            self.assertEqual(values, flags, preset)
-
-    def test_data_keys_match_registry(self):
-        source = self.portal_file("portal/src/lib/auth/data-key-registry.ts")
-        block = source.split("export const RBAC_DATA_KEYS", 1)[1].split("} as const", 1)[0]
-        keys = set(re.findall(r": \"([a-z.-]+)\",", block)) | {"identity.user-administration"}
-        self.assertEqual(keys, portal.RBAC_DATA_KEYS)
-
+    def test_pinned_rules_equal_the_portal_at_their_pinned_commits(self):
+        """The same extractors the portal_copies alarm runs on the Portal's newest commit
+        (operating.ops_alarms_portal_copies), here at the commit each file was ported from."""
+        from operating import ops_alarms_portal_copies as copies
+        self.assertEqual(copies.compare(self.portal_file), [])
 
 class EffectiveAccessPortTests(unittest.TestCase):
     """Rule order of effective-access.ts:resolveEffectiveAccess."""
@@ -1481,7 +1394,7 @@ class EffectiveAccessPortTests(unittest.TestCase):
                                 self.state(active=False)).rule, "INACTIVE_IDENTITY")
         self.assertEqual(decide("u1", "VIEW_OPERATIONS", self.RES,
                                 self.state(access_level=None)).rule, "MISSING_ACCESS_LEVEL")
-        self.assertEqual(decide("u1", "KH_VIEW", self.RES, self.state()).rule,
+        self.assertEqual(decide("u1", "NOT_A_PORTAL_CAPABILITY", self.RES, self.state()).rule,
                          "CAPABILITY_NOT_GRANTED")
         self.assertEqual(decide("u1", "VIEW_OPERATIONS", portal.Resource("x", (), "c1", "k1"),
                                 self.state()).rule, "MISSING_REQUIRED_SCOPE_CONTEXT")
@@ -1493,6 +1406,18 @@ class EffectiveAccessPortTests(unittest.TestCase):
                          "CAPABILITY_NOT_GRANTED")
         self.assertTrue(decide("u1", "VIEW_AUDIT_LOG", portal.Resource("x"),
                                self.state(access_level="L5")).allowed)
+
+
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
 
 
 if __name__ == "__main__":

@@ -40,6 +40,11 @@ class People:
     def identity_clear(self, value):
         return str(value).lower() not in (EXCLUDED, "cal@plx.example")
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
 
 class Reader:
     def __init__(self, oid=ANA[1]):

@@ -243,6 +243,16 @@ class AutopilotQueueMeta(AppRow):
     value: Optional[str]
 
 @dataclass(frozen=True)
+class AutopilotQueueNeeds(AppRow):
+    TABLE: ClassVar[str] = "needs"
+    STORE: ClassVar[str] = "autopilot_queue"
+    owner: str
+    event_id: str
+    decided_at: str
+    at: Optional[str]
+    body: str
+
+@dataclass(frozen=True)
 class AutopilotQueueRate(AppRow):
     TABLE: ClassVar[str] = "rate"
     STORE: ClassVar[str] = "autopilot_queue"
@@ -290,6 +300,7 @@ AUTOPILOT_QUEUE_INBOUND: Table[AutopilotQueueInbound] = Table(AutopilotQueueInbo
 AUTOPILOT_QUEUE_ITEMS: Table[AutopilotQueueItems] = Table(AutopilotQueueItems)
 AUTOPILOT_QUEUE_LAYERS: Table[AutopilotQueueLayers] = Table(AutopilotQueueLayers)
 AUTOPILOT_QUEUE_META: Table[AutopilotQueueMeta] = Table(AutopilotQueueMeta)
+AUTOPILOT_QUEUE_NEEDS: Table[AutopilotQueueNeeds] = Table(AutopilotQueueNeeds)
 AUTOPILOT_QUEUE_RATE: Table[AutopilotQueueRate] = Table(AutopilotQueueRate)
 AUTOPILOT_QUEUE_ROUTINE: Table[AutopilotQueueRoutine] = Table(AutopilotQueueRoutine)
 AUTOPILOT_QUEUE_SENT: Table[AutopilotQueueSent] = Table(AutopilotQueueSent)

@@ -61,6 +61,25 @@ const SAMPLE_ANSWER = {
 } as unknown as Answer;
 
 describe("AskDisplaySwitcher", () => {
+  it("a display-only saved row has no card or timeline action", async () => {
+    const answer: Answer = {
+      ...SAMPLE_ANSWER, direct_answer: "Order OR9842", cited: [], subjects: [], facts: [],
+      evidence: [{ handle: "sql://" + "ab".repeat(10) + "#saved=1.50." + "b".repeat(64),
+        system: "Query", kind: "Saved query row", title: "Saved query row · OR9842",
+        when: "2026-11-28", opened: false, open_url: "/source?handle=saved",
+        can_open: false, no_link: "Only the original reader can open this saved row." }],
+    };
+    render(<AskDisplaySwitcher answer={answer} defaultView="cards" />);
+    const card = screen.getByTestId("display-card-0");
+    expect(card).toHaveTextContent("OR9842");
+    expect(card).toHaveTextContent("Only the original reader");
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(within(card).queryByRole("link")).toBeNull();
+    await userEvent.click(screen.getByTestId("display-tab-timeline"));
+    expect(screen.getByTestId("timeline-item-evidence-0")).toHaveTextContent("OR9842");
+    expect(screen.queryByTestId("timeline-open-evidence-0")).toBeNull();
+  });
+
   it("switches smoothly across Brief, Table, Chart, Cards, Timeline, and Evidence", async () => {
     render(<AskDisplaySwitcher answer={SAMPLE_ANSWER} />);
 
@@ -95,9 +114,9 @@ describe("AskDisplaySwitcher", () => {
     await userEvent.click(screen.getByTestId("timeline-order-toggle"));
     expect(screen.getByTestId("timeline-order-toggle")).toHaveTextContent("Newest first");
 
-    // Evidence view shows SQL query and source label
+    // Evidence view shows the source label, never the statement (owner 12-09)
     await userEvent.click(screen.getByTestId("display-tab-evidence"));
-    expect(screen.getByTestId("display-panel-evidence")).toHaveTextContent("SELECT po_number");
+    expect(screen.getByTestId("display-panel-evidence")).not.toHaveTextContent(/SELECT|SQL/);
     expect(screen.getByTestId("display-panel-evidence")).toHaveTextContent("Supplier delay thread");
   });
 
@@ -115,7 +134,7 @@ describe("AskDisplaySwitcher", () => {
     expect(writeText).toHaveBeenCalledWith(expect.stringContaining("po_number,supplier"));
   });
 
-  it("offers a metric selector instead of mixing incompatible Y-axis scales and includes key metrics in Cards", async () => {
+  it("makes no chart of its own from a wide table (owner 12-09: charts are the model's) and includes key metrics in Cards", async () => {
     const wideAnswer = {
       ...SAMPLE_ANSWER,
       cited: [
@@ -134,11 +153,8 @@ describe("AskDisplaySwitcher", () => {
     } as unknown as Answer;
 
     render(<AskDisplaySwitcher answer={wideAnswer} defaultView="chart" />);
-    expect(screen.getByTestId("chart-metric-selector")).toBeInTheDocument();
-    await userEvent.click(screen.getByTestId("chart-metric-trigger"));
-    expect(screen.getByTestId("chart-metric-4")).toHaveAttribute("aria-checked", "true");
-    await userEvent.click(screen.getByTestId("chart-metric-5"));
-    expect(screen.getByTestId("chart-metric-trigger")).toHaveTextContent("Total USD");
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
+    expect(screen.queryByTestId("display-panel-chart")).toBeNull();
 
     await userEvent.click(screen.getByTestId("display-tab-cards"));
     const card0 = screen.getByTestId("display-card-0");
@@ -147,9 +163,8 @@ describe("AskDisplaySwitcher", () => {
     expect(card0).toHaveTextContent("42,000.00");
 
     await userEvent.click(screen.getByTestId("display-tab-evidence"));
-    const pre = screen.getByTestId("display-panel-evidence").querySelector("pre");
-    expect(pre?.className).toContain("whitespace-pre-wrap");
-    expect(pre?.className).toContain("break-words");
+    expect(screen.getByTestId("display-panel-evidence").querySelector("pre")).toBeNull();
+    expect(screen.getByTestId("display-panel-evidence")).not.toHaveTextContent(/SELECT|Inspect SQL/);
   });
 
   it("formats monthly bucket dates in Timeline consistently as Jan 2026 / Feb 2026", async () => {
@@ -295,13 +310,9 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
     expect(pctChart?.labels).toEqual(["Maple Labs", "Cedar Packaging", "North Co"]);
     expect(pctChart?.series[0].values).toEqual([24.5, 18.2, 31]);
 
-    // Interactive Chart tab renders without leaking bold markers or metadata rows
+    // the answer drew no chart: no Chart tab is made from its table (owner 12-09)
     render(<AskDisplaySwitcher answer={salesAnswer} title="Sales last month" defaultView="chart" />);
-    const panel = screen.getByTestId("display-panel-chart");
-    expect(panel).toHaveTextContent("Nov 2026");
-    expect(panel).not.toHaveTextContent("**Nov 2026**");
-    expect(panel).not.toHaveTextContent("Change from Oct 2026");
-    expect(panel).not.toHaveTextContent("Invoices, Nov 2026");
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
 
     // Cards and Table tabs strip markdown emphasis (** / __ / `) so literal asterisks never appear
     await userEvent.click(screen.getByTestId("display-tab-cards"));
@@ -672,7 +683,7 @@ describe("Chart and Table tabs show what the answer is about (walk 12-01)", () =
 
     const user = userEvent.setup();
     const { rerender } = render(<AskDisplaySwitcher answer={first} defaultView="timeline" />);
-    expect(screen.getByTestId("timeline-open-evidence-0")).toHaveAttribute("href", "/ask?find=IN00000366");
+    expect(screen.getByTestId("timeline-open-evidence-0")).toHaveAttribute("href", "/source?handle=sage%3A%2F%2FAROBL%2FCUST01%7CIN00000366");
 
     await user.click(screen.getByTestId("display-tab-table"));
     await user.type(screen.getByTestId("display-table-filter"), "Cedar");
@@ -1138,15 +1149,14 @@ describe("answer chrome reads as product UI (12-05 owner walk)", () => {
     expect(tl).not.toHaveTextContent("Inc.(ACH)");
   });
 
-  it("charts groups, states the finding and why its bar is marked; a table's conditions are words", async () => {
+  it("a table's conditions are words; its groups are not charted unless the answer drew a chart", async () => {
     render(<AskDisplaySwitcher answer={robertet} defaultView="table" />);
     // the suppliers read: its business name and its condition in words, never "#1" or SQL
     expect(screen.getByTestId("table-table-pick-0")).toHaveTextContent(/^Suppliers2$/);
     expect(screen.getByTestId("table-conditions")).toHaveTextContent("Where name contains “stork”.");
     expect(screen.getByTestId("display-panel-table")).not.toHaveTextContent("ILIKE");
     await userEvent.click(screen.getByTestId("table-table-pick-1"));
-    await userEvent.click(screen.getByTestId("display-tab-chart"));
-    expect(screen.getByTestId("chart-heading")).toHaveTextContent("Highest: Customer Service, 21");
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
   });
   it("says each search once, a blank group by name, and the working as a clerk reads it (round 2)", async () => {
     const lookup = { about: "certificates of analysis, customers, suppliers", columns: ["kind", "n"], rows: [["supplier", "1"]], records: 5, as_of: "2026-12-05T01:00:00Z" };
@@ -1167,7 +1177,7 @@ describe("answer chrome reads as product UI (12-05 owner walk)", () => {
     await userEvent.click(screen.getByTestId("display-tab-table"));
     expect(screen.getByTestId("display-panel-table")).toHaveTextContent("No department");
   });
-  it("charts readings of the headline's metric as dots by date, with the stated limit's range marked (items 60-61)", async () => {
+  it("reads the headline's metric as dated readings, and draws no chart the answer did not (items 60-61; owner 12-09)", async () => {
     const qc = {
       ...SAMPLE_ANSWER,
       facts: [], subjects: [], cited: [], evidence: [],
@@ -1184,15 +1194,7 @@ describe("answer chrome reads as product UI (12-05 owner walk)", () => {
     expect(got?.reference).toMatchObject({ value: 2500, low: 2500, high: 8000 });
     expect(got?.finding).toBe("3 of 5 outside 2,500\u20138,000 cps");
     render(<AskDisplaySwitcher answer={qc} defaultView="chart" />);
-    expect(screen.getByTestId("chart-heading")).toHaveTextContent("3 of 5 outside 2,500\u20138,000 cps");
-    const panel = screen.getByTestId("display-panel-chart");
-    expect(panel.querySelector("[data-reference-band]")).not.toBeNull();
-    expect(panel.querySelectorAll('circle[data-outside="true"]')).toHaveLength(3);
-    expect(panel.querySelector(".chart-bar, .chart-bar-h")).toBeNull();        // readings are never bars from zero
-    expect(panel.textContent).not.toContain("PH (24 h)");
-    // the metric picker names what is drawn; no bar/area type menu for readings
-    expect(screen.getByTestId("chart-metric-trigger")).toHaveTextContent("Viscosity (24 h), cps");
-    expect(screen.queryByTestId("chart-type-trigger")).toBeNull();
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
     // a reading column keeps its own case; a series keeps its decimals
     expect(human("pH (24 h)")).toBe("pH (24 h)");
     expect(sameDecimals(4, [4.12, 4, 4.39])).toBe("4.00");
@@ -1200,3 +1202,45 @@ describe("answer chrome reads as product UI (12-05 owner walk)", () => {
 });
 
 
+
+describe("Ask QoL 2 (owner 12-09): charts are the model's, the timeline speaks as the evidence", () => {
+  const monthly = {
+    ...SAMPLE_ANSWER,
+    direct_answer: "Spend by month.",
+    evidence: [],
+    charts: [],
+    cited: [{ about: "Spend per month", as_of: "2026-12-09", records: 3, columns: ["month", "spend"],
+      rows: [["2026-09-01", "18400"], ["2026-10-01", "22150"], ["2026-11-01", "14250"]] }],
+  } as unknown as Answer;
+
+  it("makes no chart from a table's rows: the Chart tab is there only when the answer drew one", () => {
+    const { unmount } = render(<AskDisplaySwitcher answer={monthly} />);
+    expect(screen.getByTestId("display-tab-table")).toBeInTheDocument();
+    expect(screen.queryByTestId("display-tab-chart")).toBeNull();
+    unmount();
+    const drawn = { ...monthly, charts: [{ kind: "bar", title: "Spend by month", labels: ["Sep", "Oct", "Nov"], series: [{ name: "Spend", values: [18400, 22150, 14250] }] }] } as unknown as Answer;
+    render(<AskDisplaySwitcher answer={drawn} />);
+    expect(screen.getByTestId("display-tab-chart")).toBeInTheDocument();
+  });
+
+  it("says a record once on the timeline, in the evidence's words, and a row's day as people read it", () => {
+    const answer = {
+      ...SAMPLE_ANSWER,
+      direct_answer: "Two POs are late.",
+      facts: [],
+      cited: [{ about: "Late POs", as_of: "2026-12-09", records: 2, columns: ["po_number", "supplier", "needed_by", "ordered_on"],
+        rows: [["PO7781", "Northwind Oils", "2026-11-27", "2026-10-02"], ["PO7790", "Northwind Oils", "2026-12-02", "2026-10-05"]] }],
+      evidence: [{ handle: "bc://c/purchaseOrders/PO7781", system: "BC", kind: "Purchase order", title: "Purchase order PO7781 · Northwind Oils",
+        when: "2026-11-27", excerpt: "Needed by 27 Nov 2026 · Open value 9006.67 CAD", opened: false }],
+    } as unknown as Answer;
+    render(<AskDisplaySwitcher answer={answer} defaultView="timeline" />);
+    const panel = screen.getByTestId("display-panel-timeline");
+    // PO7781 once: the evidence's entry, never a second row-made copy
+    expect(panel.textContent!.split("PO7781").length - 1).toBe(1);
+    expect(panel).toHaveTextContent("Needed by 27 Nov 2026 · Open value 9006.67 CAD");
+    // PO7790 (not in the evidence) from its row: "Column value", the day in words, no "column:" dumps
+    expect(panel).toHaveTextContent("PO7790");
+    expect(panel).toHaveTextContent(/Ordered on 5 Oct 2026/);
+    expect(panel).not.toHaveTextContent(/Ordered on:/);
+  });
+});

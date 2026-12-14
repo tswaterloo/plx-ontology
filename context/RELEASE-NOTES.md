@@ -389,6 +389,21 @@ Changed:
 Changed:
 - Plx-release restart: a changed plx-api drop-in or unit file counts as an API change (warm switch), so drop-in fixes load
 
+## Update 2026-12-14
+Changed:
+- File_build drops inherited caps before bwrap (same setpriv prefix as ask_shell)
+- Ask: notes shown under the answer are the ones it acted on or cited
+- read-only notes in the working
+- Answer text: Markdown links to source handles open the source
+- unresolvable show the label
+- Ask: session refs written as links or bare become source marks
+- unresolved handle links show label only
+- Ask: bare sql result ref becomes a whole-result source mark
+- reuses rid_of, no new handle regex
+- Tiles: runner decides an unheld door, failed run re-asked on next look, held look retry still answers moved data, no-card answers show lead words not a picked table
+- URGENT tile loop: a viewer whose door the runner does not share is asked for once per door, never per look
+- failed-run retry once
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

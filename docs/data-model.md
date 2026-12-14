@@ -135,8 +135,6 @@ The three reasons:
 | `backend._order_line_facts` | plx.around | generic (fallback line-item traversal across PurchaseOrder/SalesOrder/SalesInvoice when door SQL is unavailable) |
 | `backend._order_line_facts` | plx.object | label (fallback line properties when door SQL is unavailable) |
 | `backend._payload` | plx.object | label (value conflicts of the answer's subjects) |
-| `backend._po_open_late_lines` | plx.around | generic (fallback PO line traversal when door SQL is unavailable) |
-| `backend._po_open_late_lines` | plx.object | label (fallback open PO line fields when door SQL is unavailable) |
 | `backend._sales_invoice_status_enriched` | plx.around | generic (fallback linked AR document traversal when door SQL is unavailable) |
 | `backend._sales_invoice_status_enriched` | plx.object | label (fallback invoice/AR status fields when door SQL is unavailable) |
 | `backend.bc_customer_of` | plx.around | generic |
@@ -154,7 +152,8 @@ The three reasons:
 | `page_parts._contacts` | plx.around | generic (the people who wrote from the customer mail, corroborated tier, along its own record and its confirmed copies) |
 | `page_parts._display_names` | plx.object | label (`name` only, read as this reader, to name a linked Product beside its code) |
 | `page_parts._order_worth` | plx.object | label (`total_amount` only, with its derived `order_value`) |
-| `page_parts.label_timeline` | plx.object | label (`status` only) |
+| `page_parts.card` | plx.object | label (`status` only: `label_timeline`'s read of each timeline record, side by side) |
+| `page_parts._own_names` | plx.object | label (the one name property of a listed record with no display, read as this reader) |
 | `page_parts.order_state` | plx.around | generic (order copies, fulfilment existence) |
 | `page_parts.order_state` | plx.object | label (`sales_order_status.READ_PROPS` only) |
 | `preread.choice_label` | plx.around | generic |

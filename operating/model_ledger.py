@@ -65,8 +65,10 @@ def usage_of(reply: Any) -> tuple[int | None, int | None]:
 
 def record(feature: str, *, seconds: float, ok: bool, prompt: str | None = None,
            turns: int | None = None, tokens: int | None = None, reused: bool = False,
-           reason: str | None = None) -> None:
-    """One ledger line; a ledger that cannot be written never fails the call."""
+           reason: str | None = None, account: str | None = None) -> None:
+    """One ledger line; a ledger that cannot be written never fails the call. ``account``: the
+    model account the call ran on when the caller named it (the login probe reads each one
+    pinned); else the one chosen now (``model_account.choose``)."""
     line = {"at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
             "feature": str(feature)[:60], "seconds": round(max(0.0, float(seconds)), 3),
             "ok": bool(ok), "reused": bool(reused)}
@@ -78,6 +80,9 @@ def record(feature: str, *, seconds: float, ok: bool, prompt: str | None = None,
         line["tokens"] = int(tokens)
     if reason:
         line["reason"] = str(reason)[:80]
+        if not ok:   # an account over its limit or refused moves the app's choice of account
+            from .model_account import mark_active
+            mark_active(str(reason), source=str(feature)[:60], account=account)
     target = path()
     if target is None:
         return

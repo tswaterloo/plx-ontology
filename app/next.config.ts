@@ -50,6 +50,11 @@ const config: NextConfig = {
   // to gather (production goes through Caddy, not this rewrite)
   experimental: {
     proxyTimeout: 300_000,
+    // Releases reuse the whole build or start clean. A compiler cache only adds copies.
+    turbopackFileSystemCacheForBuild: false,
+    turbopackChunking: {
+      priorityRoutes: [/^\/$/],
+    },
     optimizePackageImports: [
       "@azure/msal-browser",
       "@gsap/react",

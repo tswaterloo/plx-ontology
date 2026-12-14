@@ -16,8 +16,8 @@ whole and their own personal sources:
   are business records: a plan's unit names no members, so its people decide nothing but
   the exclusion).
 
-The people exclusion decides on top: any unit whose ``people`` names an excluded person,
-and a mailbox or calendar of one, is denied by an exact entry. When the exclusion is not
+The people exclusion decides on top only for a person's OWN data: a mailbox or calendar
+of an excluded person is denied by an exact entry; who else a unit names decides nothing. When the exclusion is not
 usable only the business families are granted, and a business unit that names any person
 is denied (fail closed).
 
@@ -436,11 +436,13 @@ def staff_grants(keys: Iterable[str], units: Mapping[str, Unit], *, own: str,
                  excluded: Callable[[Iterable[str]], bool] | None) -> dict[str, bool]:
     """Pattern -> granted, for the staff reader whose object id is ``own``, over the store's
     audience ``keys``: the business family wildcards, then an exact entry for every key of
-    a family this scope decides (``mail``, ``teams``, ``sharepoint``, ``meetings``) and an
-    exact denial for a business unit the exclusion takes out. ``mailboxes``: the shared
-    mailboxes open to every employee (``shared_mailboxes``). ``excluded``: whether any of
-    the given people is excluded; None when the exclusion is not usable (business families
-    only, minus any unit that names a person). Keys of other families (``brain``,
+    a family this scope decides (``mail``, ``teams``, ``sharepoint``, ``meetings``).
+    ``mailboxes``: the shared mailboxes open to every employee (``shared_mailboxes``).
+    ``excluded``: whether any of the given people is excluded, asked of a mailbox's or a
+    calendar's owner only (their own data); who else a unit names (a chat's members, a
+    business unit's people) decides nothing (2026-11-23).
+    None when the exclusion is not usable (business families only, minus any unit that
+    names a person). Keys of other families (``brain``,
     ``mail-any`` ...) are left out: the caller decides them."""
     own = str(own or "").strip().lower()
     if not _GUID.match(own):
@@ -456,8 +458,6 @@ def staff_grants(keys: Iterable[str], units: Mapping[str, Unit], *, own: str,
             if excluded is None:
                 if people or (unit is not None and unit.sharing == "personal"):
                     out[key] = False
-            elif people and excluded(people):
-                out[key] = False
             elif unit is not None and unit.sharing == "personal" and own not in people:
                 out[key] = False   # a business unit kept for named people only
             continue
@@ -474,8 +474,10 @@ def staff_grants(keys: Iterable[str], units: Mapping[str, Unit], *, own: str,
         elif key.startswith(_MEETINGS):
             part, _, owner = key[len(_MEETINGS):].partition(":")
             owner = owner.strip().lower()
-            if part in ("calendar", "organizer"):
+            if part == "calendar":
                 granted = bool(own) and owner == own and not excluded([owner])
+            elif part == "organizer":   # transcripts are not the organizer's alone (12-13)
+                granted = bool(own) and owner == own
             elif part == "plan":
                 granted = _planner_id(owner)
             else:
@@ -487,7 +489,5 @@ def staff_grants(keys: Iterable[str], units: Mapping[str, Unit], *, own: str,
                 or (bool(own) and own in people)
         else:   # sharepoint: a shared site, or the reader's own OneDrive
             granted = unit.sharing == "shared" or (bool(own) and own in people)
-        if granted and people and excluded(people):
-            granted = False
         out[key] = granted
     return out

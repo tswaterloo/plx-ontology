@@ -49,7 +49,7 @@ class Kind:
     counterparty: Optional[str]      # the column naming the other side (None: a party itself)
     counterparty_handle: Optional[str]
     dates: tuple[str, ...]           # the record's own days, its first day first
-    total: Optional[str] = None      # the header total column
+    total: Optional[str] = None      # the header amount its lines add up to (before tax)
     total_basis: Optional[str] = None   # says when the total was computed from the lines
     lines: Optional[tuple[str, str, str]] = None   # (lines view, its key to the row, amount)
     line_count: Optional[str] = None
@@ -58,16 +58,18 @@ class Kind:
     open_status: tuple[str, ...] = ()   # status words under which the record is still open
     status: Optional[str] = "status"
     types: tuple[str, ...] = ()      # the record types a row of the view is read from
-    differs: Optional[str] = None    # boolean column: the header and its lines disagree
+    # (header column, lines column): two stated amounts of one record (before tax) whose
+    # difference is counted once for the whole view, never decided per record
+    differs: Optional[tuple[str, str]] = None
 
 
 KINDS: dict[str, Kind] = {
     "purchase_order": Kind(
         "purchase_orders", "PO", ("supplier_po_number", "po_number"), "supplier",
-        "supplier_handle", ("order_date", "requested_date", "promised_date"), "total",
-        "total_basis", ("purchase_order_lines", "po_handle", "line_total"), "line_count",
+        "supplier_handle", ("order_date", "requested_date", "promised_date"), "subtotal",
+        None, ("purchase_order_lines", "po_handle", "line_total"), "line_count",
         open_status=("open", "draft", "unknown"), types=("PurchaseOrder",),
-        differs="header_lines_differ"),
+        differs=("subtotal", "lines_total")),
     "sales_order": Kind(
         "sales_orders", "order", ("order_number",), "customer", "customer_handle",
         ("order_date", "required_date", "last_activity"), "value", "value_basis",

@@ -142,7 +142,8 @@ class FastPathCase(tcm.DeferredAttachmentsTests):
         self.batching = getattr(self, "batching", None) or BatchingGraph(self.graph)
         api, _ = graph_read.build_graph(env or tm.ENV, sender=self.batching,
                                         retry=BoundedBackoff(sleep=lambda s: None,
-                                                             jitter=lambda: 0.0))
+                                                             jitter=lambda: 0.0),
+                                        capture="mail")   # as the CLI builds it
         reader = GraphMailReader(api, tm.capture_audience())
         fetch = attach_fetch.FetchStore(self.fetch_dir)
         self.addCleanup(fetch.close)
@@ -164,7 +165,7 @@ class FastPathCase(tcm.DeferredAttachmentsTests):
                                       reader=attach_fetch.inline_reader)
 
     def apply(self, env=None):
-        api, _ = graph_read.build_graph(env or tm.ENV, sender=self.graph)
+        api, _ = graph_read.build_graph(env or tm.ENV, sender=self.graph, capture="mail")
         return capture_mail.apply_fetched_pass(
             self.store, GraphMailReader(api, tm.capture_audience()), tm.CAPTURE,
             self.fetch_dir, budget_seconds=600)
@@ -210,36 +211,26 @@ class FastPathTests(FastPathCase):
         again = self.apply()   # idempotent: nothing left to apply
         self.assertEqual((again["applied"], again["not_deferred"]), (0, 3))
 
-    def test_the_people_exclusion_stays_fail_closed(self):
+    def test_no_attachment_is_kept_out_for_whose_mail_it_is_but_no_list_reads_nothing(self):
         unguarded = {k: v for k, v in tm.ENV.items() if k != "PLX_EXCLUDED_PEOPLE_OIDS"}
         before = len(self.graph.calls)
         _planned, report, _fetch = self.fast(unguarded)
         self.assertIsNone(report)
         self.assertFalse([c for c in self.graph.calls[before:] if "/messages" in c[1]])
         self.assertEqual(self.apply(unguarded)["error"], "people_exclusion_unavailable")
-        # Excluding B: B's mailbox is never requested; a message in A that B sent is
-        # excluded and its attachments never requested; the apply marks it excluded.
+        # Excluding B (owner 2026-12-13): B's own mailbox and a message in A that B sent
+        # are fetched and applied like any other.
         self.graph.messages[tm.BOX_A]["MSG-1"]["from"] = {
             "emailAddress": {"address": tm.UPN_B}}
         excluding_b = {**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}
-        before = len(self.graph.calls)
-        _planned, report, fetch = self.fast(excluding_b)
-        self.assertEqual((report["withheld_skipped"], report["excluded"], report["fetched"]),
-                         (1, 2, 0))
-        sent = [unquote(c[1]) for c in self.graph.calls[before:]]
-        self.assertFalse([u for u in sent if "MSG-2" in u or tm.BOX_B in u])
-        self.assertFalse([u for u in sent if "/attachments/" in u])
-        counts = self.apply(excluding_b)
-        self.assertEqual((counts["excluded_messages"], counts["applied"]), (2, 0))
-        self.assertEqual(self.rows()["ATT-1"][0], capture_mail.ATTACHMENT_EXCLUDED)
-        self.assertEqual(self.rows()["ATT-3"][0], capture_mail.ATTACHMENT_DEFERRED)
-        # B's row fetched while B was readable is not applied once B is withheld.
-        _planned, report, _fetch = self.fast()
-        self.assertEqual(report["fetched"], 1)
+        _planned, report, _fetch = self.fast(excluding_b)
+        self.assertEqual((report.get("withheld_skipped", 0), report.get("excluded", 0),
+                          report["fetched"]), (0, 0, 3))
         self.read()
         counts = self.apply(excluding_b)
-        self.assertEqual((counts["withheld"], counts["applied"]), (1, 0))
-        self.assertEqual(self.rows()["ATT-3"][0], capture_mail.ATTACHMENT_DEFERRED)
+        self.assertEqual((counts.get("excluded_messages", 0), counts.get("withheld", 0),
+                          counts["applied"]), (0, 0, 3))
+        self.assertEqual({r[0] for r in self.rows().values()}, {"captured"})
 
     def test_a_moved_on_version_is_left_and_a_throttled_mailbox_retries(self):
         self.graph.messages[tm.BOX_B]["MSG-2"]["changeKey"] = "CK-9"
@@ -252,22 +243,6 @@ class FastPathTests(FastPathCase):
         counts = self.apply()
         self.assertEqual(counts["applied"], 2)
         self.assertEqual(self.rows()["ATT-3"][0], capture_mail.ATTACHMENT_DEFERRED)
-
-    def test_a_throttled_batch_and_a_lost_guard_leave_rows_to_do(self):
-        from unittest import mock
-        from integrations import people_exclusion
-        self.batching = BatchingGraph(self.graph)
-        self.batching.throttle_batch = 12   # past get_batch's own retries
-        before = len(self.graph.calls)
-        with mock.patch.object(GraphMailReader, "_excluded_party",
-                               side_effect=people_exclusion.ExclusionUnavailable("excluded_people_unresolved")):
-            _planned, report, fetch = self.fast()
-        self.assertEqual((report["fetched"], report.get("people_guard_lost")), (0, 1))
-        self.assertEqual({tuple(r) for r in fetch.db.execute(
-            "SELECT status, tries FROM work")}, {("todo", 0)})
-        self.assertFalse([c for c in self.graph.calls[before:] if "/attachments/" in c[1]])
-        _planned, report, fetch = self.fast()   # the next run reads them all
-        self.assertEqual(report["fetched"], 3)
 
     def test_a_reading_past_its_time_is_the_capture_gap_status(self):
         self.fast()
@@ -651,21 +626,23 @@ class StoredPlanTests(tcm.CompactCase):
                                       reader=lambda c, m, i: attach_fetch.inline_reader(
                                           c, m, i, (2, 200)),
                                       ocr_limits=(2, 200), prefilter=True, mail=mail)
+        # every stored image is OCR-read, the textless photo too (no prefilter, no size
+        # rule: only a reading can say an image holds no text)
         self.assertEqual((read["read"], read["stored_read"], read["no_text_likely"],
                           read["page_capped"], read["digest_mismatch"], read["deduped"]),
-                         (3, 3, 1, 1, 0, 1))   # the copy's bytes read once
+                         (3, 3, 0, 1, 0, 1))   # the copy's bytes read once
         readings = attach_fetch.Readings(self.fetch_dir, read_only=True)
         self.addCleanup(readings.db.close)
         notes = dict(readings.db.execute("SELECT note, detail FROM notes").fetchall())
         capped = json.loads(notes[attach_fetch.NOTE_PAGE_CAP])
         self.assertEqual({k: capped[k] for k in ("first_page", "last_page", "cap", "limit")},
                          {"first_page": 3, "last_page": 3, "cap": "ocr_pages", "limit": 2})
-        self.assertIn(attach_fetch.NOTE_NO_TEXT_LIKELY, notes)
+        self.assertNotIn(attach_fetch.NOTE_NO_TEXT_LIKELY, notes)
         # A withheld mailbox stays as it was even when a reading of its bytes exists.
         counts = self.apply(env)["stored"]   # the exclusion checked again at apply
         self.assertEqual((counts["applied"], counts["attachments_filled"],
-                          counts["withheld"]), (3, 3, 1))
-        self.assertEqual(self.rows(), {"ATT-1": ct.TEXT_OCR, "ATT-2": "unsupported",
+                          counts["withheld"]), (4, 4, 1))
+        self.assertEqual(self.rows(), {"ATT-1": ct.TEXT_OCR, "ATT-2": "ocr_no_text",
                                        "ATT-3": ct.TEXT_OCR, "ATT-4": "unsupported",
                                        "ATT-5": ct.TEXT_OCR})
         # A new text version (the earlier reading kept), cited as before; and the scan's
@@ -730,10 +707,237 @@ class StoredPlanTests(tcm.CompactCase):
         self.assertEqual((rest["walked"], rest["resumed"], rest["lap_done"]), (2, 1, 1))
         self.assertIsNone(self.store.walk_cursor("stored"))
         self.assertEqual((first["applied"] + rest["applied"],
-                          first["attachments_filled"] + rest["attachments_filled"]), (3, 4))
-        self.assertEqual(self.rows(), {"ATT-1": ct.TEXT_OCR, "ATT-2": "unsupported",
+                          first["attachments_filled"] + rest["attachments_filled"]), (4, 5))
+        self.assertEqual(self.rows(), {"ATT-1": ct.TEXT_OCR, "ATT-2": "ocr_no_text",
                                        "ATT-3": ct.TEXT_OCR, "ATT-4": ct.TEXT_OCR,
                                        "ATT-5": ct.TEXT_OCR})
+
+
+class RereadTests(tcm.CompactCase):
+    """Queue 1209 #4 (lose no text): a mail attachment an earlier reader left ``unsupported``
+    or ``failed`` (a CSV, a calendar invite, audio) is planned by its status alone, read
+    by today's reader from its stored bytes and applied as a new text version: text where
+    there is text, a named terminal class where there is none; an image an earlier pass
+    read without OCR (the size rule or the prefilter left it ``unsupported``) is read again
+    in full once; a withheld mailbox is never listed."""
+
+    def setUp(self):
+        super().setUp()
+        self.csv = b"supplier,po\nCroda,4500012345\n"
+        self.ics = (b"BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nSUMMARY:Lot 7731 release review"
+                    b"\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+        self.audio = b"ID3\x03\x00\x00\x00" + bytes(range(256)) * 8
+        self.graph.put(tm.BOX_A, "MSG-1", "CK-1", attachments=[
+            tcm.attachment("ATT-1", self.csv, "po.csv", "text/csv"),
+            tcm.attachment("ATT-2", self.ics, "invite.ics", "text/calendar"),
+            tcm.attachment("ATT-3", self.audio, "voicemail.mp3", "audio/mpeg")])
+        self.graph.put(tm.BOX_B, "MSG-2", "CK-2", attachments=[
+            tcm.attachment("ATT-4", self.csv, "po.csv", "text/csv")])
+        self.capture(defer_ocr=True).run(tm.SCOPE)
+        with self.store.db:   # as an earlier reader left them
+            self.store.db.execute("UPDATE attachments SET text_status='unsupported' WHERE "
+                                  "attachment_id IN ('ATT-1','ATT-3','ATT-4')")
+            self.store.db.execute("UPDATE attachments SET text_status='failed' WHERE "
+                                  "attachment_id='ATT-2'")
+        self.fetch_dir = Path(self.tmp.name) / "fetch"
+        attach_fetch.FetchStore(self.fetch_dir).close()
+
+    def rows(self):
+        return {r[0]: r[1] for r in self.store.db.execute(
+            "SELECT attachment_id, text_status FROM attachments")}
+
+    def test_cached_reading_requires_same_reader(self):
+        # Restore the extracted CSV status that setUp masked for reread tests.
+        with self.store.db:
+            self.store.db.execute("UPDATE attachments SET text_status=? WHERE attachment_id='ATT-4'",
+                                  (ct.TEXT_EXTRACTED,))
+        digest, raw = self.store.db.execute(
+            "SELECT content_sha256, metadata FROM attachments WHERE attachment_id='ATT-4'"
+        ).fetchone()
+        meta = json.loads(raw)
+        self.assertEqual(attach_fetch.mail_reading(self.store, digest, meta, set()),
+                         (ct.TEXT_EXTRACTED, self.csv.decode()))
+        for changed in (dict(meta, name="po.xls"), dict(meta, content_type="application/zip")):
+            with self.subTest(metadata=changed):
+                self.assertIsNone(attach_fetch.mail_reading(self.store, digest, changed, set()))
+
+    def test_inflight_readings_do_not_share_priority_as_parser_identity(self):
+        digest = self.store.db.execute(
+            "SELECT content_sha256 FROM attachments WHERE attachment_id='ATT-1'"
+        ).fetchone()[0]
+        plan = attach_fetch.StoredPlan(self.fetch_dir)
+        self.addCleanup(plan.db.close)
+        expected = {}
+        with plan.db:
+            for name, mime in (("po.csv", "text/csv"), ("po.zip", "text/csv"),
+                               ("po.csv", "application/vnd.ms-excel")):
+                meta = {"name": name, "content_type": mime}
+                key = attach_fetch.read_key(digest, meta)
+                expected[key] = (name, mime)
+                plan.db.execute("INSERT INTO stored VALUES (?,?, 'reread', ?, 1, 0)",
+                                (key, digest, json.dumps(meta)))
+
+        def reader(content, metadata, image_ocr):
+            return ct.TEXT_EXTRACTED, json.dumps([metadata["name"], metadata["content_type"]]), None
+
+        result = attach_fetch.read_pass(self.fetch_dir, workers=2, budget_seconds=600,
+                                        reader=reader, mail=self.store)
+        self.assertEqual((result["read"], result["deduped"]), (3, 0))
+        readings = attach_fetch.Readings(self.fetch_dir, read_only=True)
+        self.addCleanup(readings.db.close)
+        for key, pair in expected.items():
+            self.assertEqual(tuple(json.loads(readings.get(key)["text"])), pair)
+
+    def test_shared_digest_rechecks_names_status_and_mailbox(self):
+        # Synthetic copies of one payload under different names and MIME types.
+        plan = attach_fetch.StoredPlan(self.fetch_dir)
+        readings = attach_fetch.Readings(self.fetch_dir)
+        self.addCleanup(plan.db.close)
+        self.addCleanup(readings.db.close)
+        db = self.store.db
+        digest = db.execute("SELECT content_sha256 FROM attachments "
+                            "WHERE attachment_id='ATT-1'").fetchone()[0]
+        with db, plan.db, readings.db:
+            db.execute("UPDATE attachments SET content_sha256=?", (digest,))
+            for aid in ("ATT-2", "ATT-1", "ATT-3"):
+                meta = db.execute("SELECT metadata FROM attachments WHERE attachment_id=?",
+                                  (aid,)).fetchone()[0]
+                key = attach_fetch.read_key(digest, json.loads(meta))
+                plan.db.execute("INSERT INTO stored VALUES (?,?, 'reread', ?, 1, 0)",
+                                (key, digest, meta))
+                readings.db.execute("INSERT INTO readings VALUES (?,?,?,?,NULL,0,0)",
+                                    (key, digest, ct.TEXT_EXTRACTED, aid))
+        statements = []
+        db.set_trace_callback(statements.append)
+        self.addCleanup(db.set_trace_callback, None)
+
+        def tick():
+            if any("FROM attachments a NOT INDEXED JOIN" in sql for sql in statements):
+                with db:
+                    db.execute("UPDATE attachments SET text_status='no_text' "
+                               "WHERE attachment_id='ATT-3'")
+            return 0
+
+        result = capture_mail.apply_stored_pass(self.store, self.fetch_dir, readings, {tm.BOX_B},
+                                                deadline=1, monotonic=tick)
+        self.assertEqual((result["applied"], result["withheld"]), (2, 1))
+        self.assertEqual(self.rows()["ATT-3"], "no_text")
+        self.assertEqual(self.rows()["ATT-4"], "unsupported")
+        for aid in ("ATT-1", "ATT-2"):
+            pinned = db.execute("SELECT text_sha256 FROM attachments WHERE attachment_id=?",
+                                (aid,)).fetchone()[0]
+            self.assertEqual(self.store.blob(pinned), aid.encode())
+        self.assertEqual(sum("FROM attachments a NOT INDEXED JOIN" in sql
+                             for sql in statements), 2)
+
+    def test_unread_files_are_read_again_and_applied_by_status_alone(self):
+        env = {**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}
+        args = ["--state-dir", str(self.state), "--fetch-dir", str(self.fetch_dir)]
+        self.assertEqual(attach_fetch.main(["plan-stored", *args], environ=env), 0)
+        plan = attach_fetch.StoredPlan(self.fetch_dir, read_only=True)
+        self.addCleanup(plan.db.close)
+        self.assertEqual(sorted(r[0] for r in plan.db.execute("SELECT kind FROM stored")),
+                         ["reread"] * 3)   # BOX_B's copy never listed
+        mail = capture_mail.MailCaptureStore.open_read_only(self.state, timeout=10)
+        read = attach_fetch.read_pass(self.fetch_dir, workers=2, budget_seconds=600,
+                                      reader=attach_fetch.inline_reader, mail=mail)
+        self.assertEqual((read["read"], read["stored_read"]), (3, 3))
+        api, _ = graph_read.build_graph(env, sender=self.graph)
+        out = capture_mail.apply_fetched_pass(
+            self.store, GraphMailReader(api, tm.capture_audience()), tm.CAPTURE,
+            self.fetch_dir, budget_seconds=600)["stored"]
+        self.assertEqual((out["applied"], out["attachments_filled"], out["withheld"]),
+                         (3, 3, 1))
+        rows = self.rows()
+        self.assertEqual((rows["ATT-1"], rows["ATT-2"], rows["ATT-4"]),
+                         (ct.TEXT_EXTRACTED, ct.TEXT_EXTRACTED, "unsupported"))
+        self.assertEqual(rows["ATT-3"], ct.TEXT_BINARY)   # named: holds no text
+        handle = self.store.db.execute(
+            "SELECT l1_handle FROM attachments WHERE attachment_id='ATT-2'").fetchone()[0]
+        self.assertEqual([v["text_status"] for v in self.store.text_chain(handle)],
+                         ["failed", ct.TEXT_EXTRACTED])   # the earlier status kept
+        with tcm.fresh_memos():
+            row = self.store.resolve(handle, tcm.READER, self.audience, text=True)["row"]
+            self.assertIn("Lot 7731", row["content_text"])
+        again = capture_mail.apply_fetched_pass(
+            self.store, GraphMailReader(api, tm.capture_audience()), tm.CAPTURE,
+            self.fetch_dir, budget_seconds=600)["stored"]
+        self.assertEqual(again["applied"], 0)   # idempotent
+
+    def test_drain_before_stored_handoff_gives_stored_the_next_turn_once(self):
+        env = {**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}
+        self.assertEqual(attach_fetch.main(["plan-stored", "--state-dir", str(self.state),
+                                            "--fetch-dir", str(self.fetch_dir)],
+                                           environ=env), 0)
+        mail = capture_mail.MailCaptureStore.open_read_only(self.state, timeout=10)
+        self.addCleanup(mail.close)
+        attach_fetch.read_pass(self.fetch_dir, workers=1, budget_seconds=600,
+                               reader=attach_fetch.inline_reader, mail=mail)
+        now = 0
+
+        def drain(*args):
+            nonlocal now
+            now = float("inf")
+
+        def apply():
+            api, _ = graph_read.build_graph(env, sender=self.graph)
+            return capture_mail.apply_fetched_pass(
+                self.store, GraphMailReader(api, tm.capture_audience()), tm.CAPTURE,
+                self.fetch_dir, budget_seconds=600, monotonic=lambda: now)
+
+        with mock.patch.object(capture_mail, "remaining_deferred", side_effect=drain):
+            first = apply()
+            self.assertNotIn("stored", first)
+            self.assertEqual(first["budget_spent"], 1)
+            self.assertTrue(self.store.walk_cursor("stored_due"))
+            now = 0
+            second = apply()
+            self.assertEqual(second["stored"]["attachments_filled"], 3)
+            self.assertEqual(second["stored"]["withheld"], 1)
+            self.assertIsNone(self.store.walk_cursor("stored_due"))
+        self.assertEqual(self.rows()["ATT-4"], "unsupported")
+        now = 0
+        self.assertEqual(apply()["stored"]["applied"], 0)
+
+    def test_new_higher_priority_readings_resume_before_an_interrupted_walk(self):
+        plan = attach_fetch.StoredPlan(self.fetch_dir)
+        self.addCleanup(plan.db.close)
+        with plan.db:
+            for key in ("past", "next"):
+                plan.db.execute("INSERT INTO stored VALUES (?,?, 'image', '{}', 3, 0)",
+                                (key, key))
+        self.store.save_walk_cursor("stored", [3, 1])  # an older, two-field cursor
+        plan.plan(self.store, {tm.BOX_B})
+        readings = attach_fetch.Readings(self.fetch_dir)
+        self.addCleanup(readings.db.close)
+        with readings.db:
+            for row in plan.db.execute("SELECT * FROM stored WHERE kind='reread'"):
+                digest = row["content_sha256"]
+                status, text, _ = attach_fetch.inline_reader(
+                    self.store.blob(digest), json.loads(row["read_meta"]), False)
+                readings.db.execute("INSERT INTO readings VALUES (?,?,?,?,NULL,0,0)",
+                                    (row["read_key"], digest, status, text))
+        ticks = iter([0, 99])
+        first = capture_mail.apply_stored_pass(self.store, self.fetch_dir, readings, {tm.BOX_B},
+                                               deadline=1, monotonic=lambda: next(ticks))
+        self.assertEqual((first["walked"], first["applied"]), (1, 1))
+        self.assertEqual(self.store.walk_cursor("stored")[:2], [3, 1])
+        rest = capture_mail.apply_stored_pass(self.store, self.fetch_dir, readings, {tm.BOX_B},
+                                              deadline=float("inf"))
+        # Two remaining additions, then the original next image, no restart or skip.
+        self.assertEqual((rest["walked"], rest["applied"], rest["lap_done"]), (3, 2, 1))
+        self.assertIsNone(self.store.walk_cursor("stored"))
+        self.assertEqual(self.rows(), {"ATT-1": ct.TEXT_EXTRACTED, "ATT-2": ct.TEXT_EXTRACTED,
+                                       "ATT-3": ct.TEXT_BINARY, "ATT-4": "unsupported"})
+
+    def test_a_reading_that_says_nothing_new_changes_nothing(self):
+        # the same ``unsupported`` again, or an extraction gap, leaves the status as it is
+        self.assertFalse(capture_mail._reread_applies("unsupported"))
+        self.assertFalse(capture_mail._reread_applies("failed"))
+        self.assertFalse(capture_mail._reread_applies("extraction_timed_out"))
+        self.assertFalse(capture_mail._reread_applies(None))
+        self.assertTrue(capture_mail._reread_applies(ct.TEXT_BINARY))
+        self.assertTrue(capture_mail._reread_applies("no_text"))
 
 
 class SparkDocumentReadingTests(tcm.CompactCase):

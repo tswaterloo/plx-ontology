@@ -537,10 +537,12 @@ class InstructApi(Desk):
         self.assertNotEqual(done["status"], "uploaded")
         self.assertIn("person_excluded", done["missing"])
 
-    def test_a_document_never_carries_an_excluded_person_and_is_not_served_once_one_is(self):
-        """ACT-008: the drafted file's words are cleaned as drafts are (an excluded
-        person's object id withheld, a secret removed) before the bytes are made; a person
-        it named who is excluded later (or no list) stops the download."""
+    def test_a_document_keeps_the_people_it_names_and_is_served_to_its_reader(self):
+        """ACT-008: the drafted file's words are cleaned as drafts are (a secret removed)
+        before the bytes are made. A person it names, excluded or not, stays in its words
+        and in the people the upload carries for a later write to clear; the file is served
+        to its reader whatever the list says now (A mention is
+        not their data)."""
         import io
         import zipfile
 
@@ -554,27 +556,20 @@ class InstructApi(Desk):
                             {"kind": "record", "object_type": "PurchaseOrder",
                              "object_id": "PurchaseOrder:90412"}).json()
         doc = got["documents"][0]
-        self.assertNotIn(EXCLUDED, doc["name"])
         data = self.ana.get(doc["download_url"])
         self.assertEqual(data.status_code, 200)
         words = "".join(zipfile.ZipFile(io.BytesIO(data.content)).read(n).decode("utf-8")
                         for n in zipfile.ZipFile(io.BytesIO(data.content)).namelist())
-        self.assertNotIn(EXCLUDED, words)
-        self.assertNotIn("zed@plx.example", words)
+        self.assertIn(f"Ask {EXCLUDED}, zed@plx.example and pat@plx.example about PO 90412",
+                      words)
         self.assertNotIn("hunter2", words)
-        self.assertIn("pat@plx.example about PO 90412", words)
-        # nothing of the excluded person is kept with the upload either
         rows = self.backend.instruct_uploads._rows()
-        self.assertNotIn(EXCLUDED, json.dumps(rows))
-        self.assertNotIn("zed@plx.example", json.dumps(rows))
-        self.assertEqual(rows[-1]["people"], ["pat@plx.example"])
-        # Pat excluded since the draft: the file is no longer served
-        self.guard = Guard(also=["zed@plx.example", "pat@plx.example"])
-        self.assertEqual(self.ana.get(doc["download_url"]).status_code, 404)
-        self.guard = Guard(unavailable=True)
-        self.assertEqual(self.ana.get(doc["download_url"]).status_code, 404)
-        self.guard = Guard(also=["zed@plx.example"])
-        self.assertEqual(self.ana.get(doc["download_url"]).status_code, 200)
+        self.assertEqual(rows[-1]["people"], ["pat@plx.example", "zed@plx.example"])
+        # Pat excluded since the draft, or no list at all: the file is still its reader's
+        for guard in (Guard(also=["zed@plx.example", "pat@plx.example"]),
+                      Guard(unavailable=True)):
+            self.guard = guard
+            self.assertEqual(self.ana.get(doc["download_url"]).content, data.content)
 
     def test_one_clarifying_question_then_the_draft_from_the_answer(self):
         model = self.backend.instruct_call = Model(
@@ -866,6 +861,11 @@ class People:
 
     def identity_clear(self, value):
         return str(value).lower() not in (EXCLUDED, "cal@plx.example")
+
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
 
 
 # Ana's own mail: order numbers written in full (OR1000 and six digits) and once both ways,

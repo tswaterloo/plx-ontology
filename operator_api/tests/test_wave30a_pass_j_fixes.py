@@ -112,7 +112,7 @@ class TeamPersonAddressExclusionTest(unittest.TestCase):
             "addresses": ["ana@petra.example"],
         }
         view = SimpleNamespace(
-            gap_inbox=lambda **kw: {"status": "read", "gaps": gaps},
+            gap_inbox=lambda **kw: self.fail("the drill-down read the old engine's inbox"),
         )
         me = types.SimpleNamespace(
             people_guard=lambda: guard,
@@ -128,7 +128,7 @@ class TeamPersonAddressExclusionTest(unittest.TestCase):
                 True,
                 {},
             ),
-            _brief_run=lambda reader, job, **kw: job(view),
+            _brief_run=lambda reader, job, **kw: self.fail("the drill-down read the inbox"),
             store_path="x",
         )
         with mock.patch.object(
@@ -158,72 +158,21 @@ class TeamPersonAddressExclusionTest(unittest.TestCase):
             return_value="x",
         ):
             detail = tv.TeamViewMixin.team_person(me, object(), key)
-        return [it.id for it in detail.items]
+        return detail
 
-    def test_directory_bound_guard_keeps_internal_and_external_and_blocks_excluded(self) -> None:
-        gaps = [
-            self._gap(1, "alice@petra.example"),          # internal non-excluded -> KEEP
-            self._gap(2, "buyer@vendor-co.example"),      # external counterpart -> KEEP
-            self._gap(3, "hr@petra.example"),             # excluded person -> BLOCK
-            self._gap(4, "hr+payroll@petra.example"),     # excluded plus-address -> BLOCK
-            self._gap(5, "HR Person <hr@petra.example>"), # excluded angled -> BLOCK
-            self._gap(6, "ghost@petra.example"),          # unknown internal on tenant domain -> BLOCK
-        ]
-        kept = self._run_team_person(self._bound_guard(), gaps)
-        self.assertEqual(sorted(kept), ["g1", "g2"])
+    def _detail(self, guard: object, gaps: list[dict]):
+        return self._run_team_person(guard, gaps)
 
-    def test_unbound_or_missing_guard_fails_closed(self) -> None:
-        gaps = [
-            self._gap(1, "alice@petra.example"),
-            self._gap(2, "buyer@vendor-co.example"),
-        ]
-        # Unbound guard (no Entra directory attached -> known_domains() empty): fail closed!
-        self.assertEqual(self._run_team_person(self._unbound_guard(), gaps), [])
-        # Missing guard (None): fail closed!
-        self.assertEqual(self._run_team_person(None, gaps), [])
-
-    def test_pg_path_receives_directory_bound_address_excluded(self) -> None:
-        oid = self.OID
-        key = tv.key_of(oid)
-        captured: dict[str, object] = {}
-
-        def fake_pg(self_arg, reader, *, person_name, match_tokens, address_excluded, today):
-            captured["fn"] = address_excluded
-            return []
-
-        row = {
-            "name": "Ana",
-            "days": {},
-            "with": {},
-            "hours": [0] * 24,
-            "roles": [],
-            "reply": {},
-            "reply_n": {},
-            "reply_weeks": [],
-            "addresses": ["ana@petra.example"],
-        }
-        me = types.SimpleNamespace(
-            people_guard=self._bound_guard,
-            _team_parts=lambda reader: (
-                True, frozenset(), lambda o: False,
-                {"window": {"to": date.today().isoformat()}},
-                {oid: {}}, {}, {oid: row}, [oid], True, {},
-            ),
-        )
-        with mock.patch.object(tv.TeamViewMixin, "_pg_team_person_items", side_effect=fake_pg), \
-                mock.patch.object(tv, "person_row", return_value={
-                    "key": key, "name": "Ana", "self": False, "team": None, "roles": [],
-                    "d7": {}, "d28": {}, "awaiting_reply": 0, "tasks": 0, "alerts": 0,
-                    "alerts_closed": 0, "replies_28": 0, "trend": [], "hours": []}):
-            tv.TeamViewMixin.team_person(me, object(), key)
-        fn = captured["fn"]
-        assert callable(fn)
-        self.assertFalse(fn("alice@petra.example"))
-        self.assertFalse(fn("buyer@outside.example"))
-        self.assertTrue(fn("hr@petra.example"))
-        self.assertTrue(fn("ghost@petra.example"))
-
-
+    def test_without_postgres_the_drill_down_reads_no_inbox_and_says_unread(self) -> None:
+        """12-09: a person's open items are the matters on record, read through the reader's
+        own door; without it (no Postgres) nothing of the old engine's inbox is listed, for
+        any guard, and the items say they were not read (never "nothing open")."""
+        gaps = [self._gap(1, "alice@petra.example"), self._gap(2, "buyer@vendor-co.example")]
+        for guard in (self._bound_guard(), self._unbound_guard(), None):
+            detail = self._detail(guard, gaps)
+            self.assertEqual(detail.items, [])
+            self.assertTrue(detail.items_unread)
+            self.assertEqual(detail.withheld, 0)
 
 
 if __name__ == "__main__":

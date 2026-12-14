@@ -127,6 +127,69 @@ class IsolationTest(unittest.TestCase):
         held = json.loads((self.root / "ops-alarms" / "state.json").read_text())
         self.assertEqual(held["memory_samples"], before)
 
+    def test_private_state_is_never_replaced_by_the_other_service(self) -> None:
+        fake = Fake(mem_gb=7.0)
+        home = self.root / "ops-alarms"
+        shared = home / "state.json"
+        public = home / "status.json"
+        read = Path.read_text
+
+        def other_user(path, *args, **kwargs):
+            if path == shared:
+                raise PermissionError()
+            return read(path, *args, **kwargs)
+
+        # The minute service created the shared file before the first full check.
+        ops_alarms.run_pass(self.root, now=NOW, environ={}, probes=fake.probes(),
+                            memory_only=True)
+        original = shared.read_bytes()
+        full = home / "state-full.json"
+        growth = {"/data": [[NOW.timestamp(), 1, 2]]}
+        with mock.patch.object(Path, "read_text", other_user), \
+                mock.patch.object(ops_alarms.os, "geteuid", return_value=shared.stat().st_uid + 1):
+            self.run_at(fake, 1)
+            # The injected probes skip slow checks. Seed a prior disk sample.
+            full.write_text(json.dumps(dict(json.loads(full.read_text()), growth=growth)))
+            self.run_at(fake, 6)
+        self.assertEqual(shared.read_bytes(), original)
+        history = json.loads(full.read_text())
+        self.assertGreaterEqual(len(history["memory_samples"]), 2)
+        self.assertEqual(history["growth"], growth)
+        self.assertEqual(full.stat().st_mode & 0o777, 0o600)
+
+        # If a full pass already owns the file, a minute pass keeps its own history
+        # and cannot replace the full status even if it can read the latter.
+        status = public.read_bytes()
+        with mock.patch.object(Path, "read_text", other_user), \
+                mock.patch.object(ops_alarms.os, "geteuid", return_value=shared.stat().st_uid + 1):
+            for minute in (7, 8):
+                ops_alarms.run_pass(self.root, now=NOW + timedelta(minutes=minute), environ={},
+                                    probes=fake.probes(), memory_only=True)
+        self.assertEqual(public.read_bytes(), status)
+        self.assertEqual(shared.read_bytes(), original)
+        self.assertEqual(len(json.loads((home / "state-memory.json").read_text())
+                             ["memory_samples"]), 2)
+
+    def test_full_pass_recovers_from_malformed_state_and_keeps_its_status_private(self):
+        home = self.root / "ops-alarms"
+        home.mkdir(exist_ok=True)
+        shared = home / "state.json"
+        shared.write_text("{")
+        self.run_at(Fake(), 1)
+        self.assertIn("memory_samples", json.loads(shared.read_text()))
+        status = home / "status.json"
+        before = status.read_bytes()
+        stat = Path.stat
+
+        def other_owner(path, *args, **kwargs):
+            actual = stat(path, *args, **kwargs)
+            return mock.Mock(st_uid=actual.st_uid + 1) if path == status else actual
+
+        with mock.patch.object(Path, "stat", other_owner):
+            ops_alarms.run_pass(self.root, now=NOW + timedelta(minutes=2), environ={},
+                                probes=Fake(mem_gb=7.0).probes(), memory_only=True)
+        self.assertEqual(status.read_bytes(), before)
+
     def test_secret_shapes_never_reach_the_detail(self) -> None:
         for message in (f"password={SECRET}", f"dsn: host=db password={SECRET}",
                         f"https://user:{SECRET}@graph/x", f"Authorization: Bearer {SECRET}",

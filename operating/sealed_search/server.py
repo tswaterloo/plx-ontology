@@ -39,7 +39,7 @@ import sys
 import time
 from typing import Any, Optional
 
-MCL_CURRENT, MCL_FUTURE = 1, 2
+MCL_CURRENT, MCL_FUTURE, MCL_ONFAULT = 1, 2, 4
 PR_SET_DUMPABLE = 4
 MAX_REQUEST = 64 << 20
 
@@ -48,19 +48,55 @@ class HardeningError(RuntimeError):
     pass
 
 
-def harden(allow_unlocked: bool = False) -> dict[str, Any]:
+def swap_forbidden(path: str = "/proc/self/cgroup") -> bool:
+    """This process's cgroup may not swap at all (``memory.swap.max`` is 0: systemd's
+    ``MemorySwapMax=0``): then no page of it can reach a swap device, locked or not."""
+    try:
+        with open(path) as f:
+            rel = next(l.split(":", 2)[2].strip() for l in f if l.startswith("0::"))
+        with open(f"/sys/fs/cgroup{rel}/memory.swap.max") as f:
+            return f.read().strip() == "0"
+    except (OSError, StopIteration, IndexError):
+        return False
+
+
+def harden(allow_unlocked: bool = False, defer_lock: bool = False) -> dict[str, Any]:
+    """No core dumps, not dumpable, and memory locked (``mlockall``) before anything is
+    opened. ``defer_lock``: only while the process's cgroup may not swap (``swap_forbidden``):
+    locking is proven possible now and done after the load (``lock_all``), so the load's
+    freed scratch can go back to the system (locked pages cannot be trimmed: 1 GB stayed held
+    on the box, 2026-12-11)."""
     libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
         raise HardeningError(f"prctl(PR_SET_DUMPABLE) failed: errno {ctypes.get_errno()}")
-    locked = libc.mlockall(MCL_CURRENT | MCL_FUTURE) == 0
+    # MCL_ONFAULT: what is resident is locked, what becomes resident is locked as it does; a
+    # reserved, untouched page is not faulted in to lock it (that took 680 MB at start)
+    locked = libc.mlockall(MCL_CURRENT | MCL_ONFAULT | (0 if defer_lock else MCL_FUTURE)) == 0
     if not locked:
         err = ctypes.get_errno()
         if not allow_unlocked:
             raise HardeningError(
                 f"mlockall failed (errno {err}: {os.strerror(err)}); raise LimitMEMLOCK above the "
                 "index size. Not starting: decrypted pages could reach swap")
-    return {"memory_locked": locked, "core_dumps": False, "dumpable": False}
+    elif defer_lock:
+        libc.munlockall()
+    return {"memory_locked": locked and not defer_lock, "lock_after_load": defer_lock and locked,
+            "core_dumps": False, "dumpable": False}
+
+
+def lock_all(allow_unlocked: bool = False) -> bool:
+    """``mlockall`` of every page now and later (after a deferred load)."""
+    libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+    # MCL_ONFAULT: every page that is or becomes resident is locked, but a reserved and never
+    # touched one (thread stacks, malloc's heap reserve) is not faulted in to lock it (that
+    # populated 1 GB more on the box, 2026-12-11)
+    if libc.mlockall(MCL_CURRENT | MCL_FUTURE | MCL_ONFAULT) == 0:
+        return True
+    if not allow_unlocked:
+        err = ctypes.get_errno()
+        raise HardeningError(f"mlockall after the load failed (errno {err}: {os.strerror(err)})")
+    return False
 
 
 def release_free_heap() -> None:
@@ -204,15 +240,16 @@ def serve(directory: Path, sock_path: Path, keyring: Any, *, allowed_uids: set[i
           allow_unlocked: bool = False, ready: Optional[Any] = None,
           aux: Optional[Path] = None, aux_keyring: Any = None,
           follow: Optional[Any] = None, pack: Optional[Any] = None,
-          interval: Optional[float] = None) -> None:
+          interval: Optional[float] = None, words_only: bool = False) -> None:
     """``follow``: a function giving a new connection to the database the index was built
     from: the delta segments (``delta.Follower``; ``pack`` the reader key pack for the cells'
     words) catch up once before the socket is bound, then every ``interval`` seconds and
     before each chunk request."""
     from operating.sealed_search.index import SealedIndex
     started = time.time()
-    hardening = harden(allow_unlocked)
-    index = SealedIndex.load(directory, keyring)
+    defer = swap_forbidden()
+    hardening = harden(allow_unlocked, defer_lock=defer)
+    index = SealedIndex.load(directory, keyring, words_only=words_only)
     if aux is not None:
         from operating.sealed_search import aux as aux_mod
         index.entity_index, index.candidate_index = aux_mod.load(aux, aux_keyring)
@@ -227,7 +264,10 @@ def serve(directory: Path, sock_path: Path, keyring: Any, *, allowed_uids: set[i
     import gc
     gc.collect()
     release_free_heap()
+    if defer and hardening["lock_after_load"]:
+        hardening["memory_locked"] = lock_all(allow_unlocked)
     status = {"index_id": index.index_id, "n_docs": index.n_docs, "loaded_at": time.time(),
+              "words_only": bool(getattr(index, "words_only", False)),
               "load_seconds": round(time.time() - started, 1), "memory": index.memory(),
               **hardening}
     if sock_path.exists():
@@ -256,22 +296,57 @@ def serve(directory: Path, sock_path: Path, keyring: Any, *, allowed_uids: set[i
             sock_path.unlink()
 
 
+def available_gb(path: str = "/proc/meminfo") -> Optional[float]:
+    """The host's MemAvailable in GB (None when it cannot be read: the guard then refuses)."""
+    try:
+        with open(path) as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) / (1 << 20)
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="the sealed search process")
     ap.add_argument("--dir", required=True)
     ap.add_argument("--socket", required=True)
     ap.add_argument("--allowed-uid", type=int, action="append", default=[])
+    ap.add_argument("--allowed-user", action="append", default=[],
+                    help="a user name allowed to query (besides --allowed-uid); unknown: refused")
     ap.add_argument("--aux", help="entity names + ILIKE candidates artifact (aux.py)")
     ap.add_argument("--dev-key-file", help="test provider (PLX_CRYPTO_LOCAL_DEV=1); KMS otherwise")
     ap.add_argument("--allow-unlocked", action="store_true",
                     help="tests only: start even when mlockall fails (reported in status)")
-    ap.add_argument("--follow-dsn", help="keep current from this database (delta segments)")
+    ap.add_argument("--follow-dsn", help="keep current from this database (delta segments); "
+                    "'default': the API's database (PLX_PG_DSN)")
     ap.add_argument("--static", action="store_true",
                     help="tests and copies nothing writes only: serve the build as it is "
                          "(a live database needs --follow-dsn: rows written after the build "
                          "would be missed)")
     ap.add_argument("--follow-every", type=float, help="seconds between catch-ups (60)")
+    ap.add_argument("--min-available-gb", type=float,
+                    help="refuse to load (exit 4) while the host's MemAvailable is under this: "
+                         "the index is locked in memory and cannot be reclaimed")
+    ap.add_argument("--words-only", action="store_true",
+                    help="serve the word list alone: headers, sign bits and vectors not opened")
     args = ap.parse_args(argv)
+    if args.min_available_gb is not None:
+        have = available_gb()
+        if have is None or have < args.min_available_gb:
+            print(f"sealed search: MemAvailable {have} GB is under --min-available-gb "
+                  f"{args.min_available_gb}: not loading (the index would be locked in a box "
+                  "that cannot spare it)", file=sys.stderr, flush=True)
+            return 4
+    import pwd
+    for name in args.allowed_user:
+        try:
+            args.allowed_uid.append(pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            print(f"sealed search: --allowed-user {name!r} is no user on this host",
+                  file=sys.stderr, flush=True)
+            return 3
     follow = pack = None
     if not args.follow_dsn and not args.static:
         print("sealed search: no --follow-dsn: an index that does not follow its database "
@@ -280,7 +355,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 3
     if args.follow_dsn:
         import psycopg
-        dsn = args.follow_dsn
+        # "default": the database the API reads (PLX_PG_DSN, operating.pg.config.dsn)
+        if args.follow_dsn == "default":
+            from operating.pg import config as pg_config
+            dsn = pg_config.dsn()
+        else:
+            dsn = args.follow_dsn
         # a hung connect is the one bound (guardrail 1): the catch-up then fails, said
         follow = lambda: psycopg.connect(dsn, autocommit=True, connect_timeout=10,  # noqa: E731
                                          options="-c default_transaction_read_only=on")
@@ -296,6 +376,7 @@ def main(argv: Optional[list[str]] = None) -> int:
               aux=Path(args.aux) if args.aux else None,
               aux_keyring=keyring_for(Path(args.aux), args.dev_key_file) if args.aux else None,
               follow=follow, pack=pack, interval=args.follow_every,
+              words_only=args.words_only,
               ready=lambda s: print(json.dumps({"ready": True, **{k: s[k] for k in (
                   "index_id", "load_seconds", "memory_locked")}}), flush=True))
     except HardeningError as exc:

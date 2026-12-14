@@ -116,7 +116,8 @@ describe("ask-port bridge", () => {
     expect(formatted).toContain("[Ported context: Chart tile - Late POs by supplier]");
     expect(formatted).toContain("Current value: $142,000");
     expect(formatted).toContain("Apex Supply (Supplier: sup_1)");
-    expect(formatted).toContain("SELECT supplier, COUNT(*) FROM po_lines GROUP BY 1");
+    // the tile's statement is never put into text a person sees (owner 12-09)
+    expect(formatted).not.toContain("SELECT supplier");
     expect(formatted).not.toContain('{"');
   });
 
@@ -283,5 +284,13 @@ describe("ask-port bridge", () => {
     expect(mdAnswer).toContain("Two orders slipped this week.");
     expect(mdAnswer).toContain("**Overdue POs**");
     expect(mdAnswer).toContain("| PO-1 | 4 |");
+  });
+
+  it("copies an email the answer drafted with it: the email travels in its own field, never in the text", () => {
+    const md = answerToMarkdown({
+      direct_answer: "Chase PO5680 first.",
+      email_drafts: [{ to: ["support@mmp.example"], cc: [], subject: "PO 5680 not received", body: "Did it ship?\n\nThanks." }],
+    });
+    expect(md).toBe("Chase PO5680 first.\n\n> **To:** support@mmp.example\n> **Subject:** PO 5680 not received\n>\n> Did it ship?\n>\n> Thanks.");
   });
 });

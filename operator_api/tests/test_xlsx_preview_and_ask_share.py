@@ -2,8 +2,8 @@
 1. Native-Claude multi-tab Excel generator (separate named tabs, stripped Markdown,
    table-only column widths, clean currency formatting, live =SUM totals, no CAD+USD sum,
    structured ``sheets`` parameter on ``plx.make_document``).
-2. ``GET /api/instruct/files/{file_id}/preview`` (authorized reader gets parsed tabs with
-   evaluated =SUM totals; unauthorized reader gets 404).
+2. (The ``/api/instruct/files/{file_id}/preview`` route is gone: the file viewer reads
+   workbooks in the build sandbox, ``operator_api.tests.test_file_viewer``.)
 3. General attachment-PDF research guidance in ``ontology_tools_sql_catalog`` and
    ``simple_ask.system_prompt()`` <= 36,000 chars.
 4. ACL-safe Ask thread sharing (owner shares -> recipient sees authorized turns +
@@ -114,7 +114,7 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
         for sname in sheet_names:
             self.assertLessEqual(len(sname), 31)
             self.assertIsNone(re.search(r"[\[\]:*?/\\]", sname))
-        self.assertIn('fullCalcOnLoad="1"', wb)
+        self.assertNotIn('fullCalcOnLoad="1"', wb)   # no formula to recalculate (no total of ours)
 
         s1 = p["xl/worksheets/sheet2.xml"]
         # Zero raw Markdown headings, bold markers, or backticks leaked into cells
@@ -140,17 +140,13 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
         for w in widths.values():
             self.assertGreaterEqual(w, 10)
             self.assertLessEqual(w, 44)
-        # 2902.650 shown with 2 decimals, not 3
-        amount = re.search(r'<c r="E5"[^>]*>', s1).group(0)
-        self.assertEqual(_fmt(p, amount), "#,##0.00;-#,##0.00")
-        # a live total of the single-currency amounts on sheets 1 and 2, exact
-        self.assertIn("<f>SUBTOTAL(109,E4:E5)</f><v>5677.650</v>", s1)
-        self.assertIn(">Total<", s1)
-        s2 = p["xl/worksheets/sheet3.xml"]
-        self.assertIn("<f>SUBTOTAL(109,C4:C5)</f>", s2)
-        # Mixed currency sheet 3 MUST NOT sum CAD + USD together!
-        s3 = p["xl/worksheets/sheet4.xml"]
-        self.assertNotIn("<f>", s3)
+        # the amount is a number as written (a header word never makes it money)
+        self.assertRegex(s1, r'<c r="E5"[^>]*><v>2902\.650*</v>')
+        # owner 12-08 (rule 11): a total is the writer's to declare; a Markdown table has
+        # none it did not write, so no sheet gets a total row or formula of ours
+        for sheet in ("sheet2", "sheet3", "sheet4"):
+            self.assertNotIn("<f>", p[f"xl/worksheets/{sheet}.xml"], sheet)
+            self.assertNotIn(">Total<", p[f"xl/worksheets/{sheet}.xml"], sheet)
 
     def test_structured_sheets_parameter_on_make_and_make_document_tool(self) -> None:
         backend = MockBackend()
@@ -197,8 +193,9 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
                          ["Read Me", "Revenue Summary", "Units"])
         self.assertEqual(preview["sheets"][1]["title"], "Q4 Revenue by Line")
         self.assertEqual(preview["sheets"][1]["subtitle"], "All amounts in USD")
-        # the live total, shown in the preview
-        self.assertEqual(preview["sheets"][1]["rows"][-1], ["Total", "", "20,900.50"])
+        # bare headers declare no column to total: the rows only, as given
+        self.assertEqual(len(preview["sheets"][1]["rows"]), 2)
+        self.assertNotIn("Total", [r[0] for r in preview["sheets"][1]["rows"]])
         # Leading zero SKU preserved as text
         self.assertEqual(preview["sheets"][2]["rows"][0][0], "00142")
 
@@ -219,7 +216,6 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
         self.assertNotIn("<f>cmd", s1)
         self.assertIn("=HYPERLINK(", s1)
         self.assertIn("=SUM(B3:B4)", s1)
-        # P0 #3: Blank currency cell in row 2 MUST skip auto_totals
         self.assertNotIn(">Total<", s1)
 
         # P0 #3: Non-money headers with uniform currency MUST NOT sum IDs/Counts/Years/Weights/Scores
@@ -231,8 +227,8 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
             "| 1002 | 6 | 12 | 2026 | 30 | 95 | 700.00 | USD |\n"
         )
         s_metrics = _parts(files.make("xlsx", md2))["xl/worksheets/sheet2.xml"]
-        # Only column G (Amount) should be summed, NEVER A..F
-        self.assertEqual(re.findall(r"<f>(.*?)</f>", s_metrics), ["SUBTOTAL(109,G3:G4)"])
+        # no column is summed by its header word (an Amount, a price or an id alike)
+        self.assertEqual(re.findall(r"<f>(.*?)</f>", s_metrics), [])
 
         # P0 #2 & P1 #4: Numeric 0 / 0.0 survive sheets[] via plx.make_document, reserved "History" renamed, control chars stripped
         backend = MockBackend()
@@ -272,22 +268,19 @@ class MultiTabExcelGeneratorTests(unittest.TestCase):
         ET.fromstring(zs1)
         self.assertNotIn("<f>1+1</f>", zs1)
         self.assertNotIn("<f>SUM(A1:A2)</f>", zs1)
-        # the only formula is the total's, on the Balance column
-        self.assertEqual(re.findall(r"<f>(.*?)</f>", zs1), ["SUBTOTAL(109,C3:C4)"])
+        # no formula at all: the writer declared no total (bare headers)
+        self.assertEqual(re.findall(r"<f>(.*?)</f>", zs1), [])
         preview = files.parse_xlsx_preview(zdata, zname, kind="xlsx")
         # 0 and 0.0 preserved (not blank!)
         self.assertEqual(preview["sheets"][1]["rows"][0][1], "0")
         self.assertEqual(preview["sheets"][1]["rows"][0][2], "0.00")
         self.assertEqual(preview["sheets"][1]["rows"][0][3], "=1+1")
 
-        # P1 #4: Too many structured sheets refused
-        with self.assertRaises(files.FileRefused) as ctx:
-            files.make(
-                "xlsx",
-                "",
-                sheets=[{"name": f"S{i}", "headers": ["A"], "rows": [["1"]]} for i in range(21)],
-            )
-        self.assertEqual(ctx.exception.code, "content_size")
+        # owner 12-08: no sheet or row count of ours: every sheet asked for is made
+        many = files.make("xlsx", "", sheets=[{"name": f"S{i}", "headers": ["A"],
+                                                "rows": [["1"]]} for i in range(21)])
+        names = files.parse_xlsx_preview(many, "m.xlsx", kind="xlsx")["sheets"]
+        self.assertGreaterEqual(len([s for s in names if s["name"].startswith("S")]), 21)
 
 
 def _plain_xlsx(grid: bool, filt: bool) -> bytes:
@@ -381,121 +374,6 @@ class HouseWorkbookPreviewShapeTests(unittest.TestCase):
         self.assertNotIn("kind", csv["sheets"][0])
 
 
-class SpreadsheetPreviewRouteTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.guard = _make_guard()
-        self.backend = MockBackend()
-        self.backend.people_guard = lambda: self.guard
-        self.backend.instruct_uploads = files.UploadDesk(None)
-
-        ana_id = fixture_identity("plx", [f"entra:{ANA_OID}"])
-        ben_id = fixture_identity("plx", [f"entra:{BEN_OID}"])
-        self.ana_app = create_app(self.backend, DevAuth(ana_id, mode="mock"), secure_cookie=False)
-        self.ben_app = create_app(self.backend, DevAuth(ben_id, mode="mock"), secure_cookie=False)
-        self.ana = TestClient(self.ana_app, base_url="http://testserver")
-        self.ben = TestClient(self.ben_app, base_url="http://testserver")
-        assert self.ana.post("/api/auth/dev-login", json={}).status_code == 200
-        assert self.ben.post("/api/auth/dev-login", json={}).status_code == 200
-        self.ana_reader = Reader(session=ana_id(), mode="mock", display_name="Ana", email="ana@plx.example")
-
-    def test_authorized_reader_gets_parsed_tabs_and_unauthorized_reader_gets_404(self) -> None:
-        xlsx = files.make(
-            "xlsx",
-            "# Tab One\n| Item | Amount |\n|---|---|\n| A | 100.50 |\n| B | 200.25 |\n\n"
-            "## Tab Two\n| Code | Note |\n|---|---|\n| 0042 | Ready |\n",
-        )
-        row = self.backend.instruct_uploads.prepare(
-            self.ana_reader.key, name="Report.xlsx", kind="xlsx", data=xlsx, target=None,
-        )
-        fid = row["file_id"]
-
-        ok = self.ana.get(f"/api/instruct/files/{fid}/preview")
-        self.assertEqual(ok.status_code, 200)
-        body = ok.json()
-        self.assertEqual(body["name"], "Report.xlsx")
-        self.assertEqual([s["name"] for s in body["sheets"]], ["Read Me", "Tab One", "Tab Two"])
-        self.assertEqual(body["sheets"][1]["rows"][-1], ["Total", "300.75"])
-        self.assertEqual(body["sheets"][2]["rows"][0], ["0042", "Ready"])
-
-        # Another authenticated user MUST NOT access Ana's file
-        denied = self.ben.get(f"/api/instruct/files/{fid}/preview")
-        self.assertEqual(denied.status_code, 404)
-
-        # Non-spreadsheet file returns 422
-        docx = files.make("docx", "# Memo\nHello world.")
-        drow = self.backend.instruct_uploads.prepare(
-            self.ana_reader.key, name="Memo.docx", kind="docx", data=docx, target=None,
-        )
-        self.assertEqual(self.ana.get(f"/api/instruct/files/{drow['file_id']}/preview").status_code, 422)
-
-    def test_preview_handles_malformed_xml_zip_caps_huge_formula_range_dec4_and_csv_kind(self) -> None:
-        # P0 #6: Malformed XML inside xlsx returns 422, NEVER 500
-        bad_buf = io.BytesIO()
-        with zipfile.ZipFile(bad_buf, "w") as zf:
-            zf.writestr("xl/workbook.xml", "<workbook><broken")
-        bad_row = self.backend.instruct_uploads.prepare(
-            self.ana_reader.key, name="Broken.xlsx", kind="xlsx", data=bad_buf.getvalue(), target=None,
-        )
-        self.assertEqual(self.ana.get(f"/api/instruct/files/{bad_row['file_id']}/preview").status_code, 422)
-
-        # P0 #6: Huge formula range =SUM(B2:B1048576) evaluates sparsely & safely without OOM/hang
-        # P1 #6: dec4 (0.0000) formatted with 4 decimal places (checked before 0.000)
-        wb_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
-            ' xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
-            '<sheets><sheet name="Rates" sheetId="1" r:id="rId1"/></sheets></workbook>'
-        )
-        rels_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="../xl/worksheets/sheet1.xml"/>'
-            '</Relationships>'
-        )
-        styles_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            '<numFmts count="1"><numFmt numFmtId="170" formatCode="0.0000"/></numFmts>'
-            '<cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="170"/></cellXfs>'
-            '</styleSheet>'
-        )
-        sheet_xml = (
-            '<?xml version="1.0" encoding="UTF-8"?>'
-            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            '<sheetData>'
-            '<row r="1"><c r="A1" t="inlineStr"><is><t>Item</t></is></c><c r="B1" t="inlineStr"><is><t>Rate</t></is></c></row>'
-            '<row r="2"><c r="A2" t="inlineStr"><is><t>FX</t></is></c><c r="B2" s="1"><v>1.2345</v></c></row>'
-            '<row r="3"><c r="A3" t="inlineStr"><is><t>Total</t></is></c><c r="B3" s="1"><f>SUM(B2:B1048576)</f></c></row>'
-            '</sheetData></worksheet>'
-        )
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("xl/workbook.xml", wb_xml)
-            zf.writestr("xl/_rels/workbook.xml.rels", rels_xml)
-            zf.writestr("xl/styles.xml", styles_xml)
-            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
-        prev = files.parse_xlsx_preview(buf.getvalue(), "Rates.xlsx", kind="xlsx")
-        self.assertEqual(prev["sheets"][0]["rows"][0], ["FX", "1.2345"])
-        self.assertEqual(prev["sheets"][0]["rows"][1], ["Total", "1.2345"])
-
-        # P0 #6: Oversized member rejected with ValueError -> 422
-        bomb_buf = io.BytesIO()
-        with zipfile.ZipFile(bomb_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("xl/workbook.xml", " " * (files._PREVIEW_MAX_MEMBER_BYTES + 1024))
-        bomb_row = self.backend.instruct_uploads.prepare(
-            self.ana_reader.key, name="Bomb.xlsx", kind="xlsx", data=bomb_buf.getvalue(), target=None,
-        )
-        self.assertEqual(self.ana.get(f"/api/instruct/files/{bomb_row['file_id']}/preview").status_code, 422)
-
-        # P1 #6: CSV without .csv suffix previews when kind="csv"
-        csv_row = self.backend.instruct_uploads.prepare(
-            self.ana_reader.key, name="export-without-ext", kind="csv", data=b"ColA,ColB\n1,2\n", target=None,
-        )
-        csv_res = self.ana.get(f"/api/instruct/files/{csv_row['file_id']}/preview")
-        self.assertEqual(csv_res.status_code, 200)
-        self.assertEqual(csv_res.json()["sheets"][0]["headers"], ["ColA", "ColB"])
-
-
 class AttachmentCatalogGuidanceTests(unittest.TestCase):
     def test_catalog_guides_attachment_pdf_research(self) -> None:
         d = catalog._dictionary()
@@ -539,7 +417,8 @@ class AskThreadSharingTests(unittest.TestCase):
 
         # Per-reader source ACL check enforced by kept_turns:
         # "graph-mail://ana-private/1" is ONLY readable by Ana; "erp://po/100" is readable by Ana and Ben.
-        def fake_ask_withheld(who: Reader, handles, *, answer=None, rechecked=None, budget=None):
+        def fake_ask_withheld(who: Reader, handles, *, answer=None, rechecked=None, budget=None,
+                              shared_owner_key=None):
             for h in handles or ():
                 if "ana-private" in str(h) and ANA_OID not in who.key:
                     return "withheld"
@@ -600,6 +479,41 @@ class AskThreadSharingTests(unittest.TestCase):
                 "facts": [{"text": "Private mail", "sources": [{"handle": "graph-mail://ana-private/1", "system": "Email", "label": "Inbox"}]}],
             },
         )
+
+    def test_shared_saved_row_keeps_its_place_and_only_the_owner_can_open_it(self):
+        from operator_api.serving import open_url
+        row = "sql://" + "1a" * 10 + "#saved=0.0." + "b" * 64
+        record = "erp://po/100"
+        self.backend.work_log.record(
+            self.ana_reader, kind="ask", verb="asked", title="Two sources",
+            thread=self.thread, source="ask", source_id="ans_3",
+            detail={"question": "Two sources", "conversation_id": self.conv_id,
+                    "answer_id": "ans_3", "outcome": "answered", "latency_ms": 110,
+                    "direct_answer": "PO 100 is open.", "evidence": [
+                        {"handle": row, "system": "Query", "kind": "Saved query row",
+                         "title": "Saved query row · PO 100", "open_url": open_url(row),
+                         "opens_copy": True, "copy_label": "Saved query row"},
+                        {"handle": record, "system": "BC", "kind": "Purchase order",
+                         "title": "PO 100", "open_url": open_url(record)}]})
+        self.assertEqual(self.ana.post(f"/api/ask/chats/{self.conv_id}/share",
+                                      json={"to": view_as.key_of(BEN_OID)}).status_code, 200)
+
+        def cards(client):
+            reply = client.get(f"/api/work-log/threads/{self.thread}")
+            self.assertEqual(reply.status_code, 200)
+            return reply.json()["resume"]["turns"][-1]["answer"]["evidence"]
+
+        shared = cards(self.ben)
+        self.assertEqual([c["handle"] for c in shared], [row, record])
+        self.assertEqual(shared[0]["title"], "Saved query row · PO 100")
+        self.assertFalse(shared[0]["can_open"])
+        self.assertIsNone(shared[0]["open_url"])
+        self.assertFalse(shared[0]["opens_copy"])
+        self.assertIsNone(shared[0]["copy_label"])
+        self.assertEqual(shared[1]["open_url"], open_url(record))
+        owner = cards(self.ana)
+        self.assertEqual(owner[0]["open_url"], open_url(row))
+        self.assertIsNot(owner[0].get("can_open"), False)
 
     def test_full_acl_safe_share_lifecycle(self) -> None:
         ben_key = view_as.key_of(BEN_OID)

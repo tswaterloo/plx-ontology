@@ -171,25 +171,27 @@ class LevelsAreNeverAddedUpTest(unittest.TestCase):
                          _daily_rows(3))
             self.assertIsNone(ch.parse({"kind": "line", "x": "day", "y": ["v"], **bad}))
 
-    def test_a_snapshot_measure_is_never_added_up_whatever_the_chart_says(self):
+    def test_the_model_says_what_a_series_is_over_time_and_no_catalogue_overrides_it(self):
+        """WHO DECIDES (owner 12-08): what a series is over time is the model's word on the
+        chart (``over_time`` with its reason), even over a catalogue measure's result; the host
+        draws what was said and keeps it on the spec, so a pinned tile draws the same."""
         rows = _daily_rows(336, value="1000")
         events = [{"type": "tool_call", "name": "plx.sql", "is_error": False,
                    "arguments": {"measure": "ar_trend", "by": "day"},
                    "result": {"result": "sql://ar1", "columns": ["day", "open_ar"],
                               "rows": [{"cells": r} for r in rows]}}]
-        text = ('```chart {"type": "line", "result": "sql://ar1", "x": "day", '
-                '"y": ["open_ar"], "over_time": "flow", "over_time_why": "it is money"}\n```')
-        _, drawn = ch.blocks(text, events)
-        self.assertEqual(len(drawn), 1)
-        out = drawn[0]
-        self.assertEqual(set(out["series"][0]["values"]), {1000.0})
-        self.assertIn("point-in-time snapshot", out["aggregation"])
-        # the drawn spec carries the correction, so a pinned tile keeps it
-        self.assertEqual(out["spec"]["over_time"], {"open_ar": "level"})
-        self.assertIsNone(ch.build(out["spec"], ("day", "open_ar"), rows).get("measure"))
-        self.assertEqual(set(ch.build(out["spec"], ("day", "open_ar"), rows)
-                             ["series"][0]["values"]), {1000.0})
-        m.AskChart(**out)
+        for said in ("level", "flow"):
+            with self.subTest(said=said):
+                text = ('```chart {"type": "line", "result": "sql://ar1", "x": "day", '
+                        f'"y": ["open_ar"], "over_time": "{said}", "over_time_why": "the model read it"}}\n```')
+                _, drawn = ch.blocks(text, events)
+                self.assertEqual(len(drawn), 1)
+                out = drawn[0]
+                self.assertEqual(out["spec"]["over_time"], {"open_ar": said})
+                self.assertNotIn("measure", out)
+                again = ch.build(out["spec"], ("day", "open_ar"), rows)
+                self.assertEqual(again["series"], out["series"])
+                m.AskChart(**out)
 
 
 class CitedProfileMetadataTest(unittest.TestCase):

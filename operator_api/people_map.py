@@ -186,7 +186,8 @@ def prompt_for(evidence: pe.Evidence, notes: Sequence[Mapping[str, Any]], *,
                             "by_the_person": n["source"] == "person",
                             "disputed_by_the_person": bool(n.get("outranked_by")),
                             "faded": bool(n.get("faded_at")),
-                            "supported_through": n.get("supported_at")} for n in notes],
+                            "supported_through": n.get("supported_at")} for n in notes
+                           if not n.get("retired_at")],
         "evidence": items,
         "left_out": evidence.withheld,
         "alert_types": alert_types()}
@@ -379,6 +380,32 @@ def staff(conn: Any) -> list[dict[str, Any]]:
         return [dict(zip(cols, r)) for r in cur.fetchall()]
 
 
+def with_aliases(store: nb.NotebookStore, people: Sequence[pe.Person]) -> dict[str, int]:
+    """Add to each person's identity forms the other addresses the company's access workbook
+    says are theirs (``org_document.aliases``), each with its basis as the model reads it;
+    an address that is already another person's form is not added (counted)."""
+    from . import org_document
+    try:
+        extra = org_document.aliases(store)
+    except Exception as exc:  # noqa: BLE001 - said in the run's result; forms stay as they were
+        LOG.warning("people map: aliases unreadable (%s)", type(exc).__name__)
+        return {"added": 0, "unreadable": 1}
+    held = {form: p.oid for p in people for form, _ in p.forms}
+    added = taken = 0
+    for p in people:
+        for address, basis in extra.get(p.oid, ()):
+            owner = held.get(address)
+            if owner == p.oid:
+                continue
+            if owner is not None:
+                taken += 1
+                continue
+            p.forms.append((address, basis))
+            held[address] = p.oid
+            added += 1
+    return {"added": added, "another_persons": taken}
+
+
 def study(store: nb.NotebookStore, conn: Any, people: Sequence[pe.Person], *,
           model: Callable[[str], tuple[dict[str, Any], dict[str, Any]]], guard: Any,
           now: Optional[datetime] = None, chars: Optional[int] = None,
@@ -390,7 +417,8 @@ def study(store: nb.NotebookStore, conn: Any, people: Sequence[pe.Person], *,
     now = now or datetime.now(timezone.utc)
     chars = chars or int(os.environ.get(CHARS_ENV) or DEFAULT_CHARS)
     result: dict[str, Any] = {"people": len(people), "asked": 0, "unchanged": 0, "failed": 0,
-                              "cost_usd": 0.0, "by_person": {}}
+                              "cost_usd": 0.0, "by_person": {},
+                              "aliases": with_aliases(store, people)}
     # who has read through when: those read before are read from there
     marks = {p.oid: (store.person(p.oid) or {}).get("read_through") for p in people}
     first = [p for p in people if not marks[p.oid]]
@@ -535,7 +563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             store.close()
         print(json.dumps({**{k: ran[k] for k in ("people", "asked", "unchanged", "failed",
-                                                 "cost_usd")}, "left_out": skipped}))
+                                                 "cost_usd", "aliases")}, "left_out": skipped}))
         return 0 if not ran["failed"] else 1
     except pe.EvidenceUnavailable as unavailable:
         print(json.dumps({"status": "blocked", "reason": str(unavailable)}))

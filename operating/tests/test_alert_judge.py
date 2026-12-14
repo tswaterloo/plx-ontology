@@ -47,7 +47,7 @@ class Reply:
 
 
 def keep_all(system, prompt):
-    if system == aj.SHORTLIST_SYSTEM:
+    if system in (aj.SHORTLIST_SYSTEM, aj.SHORTLIST_FIRST):
         return json.dumps({"keep": [{"id": i, "note": "n"} for i in
                                     re.findall(r"^\[([CG]\d+)\]", prompt, re.M)]})
     ids = re.findall(r"^\[([CG]\d+)\]", prompt, re.M)
@@ -211,6 +211,60 @@ class EveryChangeIsJudgedAndNothingIsCalledForNothing(unittest.TestCase):
         self.assertEqual((g.status, len(call.seen)), ("nothing_kept", 1))
         out = aj.judge_person(PERSON, kept, call=call, notes=None, open_now=[], since=None)
         self.assertEqual((out.status, len(call.seen)), ("nothing_kept", 1))
+
+
+class SmallModelFirstStrongWhenUnsure(unittest.TestCase):
+    """Cost (owner 12-09): a small model reads every change first and names what it could
+    not tell; only those lines go to the strong model, whose reading stands. Nothing forces
+    "sure": an unsure reading with no strong model stands and is counted, never silent."""
+
+    def setUp(self):
+        self.lines = aj.lines_of(aj.visible(
+            [change(1), change(2, deltas={"total": ("5", "6")}),
+             change(3, deltas={"total": ("7", "8")})], Door()))
+
+    def first(self, system, prompt):
+        ids = re.findall(r"^\[(C\d+)\]", prompt, re.M)
+        if system == aj.SHORTLIST_FIRST:
+            # C1 kept, C2 plainly not, C3 unsure
+            return json.dumps({"keep": [{"id": "C1", "note": "n"}], "unsure": ["C3"]})
+        self.assertEqual(system, aj.FIRST)
+        return json.dumps({"alerts": [{"about": [i], "title": "t", "why": "small " + i,
+                                       "sure": i == "C1"} for i in ids if i != "C3"],
+                           "unsure": [i for i in ids if i == "C3"]})
+
+    def strong(self, system, prompt):
+        ids = re.findall(r"^\[(C\d+)\]", prompt, re.M)
+        if system == aj.SHORTLIST_SYSTEM:
+            return json.dumps({"keep": [{"id": i, "note": "strong"} for i in ids]})
+        self.assertEqual(system, aj.SYSTEM)
+        return json.dumps({"alerts": [{"about": [i], "title": "t", "why": "strong " + i}
+                                      for i in ids]})
+
+    def test_only_what_the_small_model_was_unsure_of_reaches_the_strong_model(self):
+        small, big = Reply(self.first, "0.001"), Reply(self.strong, "0.05")
+        kept, g = aj.shortlist(self.lines, call=small, since=None, strong=big)
+        self.assertEqual(sorted(ln.id for ln in kept), ["C1", "C3"])
+        self.assertEqual((g.calls, g.strong_calls, g.strong_lines), (2, 1, 1))
+        self.assertEqual(re.findall(r"^\[(C\d+)\]", big.seen[0][1], re.M), ["C3"])
+        stored = []
+        out = aj.judge_person(PERSON, kept, call=small, notes=[], open_now=[], since=None,
+                              write=lambda v: (stored.extend(v.alerts), (0, 0))[1],
+                              strong=big)
+        # C1 the small model was sure of; C3 it could not decide: the strong model's
+        self.assertEqual(sorted((a["lines"][0].id, a["why"]) for a in stored),
+                         [("C1", "small C1"), ("C3", "strong C3")])
+        self.assertEqual(re.findall(r"^\[(C\d+)\]", big.seen[-1][1], re.M), ["C3"])
+        self.assertEqual((out.strong_calls, out.strong_lines, out.alerts), (1, 1, 2))
+        self.assertEqual(str(g.cost_usd + out.cost_usd), "0.102")
+
+    def test_no_strong_model_the_first_reading_stands_and_is_counted(self):
+        small = Reply(self.first)
+        kept, g = aj.shortlist(self.lines, call=small, since=None)
+        self.assertEqual(([ln.id for ln in kept], g.strong_unavailable), (["C1"], 1))
+        out = aj.judge_person(PERSON, self.lines, call=small, notes=[], open_now=[],
+                              since=None, write=lambda v: (0, 0))
+        self.assertEqual((out.alerts, out.strong_unavailable), (2, 2))   # C2 not sure, C3 undecided
 
 
 class Notes(unittest.TestCase):

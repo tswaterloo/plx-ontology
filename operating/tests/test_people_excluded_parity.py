@@ -250,13 +250,17 @@ class PeopleExcludedParityTests(_Answers, unittest.TestCase):
                         for h, _o, _k in cls.served if h.startswith("graph-mail://")]
 
     def test_the_build_decides_each_kind_of_version(self):
-        # the excluded mailbox's message (own unit, by its unit and by its mailbox), the
-        # undecided copy, the copy to finance and its attachment, the uncaptured Teams one
+        # the excluded mailbox's message (own unit, by its unit and by its mailbox) and the
+        # uncaptured Teams one; the undecided copy, the copy to finance and its attachment
+        # (two objects) are read like any other
         self.assertEqual((self.result["handles"], set(self.result["by_reason"])),
-                         (5, {"own_unit", "participant", "uncaptured"}), self.result)
-        self.assertEqual(self.result["objects"], 6)   # the attachment backs two objects
+                         (2, {"own_unit", "uncaptured"}), self.result)
+        self.assertEqual(self.result["objects"], 2)
         rows = _rows(self.dsn)
-        self.assertIn("Document:carried-copy", {o for _h, o, _r in rows})
+        self.assertNotIn("Document:carried-copy", {o for _h, o, _r in rows})
+        self.assertFalse({h for h, _o, _r in rows} & {
+            h for h, _o, _k in self.served if "MSG-EXC" in h or "MSG-UND" in h
+            or "ATT-EXC" in h})
         self.assertNotIn(self.person, {h for h, _o, _r in rows})
         self.assertFalse(people_excluded.decides(self.person))
         self.assertEqual(self.set.exclusion,
@@ -267,7 +271,7 @@ class PeopleExcludedParityTests(_Answers, unittest.TestCase):
         # the fixture holds both answers (no vacuous parity)
         self.assertTrue(any(old.values()) and not all(old.values()), old)
         self.assertEqual(sum(1 for h, ok in old.items()
-                             if ok and "#" not in h and h.startswith("graph-mail://1")), 1 + MORE)
+                             if ok and "#" not in h and h.startswith("graph-mail://1")), 3 + MORE)
         new = self.answers(full=True, use_set=True, actor=FULL)
         self.maxDiff = None
         self.assertEqual(new, old)
@@ -373,28 +377,6 @@ class PeopleExcludedParityTests(_Answers, unittest.TestCase):
                 pg.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, "
                            "objects, handles, covered_ver) VALUES (%s, %s, %s, %s, %s)", state)
 
-    def test_a_carried_attachment_takes_its_members_and_pages_by_index_alone(self):
-        import psycopg
-        head = "graph-mail://box/M@C#attachment=A&sha256=ab"
-        mine = [head, head + "&page=2", head + "&member=x.pdf", head + "&member=x.pdf&page=1"]
-        others = [head + "c", head[:-1], "graph-mail://box/M@C#attachment=B&sha256=ab",
-                  head.replace("&sha256", "%sha256"), "graph-mail://box/M@C"]
-        with psycopg.connect(self.dsn) as pg:
-            self.assertTrue(people_excluded.byte_ordered(pg))
-            for n, handle in enumerate(mine + others, 10_000):
-                pg.execute("INSERT INTO ontology.object_versions (ver, object_id, l1_handle, "
-                           "digest, lineage, markings, recorded_at) VALUES (%s, %s, %s, 'd', "
-                           "'graph_mail', '[]', '2026-01-01')", (n, f"O:{n}", handle))
-            with mock.patch.object(people_excluded, "CARRIED_BATCH", 1):
-                got = people_excluded.carried_versions(pg.cursor(), [head, "graph-mail://none"])
-            pg.execute("SET enable_seqscan = off")   # usable index: the planner takes it
-            plan = "\n".join(r[0] for r in pg.execute(
-                "EXPLAIN " + people_excluded._CARRIED_SQL.replace("%s", "ARRAY['x']"),
-            ).fetchall())
-            pg.rollback()
-        self.assertEqual(sorted(h for h, _o in got), sorted(mine))
-        self.assertNotIn("Seq Scan on object_versions", plan)
-
     def test_another_list_or_another_form_is_left_to_the_python_gate(self):
         import psycopg
         tag = people_excluded.reader_key(("people-excluded", self.set.exclusion))
@@ -449,13 +431,11 @@ class PeopleExcludedFreshnessTests(_Answers, unittest.TestCase):
                                     "FROM ontology.people_excluded_state").fetchone())
         cls.covered = cls.built[1][4]
         assert cls.covered == len(old), cls.built
-        # after the build: the delta captures and serves new mail, one copied to the
-        # excluded finance mailbox (with an attachment), one cleared; and a newer version
-        # of a message the set already decided as cleared
-        graph.put(BOX_A, "MSG-NEW-EXC", "CK-NEW-EXC", subject="New, copied to finance",
+        # after the build: the delta captures and serves new mail, one in the excluded
+        # finance mailbox (its own unit, with an attachment), one cleared; and a newer
+        # version of a message the set already decided as cleared
+        graph.put(BOX_B, "MSG-NEW-EXC", "CK-NEW-EXC", subject="New, in the finance mailbox",
                   attachments=[file_attachment("ATT-NEW")])
-        graph.messages[BOX_A]["MSG-NEW-EXC"]["ccRecipients"] = [
-            {"emailAddress": {"address": UPN_B}}]
         graph.put(BOX_A, "MSG-NEW-OK", "CK-NEW-OK", subject="New, cleared")
         assert capture.run(SCOPE)["complete"]
         known = {h for h, _o, _k in old}
@@ -514,7 +494,7 @@ class PeopleExcludedFreshnessTests(_Answers, unittest.TestCase):
     def test_mail_served_after_the_build_is_decided_by_the_old_gate(self):
         self.assertEqual(self.set.covered_ver, self.covered)
         old = self.answers(full=False, use_set=False, actor=FULL)
-        # the new copy to finance and its attachment are withheld, the new cleared one
+        # the new finance-mailbox message and its attachment are withheld, the new cleared one
         # is not (no vacuous parity)
         self.assertEqual({h: old[h] for h in self.new_handles},
                          {h: "MSG-NEW-OK" in h for h in self.new_handles})
@@ -541,8 +521,10 @@ class PeopleExcludedFreshnessTests(_Answers, unittest.TestCase):
         rows, state = self.state_now()
         self.assertEqual(state[0], top)
         exc = {h for h in self.new_handles if "MSG-NEW-EXC" in h}
-        self.assertEqual(len(exc), 2)   # the copy to finance and its attachment
-        self.assertEqual({h for h, _o, r in rows if r == "participant"}, exc)
+        self.assertEqual(len(exc), 2)   # the finance mailbox's message and its attachment
+        self.assertEqual({h: r for h, _o, r in rows if h in exc},
+                         dict.fromkeys(exc, "own_unit"))
+        self.assertNotIn("rule_stale", got)
         self.assertEqual(state[2], len({h for h, _o, _r in rows}))
         self.set = _loaded(self.dsn)
         new = self.answers(full=True, use_set=True, actor=FULL)

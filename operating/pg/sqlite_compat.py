@@ -1488,8 +1488,12 @@ class PgCompatConnection:
                 conn.close()
             except Exception:  # noqa: BLE001 - already gone
                 pass
-        if not self._lock.acquire(blocking=False):
-            return   # a statement runs on it
+        # SessionBudget.take also reaps synchronously, e.g. when a gate callback
+        # opens a second login. Between SQL rounds the first session looks idle to
+        # Postgres, but the caller still holds a cursor. An RLock lets that same
+        # thread acquire it again, so check ownership before the nonblocking try.
+        if self._lock._is_owned() or not self._lock.acquire(blocking=False):
+            return
         try:
             conn = self._conn
             if (self._closed or self._released or conn.closed or now - self._used < keep
@@ -1946,8 +1950,13 @@ class PgCompatConnection:
                     raise
 
     def close(self) -> None:
-        self._closed = True
-        self._conn.close()
+        # Evicting a reader must wait for the same critical section as a read
+        # or a reap. Closing a psycopg connection frees the native PGconn.
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._conn.close()
         with self._streams_lock:
             idle, self._streams = self._streams, []
             self._streams_open -= len(idle)

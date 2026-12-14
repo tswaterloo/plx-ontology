@@ -70,7 +70,7 @@ def _cell(value: Any, *, prop: str = "x", num: Any = None, currency: str | None 
           unit: str | None = None, handle: str = "test://h") -> bv.Cell:
     return bv.Cell(
         value=value, num=num, currency=currency, field_path=prop,
-        rank=1, marks="[]", handle=handle, unit=unit, tax_basis=None, lineage="test")
+        recorded_at=None, marks="[]", handle=handle, unit=unit, tax_basis=None, lineage="test")
 
 
 class BusinessViewsDataIntegrityTest(unittest.TestCase):
@@ -286,7 +286,7 @@ class BusinessViewsDataIntegrityTest(unittest.TestCase):
         def cell(value: Any, lineage: str, handle: str, *, currency: str | None = None,
                  unit: str | None = None) -> bv.Cell:
             num = Decimal(str(value)) if isinstance(value, (int, float, Decimal)) else None
-            return bv.Cell(value=value, num=num, currency=currency, field_path="row.x", rank=1,
+            return bv.Cell(value=value, num=num, currency=currency, field_path="row.x", recorded_at=None,
                            marks="[]", handle=handle, unit=unit, tax_basis=None,
                            lineage=lineage)
 
@@ -396,19 +396,16 @@ class BusinessViewsDataIntegrityTest(unittest.TestCase):
         head = bv.VIEWS["purchase_orders"].build(rd, self.AS_OF)
         (row,) = list(head)
         # line b is a migrated copy of 600 whose FileMaker twin states 20: no origin line checks
-        # it, so it has no trusted price (NULL; the source's figures are kept apart) and the
-        # order has no lines total (never a sum over it), its header stands and the
-        # disagreement is unknown, not false
+        # it, so its stated figures are served as stated with amount_basis migrated_unverified
+        # beside them (they may be an extended amount), and the order's lines total is their sum
+        # said unverified; the header's own total stands beside it, neither chosen
         b = lines[lp["b"].object_id]
         self.assertEqual((b.values["unit_price"], b.values["line_total"], b.values["amount_basis"]),
-                         (None, None, "migrated_unverified"))
-        self.assertEqual((b.values["stated_unit_price"], b.values["stated_line_total"]),
-                         (Decimal("5.99"), Decimal("3594")))
-        self.assertEqual((a.values["stated_unit_price"], a.values["stated_line_total"]), (None, None))
-        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"],
-                          row.values["lines_basis"]), (None, None, "unverified"))
-        self.assertEqual((row.values["total"], row.values["header_lines_differ"]),
-                         (Decimal("3135.75"), None))
+                         (Decimal("5.99"), Decimal("3594"), "migrated_unverified"))
+        self.assertNotIn("stated_unit_price", b.values)
+        self.assertEqual(row.values["lines_basis"], "unverified")
+        self.assertIsNotNone(row.values["lines_total"])
+        self.assertEqual(row.values["total"], Decimal("3135.75"))
 
     def test_sales_order_lines_uom_falls_back_to_ordered_quantity_unit(self) -> None:
         cust = _rec("Customer:portal.sage_ar_customer:1", "Customer",
@@ -461,7 +458,7 @@ class InvoiceRemainingFromItsReceivable(unittest.TestCase):
 
     @staticmethod
     def cell(value):
-        return bv.Cell(value=value, num=None, currency=None, field_path="f", rank=0, marks="[]",
+        return bv.Cell(value=value, num=None, currency=None, field_path="f", recorded_at=None, marks="[]",
                        handle="h")
 
     def rec(self, oid, number, code, paid, due, kind="1"):

@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX generic records follower, every 30 minutes (reads only what the deltas changed since its last run)
+
+[Timer]
+OnBootSec=20min
+OnCalendar=*:22/30
+Persistent=true
+RandomizedDelaySec=60
+
+[Install]
+WantedBy=timers.target

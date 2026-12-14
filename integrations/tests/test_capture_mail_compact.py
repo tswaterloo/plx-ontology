@@ -59,10 +59,19 @@ def forms(store, digest):
             for suffix in ("", ct.COMPRESSED_SUFFIX, ct.DROPPED_SUFFIX)}
 
 
+def _mail_tempdir():
+    """Keep test captures outside Git even when the host marks its temp root as a checkout."""
+    try:
+        root = capture_mail_scope.assert_outside_git(tempfile.gettempdir())
+    except capture_mail_scope.CaptureError:
+        root = capture_mail_scope.assert_outside_git("/var/tmp")
+    return tempfile.TemporaryDirectory(dir=root)
+
+
 class CompactCase(unittest.TestCase):
     def setUp(self):
         os.environ.pop("PLX_WORKBENCH_API_KEY", None)
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = _mail_tempdir()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name) / "state"
         self.graph = tm.FakeGraph()
@@ -926,7 +935,7 @@ class CardinalityTests(CompactCase):
     def tearDown_store(self):
         self.store.close()
         self.tmp.cleanup()
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = _mail_tempdir()
         self.state = Path(self.tmp.name) / "state"
         self.graph = tm.FakeGraph()
         self.store = MailCaptureStore(self.state, clock=tm.Clock())

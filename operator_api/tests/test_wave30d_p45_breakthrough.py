@@ -10,7 +10,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from operating import measure_exclusions as me
 from operating import measures as ms
 from operating import name_finder
 from operating import ontology_tools_sql as sqlt
@@ -28,17 +27,18 @@ ROOT = Path(__file__).resolve().parents[2]
 
 class MeasureExclusionsSurfacingTests(unittest.TestCase):
     def test_measures_json_defaults_unchanged(self) -> None:
-        # not_live and bc_pilot stay off in every measure (left out, said beside): 12-05
-        # (988c024dc9) one default for BC pilot records, orders and invoices alike, counted in
-        # only when a reader asks (the parameter on), then flagged
+        # nothing_outstanding stays off in every measure (left out, said beside); bc_pilot is on
+        # (12-09): one default for BC pilot records, orders and invoices alike, counted in and
+        # flagged, left out only when a reader asks (the parameter off)
         po_measures = {"late_purchase_orders", "open_purchase_orders", "purchases_ordered",
                        "purchase_orders_placed", "purchases_by_category"}
         seen = set()
         for mid, entry in ms.base_measures().items():
             for p in ms.parameters_of(entry):
-                if p.get("id") in ("not_live", "bc_pilot"):
+                if p.get("id") == "nothing_outstanding":
                     self.assertFalse(p.get("default", False), (mid, p["id"]))
                 if p.get("id") == "bc_pilot":
+                    self.assertTrue(p.get("default", False), (mid, p["id"]))
                     seen.add(mid)
         self.assertLessEqual(po_measures, seen)
 
@@ -73,21 +73,6 @@ class MeasureExclusionsSurfacingTests(unittest.TestCase):
         )
         self.assertEqual(reordered["n"], 7)
         self.assertEqual(reordered["value"], {"CAD": "500.00", "USD": "250.00"})
-
-    def test_exclusion_note_surfaces_bc_pilot_and_not_live_hints(self) -> None:
-        note = me.exclusion_note(
-            [
-                {"parameter": "bc_pilot", "n": 12},
-                {"parameter": "not_live", "n": 5},
-            ],
-            grouped=True,
-        )
-        assert note is not None
-        self.assertIn("bc_pilot excluded 12 row(s) from this grouped ranking", note)
-        self.assertIn("parameters={'bc_pilot': true}", note)
-        self.assertIn("not_live excluded 5 open-status row(s) from this grouped ranking", note)
-        self.assertIn("parameters={'not_live': true}", note)
-        self.assertIsNone(me.exclusion_note([{"parameter": "bc_pilot", "n": 0}], grouped=True))
 
 
 class ProjectSourcesAndMCProjectViewTests(unittest.TestCase):
@@ -475,7 +460,9 @@ class CertificatesOfAnalysisViewTests(unittest.TestCase):
                     return {"SalesOrder:1": [("Customer:1", "[]")]}
                 return {}
 
-        with mock.patch.object(bvce, "_doc_records", return_value={"CertificateOfAnalysis:1": coa}), \
+        # d092bd347e: an order's supplier through its Sage PO invoices is its own read; none here
+        with mock.patch.object(bvce, "billed_suppliers", return_value={}), \
+                mock.patch.object(bvce, "_doc_records", return_value={"CertificateOfAnalysis:1": coa}), \
                 mock.patch.object(bvce, "_doc_clusters", return_value=[bv.Thing([coa])]), \
                 mock.patch.object(bvce, "supplier_things", return_value=({"Supplier:1": sup}, {"Supplier:1": bv.Thing([sup])})), \
                 mock.patch.object(bvce, "customer_things", return_value=({"Customer:1": cust}, {"Customer:1": bv.Thing([cust])})), \
@@ -535,7 +522,9 @@ class CertificatesOfAnalysisViewTests(unittest.TestCase):
                     return {"SalesOrder:2": [("Customer:2", "[]")]}
                 return {}
 
-        with mock.patch.object(bvce, "_doc_records", return_value={"CertificateOfAnalysis:2": coa}), \
+        # d092bd347e: an order's supplier through its Sage PO invoices is its own read; none here
+        with mock.patch.object(bvce, "billed_suppliers", return_value={}), \
+                mock.patch.object(bvce, "_doc_records", return_value={"CertificateOfAnalysis:2": coa}), \
                 mock.patch.object(bvce, "_doc_clusters", return_value=[bv.Thing([coa])]), \
                 mock.patch.object(bvce, "supplier_things", return_value=({"Supplier:2": sup}, {"Supplier:2": bv.Thing([sup])})), \
                 mock.patch.object(bvce, "customer_things", return_value=({"Customer:2": cust}, {"Customer:2": bv.Thing([cust])})), \
@@ -566,11 +555,12 @@ class CertificatesOfAnalysisViewTests(unittest.TestCase):
         seen_sqls: list[str] = []
         tool = sqlt.SqlTool(SimpleNamespace())
 
-        def fake_inner_call(self_t, args, actor):
+        def fake_inner_call(self_t, args, actor, internal=False):
             if "sql" in args:
+                self.assertIs(internal, True)
                 seen_sqls.append(args["sql"])
                 return {"columns": ["kind"], "rows": [], "scope": "names"}
-            return orig_call(self_t, args, actor)
+            return orig_call(self_t, args, actor, internal=internal)
 
         orig_call = sqlt.SqlTool._call
         with mock.patch.object(tool, "_reader", return_value=(None, None)), \

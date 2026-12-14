@@ -367,7 +367,7 @@ class _Mail:
         to = [*_addresses(_words(entry, "to_addresses")),
               *_addresses(_words(entry, "cc_addresses"))]
         ours = self.internal(sender)
-        if any(self.internal(a) and not self.people.identity_clear(a) for a in (sender, *to)):
+        if any(self.internal(a) and not self.people.participant_clear(a) for a in (sender, *to)):
             self.skipped["participants_not_cleared"] += 1
             return None
         if not ours and AUTOMATED.search(sender):

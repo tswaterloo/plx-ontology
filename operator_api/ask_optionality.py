@@ -9,8 +9,7 @@ external MCP tools (including Genie MCP), and Ask routing stay aligned:
   `/playbook`, `/mcp`)
 - Playbooks & Skills across Purchasing, Sales, Quality, Operations, Finance, Exec
   (combining case playbooks from ``operating.playbooks``, operational alert playbooks
-  from ``operating.alert_playbooks``, template kinds from ``operator_api.templates``,
-  and governed measures from ``operating.measures``)
+  from ``operating.alert_playbooks`` and template kinds from ``operator_api.templates``)
 - MCP & enterprise data sources (`erp`, `mission_control`, `portal`, `mail`,
   `teams`, `sharepoint`, `meetings`, `genie_mcp`)
 - Multi-view Display Formats (`brief`, `table`, `chart`, `cards`, `timeline`, `evidence`)
@@ -207,15 +206,15 @@ MCP_SOURCES: tuple[dict[str, Any], ...] = (
     },
     {
         "id": "genie_mcp",
-        "label": "Databricks Genie MCP",
+        "label": "Genie MCP",
         "short_label": "Genie MCP",
         "group": "Analytics",
-        "description": "Governed KPIs, variance drivers, period comparisons, and forecasts.",
+        "description": "The business views and your own SQL over them, read as you; what a "
+                       "figure means is worked out from the data, never a formula catalogue.",
         "default_enabled": True,
         "read_only": True,
         "tools": [
-            "genie_list_measures",
-            "genie_run_measure",
+            "genie_sql",
             "genie_list_views",
             "genie_space_context",
         ],
@@ -748,13 +747,14 @@ def _dynamic_case_playbooks() -> list[dict[str, Any]]:
                 if entry.get("retired"):
                     continue
                 pid = str(entry.get("id") or "")
-                ver = entry.get("version")
+                ver = entry["version"]
+                checks = len(reg.get(pid, ver).definition["required_evidence"])
                 out.append(
                     {
                         "id": f"case:{pid}",
                         "title": pid.replace("_", " ").title(),
                         "department": "operations" if "ao_" in pid else "purchasing",
-                        "description": f"Verified investigation playbook v{ver} ({entry.get('required_evidence', 0)} checks).",
+                        "description": f"Verified investigation playbook v{ver} ({checks} checks).",
                         "command": "/playbook",
                         "mode": "deep",
                         "default_format": "evidence",
@@ -822,18 +822,6 @@ def _dynamic_template_kinds() -> list[dict[str, str]]:
     return [dict(item) for item in _cached_dynamic(("template_kinds",), _load)]
 
 
-def _dynamic_measures_count() -> int:
-    def _load() -> int:
-        try:
-            from operating import measures as ms
-
-            return len(ms.measures())
-        except Exception:  # noqa: BLE001
-            return 0
-
-    return int(_cached_dynamic(("measures_count",), _load))
-
-
 def list_skills(reader: Any = None, *, department: Optional[str] = None) -> list[dict[str, Any]]:
     """Return dynamic departmental skills & playbooks filtered for the caller."""
     dept = (department or "").strip().lower()
@@ -887,7 +875,9 @@ def catalog(reader: Any = None, *, department: Optional[str] = None) -> dict[str
         "departments": departments,
         "skills": skills,
         "template_kinds": _dynamic_template_kinds(),
-        "measures_count": _dynamic_measures_count(),
+        # the restored app's contract keeps the field (owner 12-09: old UI, new engine); Ask
+        # offers no measure catalogue any more (owner 12-08: no formulas as truth), so none
+        "measures_count": 0,
     }
 
 
@@ -1129,6 +1119,17 @@ def optionality_context_lines(
                     "(only read records the current reader is cleared for, and report gaps)."
                 )
     return lines
+
+
+def warm() -> None:
+    """Pre-populate static Ask optionality registries in the background at server startup."""
+    try:
+        _dynamic_case_playbooks()
+        _dynamic_alert_skills(None)
+        _dynamic_template_kinds()
+        _dynamic_transcripts_count()
+    except Exception:  # noqa: BLE001 - best-effort startup warmup
+        pass
 
 
 __all__ = [

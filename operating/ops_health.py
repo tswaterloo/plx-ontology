@@ -29,10 +29,11 @@ overriding any of them):
   Portal mirror (its newest refresh of a relation of that lineage), calendar events and
   Planner tasks of the meetings capture (its last complete run of that kind), bounded by
   their carrier's turn; checked only while the carrier is configured.
-* ``capture_undecided_list``: hours the oldest address the mail capture's purge could not
-  decide (a list whose members cannot all be read and confirmed: ``undecided_addresses``
-  in ``mail-capture/capture.db``) has stayed undecided; every reader is withheld the mail
-  naming one meanwhile, so past ``capture_undecided_list_hours`` it is a breach (counts
+* ``capture_undecided_list``: hours the oldest address recorded undecided by the mail
+  capture's purge (``undecided_addresses`` in ``mail-capture/capture.db``) has stayed there.
+  Since 2026-12-14 no address is held undecided and every capture run empties the table
+  (owner 2026-12-13: no mail is kept out), so a row older than
+  ``capture_undecided_list_hours`` means mail is being held back again: a breach (counts
   and times only, never an address). No mail capture: no check.
 * ``capture_mail_coverage``: messages the mail capture's folders are short of Graph's own
   ``totalItemCount`` (``folder_coverage``, kept by each capture run, AUD-09), with how the
@@ -108,7 +109,7 @@ DEFAULT_TARGETS: dict[str, float] = {
     # runs in a row the people exclusion may stop a capture (fail-closed, nothing read):
     # 0, the first one alarms (2026-11-10..12: mail and Teams stopped two days)
     "capture_exclusion_runs": 0,
-    "capture_undecided_list_hours": 24,   # an address withheld as undecided this long
+    "capture_undecided_list_hours": 24,   # an address held undecided this long
     # mail short of Graph's folder counts that no re-list explains, share of Graph's total;
     # and how long a short folder may wait for its re-list (``capture_mail_coverage``)
     "capture_mail_unexplained_share": 0.01,
@@ -191,6 +192,7 @@ DEFAULT_TARGETS: dict[str, float] = {
     # high at 7, critical at 2 (ops_alarms.EXPIRY_TIERS)
     "credential_expiry_days": 14,
     "disk_forecast_days": 14,       # a disk that fills sooner at its last week's rate
+    "disk_capacity_days": 365,      # a disk whose daily lows reach its floor sooner (owner 12-13)
     "pg_xid_age": 1_000_000_000,    # oldest unfrozen transaction (wraparound at 2^31)
     "pg_dead_share": 0.2,           # dead rows over this share of live ones, unvacuumed 24 h
     "credential_list_age_days": 3,  # the expiry list (plx-expiry) older than this: unknown
@@ -354,6 +356,14 @@ def capture_checks(state: Path, now: datetime, t: Mapping[str, float]) -> list[C
     return out
 
 
+# What an undecided address withholds today: since 12-08 who a message was sent to never
+# withholds the message from a reader (capture_mail.undecided_free_sql); the image reading
+# still skips the pictures in mail naming one (integrations.image_ocr_gpu). The alarm said
+# "mail naming them is withheld from every reader" after that stopped being true (12-13).
+_UNDECIDED_EFFECT = ("the people check cannot say whether they are an excluded person's; "
+                     "pictures in mail naming them are not read until a person decides")
+
+
 def undecided_list_check(state: Path, now: datetime, t: Mapping[str, float]
                          ) -> Optional[Check]:
     """``capture_undecided_list``: hours since the oldest still-undecided address of the
@@ -385,12 +395,10 @@ def undecided_list_check(state: Path, now: datetime, t: Mapping[str, float]
     since = _parse(oldest)
     if since is None:   # a count with no readable time: undecided for an unknown time
         return _check("capture_undecided_list", None, bound, True, "h",
-                      f"{count} undecided address(es), since unknown; mail naming them "
-                      "is withheld from every reader")
+                      f"{count} undecided address(es), since unknown; {_UNDECIDED_EFFECT}")
     hours = round(max(0.0, (now - since).total_seconds()) / 3600, 1)
     return _check("capture_undecided_list", hours, bound, hours > bound, "h",
-                  f"{count} undecided address(es) since {_et(since, now)}; mail naming "
-                  "them is withheld from every reader")
+                  f"{count} undecided address(es) since {_et(since, now)}; {_UNDECIDED_EFFECT}")
 
 
 def mail_coverage_check(state: Path, now: datetime, t: Mapping[str, float]
@@ -1141,7 +1149,11 @@ def alerts_pass_check(state: Path, now: datetime, t: Mapping[str, float],
         from operating.pg import business_views as bv
         with psycopg.connect(dsn, connect_timeout=5,
                              options="-c statement_timeout=5000") as conn:
-            stamp = conn.execute(f"SELECT max(ok_at) FROM {bv.SCHEMA}.alert_runs").fetchone()[0]
+            # the one alert run the app still shows: the model's judgement (the rules are
+            # retired, 12-09; their runs stop and must not keep this current or stale)
+            from operating import alert_judge
+            stamp = conn.execute(f"SELECT max(ok_at) FROM {bv.SCHEMA}.alert_runs WHERE "
+                                 "rule = %s", (alert_judge.RULE,)).fetchone()[0]
             stamp = stamp.isoformat() if isinstance(stamp, datetime) else stamp
     except Exception as exc:  # noqa: BLE001 - any database failure is "unknown"
         return _check("proactive_last_pass", None, bound, None, "min",
@@ -1244,8 +1256,12 @@ def _sql_rules_check(now: datetime, bound: float, dsn: Optional[str]) -> Check:
         from operating.pg import business_views as bv
         with psycopg.connect(dsn, connect_timeout=5,
                              options="-c statement_timeout=5000") as conn:
+            from operating import alert_judge
+            # only the model's judgement still feeds a page (the fixed-threshold rules are
+            # retired, 12-09: their stopped runs are not judged as stale)
             rows = list(conn.execute(f"SELECT rule, ok_at FROM {bv.SCHEMA}.alert_runs "
-                                     "ORDER BY rule").fetchall())
+                                     "WHERE rule = %s ORDER BY rule",
+                                     (alert_judge.RULE,)).fetchall())
     except Exception as exc:  # noqa: BLE001 - any database failure is "unknown"
         return _check("proactive_detectors", None, 0, None, "detectors",
                       f"alert runs unreadable ({type(exc).__name__})")
@@ -1292,6 +1308,43 @@ def truth_check(state: Path, t: Mapping[str, float]) -> Check:
 DISK_MOUNTS: tuple[str, ...] = ("/", "/data", "/data2")
 
 
+def box_disk_check(name: str, mount: str, pct: float, free_bytes: int,
+                   t: Mapping[str, float], environ: Mapping[str, str] = os.environ) -> Check:
+    """The box's one disk rule (``disk_usage_checks`` and the host alarm's
+    ``disk_used:box:*``). Critical only when ``mount`` is at or below its floor
+    (``operating.disk_floor``: the line below which job admission refuses writes and, on
+    /data, the standby's WAL is at risk); a disk ``host_disk_used_pct`` (85) or
+    ``host_disk_warn_pct`` (75) used but above its floor is a warning that says how far
+    above. 12-13: /data at 90.7% still held 80 GiB, 20 GiB above its 60 GiB floor, and paged
+    critical as if full; the percentage of a 934 GB disk is no line any job stops at."""
+    warn_pct = float(t.get("host_disk_warn_pct", 75))
+    crit_pct = float(t.get("host_disk_used_pct", 85))
+    floor = mount_floor_bytes(mount, environ)
+    gb = 1024 ** 3
+    free_gb, floor_gb = round(free_bytes / gb, 1), round(floor / gb, 1)
+    above = f"{free_gb:g} GiB free, {round((free_bytes - floor) / gb, 1):g} GiB above its " \
+            f"{floor_gb:g} GiB floor"
+    if free_bytes <= floor:
+        chk = _check(name, pct, crit_pct, True, "%",
+                     f"{mount} {pct:g}% used, {free_gb:g} GiB free: at or below its "
+                     f"{floor_gb:g} GiB floor (jobs that write there are refused)")
+        chk.update(level="critical", tier="critical")
+    elif pct >= crit_pct:
+        chk = _check(name, pct, crit_pct, True, "%",
+                     f"{mount} {pct:g}% used (>= {crit_pct:g}%), {above}")
+        chk.update(level="warning", tier="warn")
+    elif pct >= warn_pct:
+        chk = _check(name, pct, warn_pct, True, "%",
+                     f"{mount} {pct:g}% used (>= {warn_pct:g}% warn), {above}")
+        chk.update(level="warning", tier="warn")
+    else:
+        chk = _check(name, pct, warn_pct, False, "%", f"{mount} {pct:g}% used, {above}")
+        chk.update(tier="ok")
+    chk.update(warn_target=warn_pct, critical_target=crit_pct, free_gb=free_gb,
+               floor_gb=floor_gb)
+    return chk
+
+
 def disk_usage_checks(
     t: Mapping[str, float],
     *,
@@ -1299,19 +1352,11 @@ def disk_usage_checks(
     usage: Optional[Callable[[str], Any]] = None,
     exists: Optional[Callable[[str], bool]] = None,
 ) -> list[Check]:
-    """Multi-tier disk usage checks across ``/``, ``/data``, and ``/data2``.
-
-    Tiers (from ``DEFAULT_TARGETS`` / ``PLX_OPS_TARGETS``):
-    - ``>= host_disk_used_pct`` (default 85%): ``state="breach"``, ``level="critical"``,
-      ``tier="critical"``.
-    - ``>= host_disk_warn_pct`` (default 75%): ``state="breach"``, ``level="warning"``,
-      ``tier="warn"``.
-    - ``< host_disk_warn_pct``: ``state="ok"``, ``tier="ok"``.
+    """Disk checks of this host's ``/``, ``/data`` and ``/data2`` (``box_disk_check``).
 
     Optional mounts that do not exist on a host (e.g. ``/data2`` on a single-disk box)
     are skipped cleanly; an unreadable existing mount reports ``unknown``.
     """
-    warn_pct = float(t.get("host_disk_warn_pct", 75))
     crit_pct = float(t.get("host_disk_used_pct", 85))
     read_usage = usage or shutil.disk_usage
     check_exists = exists or (lambda p: Path(p).is_dir())
@@ -1335,24 +1380,7 @@ def disk_usage_checks(
             chk["tier"] = "unknown"
             out.append(chk)
             continue
-        pct = round(100.0 * used / total, 1)
-        free_gb = round(free / 1024 ** 3, 1)
-        if pct >= crit_pct:
-            chk = _check(name, pct, crit_pct, True, "%",
-                         f"{mount} {pct:g}% used (>= {crit_pct:g}% critical), {free_gb:g} GB free")
-            chk.update(level="critical", tier="critical", warn_target=warn_pct,
-                       critical_target=crit_pct, free_gb=free_gb)
-        elif pct >= warn_pct:
-            chk = _check(name, pct, warn_pct, True, "%",
-                         f"{mount} {pct:g}% used (>= {warn_pct:g}% warn), {free_gb:g} GB free")
-            chk.update(level="warning", tier="warn", warn_target=warn_pct,
-                       critical_target=crit_pct, free_gb=free_gb)
-        else:
-            chk = _check(name, pct, warn_pct, False, "%",
-                         f"{mount} {pct:g}% used, {free_gb:g} GB free")
-            chk.update(tier="ok", warn_target=warn_pct,
-                       critical_target=crit_pct, free_gb=free_gb)
-        out.append(chk)
+        out.append(box_disk_check(name, mount, round(100.0 * used / total, 1), free, t))
     return out
 
 

@@ -65,11 +65,14 @@ class Nightly(unittest.TestCase):
             roles = Path(d, "roles.json")
             roles.write_text(json.dumps({"roles": {"purchasing": ["ann"]}}))
             with mock.patch.object(nightly.ap, "_store", return_value=mock.Mock()), \
-                    mock.patch("operating.proactive_engine._people", return_value={}):
+                    mock.patch("operating.proactive_engine._people",
+                               return_value=mock.Mock(for_tuning=mock.Mock(return_value={}))) as people:
                 code = nightly.main(["--store", "x", "--day", "2026-11-20", "--state-dir", d,
                                      "--roles-file", str(roles), "--out-dir", d])
             out = json.loads(Path(d, "2026-11-20.json").read_text())
         self.assertEqual((code, out["status"], out["reason"]), (1, "blocked", "no_live_queue"))
+        # a nightly score is an eval: it reads people in tuning mode (ccf523b514)
+        people.return_value.for_tuning.assert_called_once_with()
 
 
 if __name__ == "__main__":

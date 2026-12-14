@@ -11,6 +11,10 @@
 
 # No real case in product code; no AI-looking copy in the app.
 tests.test_no_hardcoded_cases
+
+# Who decides (owner 12-08): no new fixed decision rule in the answer path; the model or the
+# person decides, a fixed rule only for permission, safety or plumbing (tools/decision_rules.py).
+tests.test_decision_rules
 tests.test_ui_copy_tics
 
 # The layer contract: no new upward import between the product's packages

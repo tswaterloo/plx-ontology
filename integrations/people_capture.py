@@ -1,30 +1,32 @@
-"""What the mail, Teams and meetings captures read of the two excluded people (owner
-decision 2026-11-21): everything. Their data is kept and shown to the owner alone, so the
-captures no longer refuse their mailboxes, chats and meetings nor drop mail they send or
-receive; who may read it is decided after capture, once per delta, by the people set
-(``operating.pg.people_excluded``: the owner's alone, ``access_classes.OWNER_KEY``).
+"""What the captures read of the two excluded people (owner 2026-12-13, "don't keep any
+mail out", applied to mail, Teams chats and meetings alike): everything, always.
 
-``IncludingExclusion`` is the captures' guard: the same ID list (``PeopleExclusion``), bound
-and recorded as before (the tenant listing and its uncleared addresses,
-``tenant_withheld_rows``, keep the excluded people's addresses offline), but it excludes no
-one from a capture: ``is_excluded`` is False for every identity once the list loads, so
-``refuse`` and ``excluded`` never refuse or drop. A list that does not load still fails
-closed (``require``). A OneDrive stays refused (``refuse_onedrive_path`` reads the list
-itself): the people set does not decide SharePoint items yet, so nothing of a OneDrive may
-be captured where a full reader could read it.
+``capture_guard`` is the guard of every mail, Teams and meetings capture
+(``graph_read.build_graph(capture=...)``): their mailboxes, calendars and chats are opened,
+enumerated and kept like anyone's, and no message, chat message, meeting or transcript is
+dropped or held back for who sent, received, attended or took part in it, nor for a
+participant the guard cannot decide. Who may read what was captured is decided after
+capture by the normal permission model: a person their own mail and the chats and meetings
+they are in, full readers all of it; an excluded person's own mailbox and calendar stay the
+owner's (``operating.pg.people_excluded`` ``own_unit``). Their own
+content stays out of tuning, evaluation and learning (``operating.excluded_people.
+tuning_barred``). Until 2026-12-14 Teams and meetings included the people only where
+``PLX_CAPTURE_PEOPLE`` was ``include``; that switch is gone.
 
-On only where ``PLX_CAPTURE_PEOPLE`` is ``include`` (the capture units' environment, set
-when the disk and the standby can take the re-capture: ``scripts/partners_recapture.py``);
-otherwise the captures keep the old guard. Every other Graph reader (live reads, the org
-and SharePoint captures) keeps the old guard always."""
+``IncludingExclusion`` is the including guard: the same ID list (``PeopleExclusion``), bound
+and recorded as before (the tenant listing keeps the excluded people's addresses offline,
+``tenant_withheld_rows``, for the people set), but it excludes no one: ``is_excluded`` is
+False for every identity once the list loads, so ``refuse`` and ``excluded`` never refuse or
+drop. A list that does not load still fails closed (``require``). A OneDrive stays refused
+(``refuse_onedrive_path`` reads the list itself): the people set does not decide SharePoint
+items, so nothing of a OneDrive may be captured where a full reader could read it. Every
+other Graph reader (live reads, the org and SharePoint captures) keeps the plain guard, which
+decides only whose mailbox or OneDrive may be opened."""
 from __future__ import annotations
 
 from typing import Any, Mapping
 
 from .people_exclusion import PeopleExclusion
-
-ENV = "PLX_CAPTURE_PEOPLE"
-INCLUDE = "include"
 
 
 class IncludingExclusion(PeopleExclusion):
@@ -35,13 +37,7 @@ class IncludingExclusion(PeopleExclusion):
         return False
 
 
-def enabled(environ: Mapping[str, str]) -> bool:
-    """Whether the captures include the excluded people now (``ENV`` is ``include``)."""
-    return str(environ.get(ENV) or "").strip().lower() == INCLUDE
-
-
 def capture_guard(environ: Mapping[str, str]) -> PeopleExclusion:
-    """The guard a mail, Teams or meetings capture reads with: ``IncludingExclusion`` when
-    ``enabled``, else the people exclusion as before."""
-    cls = IncludingExclusion if enabled(environ) else PeopleExclusion
-    return cls.from_env(environ)
+    """The guard every mail, Teams and meetings capture reads with: ``IncludingExclusion``
+    (owner 2026-12-13)."""
+    return IncludingExclusion.from_env(environ)

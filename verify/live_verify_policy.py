@@ -54,6 +54,9 @@ ALLOWED_MODULES = frozenset({
     # changes nothing) into the local mail-links sidecar; counts and seconds only.
     "integrations.mail_links",
     "operating.sharepoint_originals",
+    # The Ask workspace's plx.live: one Portal page of a relation through the GET-only
+    # Workbench read client (integrations.workbench_read_api); row count and "more" only.
+    "operating.source_live",
     # Ingestion (GET only) and one purchase-order case opened offline through the generic
     # tools, then the oracle's own GET-only read of the same purchase order (evals/oracle via
     # the Portal client); counts, booleans and reason codes only.
@@ -104,6 +107,7 @@ ALLOWED_MODULES = frozenset({
     # then container-member counts and gate checks offline (ING-17); counts and enums only.
     "integrations.sharepoint_container_check",
     "scripts.live_read_probes",
+    "scripts.sharepoint_save_probe",  # what a person may browse + the live folder check before a save, GET only
     # Reads the console journal and ticket audit in the state directory (offline, no
     # client, writes nothing); counts and booleans only (session.employee_recorded).
     "scripts.session_employee_recorded",

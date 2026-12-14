@@ -102,7 +102,7 @@ from .test_records import hidden_words
 from .serving import (  # noqa: F401 - re-exported
     MAX_WORKSPACES, MAX_FACTS, LATE_LIST_LIMIT, LATE_COUNT_LIMIT,
     SAME_NAME_ROWS, LATE_LABEL_LIMIT, MAX_SOURCES_PER_FACT, MAX_ANSWERS_KEPT,
-    ACCESS_WORKERS, CHECK_WORKERS, WEEKLY_WORKERS, WEEKLY_WORKERS_WARM, ASK_TIMEOUT_SECONDS, ASK_WORKERS, ASK_WORKER_GB, ASK_MEMORY_FLOOR_GB,
+    ACCESS_WORKERS, CHECK_WORKERS, ASK_TIMEOUT_SECONDS, ASK_WORKERS, ASK_WORKER_GB, ASK_MEMORY_FLOOR_GB,
     ASK_WORKERS_MOST,
     WARM_HOSTS, ask_worker_count, ASK_TOP_UP_SECONDS, top_up_ask_workers, looked_up,
     ASK_SESSION_GB, ASK_SESSION_FLOOR_GB, ASK_SESSION_RAMP_SECONDS, ASK_SESSIONS_MOST,
@@ -136,7 +136,7 @@ from .answers import (  # noqa: F401 - re-exported
     aged_to_today, without_tests, late_total, supplier_of,
     attention_items, LIST_CONFIRMATION, CONFIRMATION_WORDS, list_confirmation, _NEED_DATE,
     need_date, late_amount, rounded_alike, _quantities_in_words,
-    _base, words_of, late_answer, late_rule_behind, ORDER_TWIN_LINK, AT_RISK_KINDS, MAX_CHAIN_SOURCES,
+    _base, words_of, late_rule_behind, ORDER_TWIN_LINK, AT_RISK_KINDS, MAX_CHAIN_SOURCES,
     at_risk_gaps, held_up_by, _name_forms, _display_of, _linked,
     PICK_PREFIX, picked_question, customer_object, profit_question, order_margin_question,
     profit_worded,
@@ -199,7 +199,7 @@ from .backend_trails import (
     why_answer_trail)
 from .backend_pages import (
     _count, _marks_stamp, AccessState, own_shown, same_access, PAGE_SPREAD, PAGE_SPREAD_PRIORITY, plan_families, _ReadByOtherCode,
-    SPREAD_SECTIONS)
+    on_slots)
 from .page_core import CorePageMixin
 from .backend_run import (
     directory_oids, view_as_for)
@@ -304,6 +304,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return lambda: None
         futures = []
         for section in sections:
+            if not on_slots(section, self.ask_workers):
+                continue   # the full read reads it, spread (``on_slots``)
             slot = pool.slot_for(section, m.PAGE_SECTIONS)
             if slot is not None:
                 warm = slot.warm()
@@ -332,9 +334,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         worker after any first read waiting beside it."""
         from .section_pool import SlotGone
         pool = self.sections
-        # the margin reads each order on its own plan run, waiting on the store: here its
-        # orders spread over the Ask pool's workers (``_spread``), on a pool slot one by one
-        spread = section in SPREAD_SECTIONS and len(self.ask_workers) >= 2
+        spread = not on_slots(section, self.ask_workers)
         applies = _section_applies(section, object_type)
         slot = pool.slot_for(section, m.PAGE_SECTIONS) if pool is not None and not spread \
             and applies else None
@@ -565,7 +565,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                     future.plx_warm = name   # named in the first pass's log if cut
                     pending.append(future)
         # a directory employee with no session (``_warm_directory``): their screens go
-        # after every session reader's, and their weekly review is not read ahead
+        # after every session reader's
         directory = bool(getattr(DIRECTORY_ROUND, "on", False))
         if today and (not self.yield_to_live or self.warm_enabled):
             # the warm-up process (and single-process --warm servers): the primary screens
@@ -583,14 +583,6 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             warmer.submit(reader, self.yielding(warm_timed("pages", pages)),
                           priority=WARM_PRIORITY + 1 if warmer is self.reads and today
                           else 0)
-            if today and pending is None:
-                # last week's review, read whole once and kept (``WeeklyArchive``): the
-                # Meetings page's weekly view then opens from the archive. Not in the
-                # warm-up's first pass: its Postgres aggregates for every known and
-                # directory reader held the first Home after a restart 14-20 s (11-19);
-                # the next round (REWARM_SECONDS) reads it
-                self.weekly_submit(reader, self.yielding(warm_timed(
-                    "weekly review", self._weekly_ahead(reader))), warmer)
         return True
 
     def _screens_all(self, reader: Reader, later: bool = False) -> Future:
@@ -598,8 +590,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         screens pool, most visited first: with several workers (the warm-up process's) they
         are read side by side, never one reader's slow screen holding the rest. ``later``:
         a directory employee with no session, whose screens go after every session
-        reader's (``ScreensPool``); their weekly review is read like the rest (no time
-        limit, so it is kept), after everyone else's. A pilot reader (``_warm_first``) goes
+        reader's (``ScreensPool``). A pilot reader (``_warm_first``) goes
         before all: an order, not a cut. A future done when every one is (the first pass
         waits on it)."""
         pool = self._screens_pool()
@@ -651,14 +642,11 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         documents are read: never kept, so the first visit read it cold, 8-14 s live) is
         read again ``SCREENS_AGAIN_SECONDS`` later, off this worker, until it is kept or
         ``SCREENS_AGAIN_MOST`` seconds have passed."""
-        from . import page_sql
         done = 0
         log = logging.getLogger("operator_api.warm")
         again: list[Any] = []
         for screen in screens:
             name, *args = (screen,) if isinstance(screen, str) else screen
-            if name == "_home_served" and page_sql.alerts_on():
-                name = "home"   # the SQL alerts' Home, not the old engine's
             named = args.pop() if args and isinstance(args[-1], dict) else {}
             if name in AHEAD_LATER:
                 named = {**named, "later": later}
@@ -753,8 +741,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         return question[:MAX_OBJECTIVE]
 
     def ask(self, reader: Reader, request: m.AskRequest, *, cache: Any = None,
-            quiet: bool = False, run_settings: Optional[tuple[str, Optional[str]]] = None
-            ) -> Iterator[tuple[str, Any]]:
+            quiet: bool = False, run_settings: Optional[tuple[str, Optional[str]]] = None,
+            tile: "bool | str" = False) -> Iterator[tuple[str, Any]]:
         """One question, streamed: a status first, then the path's progress, the cited
         sources, the answer's words and the answer. The path: a list of late purchase
         orders answers from the reader's gap inbox (the list Home shows); an employee's
@@ -764,7 +752,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         one; a saved-question tile passes one that also records the data version the
         answer read, ``operator_api.tiles``). ``quiet``: a background ask (a tile asked
         again off the request path) is not kept among the reader's recent questions.
-        ``run_settings``: the ``(model, effort)`` this run starts with instead of the Ask's."""
+        ``run_settings``: the ``(model, effort)`` this run starts with instead of the Ask's.
+        ``tile``: a tile's run: the model also chooses how the card shows the answer
+        (``tile_presentation``)."""
         if not self.ask_served:
             raise errors.ASK_OFF
         if self.ask_jobs.qsize() >= MAX_QUEUED_ASKS:
@@ -796,7 +786,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         files = self._attached(request, reader)
         answer = yield from simple_ask.ask(self, reader, request, conversation, ms,
                                            files=files, cache=cache,
-                                           run_settings=run_settings)
+                                           run_settings=run_settings, tile=tile)
         if answer.instruction is not None and answer.instruction.status == "route":
             # handed to the drafting desk (``plx.hand_off``): the app answers it there;
             # this answer is neither polished, streamed nor kept
@@ -2698,8 +2688,12 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 # read below finds them) while the plans' sections are read here, in the
                 # page's order, each plan once (a plan's section rests on the plans before
                 # it, so splitting them over processes only runs those plans again).
-                first = self.reads.run(reader, lambda view: object_page(
-                    self, view, object_type, object_id, quick=True),
+                # spread as the app's own quick read is (``_spread``): the walk's hops,
+                # timelines and documents side by side on the Ask pool's idle workers. Read
+                # here one after another, a cold customer's full page took 48-149 s live
+                # (12-10) against 24-28 s for the same quick read asked with ``?quick=1``.
+                first = self.reads.run(reader, self._spread(reader, lambda view: object_page(
+                    self, view, object_type, object_id, quick=True)),
                     timeout=PAGE_TIMEOUT_SECONDS)
                 stage("quick read")
                 if not first.complete:
@@ -3560,10 +3554,7 @@ def read_section(backend: WorkspaceBackend, view: Any, page: m.ObjectPage,
                 plan_section_door.not_run_scope() as not_run:
             out.trail = trails.for_page(
                 backend, view, oid, page.label, object_url=object_url, open_url=open_url,
-                host_schemes=HOST_READ_SCHEMES,
-                late=listed_late(view, oid, page.label,
-                                 backend.today() if backend.today else None,
-                                 kept=backend.page_cache) if kind == "PurchaseOrder" else ())
+                host_schemes=HOST_READ_SCHEMES)
             if not page.core:
                 out.not_found = reconciled_not_found(page.not_found, out.trail)
         if not_run and out.trail is None:
@@ -3833,41 +3824,6 @@ def kept_plan_run(backend: WorkspaceBackend, view: Any, kind: str, oid: str, fam
     ran = backend.page_cache.kept(view, key, read, shown_handles,
                                   copy=lambda value: copy.deepcopy(value))
     return {family: ran} if ran is not None else {}
-
-
-def listed_late(view: Any, oid: str, label: str, today: Optional[date] = None, *,
-                kept: Optional[ReaderCache] = None) -> list[tuple[m.LatePo, Optional[str]]]:
-    """This record's entry on the reader's late list (the gap inbox Home shows), if any:
-    Home's list as this reader's Home last read it when it is kept (``kept``), else the
-    inbox read now (narrowed strictly to ``oid`` and the late-PO kind). Under
-    ``PLX_ALERTS_SQL=1``, Home reads SQL alerts rather than the legacy SQLite gap inbox,
-    so we never stall cold PO trails copying the gap inbox when no cached attention exists."""
-    from . import page_sql
-    try:
-        held = None
-        if kept is not None:
-            with view._request():
-                held = kept.get(reader_key(view, ("attention",), watcher=False))
-        if held is not None:
-            inbox = held[0]
-        elif page_sql.alerts_on():
-            return []
-        else:
-            try:
-                inbox = view.gap_inbox(kinds=["late_or_unconfirmed_po"], object_id=oid, limit=5)
-            except TypeError:
-                inbox = view.gap_inbox()
-    except Exception:  # noqa: BLE001 - no list: the trail's own verdict stands alone
-        return []
-    if inbox.get("status") != "read":
-        return []
-    inbox = aged_to_today(inbox, today)
-    gaps = [g for g in inbox.get("gaps") or () if g.get("object_id") == oid
-            and g.get("days_late") is not None]
-    run_at = inbox.get("days_as_of") or (inbox.get("run_at") if isinstance(
-        inbox.get("run_at"), str) else None)
-    late, _ = attention_items({"gaps": gaps[:1]}, {oid: label}, limit=1)
-    return [(po, run_at) for po in late]
 
 
 _UNSET = object()
@@ -4907,6 +4863,12 @@ def _batch_and_ao_enrich(
             rhandle = str(row.get("handle") or "")
             if rhandle:
                 have_heads = {(f.text or "").split(":", 1)[0].strip().lower() for f in out_facts}
+                # its copies state two codes or statuses: every one said, none chosen
+                for head, key in (("Code", "order_number_disagree"), ("Status", "status_disagree")):
+                    if row.get(key):
+                        out_facts.insert(0, m.Fact(
+                            text=f"{head}: {row[key]}",
+                            sources=[backend._source(view, rhandle, fields={key: row[key]})]))
                 if row.get("scheduled_date") and "scheduled date" not in have_heads:
                     sd = presentation.date_words(str(row["scheduled_date"]))
                     out_facts.insert(0, m.Fact(
@@ -5456,8 +5418,9 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
                                    data_dir=args.app_data_dir, pg_dsn=args.pg_dsn,
                                    understand=optional_understanding(),
                                    ask_served=bool(args.ask),
-                                   # sessions admitted by the memory available
-                                   # at each one (``SessionSlots``), not a count
+                                   # sessions admitted by the memory available at
+                                   # each one, within the box's Ask slots
+                                   # (``SessionSlots``, ``operating.ask_slots``)
                                    agent_ask=agent, agent_sessions=ASK_SESSIONS_MOST,
                                    keep_pages=live and getattr(args, "keep_pages", 1) == 1)
         backend.agent_missing = missing
@@ -5530,10 +5493,6 @@ def run(parser: argparse.ArgumentParser, args: argparse.Namespace, mode: str,
                                                       CHECK_WORKERS)))]
             threads.append(start_read_worker(backend, argv, "state", access=True,
                                              checks=True, states=True))
-            # the weekly review's builds, off every page read's workers and long slots
-            backend.weekly_expected = WEEKLY_WORKERS
-            threads += [start_read_worker(backend, argv, f"weekly-{n}", weekly=True)
-                        for n in range(WEEKLY_WORKERS)]
         settings = {"data_label": str(label), "state_dir": Path(ctx["state_dir"]),
                     "store_path": ctx.get("ontology_path"),
                     "freshness_bounds": ctx.get("freshness_bounds"),
@@ -5622,20 +5581,16 @@ def start_ask_worker(backend: WorkspaceBackend, argv: list[str], fixtures: Any, 
 
 def start_read_worker(backend: WorkspaceBackend, argv: list[str],
                       number: Any, access: bool = False,
-                      checks: bool = False, states: bool = False,
-                      weekly: bool = False) -> threading.Thread:
+                      checks: bool = False, states: bool = False) -> threading.Thread:
     """One more read worker: the console's builder run again on its own thread (its own
     case runtime and stores, every check again), serving reads from the read queue once
     it is up; until then the owner thread serves them all. ``access``: the access worker
     instead (``add_access_worker``: the door's reads and the kept pages' access checks);
-    ``checks``: with ``access``, the check worker (the access checks alone); ``weekly``:
-    a weekly-review worker (``add_weekly_worker``: its own queue)."""
+    ``checks``: with ``access``, the check worker (the access checks alone)."""
     from operator_api.workspace import case_console
 
     def serve_reads(ctx: Mapping[str, Any]) -> int:
-        if weekly:
-            backend.add_weekly_worker(ctx["objects_for"]).loop()
-        elif access:
+        if access:
             backend.add_access_worker(ctx["objects_for"], checks=checks,
                                       states=states).loop()
         else:

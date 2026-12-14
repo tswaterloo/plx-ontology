@@ -12,7 +12,9 @@ building one (architecture action #8):
    continues where the last one stopped), and ``row_removal`` stretches opened or closed
    since the generation was built. Mail: message versions past the generation's
    ``version_id`` and attachment texts recorded since. BC: versions past the mark and
-   removals since. A mailbox the people exclusion names is never read (no guard: no mail).
+   removals since. Every captured mailbox is read, an excluded person's too (owner
+   2026-12-13; the people set keeps their own mailbox the owner's alone,
+   ``operating.pg.people_excluded``); no guard: no mail (the set could not mark it).
 2. **Closure** (:func:`closure`): every record a full build reads to derive the changed
    records' objects, values, identifiers, links and mentions: the records at the other end
    of each link the served generation holds for them (and every record those links cite,
@@ -171,6 +173,7 @@ def _now() -> str:
 
 from ontology.delta_io import _chunks, _ro  # noqa: E402,F401
 from ontology.delta_awaited import AwaitedMixin, awaited_arrivals, projects_as, waits_of  # noqa
+from ontology.delta_restamp import Restamps, _restamped  # noqa: E402,F401
 from ontology.delta_reproject import reproject_requests  # noqa: E402,F401
 
 
@@ -617,8 +620,49 @@ class State(AwaitedMixin):
 
     def marks(self, source: str) -> dict[Any, str | None]:
         """Every record of ``source`` held as changed, with its input mark (None: none)."""
-        return {_tuple(json.loads(r[0])): r[1] for r in self.conn.execute(
-            "SELECT key, mark FROM changed WHERE source = ?", (source,))}
+        # add and hold serialize tuple keys as JSON arrays without surrounding
+        # whitespace. Decode those directly, but never accept just a prefix.
+        # Keep json.loads for other shapes and legacy encodings.
+        decode = json.JSONDecoder().raw_decode
+        found = {}
+        for raw, mark in self.conn.execute(
+                "SELECT key, mark FROM changed WHERE source = ?", (source,)):
+            if isinstance(raw, str) and raw.startswith("["):
+                value, end = decode(raw)
+                if end != len(raw):
+                    value = json.loads(raw)
+            else:
+                value = json.loads(raw)
+            found[_tuple(value)] = mark
+        return found
+
+    def marks_for(self, source: str, keys: Sequence[Any]) -> dict[Any, str | None]:
+        """Only the candidate records' marks, including held and closed rows.
+        Match the stored key encoding of add and hold. A NULL mark is distinct
+        from a key never seen, which is compared with the generation instead."""
+        found = {}
+        for batch in _chunks(keys):
+            encoded = [json.dumps(k) for k in batch]
+            slots = ",".join("?" for _ in encoded)
+            for raw, mark in self.conn.execute(
+                    f"SELECT key, mark FROM changed WHERE source = ? AND key IN ({slots})",
+                    (source, *encoded)):
+                found[_tuple(json.loads(raw))] = mark
+        return found
+
+    def restamp_marks(self, source: str, candidates: Sequence[Any]) -> dict[Any, str | None]:
+        """Look up marks for restamping. May include non-candidates on a dense scan."""
+        if not candidates:
+            return {}
+        # Each point lookup probes the key index and then the table for the mark.
+        # Walk at most that many source index entries plus one, without fetching
+        # any table rows. Only the read plan depends on this estimate.
+        more = self.conn.execute(
+            "SELECT 1 FROM changed WHERE source = ? LIMIT 1 OFFSET ?",
+            (source, 2 * len(candidates))).fetchone()
+        if more is None:
+            return self.marks(source)
+        return self.marks_for(source, candidates)
 
     def counts(self) -> dict[str, int]:
         """source -> records held as changed since the generation (every state)."""
@@ -872,12 +916,22 @@ def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan") -> int:
         # under the same mark reopens nothing)
         since = read_since(base, "portal_api")
         stretches: dict[tuple[str, str], list[list[Any]]] = {}
-        for row in conn.execute("SELECT relation, key_json, basis, since, until FROM "
-                                "row_removal WHERE since > ? OR until > ?", (since, since)):
+        # An absence a key scan opened (``integrations.source_mirror_absence``: one start,
+        # the scan's close time, for every key it found gone) is not followed record by
+        # record: ``operating.pg.mass_removal`` applies a scan's removals set-based (12-09:
+        # one scan found 2.6M and one 6.6M gone keys; at MAX_FOLLOWED a cycle they would
+        # have held every other change back for days). Once it ends (the key came back)
+        # the stretch is followed as any other.
+        for row in conn.execute(
+                "SELECT relation, key_json, basis, since, until FROM row_removal WHERE "
+                "(since > ? OR until > ?) AND NOT (until IS NULL AND basis = ? AND "
+                "json_array(relation, since) IN (SELECT value FROM json_each(?)))",
+                (since, since, KEY_SCAN_BASIS,
+                 json.dumps(key_scan_starts(conn), separators=(",", ":")))):
             if row[0] in bound:
                 keys.add((row[0], row[1]))
                 stretches.setdefault((row[0], row[1]), []).append(list(row[2:]))
-        for key in stretches:   # a mark names the version, whichever scan found it
+        for key in sorted(stretches):   # a mark names the version, whichever scan found it
             if key not in captured:
                 captured[key] = conn.execute(
                     "SELECT MAX(capture_id) FROM row_current WHERE relation = ? AND "
@@ -887,29 +941,51 @@ def portal_changes(mirror: Path, base: Base, state: State, plan: "Plan") -> int:
         # updated_at on every run): the served objects already say what it says. A record
         # a layer already holds is compared with the version that layer was made from
         # (its mark), so an ETL run that restamps it again projects nothing.
-        held = state.marks("portal_api")
+        # A removal is never a restamp. Only candidates consume marks, even
+        # when the cheaper read plan returns the whole source map.
+        candidates = (sorted(key for key in keys if key not in stretches)
+                      if stretches else sorted(keys))
+        held = state.restamp_marks("portal_api", candidates)
         restamped = set()
-        for key in keys:
-            if key in stretches:
-                continue   # a removal is never a restamp
+        has_reason = any(r[1] == "reason" for r in conn.execute("PRAGMA table_info(capture)"))
+        checks = Restamps(state, plan, has_reason)
+        # Probe adjacent mirror index entries together. Queue order remains _order below.
+        for key in candidates:
             if key not in held:
-                if _restamped(conn, plan, key, marks.get(key[0])):
+                if checks.same(conn, key, marks.get(key[0]), captured[key]):
                     restamped.add(key)
                 continue
             was = _mark_capture(held[key])
             if was is not None and key in captured and (
-                    captured[key] <= was or _restamped(conn, plan, key, was)):
+                    captured[key] <= was or checks.same(conn, key, was, captured[key])):
                 restamped.add(key)
         found = sorted(keys - restamped, key=_order)
         input_marks = {key: json.dumps([captured.get(key),
                                         sorted(stretches.get(key, []), key=str)])
                        for key in found}
         with state.transaction():   # the keys and the cursor past them, at once
+            checks.save()
             state.put("portal_restamped", (state.get("portal_restamped") or 0) + len(restamped))
             state.put("portal_capture", newest)
             return state.add("portal_api", found, input_marks)
     finally:
         conn.close()
+
+
+# The removal basis a key scan opens its absences under (``row_removal.basis``).
+KEY_SCAN_BASIS = "missing_from_source"
+
+
+def key_scan_starts(conn: sqlite3.Connection) -> list[list[str]]:
+    """[relation, start] of every absence the mirror's key scans opened: each scan's close
+    time (``absence_scan.finish_json`` ``at``, the ``since`` of every removal it opened);
+    none for a mirror without key scans (its table absent)."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND "
+                    "name = 'absence_scan'").fetchone() is None:
+        return []
+    return [[relation, at] for relation, at in conn.execute(
+        "SELECT DISTINCT relation, json_extract(finish_json, '$.at') FROM absence_scan "
+        "WHERE json_extract(finish_json, '$.at') IS NOT NULL")]
 
 
 def _mark_capture(mark: str | None) -> int | None:
@@ -919,62 +995,6 @@ def _mark_capture(mark: str | None) -> int | None:
     except (ValueError, TypeError, IndexError, KeyError):
         return None
     return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _restamped(conn: sqlite3.Connection, plan: "Plan", key: tuple[str, str],
-               mark: int | None) -> bool:
-    """Every version since the one held at capture ``mark`` (the served generation's,
-    or the one a layer was made from: the current one and any in between, so an
-    A -> B -> A revert is a change) equals it on every field the ontology reads, write
-    stamps aside."""
-    if mark is None:
-        return False
-    paths = set()
-    for bid in plan.by_relation.get(("portal_api", key[0]), ()):
-        paths |= plan.read_paths(bid)
-    if not paths:
-        return False
-    now_rows = conn.execute(
-        "SELECT row_json, capture_id FROM row_current WHERE relation = ? AND key_json = ? "
-        "ORDER BY run_index", key).fetchall()
-    now = [json.loads(r[0]) for r in now_rows]
-    held = conn.execute("SELECT MAX(capture_id) FROM row_version WHERE relation = ? AND "
-                        "key_json = ? AND capture_id <= ?", (*key, mark)).fetchone()[0]
-    if held is None or not now:
-        return False   # new to the generation (or gone): a change
-    if conn.execute("SELECT 1 FROM row_removal WHERE relation = ? AND key_json = ? LIMIT 1",
-                    key).fetchone() is not None:
-        return False
-    # A lineage reclassification changes mirror lineage metadata without modifying row_json:
-    # never suppress it as a Portal ETL restamp.
-    cap_cols = {r[1] for r in conn.execute("PRAGMA table_info(capture)")}
-    if "reason" in cap_cols:
-        newer_captures = {r[1] for r in now_rows if r[1] > held}
-        newer_captures.update(
-            r[0] for r in conn.execute(
-                "SELECT DISTINCT capture_id FROM row_version WHERE relation = ? AND key_json = ? "
-                "AND capture_id > ?", (*key, held))
-        )
-        if newer_captures and conn.execute(
-                "SELECT 1 FROM capture WHERE reason = 'lineage_reclassification' AND "
-                f"capture_id IN ({','.join('?' for _ in newer_captures)}) LIMIT 1",
-                tuple(newer_captures)).fetchone() is not None:
-            return False
-    def version(capture: int) -> list[Any]:
-        return [json.loads(r[0]) for r in conn.execute(
-            "SELECT row_json FROM row_version WHERE relation = ? AND key_json = ? AND "
-            "capture_id = ? ORDER BY run_index", (*key, capture))]
-
-    from ontology.project import _cell
-    then = version(held)
-    between = [version(r[0]) for r in conn.execute(
-        "SELECT DISTINCT capture_id FROM row_version WHERE relation = ? AND key_json = ? "
-        "AND capture_id > ?", (*key, held))]
-    for rows in (now, *between):
-        if len(rows) != len(then) or not all(
-                _cell(a, path) == _cell(b, path) for a, b in zip(rows, then) for path in paths):
-            return False
-    return True
 
 
 # The mail scan positions count from when the generation read the capture (``read_since``).
@@ -1005,10 +1025,12 @@ def read_since(base: Any, source: str) -> str:
 
 def mail_changes(mail_db: Path, base: Base, state: State, exclusion: Any) -> int:
     """Message versions past the generation's, and attachment texts and message events
-    since the generation read the mail capture (``read_since``); never a mailbox the
-    people exclusion names. A state counted from the build time instead (before
-    ``MAIL_EVENT_BASIS``) scans again from the read: an attachment recovered between the
-    read and the build (2026-11-05: 28,042, never projected) was in neither."""
+    since the generation read the mail capture (``read_since``), in every mailbox (an
+    excluded person's own is marked the owner's by the people set after the apply;
+    ``exclusion`` decides nothing here any more). A state counted from the build time
+    instead (before ``MAIL_EVENT_BASIS``) scans again from the read: an attachment
+    recovered between the read and the build (2026-11-05: 28,042, never projected) was in
+    neither."""
     conn = _ro(mail_db)
     rescan = state.get("mail_event_basis") != MAIL_EVENT_BASIS
     read_at = read_since(base, "graph_mail")
@@ -1042,7 +1064,7 @@ def mail_changes(mail_db: Path, base: Base, state: State, exclusion: Any) -> int
             hit = record_of_handle(row[1])
             if hit is not None and hit[0] == "graph_mail":
                 keys.add(hit[1])
-        kept = {k for k in keys if not exclusion.is_excluded(k[0])}
+        kept = set(keys)   # ``exclusion`` decides no mailbox out (owner 2026-12-13)
         with state.transaction():
             state.put("mail_event", newest_event)
             state.put("mail_version", last)
@@ -2019,8 +2041,10 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
 
         def excluded(mailbox: str) -> bool:
             """Whether a mailbox's mail is left out of this cycle: every mailbox without
-            the guard; one the guard cannot decide now too (its mail is never read, and
-            counted). The changed mail itself was decided when it was found (``discover``
+            the guard (the people set could not mark an excluded person's own mailbox the
+            owner's); one the guard cannot decide now too (its mail is never read, and
+            counted). An excluded person's own mailbox is read like any other (owner
+            2026-12-13). The changed mail itself was decided when it was found (``discover``
             refuses before the closure); a mailbox only the closure or a back-link
             brought in (a thread's context) no longer fails the cycle after its
             closure was paid for (CC-P-01: 10.4 CPU-h of failed cycles). A followed
@@ -2034,8 +2058,9 @@ def build_delta(state_dir: Path, mirror: Path, delta_dir: Path, *, tenant: str =
                 return decided[mailbox]
             try:
                 if exclusion.decides(mailbox):
-                    decided[mailbox] = bool(exclusion.is_excluded(mailbox))
-                    return decided[mailbox]
+                    exclusion.is_excluded(mailbox)   # an undecidable one raises: left out
+                    decided[mailbox] = False
+                    return False
             except ExclusionUnavailable:
                 pass
             undecided.add(mailbox)

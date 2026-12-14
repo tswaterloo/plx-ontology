@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import io
 import json
 from pathlib import Path
 import stat
 import tempfile
 import unittest
 from unittest import mock
+from urllib.error import HTTPError, URLError
 
 from operating import employee_permissions as ep
 from operating import employee_permissions_portal as portal
@@ -85,6 +87,10 @@ class PortalRbacSyncTests(unittest.TestCase):
         raw = json.dumps(feed).encode("utf-8")
 
         def fake_opener(req, timeout):
+            self.assertEqual(req.get_method(), "GET")
+            self.assertIsNone(req.data)
+            self.assertEqual(req.full_url, sync.PORTAL_PEOPLE_ENDPOINT)
+            self.assertEqual(timeout, sync.HTTP_TIMEOUT_SECONDS)
             self.assertEqual(req.headers.get("Authorization"), "Bearer test-token")
             return raw
 
@@ -93,7 +99,7 @@ class PortalRbacSyncTests(unittest.TestCase):
             audit_path = Path(tmp) / "rbac" / "sync_audit.jsonl"
             res = sync.sync_portal_people(
                 snap_path,
-                url="https://portal.example.invalid/api/internal/mc/people",
+                url="https://www.plxcustomer.io/api/internal/mc/people",
                 token="test-token",
                 opener=fake_opener,
                 now=now,
@@ -185,6 +191,77 @@ class PortalRbacSyncTests(unittest.TestCase):
             self.assertFalse(dec_miss.allowed)
             self.assertEqual(dec_miss.reason, "portal_rbac_snapshot_missing")
 
+    def test_rejects_off_route_before_credentials_leave(self):
+        endpoint = sync.PORTAL_PEOPLE_ENDPOINT
+        fake = mock.Mock()
+        for url in (
+            endpoint.replace("https:", "http:"),
+            endpoint.replace("www.", "test@www."),
+            endpoint.replace(".io/", ".io.invalid/"),
+            endpoint.replace(".io/", ".io:443/"),
+            endpoint.replace("people", "other"),
+            endpoint + "/", endpoint + "?page=1", endpoint + "#", endpoint + "\n",
+        ):
+            with self.subTest(url=url), self.assertRaises(sync.PortalRbacSyncError) as caught:
+                sync.fetch_portal_people(url=url, token="test-token", opener=fake)
+            self.assertEqual(caught.exception.code, "portal_people_url_invalid")
+        with self.assertRaises(sync.PortalRbacSyncError) as caught:
+            sync.fetch_portal_people(url=endpoint, token="test\r\nInjected: value", opener=fake)
+        self.assertEqual(caught.exception.code, "portal_people_token_invalid")
+        fake.assert_not_called()
+
+    def test_transport_requires_exact_200_and_bounds_response(self):
+        for status, raw, expected in (
+            (200, b"[]", None),
+            (201, b"[]", "portal_people_http_201"),
+            (204, b"", "portal_people_http_204"),
+            (None, b"[]", "portal_people_invalid_response"),
+            (200, b"[]" + b" " * 4_000_000, "portal_people_response_too_large"),
+        ):
+            with self.subTest(status=status, size=len(raw)), mock.patch.object(sync.http, "build_opener") as build:
+                response = io.BytesIO(raw)
+                response.status = status
+                build.return_value.open.return_value = response
+                args = dict(url=sync.PORTAL_PEOPLE_ENDPOINT, token="test-token", timeout=5)
+                if expected is None:
+                    self.assertEqual(sync.fetch_portal_people(**args), [])
+                else:
+                    with self.assertRaises(sync.PortalRbacSyncError) as caught:
+                        sync.fetch_portal_people(**args)
+                    self.assertEqual(caught.exception.code, expected)
+                build.return_value.open.assert_called_once()
+                self.assertTrue(response.closed)
+
+    def test_redirect_never_followed_and_transport_errors_sanitized(self):
+        endpoint = sync.PORTAL_PEOPLE_ENDPOINT
+        other = "https://other.invalid/"
+        for error, expected in (
+            (HTTPError(endpoint, 302, "test-token", {"Location": other}, None), "portal_people_http_302"),
+            (HTTPError(endpoint, 403, "test-token", {}, None), "portal_people_http_403"),
+            (URLError("test-token"), "portal_people_network_error:URLError"),
+            (TimeoutError("test-token"), "portal_people_network_error:TimeoutError"),
+        ):
+            with self.subTest(expected=expected), mock.patch.object(sync.http, "build_opener") as build:
+                build.return_value.open.side_effect = error
+                with self.assertRaises(sync.PortalRbacSyncError) as caught:
+                    sync.fetch_portal_people(url=endpoint, token="test-token")
+                self.assertEqual(str(caught.exception), expected)
+                build.return_value.open.assert_called_once()
+                request = build.return_value.open.call_args.args[0]
+                handler = build.call_args.args[0]
+                self.assertIsNone(handler.redirect_request(request, None, 302, "", {}, other))
+
+    def test_injected_feed_rejects_invalid_json_encoding_and_size(self):
+        for raw, expected in (
+            (b"test-token", "portal_people_invalid_json:JSONDecodeError"),
+            (b"\xff", "portal_people_invalid_json:UnicodeDecodeError"),
+            (b" " * 4_000_001, "portal_people_response_too_large"),
+        ):
+            with self.subTest(expected=expected), self.assertRaises(sync.PortalRbacSyncError) as caught:
+                sync.fetch_portal_people(url=sync.PORTAL_PEOPLE_ENDPOINT, token="test-token",
+                                         opener=mock.Mock(return_value=raw))
+            self.assertEqual(str(caught.exception), expected)
+
     def test_missing_env_vars_fail_closed_never_hardcoded(self):
         with mock.patch.dict("os.environ", {}, clear=True):
             with self.assertRaises(sync.PortalRbacSyncError) as ctx:
@@ -192,7 +269,7 @@ class PortalRbacSyncTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "portal_people_url_missing")
 
             with self.assertRaises(sync.PortalRbacSyncError) as ctx2:
-                sync.fetch_portal_people(url="https://portal.example.invalid/api/internal/mc/people")
+                sync.fetch_portal_people(url="https://www.plxcustomer.io/api/internal/mc/people")
             self.assertEqual(ctx2.exception.code, "portal_people_token_missing")
 
 

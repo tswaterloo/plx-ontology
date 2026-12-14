@@ -34,45 +34,6 @@ from operator_api import assist_jobs
 from operator_api.tests import test_assist_routes as routes_base
 
 
-class NoiseFilteringTests(unittest.TestCase):
-    def test_automated_system_and_it_alerts_are_filtered(self) -> None:
-        noisy = [
-            ("quarantine@messaging.microsoft.com", "Microsoft 365 security: You have messages in quarantine", ""),
-            ("Microsoft 365 <quarantine@messaging.microsoft.com>", "You have messages in quarantine", ""),
-            ("stage-rail@plxcustomer.io", "[ACTION] Stage Rail loop - BLOCKED: x-dawn-2026-08-11", ""),
-            ("password-expiry@emvue.ca", "Action needed: your work password expires in 8 days", ""),
-            ("password-expiry@nfd.ca", "Your password expires soon", ""),
-            ("cos@petrasoap.com", "UAT BC scheduled sync has not refreshed", ""),
-            ("cos@petrasoap.com", "PLX required CI red: lint-typecheck-build", ""),
-            ("cos@petrasoap.com", "Workbench API health 2026-11-15: ALERT", ""),
-            ("support@github.com", "[petralabx/PLX_MC] Possible valid secrets detected", ""),
-            ("cwadmin@emvue.ca", "Your open ticket #1691497 RDS login", ""),
-            ("luis@petrasoap.com", "QC Morning Headcount Logged \u2014 2026-11-25", ""),
-            ("", "", "Automated Stage Rail alert: one trading-idea item is blocked"),
-            ("", "", "Microsoft quarantine notice: one held message from vendor"),
-        ]
-        for sender, subj, summ in noisy:
-            self.assertTrue(
-                ar.is_system_alert_mail(sender, subj, summ),
-                f"Expected noise to be filtered: {(sender, subj, summ)!r}",
-            )
-
-    def test_real_petra_business_mail_is_preserved(self) -> None:
-        legit = [
-            ("quickbooks@notification.intuit.com", "Statement Of Account from CRS Packaging Inc.", ""),
-            ("collections@roadrunners.ca", "Past Due Invoice 305911 Download Link", ""),
-            ("customersupport@apexltl.com", "RE: [EXTMSG] Need POD for PRO 01259031869 Movati", ""),
-            ("buyer@croda.com", "PO 106001 revised ETA and COA attached", ""),
-            ("maria@petrasoap.com", "Steamworks Baths substitute BR300PC with BR385SC", ""),
-            ("luis@petrasoap.com", "Lot BC-26313C COA review needed before shipment", ""),
-        ]
-        for sender, subj, summ in legit:
-            self.assertFalse(
-                ar.is_system_alert_mail(sender, subj, summ),
-                f"Expected real business mail to stay visible: {(sender, subj, summ)!r}",
-            )
-
-
 class CleanFormattingAndPlanSurfaceTests(unittest.TestCase):
     def test_clean_user_text_removes_em_dash_prompt_labels_and_robotic_openers(self) -> None:
         self.assertEqual(
@@ -222,28 +183,31 @@ class WorkerFollowUpAndLineTests(unittest.TestCase):
 
 
 class RoutesSurfaceAndDedupeTests(routes_base.AssistRoutes):
-    def test_routes_deduplicate_filter_noise_and_forward_facts_and_todos(self) -> None:
+    def test_routes_keep_every_matter_and_forward_facts_and_todos(self) -> None:
+        """Audit 12-08 F4/F5: two matters with one summary are two (only keys merge), and a
+        quarantine notice the reading model read as needing an act is listed, never dropped by
+        its sender or subject."""
         m1 = routes_base.matter(
             "1" * 24,
             facts=["Suggested next step: Reply to buyer@example.com"],
             todos=[{"system": "bc", "record": "SO-1", "what": "Update date"}],
             redo=True,
         )
-        m1_dup = routes_base.matter(
+        m1_twin = routes_base.matter(
             "2" * 24,
             facts=["Suggested next step: Reply to buyer@example.com"],
             todos=[{"system": "bc", "record": "SO-1", "what": "Update date"}],
         )
-        m_noise = routes_base.matter(
+        m_notice = routes_base.matter(
             "3" * 24,
             sender="quarantine@messaging.microsoft.com",
             subject="Microsoft 365 security: You have messages in quarantine",
             summary="Microsoft quarantine notice: held message",
         )
-        self.envelope["items"] = [m1, m1_dup, m_noise]
+        self.envelope["items"] = [m1, m1_twin, m_notice]
         got = self.listed()
         matters = [i for i in got["items"] if not i["item_id"].startswith("ap_")]
-        self.assertEqual([i["item_id"] for i in matters], ["1" * 24])
+        self.assertEqual([i["item_id"] for i in matters], ["1" * 24, "2" * 24, "3" * 24])
         self.assertEqual(matters[0]["facts"], ["Suggested next step: Reply to buyer@example.com"])
         self.assertEqual(matters[0]["todos"], [{"system": "bc", "record": "SO-1", "what": "Update date"}])
         self.assertTrue(matters[0]["redo"])

@@ -30,6 +30,10 @@ LIVE_BIZ_SCHEMA: dict[str, set[str]] = {
         "private", "mailbox", "why", "since", "first_seen", "last_seen",
         "state", "units", "objects", "access_class", "needs", "col_needs", "ai_ok",
     },
+    "purchase_orders": {
+        "handle", "po_number", "supplier_po_number", "supplier", "verdict", "days_late",
+        "record_class", "access_class", "ai_ok",
+    },
     "sales_orders": {
         "order_number", "customer", "customer_code", "order_date",
         "required_date", "status", "handle", "ai_ok",
@@ -73,6 +77,7 @@ VALID_ALERT_RULES: frozenset[str] = frozenset({
     "customer_order_slower_than_usual",
     "customer_price_drop",
     "lot_on_hold",
+    "model_alert",
     "needs_my_reply",
     "negative_margin",
     "po_late",
@@ -164,7 +169,8 @@ class WorkflowEventsSchemaContractTests(unittest.TestCase):
         pg = _SchemaValidatingPg(rows_by_table={
             "emails": [("em://1", "rep@croda.com", "Lead time", now)],
             "teams_messages": [("tm://1", "Jane", "Batch update", now, now, "teams:channel:1")],
-            "alerts": [("po://1", "PO 106001 is late", now)],
+            "purchase_orders": [("po://1", "106001", "DSM", 3, now.date().isoformat())],
+            "alerts": [("cu://1", "Three Ships orders fell", now)],
             "assist.matters": [("mc-question:q1", "Approve formula?", now)],
             "sales_orders": [("so://1", "SO-383", "Three Ships", now.date())],
             "shipments": [("sh://1", "SH-900", "Three Ships", now.date())],
@@ -215,8 +221,10 @@ class WorkflowEventsSchemaContractTests(unittest.TestCase):
         cb_sqls = [sql for sql, _ in pg.queries if "customer_balances" in sql.lower()]
         self.assertTrue(cb_sqls, "invoice_overdue must query biz.customer_balances")
 
-        cc_params = [p for sql, p in pg.queries if "from biz.alerts" in sql.lower() and p and p[0] == "customer_demand_drop"]
-        self.assertTrue(cc_params, "customer_change must query biz.alerts rule='customer_demand_drop'")
+        cc_params = [p for sql, p in pg.queries if "from biz.alerts" in sql.lower() and p and p[0] == "model_alert"]
+        self.assertTrue(cc_params, "customer_change must read the owner's model alerts (rule 'model_alert')")
+        po_sqls = [sql for sql, _ in pg.queries if "from biz.purchase_orders" in sql.lower()]
+        self.assertTrue(po_sqls, "po_late must query the purchase_orders view, not biz.alerts")
 
     def test_metric_threshold_operators_and_unknown_metric_safe_fallback(self):
         now = dt.datetime(2026, 12, 1, 12, 0, tzinfo=dt.timezone.utc)

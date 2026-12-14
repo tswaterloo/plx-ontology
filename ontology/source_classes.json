@@ -1,0 +1,2427 @@
+{
+ "format": "plx-source-classes/v1",
+ "about": "The class of every captured relation no ontology type binds, and of every capture store kind (operating.source_rows). A bound relation is read by its records' markings (ontology.raw_markings) and is business. Classes: business (open to staff; money columns withheld by the markings rules, row_markings on the whole row, not_money corrects a name rule on a quantity or label column), full_readers (the owner and full readers only: others' private items, security data, item-gated stores), owner (the owner only: stores holding the partners' items). A relation or kind not here: full readers only, and the source_classes alarm names it. status proposed: the model's proposal from the table's columns, rows and name, for the owner's review.",
+ "relations": {
+  "public.ai_decisions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.ao": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 11223
+  },
+  "public.aodamage": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 6221
+  },
+  "public.aoitem": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 65475
+  },
+  "public.aostatus": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 15137
+  },
+  "public.app_activity_event": {
+   "class": "full_readers",
+   "why": "each user's activity in the Portal: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_admin_task": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 11
+  },
+  "public.app_agent": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 11
+  },
+  "public.app_ai_decision": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ai_prediction": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_label_reconciliation_line": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_label_verification_signoff": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_line_inspection": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_qc_release_ack": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_run_note": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ao_setup_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_approval": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_artwork_version_basis": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_artwork_version_decision": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_artwork_version_packaging_item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_assembly_layer_groups": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_attachment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_audit_log": {
+   "class": "full_readers",
+   "why": "each user's actions in the Portal with their IP address: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 387
+  },
+  "public.app_batch_override": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_batch_production_task_local": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_batch_record_step": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bc_checkpoint": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bc_outbox": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bc_post_attempt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bc_request_fingerprint": {
+   "class": "full_readers",
+   "why": "Business Central request signatures: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bench_item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bill_of_materials": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bom_line": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bom_specification": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bom_step": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_brief_invite": {
+   "class": "full_readers",
+   "why": "meeting brief invitations: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_bulk_inventory_lab_id": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "amt_on_hand",
+    "amt_allocated",
+    "amt_available"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 8437
+  },
+  "public.app_component_classification": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_component_field": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 29
+  },
+  "public.app_component_field_value": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_component_rule": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_component_type": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 18
+  },
+  "public.app_contact_email_subscription": {
+   "class": "full_readers",
+   "why": "a contact's mail subscriptions: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_credit_application": {
+   "class": "business",
+   "why": "customers' credit applications: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_crew_absence": {
+   "class": "full_readers",
+   "why": "a person's absences (HR): others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_crew_adjustment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_contact": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_label_rule": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_local": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_material_request": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_material_request_line": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_membership": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "public.app_customer_override": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_pitch": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_customer_requirement": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_customer_supplied_item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_decision_right": {
+   "class": "business",
+   "why": "Mission Control decision rights (which approvals exist, on which system): business configuration",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "public.app_decision_right_decider": {
+   "class": "business",
+   "why": "who decides each Mission Control decision right, in rank: business configuration (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_dept_site_group_map": {
+   "class": "full_readers",
+   "why": "which department reaches which site group and Business Central finance access: security or sign-in data (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_document": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_document_chunk": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_document_tag": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 15
+  },
+  "public.app_draft_cost_override": {
+   "class": "business",
+   "why": "cost overrides on drafts: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_electronic_signature": {
+   "class": "full_readers",
+   "why": "people's electronic signatures: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_email_message": {
+   "class": "full_readers",
+   "why": "mail messages: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_email_sender": {
+   "class": "full_readers",
+   "why": "mail senders: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_email_type": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_entra_projection_intent": {
+   "class": "full_readers",
+   "why": "account sync between Entra and the Portal (identities): others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_entra_reconciliation_cursor": {
+   "class": "full_readers",
+   "why": "account sync cursor (identities): others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_eqms_record": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_external_access_snapshot": {
+   "class": "full_readers",
+   "why": "people's logins on outside platforms with their role, MFA and last activity: security or sign-in data (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_feedback": {
+   "class": "full_readers",
+   "why": "a person's feedback to the Portal team: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_feedback_attachment": {
+   "class": "full_readers",
+   "why": "a person's feedback files: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_feedback_event": {
+   "class": "full_readers",
+   "why": "a person's feedback history: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_fg_item_revision": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_fg_pack_draft": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_fg_routing": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_fm_mapping_override": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_fm_tank_vessel_map": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 12
+  },
+  "public.app_form_request": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_formula_compounding_standard": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_formula_edit_log": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_formula_progress_options": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 9
+  },
+  "public.app_formula_sample_header": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 3147
+  },
+  "public.app_formula_sample_item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_formula_spec_row": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_formulation_step": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_gate_transition": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_grid_default": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_grid_default_version": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_grid_role_access": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ingredient": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_invoice_link": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_knowledge_gap": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_label_change_check": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_label_complaint_photo": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_lead": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_line_action_setup_standard": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_line_diagram": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_line_overhead_rate": {
+   "class": "business",
+   "why": "overhead rates per line: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_line_trial": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_link_kind": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8
+  },
+  "public.app_manufacturing_job_output": {
+   "class": "business",
+   "why": "what a manufacturing job makes: product, quantity, unit, target date, assembly order (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_manufacturing_order_comment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_material_evidence": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_module_owner": {
+   "class": "business",
+   "why": "which person owns which Portal code module and how critical it is (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_notification": {
+   "class": "full_readers",
+   "why": "a person's own notifications (messages addressed to one user): others' private items",
+   "status": "proposed",
+   "rows_when_classified": 3
+  },
+  "public.app_order_prepayment": {
+   "class": "business",
+   "why": "order prepayments: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_org_change_proposal": {
+   "class": "full_readers",
+   "why": "proposed changes to the org chart with who asked and who decided: others' private items (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_org_profile": {
+   "class": "full_readers",
+   "why": "a person's GitHub, Vercel and AWS account names and alias addresses: security or sign-in data (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_org_seat": {
+   "class": "full_readers",
+   "why": "org chart seats with their holder, manager, duties and basis level: others' private items until the basis columns are read (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_packaging_image": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_page_rating": {
+   "class": "full_readers",
+   "why": "a person's page ratings: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_party_email_setting": {
+   "class": "full_readers",
+   "why": "a party's mail settings: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_pd_number_sequence": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_pick_list": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_pinned_communication": {
+   "class": "full_readers",
+   "why": "pinned messages: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_policy_approval_type": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 18
+  },
+  "public.app_policy_approval_type_department": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 18
+  },
+  "public.app_policy_evidence_map": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 32
+  },
+  "public.app_policy_requirement_type": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 36
+  },
+  "public.app_pr_line_item_task_3818_backup": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_printer_order_confirmation": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_printer_order_confirmation_line": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_product_category": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_product_line_override": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 97
+  },
+  "public.app_project_artwork": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_artwork_check": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_brief_ext": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_dev_state": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_evidence_waiver": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_feedback": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_gate_decision": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_gate_signoff": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_local": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "user_in_charge"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_project_override": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_phase_event": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_phase_state": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_pipeline": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_project_pipeline_event": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_requirement": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_seed_provenance": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_subassembly": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_project_task": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_project_test_flag": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_projected_revenue_snapshot": {
+   "class": "business",
+   "why": "projected revenue: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_pulse_campaign": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 5
+  },
+  "public.app_pulse_response": {
+   "class": "full_readers",
+   "why": "a person's survey answers: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_pulse_template": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 6
+  },
+  "public.app_purchase_order_line_task_6451_backup": {
+   "class": "business",
+   "why": "purchase order line prices and totals kept before a Portal repair task: business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_purchase_order_task_6451_backup": {
+   "class": "business",
+   "why": "purchase order totals and status kept before a Portal repair task: business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_quality_test_attachment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_quote_volume": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_rate_settings": {
+   "class": "business",
+   "why": "labour, overhead, margin and FX rates used to price quotes: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.app_ready_to_quote_census_full": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_record_link": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_record_type": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 18
+  },
+  "public.app_reporting_line": {
+   "class": "full_readers",
+   "why": "who reports to whom over time with the reason for each change: others' private items (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_run_volume_tier": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "public.app_sales_return": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_sample_dispatch": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_setting": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_shipment_order": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_sourcing_request": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_sourcing_sample": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_sourcing_vendor_package": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_sourcing_vendor_package_line": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_storage_finalize_job": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_storage_location": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 82
+  },
+  "public.app_supplier_contact": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_supplier_location": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_template_assembly_cost_matrix": {
+   "class": "business",
+   "why": "labour and overhead cost per unit by line: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 24
+  },
+  "public.app_template_compounding_cost_matrix": {
+   "class": "business",
+   "why": "labour cost per unit by tank: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 28
+  },
+  "public.app_theoretical_fg": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_three_pl_activity_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_three_pl_billing_line": {
+   "class": "business",
+   "why": "3PL billing amounts: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_three_pl_billing_run": {
+   "class": "business",
+   "why": "3PL billing runs with totals: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_three_pl_rate_card": {
+   "class": "business",
+   "why": "3PL prices: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_three_pl_rate_line": {
+   "class": "business",
+   "why": "3PL prices: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_ui_settings": {
+   "class": "full_readers",
+   "why": "a person's app settings: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_unit_of_measure": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_user_nav_preference": {
+   "class": "full_readers",
+   "why": "a person's app settings: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_user_pending_revision": {
+   "class": "full_readers",
+   "why": "a person's unsaved edits: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_work_center_equipment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_work_item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_work_routing_identity_map": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_work_routing_outbox": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_work_routing_run": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_workbench_write_log": {
+   "class": "full_readers",
+   "why": "each write the Workbench made in the Portal, who confirmed it and the response: others' private items (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_workflow_run": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_workflow_template": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.app_workstream": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.approvals": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.artifacts": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.batchcal": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8441
+  },
+  "public.batchitem": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "amtexpired_date",
+    "amtfree_date"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 138650
+  },
+  "public.bc_approval_entry_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_credit_memo_line_snapshot": {
+   "class": "business",
+   "why": "credit memo lines: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_credit_memo_snapshot": {
+   "class": "business",
+   "why": "credit memos: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_currency_rate_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_customer_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_invoice_line_snapshot": {
+   "class": "business",
+   "why": "invoice lines with amounts: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_item_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_payment_snapshot": {
+   "class": "business",
+   "why": "customer payments: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_receipt_snapshot": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bc_vendor_payment_snapshot": {
+   "class": "business",
+   "why": "supplier payments: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.bulk": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1411
+  },
+  "public.calendar_sample_event": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 10
+  },
+  "public.chat_messages": {
+   "class": "full_readers",
+   "why": "chat messages: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.cos_queue": {
+   "class": "full_readers",
+   "why": "an assistant's private work queue: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.cron_executions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.cust": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 148
+  },
+  "public.dispatch_links": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.document_name": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 14
+  },
+  "public.duties": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "public.electronic_signatures": {
+   "class": "full_readers",
+   "why": "people's electronic signatures: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.email_category_rules": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.email_drafts": {
+   "class": "full_readers",
+   "why": "mail drafts: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.email_triage_queue": {
+   "class": "full_readers",
+   "why": "a person's mail triage: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.equipment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 177
+  },
+  "public.equipment_review": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 17
+  },
+  "public.exchange_rate": {
+   "class": "business",
+   "why": "FX rates with overhead, landed and quoting cost factors: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "public.fm_mapping_overrides": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.fm_row_count_audit": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 105
+  },
+  "public.fp": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1650
+  },
+  "public.fpitem": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8954
+  },
+  "public.gate_transitions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.generated_po": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "tollfeephone"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 5028
+  },
+  "public.generatedpo": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "tollfeephone"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 5695
+  },
+  "public.genpo": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.genpoitem": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 11437
+  },
+  "public.governance_docs": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.inbox_items": {
+   "class": "full_readers",
+   "why": "a person's inbox: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.ingredients": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.item": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.master_detail_row": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.masterdetail_rows": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.milestone_completions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.oe": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 576
+  },
+  "public.oeitem": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1852
+  },
+  "public.pack": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "amtonhandbeforedate_c"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 2391
+  },
+  "public.packsupp": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2527
+  },
+  "public.prod": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 24334
+  },
+  "public.project_actions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_governance_rules": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_milestones": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_plan_revisions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_progress": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_resources": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.project_risks": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.projects": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.quote": {
+   "class": "business",
+   "why": "quotes with margins and cost factors: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 5
+  },
+  "public.quote_item": {
+   "class": "business",
+   "why": "quote lines with costs: amounts behind finance",
+   "row_markings": [
+    "finance"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 9
+  },
+  "public.raw": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1606
+  },
+  "public.receiptpack": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8511
+  },
+  "public.receiptraw": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 9653
+  },
+  "public.resquisitions": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 3897
+  },
+  "public.shipment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 380
+  },
+  "public.theoretical_fgs": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.todo_audit_log": {
+   "class": "full_readers",
+   "why": "a person's to-do history: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.todo_comments": {
+   "class": "full_readers",
+   "why": "comments on a person's to-dos: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.todos": {
+   "class": "full_readers",
+   "why": "a person's to-dos: others' private items",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.v_ready_to_quote_census": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 588
+  },
+  "public.virtual_list_row": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.virtual_list_row_raw": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.virtuallists_rows": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.vl_rows_raw": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.vmc_events": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 370
+  },
+  "public.workflow_events": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.workflow_runs": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.workflow_schedules": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.workflow_tasks": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.workflow_templates": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "public.workstreams": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.as_actlog": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1051
+  },
+  "sage.as_user": {
+   "class": "full_readers",
+   "why": "Sage user accounts (sign-in data): security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.cs_app": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 39
+  },
+  "sage.cs_ccd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 34
+  },
+  "sage.cs_com": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.cs_crh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.cs_crt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "sage.cs_eur": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 12
+  },
+  "sage.cs_fscst": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 28
+  },
+  "sage.cs_optfd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 91
+  },
+  "sage.cs_optfh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 59
+  },
+  "sage.cs_pflow": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 93
+  },
+  "sage.cs_sec": {
+   "class": "full_readers",
+   "why": "Sage security profiles: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 1424
+  },
+  "sage.cs_seqn": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.cs_skap": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 12
+  },
+  "sage.cs_sktb": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.cs_uicsh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8
+  },
+  "sage.cs_uicst": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 35
+  },
+  "sage.cs_uscst": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 22
+  },
+  "sage.datadict": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.dfshipurl": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.eb_doc": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.eb_hk": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_ncat": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.eb_note": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_notet": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_opt": {
+   "class": "full_readers",
+   "why": "Sage mail server settings: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.eb_pu": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 17
+  },
+  "sage.eb_roled": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_roleh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_tree": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.eb_user": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 190
+  },
+  "sage.eb_vtype": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 41
+  },
+  "sage.ewerror": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 76
+  },
+  "sage.ic_acct": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "costmethod"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 7
+  },
+  "sage.ic_cattx": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 10
+  },
+  "sage.ic_glref": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 24
+  },
+  "sage.ic_iopd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_ioph": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_itms": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_lbl": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 5
+  },
+  "sage.ic_ofd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 10
+  },
+  "sage.ic_ofh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "sage.ic_opt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "cost1name",
+    "cost2name"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_rstrt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.ic_seg": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_ucod": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 11
+  },
+  "sage.ic_uniq": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.ic_wcod": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 3
+  },
+  "sage.ic_xmask": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "sage.iy_glref": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 33
+  },
+  "sage.iy_opt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.iy_org": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.iy_pu": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 137
+  },
+  "sage.iy_tropt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.iy_trref": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 143
+  },
+  "sage.iy_ttaud": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 9
+  },
+  "sage.netwrix_audit_errors": {
+   "class": "full_readers",
+   "why": "security audit errors: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.oe_glref": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 12
+  },
+  "sage.oe_misct": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 104
+  },
+  "sage.oe_msg": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "sage.oe_ofd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 8
+  },
+  "sage.oe_ofh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 4
+  },
+  "sage.oe_opt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.oe_pspt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 450585
+  },
+  "sage.oe_shch": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 86343
+  },
+  "sage.oy_binh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 5
+  },
+  "sage.oy_opt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.oy_optp": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 14
+  },
+  "sage.oy_pu": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 13
+  },
+  "sage.oy_ver": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.po_acd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.po_glref": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 32
+  },
+  "sage.po_msg": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.po_opt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.po_pogh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.po_pogl": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.sg_glb": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.si_glb": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.sp_glb": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.sr_glb": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies (empty when classified)",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.sync_audit": {
+   "class": "full_readers",
+   "why": "sync audit of the Sage copy: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 0
+  },
+  "sage.tv_cnfg": {
+   "class": "full_readers",
+   "why": "Avalara tax-service account settings: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.tv_entt": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 12
+  },
+  "sage.tv_shcd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 27
+  },
+  "sage.tv_vend": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 2
+  },
+  "sage.usrprop": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 6
+  },
+  "sage.vi_events": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.vi_fields": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 165
+  },
+  "sage.vi_opt": {
+   "class": "full_readers",
+   "why": "Sage mail server settings: security or sign-in data",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.vi_viewd": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.vi_viewh": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1
+  },
+  "sage.vi_views": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 1252
+  },
+  "silver.batch_items": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 138650
+  },
+  "silver.bulk_inventory_lab_ids": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "not_money": [
+    "amt_on_hand",
+    "amt_allocated",
+    "amt_available"
+   ],
+   "status": "proposed",
+   "rows_when_classified": 8437
+  },
+  "silver.equipment": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 177
+  },
+  "silver.formula_items": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 49923
+  },
+  "silver.formulations": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 3728
+  },
+  "silver.inventory_items": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 489490
+  },
+  "silver.inventory_lab_tests": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 9502
+  },
+  "silver.packaging_inventory_items": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 306843
+  },
+  "silver.people": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 46
+  },
+  "silver.production_people": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 43556
+  },
+  "silver.projects": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 102
+  },
+  "silver.purchase_orders_legacy": {
+   "class": "business",
+   "why": "business data of the systems the Portal copies",
+   "status": "proposed",
+   "rows_when_classified": 378
+  }
+ },
+ "kinds": {
+  "bc-capture/bc": {
+   "class": "business",
+   "why": "Business Central records; each row by its unit and entity set markings",
+   "source": "bc",
+   "status": "proposed"
+  },
+  "mc-capture/mission_control": {
+   "class": "business",
+   "why": "Mission Control tasks, approvals, projects and their events; each row by its unit",
+   "status": "proposed"
+  },
+  "org-capture/org_user": {
+   "class": "business",
+   "why": "the company directory: names, titles, departments, managers",
+   "status": "proposed"
+  },
+  "sharepoint-list-capture/sharepoint_list": {
+   "class": "full_readers",
+   "why": "SharePoint list items carry per-item permissions, read per item by plx.search/plx.open",
+   "status": "proposed"
+  },
+  "teams-capture/teams_chat": {
+   "class": "owner",
+   "why": "Teams chats: others' private messages, the partners' among them",
+   "status": "proposed"
+  },
+  "teams-capture/teams_channel": {
+   "class": "owner",
+   "why": "Teams channel messages: membership-gated, the partners' among them",
+   "status": "proposed"
+  },
+  "meetings-capture/calendar_event": {
+   "class": "owner",
+   "why": "calendar events: others' private meetings, the partners' among them",
+   "status": "proposed"
+  },
+  "meetings-capture/planner_task": {
+   "class": "full_readers",
+   "why": "Planner tasks are gated by plan membership, read per item by plx.search/plx.open",
+   "status": "proposed"
+  }
+ },
+ "files": {
+  "class": "owner",
+  "why": "a capture store's own tables hold every person's items unfiltered (mail, chats, meetings, files, the partners' among them)",
+  "status": "proposed"
+ }
+}

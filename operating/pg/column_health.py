@@ -23,6 +23,12 @@ the key (``business_views_contract.GRAIN_NULLABLE``) never makes a row incomplet
 declaring rows its source holds twice (``SOURCE_DUPLICATES``) carries that evidence in the
 reading's top_values.
 
+Every property whose copies a view's last build listed (``value_copies``) has its plain copies
+count: a row of kind ``copies`` named ``(copies) <property>``, from ``biz.state.notes['copies']``:
+fill = the share of the view's rows listing two or more copies' statements of it, top_share =
+the share of those whose copies state more than one value (the column reading it is then
+empty), distinct_n = those rows. Counts only, never a value, no class of disagreement.
+
 Every number column (money, a measured quantity) also has its zero reading (contract C5,
 ``business_views_zeros``): a row of kind ``zero`` named ``(zero) <column>``, fill = the share of
 the rows stating it that state 0, top_share = the largest one source system's share,
@@ -237,6 +243,36 @@ def _zero_rows(conn: Any, schema: str, view: str, cols: Sequence[tuple[str, str]
     return out
 
 
+COPIES_KIND = "copies"
+
+
+def _copies_rows(conn: Any, schema: str, view: str) -> list[tuple[str, dict[str, Any]]]:
+    """(row name, reading) per property the view's last build listed copies of
+    (``business_views_access.count_copies``, kept in ``<schema>.state.notes['copies']``). A
+    view built before the count: none."""
+    got = conn.execute(f"SELECT rows, notes FROM {schema}.state WHERE view = %s",
+                       (view,)).fetchone()
+    if got is None:
+        return []
+    rows, notes = got
+    if isinstance(notes, str):
+        try:
+            notes = json.loads(notes)
+        except ValueError:
+            logging.getLogger(__name__).warning("%s: state notes unreadable: no copies count",
+                                                view)
+            return []
+    out = []
+    for column, n in sorted(((notes or {}).get("copies") or {}).items()):
+        listed, differ = int(n.get("rows", 0)), int(n.get("differ", 0))
+        out.append((f"(copies) {column}", {
+            "fill": round(listed / rows, 6) if rows else None,
+            "top_share": round(differ / listed, 6) if listed else None,
+            "distinct_n": differ, "top_values": {"rows": rows, "listed": listed,
+                                                 "differ": differ}}))
+    return out
+
+
 def measure(conn: Any, schema: str, views: Iterable[str], comms: Iterable[str],
             grains: Mapping[str, Sequence[str]] | None = None) -> dict[str, int]:
     """Measure ``views`` (``comms``: the ones measured on a sample, values never kept) and
@@ -267,7 +303,8 @@ def measure(conn: Any, schema: str, views: Iterable[str], comms: Iterable[str],
         extra = [] if sampled else [(n, r, units.UNIT_KIND) for n, r in
                                     _unit_rows(conn, schema, view, cols)] + [
             (n, r, LINK_KIND) for n, r in link_rows or ()] + [
-            (n, r, zeros.ZERO_KIND) for n, r in _zero_rows(conn, schema, view, cols)]
+            (n, r, zeros.ZERO_KIND) for n, r in _zero_rows(conn, schema, view, cols)] + [
+            (n, r, COPIES_KIND) for n, r in _copies_rows(conn, schema, view)]
         with conn.transaction():   # links unmeasured this run keep their previous rows
             conn.execute(f"DELETE FROM {schema}.column_health WHERE view = %s"
                          + (" AND kind IS DISTINCT FROM 'link'" if link_rows is None

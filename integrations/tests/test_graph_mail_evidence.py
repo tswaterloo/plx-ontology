@@ -163,6 +163,69 @@ if __name__ == "__main__":
     unittest.main()
 
 
+class MessageFieldsTests(unittest.TestCase):
+    """Queue 1209 #4 (keep every field): a message read in full keeps each party's display
+    name as given, who sent it apart from whom it is from (on behalf), and what a person set
+    of it (flag with its dates, categories, importance, read state, draft, focused/other,
+    reply-to); the listings' $select is unchanged, so no folder's delta round is cut."""
+
+    def setUp(self) -> None:
+        raw = message("m1", "ck1")
+        raw.update({
+            "from": {"emailAddress": {"address": "Orders@Acme.example", "name": "Maria Lopez"}},
+            "sender": {"emailAddress": {"address": "assistant@acme.example",
+                                        "name": "Sam Assistant"}},
+            "ccRecipients": [{"emailAddress": {"address": "buyer@acme.example",
+                                               "name": "Ross B"}},
+                             {"emailAddress": {"name": "Undisclosed"}}],
+            "replyTo": [{"emailAddress": {"address": "maria@acme.example", "name": "Maria"}}],
+            "flag": {"flagStatus": "flagged",
+                     "dueDateTime": {"dateTime": "2026-12-12T00:00:00.0000000",
+                                     "timeZone": "UTC"}},
+            "categories": ["Approved", "Supplier"], "importance": "high", "isRead": False,
+            "isDraft": False, "inferenceClassification": "focused"})
+        self.sender = FakeSender({f"{MSG_PATH}/m1": j(200, raw)})
+        api, _transport = graph_read.build_graph(ENV, sender=self.sender)
+        audience = LiveSourceAudience({f"mail:{MAILBOX}": ["staff:vince"]}, tenant="plx")
+        self.reader = graph_read.GraphMailReader(api, audience)
+
+    def test_a_full_read_keeps_names_on_behalf_and_what_a_person_set(self):
+        record = self.reader.get_message(ACTOR, MAILBOX, "m1")
+        self.assertEqual((record["from"], record["sender"]),
+                         ("orders@acme.example", "assistant@acme.example"))
+        self.assertEqual(record["parties"]["from"],
+                         [{"address": "orders@acme.example", "name": "Maria Lopez"}])
+        self.assertEqual(record["parties"]["sender"][0]["name"], "Sam Assistant")
+        self.assertEqual(record["parties"]["cc"],
+                         [{"address": "buyer@acme.example", "name": "Ross B"},
+                          {"address": None, "name": "Undisclosed"}])
+        self.assertEqual(record["cc"], ["buyer@acme.example"])   # the address list as before
+        self.assertEqual(record["flag"]["status"], "flagged")
+        self.assertEqual(record["flag"]["due"], "2026-12-12T00:00:00.0000000")
+        self.assertEqual((record["categories"], record["importance"], record["is_read"],
+                          record["is_draft"], record["inference_classification"]),
+                         (["Approved", "Supplier"], "high", False, False, "focused"))
+        self.assertEqual(record["reply_to"],
+                         [{"address": "maria@acme.example", "name": "Maria"}])
+        select = next(unquote(c[1]) for c in self.sender.api_calls() if "/messages/m1" in c[1])
+        for field in graph_read._MESSAGE_EXTRA_SELECT.split(","):
+            self.assertIn(field, select)
+
+    def test_the_listing_select_is_unchanged(self):
+        # a delta token keeps the $select it was made with: the listings never ask for
+        # the extra fields, so every stored round resumes as it was
+        url = unquote(graph_read.GraphMailReader.delta_url(VINCE_ID, "INBOX-V", None))
+        for field in ("replyTo", "flag", "categories", "isRead", "inferenceClassification"):
+            self.assertNotIn(field, url)
+        box = graph_read.Mailbox(VINCE_ID, MAILBOX, (VINCE_ID, MAILBOX), (f"mail:{MAILBOX}",))
+        record = self.reader._record(box, message("m2", "ck1"))
+        # a listing's record holds no state it was not given, and no sender it lacks
+        for key in ("flag", "is_read", "categories", "reply_to", "sender"):
+            self.assertNotIn(key, record)
+        self.assertEqual(record["parties"]["from"], [{"address": "supplier@example.com",
+                                                      "name": "S"}])
+
+
 class AutomationHeaders(unittest.TestCase):
     """The capture's ``automation`` signals: the standard list, bulk and machine headers by
     name and value form (synthetic headers), never a sender list; a person's mail none."""

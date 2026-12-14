@@ -2851,10 +2851,15 @@ class HostAccess:
                 ids: set[str] = set()
                 for store in stores:
                     with store.lock:
+                        # the type's rows only: an active customer's code is also on
+                        # hundreds of its invoices, receivables and orders (LIFE09: 574 rows,
+                        # 4 of them customers), which over the 50-row bound left the code to
+                        # the full find and its 3 candidates: not found (12-10)
                         rows = list(store.conn.execute(
-                            "SELECT object_id, markings FROM identifiers WHERE normalized IN "
-                            "(SELECT value FROM json_each(?)) AND superseded_at IS NULL "
-                            "LIMIT 51", (json.dumps(codes),)))
+                            "SELECT DISTINCT object_id, markings FROM identifiers WHERE "
+                            "normalized IN (SELECT value FROM json_each(?)) "
+                            "AND superseded_at IS NULL AND object_id LIKE ? "
+                            "LIMIT 51", (json.dumps(codes), wanted + ":%")))
                     if len(rows) > 50:
                         return None
                     rows = [row for row in rows

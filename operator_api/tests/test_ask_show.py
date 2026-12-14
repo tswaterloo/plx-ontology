@@ -100,6 +100,59 @@ def employee(oid="oid-ann", view_as=False):
 
 
 class KeyReferences(unittest.TestCase):
+    def test_null_group_key_replay_keeps_text_keys_distinct(self):
+        events = [sql(C, ["region", "currency", "amount"], [
+            ["West", "EUR", "508.00"], ["East", "EUR", "560.50"],
+            [None, "EUR", "1111.00"], [None, "GBP", "2222.75"],
+            [{"untrusted_text": "NULL"}, "EUR", "42.50"], ["West", "GBP", "2222.75"]],
+            {"rows": 6, "exact": True, "columns": [
+                {"column": "amount", "kind": "money", "sum": [
+                    {"currency": "EUR", "sum": "2222.00"},
+                    {"currency": "GBP", "sum": "4445.50"}]}]},
+            sql_text="SELECT region, currency, sum(amount) "
+            "AS amount FROM sales GROUP BY GROUPING SETS ((region, currency), (currency))")]
+        typed = ('{{sql://cccccc[region IS NULL, currency=EUR].amount | money}} and '
+                 '{{sql://cccccc[currency=GBP, "region" is null].amount | money}}')
+        for stream in (False, True):
+            got = render(typed, events, stream=stream, partial=stream)
+            self.assertEqual((got.text, got.bad), ("1,111.00 and 2,222.75", []))
+        self.assertEqual(r.canonical(typed, events), "{{" + C + "#row=2.amount | money}} and "
+                         "{{" + C + "#row=3.amount | money}}")
+        for key in ("NULL", '"NULL"', "null"):
+            got = render("{{sql://cccccc[region=" + key + "].amount | money}}", events)
+            self.assertEqual((got.text, got.bad), ("42.50", []))
+        self.assertEqual(render("{{count(sql://cccccc[region IS NULL])}}", events).text, "2")
+        got = render("{{table(sql://cccccc[region IS NULL]; currency)}}",
+                     events, blocks=show.Blocks())
+        self.assertEqual(got.blocks[0]["rows"], [["EUR"], ["GBP"]])
+        self.assertEqual(render("{{sql://cccccc[region IS NULL].amount}}", events).text,
+                         r.UNRESOLVED)
+
+    def test_null_selector_refuses_ambiguous_unavailable_or_non_null_keys(self):
+        text = "{{sql://cccccc[region IS NULL].amount}}"
+        cols = ["region", "amount"]
+        one = [[None, "42"]]
+        for result in (
+            sql(C, cols, one, {"rows": 2}),
+            sql(C, cols, one, {"rows": 1, "nulls_include_withheld": True}),
+            sql(C, cols, one, {"rows": 1}, hidden=True),
+            sql(C, cols, one, {"rows": 1}, partial=True),
+            sql(C, cols, one, {"rows": 1}, withheld={"sales": {"region": 1}}),
+            sql(C, cols, one, {"rows": 1}, withheld={"sales": {"other": 1}}),
+            sql(C, cols, [["42"]], {"rows": 1}),
+            sql(C, ["region", "REGION", "amount"], [[None, "North", "42"]], {"rows": 1}),
+            sql(C, cols, [[x, "42"] for x in ("", "NULL", [None], {"untrusted_text": None},
+                                               {"hidden": True})], {"rows": 5}),
+        ):
+            with self.subTest(result=result):
+                got = render(text, [result])
+                self.assertTrue(got.bad)
+                self.assertEqual(got.text, r.UNRESOLVED)
+                self.assertNotIn("#row=", r.canonical(text, [result]))
+        for key in ("region=NULL", 'region="NULL"', "region=", "region IS NOT NULL"):
+            self.assertTrue(render(text.replace("region IS NULL", key),
+                                   [sql(C, cols, one, {"rows": 1})]).bad)
+
     def test_a_cell_is_named_by_one_or_several_key_values(self):
         got = render("{{sql://a1b2c3[po_number=PO100001, line=2].ordered_qty}} and "
                      "{{sql://a1b2c3[po_number=PO100002].customer}}")
@@ -256,7 +309,7 @@ class EmptyCells(unittest.TestCase):
     def test_an_empty_cell_of_a_view_column_says_the_view_s_own_definition(self):
         from operating.pg import business_views as bv
         doc = bv.VIEWS["sales_orders"].col("days_late").doc
-        self.assertIn("empty when", doc)
+        self.assertIn("empty when", doc.lower())
         ev = sql(C, ["order_number", "days_late"], [["SO1", None], ["SO2", "-2"]],
                  {"rows": 2, "exact": True, "columns": [
                      {"column": "order_number", "distinct": 2, "nulls": 0},
@@ -731,7 +784,7 @@ class History(unittest.TestCase):
                 self.assertTrue(lines[2].endswith("| 12,500.00 |"), final)
                 self.assertEqual(final, got.text)          # the polish leaves it as printed
 
-    def test_the_polish_rewrites_the_model_s_words_never_a_host_value(self):
+    def test_the_polish_preserves_authored_codes_and_host_values(self):
         cells = sql(C, ["k", "status"], [["1", "PARTIALLY_RECEIVED"], ["2", "ON_HOLD: QA review"],
                                           ["3", "1 item(s)"], ["4", "Sage Sage"]],
                     {"rows": 4, "exact": True,
@@ -741,14 +794,27 @@ class History(unittest.TestCase):
                      "{{sql://cccccc[k=4].status}}. {{table(sql://cccccc; status)}}",
                      [cells], blocks=show.Blocks())
         final = self.polished(got.text)
-        # the model's own code reads as words; each value stays exactly as stored
-        self.assertTrue(final.startswith("line not invoiced: PARTIALLY_RECEIVED, ON_HOLD: QA "
+        # Both the authored identifier and the stored values stay exact.
+        self.assertTrue(final.startswith("LINE_NOT_INVOICED: PARTIALLY_RECEIVED, ON_HOLD: QA "
                                          "review, 1 item(s), Sage Sage."), final)
         for cell in ("| PARTIALLY_RECEIVED |", "| ON_HOLD: QA review |", "| 1 item(s) |",
                      "| Sage Sage |"):
             self.assertIn(cell, final)
         words = render("The order is ON_HOLD and 2 order(s) wait.", [cells])
-        self.assertEqual(self.polished(words.text), "The order is on hold and 2 orders wait.")
+        self.assertEqual(self.polished(words.text), "The order is ON_HOLD and 2 orders wait.")
+
+    def test_unrelated_symbols_in_prose_quotes_references_and_tables(self):
+        cells = sql(C, ["k", "symbol"], [["1", "ORBIT_PHASE"], ["2", "VECTOR_AXIS"]],
+                    {"rows": 2, "exact": True,
+                     "columns": [{"column": "k", "distinct": 2, "nulls": 0}]})
+        prose = 'FFT_SIZE, "WINDOW_TYPE", `SAMPLE_RATE` and BLUE_NOISE_GAIN'
+        got = render(prose + " at 25 %: {{sql://cccccc[k=1].symbol}}. "
+                     "{{table(sql://cccccc; symbol)}}", [cells], blocks=show.Blocks())
+        self.assertEqual(got.bad, [])
+        final = self.polished(got.text)
+        self.assertTrue(final.startswith(prose + " at 25%: ORBIT_PHASE."), final)
+        for cell in ("| ORBIT_PHASE |", "| VECTOR_AXIS |"):
+            self.assertIn(cell, final)
 
     def test_the_words_after_a_printed_count_or_percent_read_it(self):
         cells = sql(C, ["k", "n", "p", "note"],
@@ -771,7 +837,7 @@ class History(unittest.TestCase):
         self.assertEqual(self.polished(got.text), "1 item(s) orders, x 7% and Widgets left.")
 
     WORDS = "Customer_x0020_Name: 2 item(s) PENDING_APPROVAL"
-    POLISHED = "Customer Name: 2 items pending approval"
+    POLISHED = "Customer Name: 2 items PENDING_APPROVAL"
 
     def test_every_string_field_is_polished_unless_printed_or_exact(self):
         """Every field of the answer that holds text, a field added later included: it is
@@ -838,7 +904,7 @@ class History(unittest.TestCase):
                      "columns": [{"column": "k", "distinct": 1, "nulls": 0}]})
         said = render("Open_x0020_Orders: {{sql://cccccc[k=1].n}} item(s) PENDING_APPROVAL, "
                       "see {{sql://cccccc[k=1].note}}", [cells]).text
-        self.assertEqual(said, "Open Orders: 2 items pending approval, see " + cell)
+        self.assertEqual(said, "Open Orders: 2 items PENDING_APPROVAL, see " + cell)
         ans = m.AnswerPayload(
             answer_id="a", question="q", outcome="not_found", direct_answer=said,
             hidden=m.Hidden(count=0), freshness=m.Freshness(), conversation_id="c",
@@ -963,7 +1029,7 @@ class Wiring(unittest.TestCase):
     def test_the_prompt_says_how_to_write_cells_tables_and_records(self):
         line = sa.REFERENCES_LINE
         for part in ("printed by the host exactly", "#row=N", "unique prefix",
-                     "not traced to a read"):
+                     "| money", "References are optional"):
             self.assertIn(part, line)
         for part in ("table(sql://<id>;", "record(sql://<id>["):
             self.assertIn(part, sa.BLOCKS_LINE)

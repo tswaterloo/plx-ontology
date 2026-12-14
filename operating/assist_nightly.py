@@ -52,7 +52,7 @@ def run(store: str, source: str | None, day: date, state_dir: Path, roles_file: 
         roles.setdefault(f"person:{person.strip().lower()}", [])
     since, until = window(day)
     st = ap._store(store, source)
-    people = pe._people(Path(store))
+    people = pe._people(Path(store)).for_tuning()   # a nightly score is an eval: partner-touched items barred
     results: list[dict[str, Any]] = []
     with tempfile.TemporaryDirectory(prefix="assist-nightly-") as tmp:
         live = state_dir / "autopilot" / ap.QUEUE_FILE

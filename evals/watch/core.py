@@ -216,9 +216,32 @@ def regressions(history: Sequence[Mapping[str, Any]], tonight: Mapping[str, Any]
         if now is None:
             out.append({"metric": path, "unmeasured": True})
             continue
+        window = history[-nights:]
+        if path == "holdout.pct":
+            # Preserve the history window and all other metrics. Older rows
+            # without a cohort cannot prove which questions and keys were used.
+            current = tonight["holdout"]
+            comparable = []
+            changes = {"same_questions_changed_grading": 0, "changed_questions": 0}
+            for h in window:
+                old = h.get("holdout") or {}
+                if (current.get("cohort") and old.get("cohort") and old.get("pct") is not None
+                        and old.get("requested") == old.get("sampled") == old.get("answered")
+                        == old.get("n") == old.get("attempted") == n and old.get("errors") == 0
+                        and old.get("missing") == old.get("aborted") == 0):
+                    if old["cohort"] == current["cohort"]:
+                        comparable.append(h)
+                    elif old.get("question_set") and current.get("question_set"):
+                        changes["same_questions_changed_grading" if old["question_set"] == current["question_set"]
+                                else "changed_questions"] += 1
+            window = comparable
+            if n is None or n < min_n or not any(_get(h, path)[0] is not None for h in window):
+                out.append({"metric": path, "unmeasured": True, "why": "no comparable holdout baseline",
+                            **changes})
+                continue
         if n is not None and n < min_n:
             continue
-        past = [v for v, _n in (_get(h, path) for h in history[-nights:]) if v is not None]
+        past = [v for v, _n in (_get(h, path) for h in window) if v is not None]
         if not past:
             continue
         base = sum(past) / len(past)

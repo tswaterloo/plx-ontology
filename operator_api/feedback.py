@@ -17,9 +17,10 @@ nightly digest for improvement agents). Files are 0600 in a 0700 folder.
 **Who sees what.** A reader lists only their own entries; the owner (the owner-open full-read
 grant) and the admins (``PLX_FEEDBACK_ADMINS``: object ids, emails or principals) list every
 entry and alone change an entry's status. The people exclusion is applied to everything
-stored: a citation of an excluded person's mailbox or chat is dropped and an excluded
-person's address or object id in any text is withheld (an unavailable exclusion withholds
-every address and object id: fail closed).
+stored: a citation of an excluded person's mailbox or chat (their own data) is dropped. A
+text that merely names one (their address or object id) is kept as written: by the owner's
+decision of 2026-11-21 the exclusion keeps their own mail out of tuning, evaluation and learning,
+and never withholds anyone else's words for a mention.
 
 **Who reads the answer.** An answer entry keeps the sensitive markings (finance, PII,
 purchasing prices) its reader held when it was served (``context.markings``; unknown:
@@ -47,6 +48,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -62,6 +64,8 @@ from operating.declared_schema import feedback as _FEEDBACK
 from operating.file_modes import keep_private, keep_shared, make_absent
 
 from .errors import RecordNotFound
+
+_LOG = logging.getLogger(__name__)
 
 FEEDBACK_MAX = 20000   # a note or expected answer, as stored (the memory keeps its own 8,000)
 KINDS = ("answer", "alert", "page", "record", "list", "ui", "general")
@@ -259,16 +263,15 @@ def person_excluded(guard: Any, values: Any) -> bool:
 
 
 def clean(text: Any, guard: Any, limit: int = MAX_TEXT) -> Optional[str]:
-    """``text`` as stored: no secret-looking string, no excluded person's object id or
-    address (fail closed), at most ``limit`` characters; None when empty."""
+    """``text`` as stored: no secret-looking string, at most ``limit`` characters; None when
+    empty. An excluded person's address or object id in it is kept: a mention is not their
+    data, so no text is withheld or cut for naming them, whether
+    or not the list is loaded. ``guard`` decides nothing here; it is taken so the many
+    callers keep one signature."""
+    del guard
     if not isinstance(text, str):
         return None
-    out = _SECRET.sub("[removed]", text)
-    out = _UUID.sub(lambda m: WITHHELD if _excluded_id(guard, m.group(0).lower())
-                    else m.group(0), out)
-    out = _ADDRESS.sub(lambda m: WITHHELD if _excluded_address(guard, m.group(0).lower())
-                       else m.group(0), out)
-    out = out.strip()[:limit]
+    out = _SECRET.sub("[removed]", text).strip()[:limit]
     return out or None
 
 
@@ -473,6 +476,15 @@ class FeedbackStore:
                 f"SELECT * FROM feedback WHERE {base} ORDER BY at {'ASC' if oldest_first else 'DESC'}, "
                 f"id LIMIT ? OFFSET ?", [*args, limit, offset]).fetchall()
         return [self._entry(r) for r in rows], total, counts
+
+    def about_conversation(self, conversation_id: str) -> list[dict[str, Any]]:
+        """Every entry (any reader, any kind) about the Ask conversation ``conversation_id``
+        (``context.conversation_id``, kept from the writer's own answer), oldest first."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM feedback WHERE json_extract(context, '$.conversation_id') = ? "
+                "ORDER BY at, id", (conversation_id,)).fetchall()
+        return [self._entry(r) for r in rows]
 
     def between(self, start: str, end: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -842,18 +854,56 @@ def record_item(store: FeedbackStore, backend: Any, reader: Any, request: Any
         "label": clean(request.label, guard, 300), "context": context})
 
 
-def record_note(store: FeedbackStore, backend: Any, reader: Any, request: Any
-                ) -> dict[str, Any]:
+def own_answer(backend: Any, work: Any, reader: Any, answer_id: str
+               ) -> Optional[dict[str, str]]:
+    """The reader's OWN Ask answer ``answer_id`` as ``{"question", "conversation_id"}``,
+    from what the server kept of it: the answer held for this reader since it was served
+    (``Backend.answer_context``), else the reader's own kept Ask turn in the work log
+    (``WorkLog.ask_detail``: survives a restart). None when it is not theirs, not kept or
+    names no conversation (another reader's answer reads as none)."""
+    found: dict[str, Any] = {}
+    try:
+        found = dict(backend.answer_context(reader, answer_id) or {})
+    except RecordNotFound:
+        found = {}
+    if not found.get("conversation_id") and work is not None:
+        found = {**(work.ask_detail(reader.key, answer_id) or {}),
+                 **{k: v for k, v in found.items() if v}}
+    cid = found.get("conversation_id")
+    if not isinstance(cid, str) or not cid:
+        return None
+    question = found.get("question")
+    return {"conversation_id": cid, "question": question if isinstance(question, str) else ""}
+
+
+def record_note(store: FeedbackStore, backend: Any, reader: Any, request: Any,
+                work: Any = None) -> dict[str, Any]:
     """A note: general feedback needs nothing but the note; the page and the record are
-    kept only when sent."""
+    kept only when sent. An Ask answer on screen (``answer_id``) is kept as a reference,
+    with its question and conversation as the server kept them for this reader
+    (``own_answer``), never the answer's text: an admin opens it through the Ask reopen
+    path with their own access. An answer that is not the writer's own (or no longer
+    kept) is not attached: the note is kept, ``context.answer_ref`` says
+    ``not_found`` and the miss is logged."""
     guard = exclusion()
     who = _who(reader, guard)
     context = _context_common(backend, reader, request.app_version, who["_hidden"])
+    fields: dict[str, Any] = {}
+    answer_id = getattr(request, "answer_id", None)
+    if answer_id:
+        ref = own_answer(backend, work, reader, answer_id)
+        if ref is None:
+            context["answer_ref"] = "not_found"
+            _LOG.warning("feedback note: answer %s is not the writer's own kept answer; "
+                         "the note is kept without it", answer_id)
+        else:
+            context.update(answer_ref="attached", conversation_id=ref["conversation_id"])
+            fields = {"answer_id": answer_id, "question": clean(ref["question"], guard) or None}
     return _add(store, who, {
         "kind": request.kind, "note": clean(request.note, guard, FEEDBACK_MAX),
         "page": clean(request.page, guard, 300), "object_type": request.object_type,
         "object_id": clean(request.object_id, guard, 200),
-        "label": clean(request.label, guard, 300), "context": context})
+        "label": clean(request.label, guard, 300), "context": context, **fields})
 
 
 # ---- command line -------------------------------------------------------------------------

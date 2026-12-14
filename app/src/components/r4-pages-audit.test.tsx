@@ -124,7 +124,6 @@ import TemplatesPage from "@/app/(w)/templates/page";
 import SourcePage from "@/app/(w)/source/page";
 import TeamPage from "@/app/(w)/team/page";
 import { ArtifactsStudio } from "@/components/artifacts/artifacts-studio";
-import { SharePointUploadPopover } from "@/components/artifacts/sharepoint-upload-popover";
 import { LabourView } from "@/components/labour-view";
 import { LabelChangesView } from "@/components/label-changes";
 import { LabelRevisionsView } from "@/components/label-revisions";
@@ -151,6 +150,30 @@ afterEach(() => {
 });
 
 describe("R4 secondary and record page audit", () => {
+  it("keeps the assigned team and its note once, alongside guidance on unassigned checks", async () => {
+    const opened_at = "2026-11-28T15:00:00Z";
+    const known = { owner: "Example team", why: "Waiting for source records", until: "2026-12-01T15:00:00Z" };
+    keepRead("/api/ops/status", {
+      configured: true, running: true, checked_at: opened_at, every_minutes: 5,
+      open: [
+        { key: "unit:refresh.service", line: "Example refresh failed", opened_at, known },
+        { key: "pg_vacuum", line: "Cleanup is overdue", opened_at },
+      ],
+      known: [{ key: "backup", line: "A file is missing", opened_at, known: { ...known, owner: "Backup team" } }],
+      paused: [], recovered: [], checks: [],
+    }, true, undefined, Date.now() - 120_000);
+    apiMocks.getOpsAlarms.mockReturnValue(new Promise(() => undefined));
+    const { unmount } = render(<OpsPage />);
+    const note = await screen.findByTestId("ops-card-tech-unit:refresh.service");
+    expect(note).toHaveTextContent(known.why);
+    expect(screen.getAllByText(/With Example team/)).toHaveLength(1);
+    expect(screen.getAllByText(/With Backup team/)).toHaveLength(1);
+    expect(screen.getByText(/Check for long-running vacuum jobs/)).toBeInTheDocument();
+    expect(screen.queryByText(/Check the current status and the last reported failure/)).toBeNull();
+    unmount();
+    forgetKeptReads();
+  });
+
   it("OpsPage does not spin refresh icon perpetually on stale cache and renders a calm 403 card", async () => {
     keepRead("/api/ops/status", {
       configured: true,
@@ -192,6 +215,28 @@ describe("R4 secondary and record page audit", () => {
     expect(gapWords({ kind: "entity_gap" as unknown as "view", name: "freight_cost", asked: 3, defined: false })).toBe(
       "freight_cost (entity gap): asked 3 times, no definition",
     );
+  });
+
+  it("DataHealthPage shows the plaintext meter as a number toward 0, never as something needing attention", async () => {
+    const page = {
+      checked_at: "2026-12-10T08:00:00Z", freshness: [], answers: [], alert_rule: "", alerts: [], autopilot: [], lines: [], switches: [],
+      plaintext: {
+        status: "partial", values: 523612427, target: 0, copies: 33, copies_by_host: { box: 26, s7d3d: 3, sb4ec: 4 },
+        by_class: [{ data_class: "comms", values: 191858555 }, { data_class: "identity", values: 173611522 }, { data_class: "search", values: 158142350 }],
+        as_of: "2026-12-10T05:00:00Z", why: "18 places could not be counted",
+      },
+    };
+    apiMocks.getTrust.mockResolvedValue(page);
+    const { unmount } = render(<DataHealthPage />);
+    const line = await screen.findByTestId("trust-plaintext");
+    expect(line).toHaveTextContent("Plaintext sensitive values: 523,612,427 (message text 191,858,555, personal fields 173,611,522, search copies and indexes 158,142,350), plus 33 plaintext copies on disk (some places not counted yet); target 0");
+    expect(screen.queryByText("Needs attention")).not.toBeInTheDocument();
+    expect(line.className).toContain("text-muted");
+    unmount();
+    forgetKeptReads();
+    apiMocks.getTrust.mockResolvedValue({ ...page, plaintext: { status: "not_run", values: null, target: 0, by_class: [], copies: null, copies_by_host: {}, as_of: null, why: "not run" } });
+    render(<DataHealthPage />);
+    expect(await screen.findByTestId("trust-plaintext")).toHaveTextContent("Plaintext sensitive values: not counted yet; target 0.");
   });
 
   it("FeedbackPage scrubs raw object_id, handles all underscores in withheld tags, and keeps valid dl markup", async () => {
@@ -326,7 +371,7 @@ describe("R4 secondary and record page audit", () => {
     expect(partsDom.container.innerHTML).not.toContain("rounded-full");
   });
 
-  it("ArtifactsStudio surfaces retry error when all sources fail and SharePoint popover hides draft_id", async () => {
+  it("ArtifactsStudio surfaces retry error when all sources fail", async () => {
     apiMocks.getSharePointFolders.mockResolvedValue({ folders: [] });
     apiMocks.getAskChats.mockRejectedValue(new ApiError(503, "upstream_unavailable"));
     apiMocks.getInsights.mockRejectedValue(new ApiError(503, "upstream_unavailable"));
@@ -337,36 +382,6 @@ describe("R4 secondary and record page audit", () => {
     expect(err).toHaveTextContent(/not answering|try again/i);
     expect(within(err).getByRole("button", { name: /try again|retry/i })).toBeInTheDocument();
     expect(screen.getByTestId("artifacts-empty")).toBeInTheDocument();
-
-    apiMocks.uploadArtifactToSharePoint.mockResolvedValue({
-      status: "queued",
-      message: "Waiting for approval.",
-      filename: "report.xlsx",
-      folder_path: "Shared Documents/Operations",
-      draft_id: "draft_secret_991",
-    });
-
-    render(
-      <SharePointUploadPopover
-        artifact={{
-          id: "art-1",
-          title: "Monthly Report",
-          subtitle: "Excel tracker",
-          type: "Sheet",
-          href: "/ask/c1",
-          date: "2026-11-28",
-          openLabel: "Open",
-          sourceKind: "chat",
-          subtitleParts: [],
-        }}
-        folders={[]}
-        onClose={() => undefined}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Save to SharePoint|Prepare|Upload/i }));
-    const res = await screen.findByTestId("sp-upload-result");
-    expect(res.textContent).not.toContain("draft_secret_991");
-    expect(res.textContent).toContain("Prepared for review in Assist");
   });
 
   it("SourcePage with empty handle renders friendly empty state without calling getSource", () => {

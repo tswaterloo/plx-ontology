@@ -286,6 +286,15 @@ class WorkflowPgCase(unittest.TestCase):
               mailbox text,
               units integer[] NOT NULL DEFAULT '{}',
               objects text[]);
+            CREATE TABLE biz.purchase_orders (
+              handle text PRIMARY KEY, po_number text, supplier_po_number text, supplier text,
+              verdict text, days_late integer, record_class text);
+            CREATE TABLE biz.batches (
+              handle text PRIMARY KEY, batch_code text, lot_number text, product text,
+              on_hold boolean);
+            CREATE TABLE biz.lineage (view text, handle text, object_ids text[]);
+            CREATE TABLE ontology.object_values (
+              object_id text, property text, recorded_at text, superseded_at timestamptz);
             CREATE TABLE assist.matters (
               matter_id text PRIMARY KEY, owner_person text NOT NULL, kind text NOT NULL,
               subject_key text NOT NULL, state text NOT NULL, title text NOT NULL,
@@ -296,6 +305,24 @@ class WorkflowPgCase(unittest.TestCase):
               mined jsonb NOT NULL DEFAULT '{}', validated jsonb NOT NULL DEFAULT '{}',
               status text NOT NULL DEFAULT 'candidate');
         """)
+
+    def _late_po(self, handle, number, supplier, days_late=0, verdict="late", record_class="real", **extra):
+        """One purchase-orders view row (the one late definition: verdict 'late', not test class)."""
+        cols = ["handle", "po_number", "supplier", "verdict", "days_late", "record_class", *extra]
+        self.pg.execute(
+            f"INSERT INTO biz.purchase_orders ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})",
+            (handle, number, supplier, verdict, days_late, record_class, *extra.values()))
+
+    def _hold(self, handle, code, product, oid, recorded_at, on_hold=True, **extra):
+        """One batch row on hold, its lineage object and the time its quality status was recorded."""
+        cols = ["handle", "batch_code", "product", "on_hold", *extra]
+        self.pg.execute(
+            f"INSERT INTO biz.batches ({', '.join(cols)}) VALUES ({', '.join(['%s'] * len(cols))})",
+            (handle, code, product, on_hold, *extra.values()))
+        self.pg.execute("INSERT INTO biz.lineage VALUES ('batches', %s, ARRAY[%s])", (handle, oid))
+        self.pg.execute(
+            "INSERT INTO ontology.object_values VALUES (%s, 'quality_status', %s, NULL)",
+            (oid, recorded_at.isoformat()))
 
     def test_log_is_append_only_and_has_no_per_person_cap(self):
         wids = []
@@ -393,14 +420,13 @@ class WorkflowPgCase(unittest.TestCase):
             (now, now, now),
         )
         self.pg.execute("INSERT INTO ontology.people_excluded_objects VALUES ('obj-po-excl')")
-        self.pg.execute(
-            "INSERT INTO biz.alerts (rule, handle, state, why, first_seen, private, mailbox, units, objects) VALUES "
-            "('po_late', 'po://101', 'open', 'PO 101 from DSM is 3 days late', %s, false, NULL, '{}', ARRAY['obj-po-101']), "
-            "('po_late', 'po://102', 'open', 'PO 102 from OtherCo is 3 days late', %s, false, NULL, '{}', ARRAY['obj-po-102']), "
-            "('po_late', 'po://priv', 'open', 'PO priv from DSM is 3 days late', %s, true, NULL, '{}', ARRAY['obj-po-priv']), "
-            "('po_late', 'po://excl', 'open', 'PO excl from DSM is 3 days late', %s, false, NULL, '{}', ARRAY['obj-po-excl'])",
-            (now, now, now, now),
-        )
+        # The late definition (verdict late, not a test record) over the purchase-orders view;
+        # a PO late since before the workflow was made (due 2 days ago) is not "went late".
+        self._late_po("po://101", "101", "DSM")
+        self._late_po("po://102", "102", "OtherCo")
+        self._late_po("po://old", "103", "DSM", days_late=2)
+        self._late_po("po://ontime", "104", "DSM", verdict="on_time")
+        self._late_po("po://test", "105", "DSM", record_class="test")
         self.pg.execute(
             "INSERT INTO assist.matters VALUES "
             "('m1', %s, 'task', 'mc-question:q1', 'open', 'Approve freight?', %s), "
@@ -624,11 +650,10 @@ class WorkflowPgCase(unittest.TestCase):
               id integer PRIMARY KEY,
               marks jsonb NOT NULL DEFAULT '{}'::jsonb,
               needs jsonb NOT NULL DEFAULT '{}'::jsonb);
-            ALTER TABLE biz.alerts
-              ADD COLUMN access_class integer,
-              ADD COLUMN needs integer[] NOT NULL DEFAULT '{}',
-              ADD COLUMN col_needs integer[] NOT NULL DEFAULT '{}',
-              ADD COLUMN ai_ok boolean NOT NULL DEFAULT true;
+            ALTER TABLE biz.purchase_orders
+              ADD COLUMN access_class integer, ADD COLUMN ai_ok boolean NOT NULL DEFAULT true;
+            ALTER TABLE biz.batches
+              ADD COLUMN access_class integer, ADD COLUMN ai_ok boolean NOT NULL DEFAULT true;
             CREATE TABLE biz.sales_orders (
               handle text PRIMARY KEY, order_number text, customer text, order_date date,
               access_class integer, ai_ok boolean DEFAULT true);
@@ -680,21 +705,12 @@ class WorkflowPgCase(unittest.TestCase):
                            trigger_kind="event", trigger={"event": "qc_hold"})
 
         now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5)
-        self.pg.execute(
-            "INSERT INTO biz.alerts "
-            "(rule, handle, state, why, first_seen, private, mailbox, units, objects, access_class, needs, col_needs, ai_ok) VALUES "
-            "('lot_on_hold', 'batch://ok', 'open', 'Batch B1 is on quality hold.', %s, false, NULL, '{}', ARRAY['o1'], 1, ARRAY[1], ARRAY[0], true), "
-            "('po_late', 'po://ok', 'open', 'PO 100 from Croda is late.', %s, false, NULL, '{}', ARRAY['o2'], 1, ARRAY[1], ARRAY[0], true), "
-            "('po_late', 'po://fin', 'open', 'PO 200 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o3'], 2, ARRAY[2], ARRAY[0], true), "
-            "('po_late', 'po://price', 'open', 'PO 201 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o4'], 3, ARRAY[3], ARRAY[0], true), "
-            "('po_late', 'po://colfin', 'open', 'PO 202 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o5'], 1, ARRAY[1], ARRAY[1], true), "
-            "('po_late', 'po://needsfin', 'open', 'PO 203 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o6'], 1, ARRAY[1,2], ARRAY[0], true), "
-            "('po_late', 'po://pii', 'open', 'PO 204 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o7'], 4, ARRAY[4], ARRAY[0], true), "
-            "('po_late', 'po://blocked', 'open', 'PO 205 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o8'], 5, ARRAY[5], ARRAY[0], true), "
-            "('po_late', 'po://owner', 'open', 'PO 206 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o9'], 6, ARRAY[6], ARRAY[0], true), "
-            "('po_late', 'po://nullac', 'open', 'PO 207 from FinOnly is late.', %s, false, NULL, '{}', ARRAY['o10'], NULL, '{}', '{}', true)",
-            (now,) * 10,
-        )
+        # The orders' own access class on the purchase-orders / batches views (the door reads it)
+        self._hold("batch://ok", "B1", "", "o1", now, access_class=1)
+        for handle, number, klass in (("po://ok", "100", 1), ("po://fin", "200", 2), ("po://price", "201", 3),
+                                      ("po://pii", "204", 4), ("po://blocked", "205", 5),
+                                      ("po://owner", "206", 6), ("po://nullac", "207", None)):
+            self._late_po(handle, number, "Croda" if handle == "po://ok" else "FinOnly", access_class=klass)
         self.pg.execute(
             "INSERT INTO biz.sales_orders (handle, order_number, customer, order_date, access_class, ai_ok) VALUES "
             "('so://ok', 'SO-1', 'Acme', %s, 1, true), "
@@ -741,7 +757,7 @@ class WorkflowPgCase(unittest.TestCase):
             self.assertEqual(aw.fold(aw.rows_of(self.pg, wid))["runs"], [])
 
         # 2. When jesse is explicitly granted full-read (PLX_FULL_READERS):
-        #    - jesse sees finance / purchasing_prices / col_needs-finance / needs-finance alerts (4 total)
+        #    - jesse sees the finance and purchasing_prices orders
         #    - jesse STILL NEVER sees pii, blocked, plx:owner, or NULL access_class alerts
         #    - Even if excluded_oid were in PLX_FULL_READERS, exclusion ALWAYS wins!
         env_full = {
@@ -762,7 +778,7 @@ class WorkflowPgCase(unittest.TestCase):
                     self.assertEqual(c_f["fired"], 0)
                     break
         joined = "\n".join(fired_handles)
-        for allowed_h in ("po://fin", "po://price", "po://colfin", "po://needsfin"):
+        for allowed_h in ("po://fin", "po://price"):
             self.assertIn(allowed_h, joined)
         for forbidden_h in ("po://pii", "po://blocked", "po://owner", "po://nullac"):
             self.assertNotIn(forbidden_h, joined)
@@ -820,23 +836,11 @@ class WorkflowPgCase(unittest.TestCase):
         w_esc = aw.create(self.pg, ANN, name="Literal underscore", instruction="reply literal",
                           trigger_kind="event", trigger={"event": "mail_from", "sender": "a_b%c@co.example"})
         now = dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5)
-        self.pg.execute(
-            "INSERT INTO biz.alerts (rule, handle, state, why, first_seen, private, mailbox, units, objects) VALUES "
-            "('lot_on_hold', 'batch://1', 'open', %s, %s, false, NULL, '{}', ARRAY['obj-b1']), "
-            "('lot_on_hold', 'batch://2', 'open', %s, %s, false, NULL, '{}', ARRAY['obj-b2']), "
-            "('lot_on_hold', 'batch://priv', 'open', %s, %s, true, NULL, '{}', ARRAY['obj-bpriv']), "
-            "('lot_on_hold', 'batch://excl', 'open', %s, %s, false, NULL, '{}', ARRAY['obj-batch-excl']), "
-            "('lot_on_hold', 'batch://nullobj', 'open', %s, %s, false, NULL, '{}', NULL), "
-            "('lot_on_hold', 'batch://mb', 'open', %s, %s, false, 'ann@co.example', '{}', ARRAY['obj-bmb'])",
-            (
-                "Batch B1 (100%_pure) is on quality hold.", now,
-                "Batch B2 (100Xpure) is on quality hold.", now,
-                "Batch Bpriv (100%_pure) is private.", now,
-                "Batch Bexcl (100%_pure) is excluded.", now,
-                "Batch Bnull (100%_pure) lacks lineage.", now,
-                "Batch Bmb (100%_pure) is mailbox-scoped.", now,
-            ),
-        )
+        self._hold("batch://1", "B1", "100%_pure", "obj-b1", now)
+        self._hold("batch://2", "B2", "100Xpure", "obj-b2", now)             # LIKE wildcard must not match
+        self._hold("batch://excl", "Bexcl", "100%_pure", "obj-batch-excl", now)  # people-excluded lineage
+        self._hold("batch://old", "Bold", "100%_pure", "obj-bold", now - dt.timedelta(days=3))  # recorded before
+        self._hold("batch://free", "Bfree", "100%_pure", "obj-bfree", now, on_hold=False)       # not on hold now
         self.pg.execute(
             "INSERT INTO biz.emails VALUES "
             "('em://lit', 'ann@co.example', %s, 'Hi', %s, false), "
@@ -845,7 +849,7 @@ class WorkflowPgCase(unittest.TestCase):
         )
         c = aw.tick(self.pg, now=now + dt.timedelta(seconds=5))
         self.assertEqual(c["fired"], 2)
-        # Second tick must not pick up private/excluded/null-object/mailbox alerts or wildcard rows
+        # Second tick must not pick up excluded, stale, released or wildcard-matching rows
         c2 = aw.tick(self.pg, now=now + dt.timedelta(seconds=10))
         self.assertEqual(c2["fired"], 0)
         for wid, want in ((w_qc, "batch://1"), (w_esc, "em://lit")):
@@ -854,7 +858,7 @@ class WorkflowPgCase(unittest.TestCase):
             j = aj.fold(aj.rows_of(self.pg, wf["runs"][0]["job_id"]))
             self.assertIn(want, j["text"])
         qc_dump = json.dumps(aw.fold(aw.rows_of(self.pg, w_qc))["runs"], default=str)
-        for forbidden in ("batch://2", "batch://priv", "batch://excl", "batch://nullobj", "batch://mb"):
+        for forbidden in ("batch://2", "batch://excl", "batch://old", "batch://free"):
             self.assertNotIn(forbidden, qc_dump)
         esc_wf = aw.fold(aw.rows_of(self.pg, w_esc))
         self.assertNotIn("em://wild", json.dumps(esc_wf["runs"], default=str))

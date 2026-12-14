@@ -29,8 +29,10 @@ held when it was written (``feedback.served_markings``), a correction's those of
 it corrects; unknown is every marking. A reader sees a note only when they hold every one of
 its markings and may open every record it cites (the read policy's decision,
 ``feedback._grant``: undecidable hides every marked or citing note); the owner (full read)
-sees all. The people exclusion applies as it does to feedback: a note whose text or evidence
-names an excluded person is never written, and the text is cleaned again on every read.
+sees all. The people exclusion applies as it does to feedback: a note citing an excluded
+person's mail or chat is never written (their own data); a note whose text merely names one
+is kept like any other, and secret-looking strings are cleaned
+again on every read.
 A viewing-as or canary session reads and writes nothing in anyone's name: it only reads.
 
     python3 -m operator_api.notebook seed --state-dir DIR --file SEED.json
@@ -70,10 +72,24 @@ SQL_PREFIX = "sql://"
 _SQL_CITE = re.compile(r"^(?:\{\{\s*)?(?P<rid>sql://[0-9A-Za-z]+)"
                        r"(?:#row=[0-9]{1,5}|\[[^\]]*\])?(?:\.\S+)?\s*(?:\}\})?$")
 NOTE_PREFIX = "nb-"
+# Markings no read policy grants (``ontology.store_ddl.MARKINGS`` holds none of them): a note
+# carrying one is read only by the owner's full-read session (``Reading.may_read``: a marking
+# the reader does not hold hides the note). ``access_admin``: who may use which system (the
+# owner's access summary); ``credentials``: sign-in and key state (MFA, keys, passwords).
+OWNER_ONLY = ("access_admin", "credentials")
+# what a re-run of a note's stored check found (``operator_api.notebook_recheck``)
+CHECK_STATES = ("holds", "contradicted", "unrunnable")
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _days(since: str, now: str) -> float:
+    def parse(v: str) -> datetime:
+        d = datetime.fromisoformat(v.replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    return (parse(now) - parse(since)).total_seconds() / 86400.0
 
 
 class NoteRefused(ValueError):
@@ -136,6 +152,10 @@ class NotebookStore:
             raise ValueError("notebook_status_or_source_unknown")
         if source == "activity" and not about:
             raise ValueError("notebook_activity_note_needs_its_person")
+        if about and markings is not None and set(markings) & set(OWNER_ONLY):
+            # the readers of notes about a person (the alert judge, the Autopilot pass, the
+            # people map) read them for that person without the read policy's markings
+            raise ValueError("notebook_owner_only_note_is_about_the_org")
         if nid is not None and not str(nid).startswith(NOTE_PREFIX):
             raise ValueError("notebook_note_id_invalid")
         nid = nid or NOTE_PREFIX + secrets.token_hex(6)
@@ -310,6 +330,174 @@ class NotebookStore:
                                    "updated_at = ? WHERE id = ?", (note["id"], _now(), nid))
         return note
 
+    # -- facts that keep themselves honest (``operator_api.notebook_recheck``) --
+
+    def record_recheck(self, nid: str, *, state: str, found: Optional[str],
+                       error: Optional[str], by: str, grace_days: float,
+                       at: Optional[str] = None) -> dict[str, Any]:
+        """One re-run of a note's stored check: kept in ``note_recheck`` and set on the note.
+        ``holds`` clears a contradiction; ``contradicted`` dates it (``contradicted_since``,
+        its first re-run that did not hold) and retires the note once it has not held for
+        ``grace_days`` (kept, marked retired with why, never deleted); ``unrunnable`` (the
+        check could not run or did not answer in its shape) changes neither: the note says
+        it could not be re-checked and why. A retired note is not re-checked."""
+        if state not in CHECK_STATES:
+            raise ValueError("notebook_check_state_unknown")
+        note = self.get(nid)
+        if note.get("retired_at"):
+            raise NoteRefused("a retired note is kept as history and not re-checked")
+        now = at or _now()
+        since = note.get("contradicted_since")
+        found_now = note.get("check_found") if found is None else found
+        retired = None
+        if state == "holds":
+            since = None
+        elif state == "contradicted":
+            since = since or now
+            if _days(since, now) >= grace_days:
+                retired = (f"its evidence has not held since {since.split('T')[0]} "
+                           f"(grace {grace_days:g} days); last found: {found_now}")
+        with self._lock:
+            self._conn.execute("INSERT INTO note_recheck (note_id, at, state, found, error, by) "
+                               "VALUES (?, ?, ?, ?, ?, ?)", (nid, now, state, found, error, by))
+            self._state(nid, check_state=state, checked_at=now, check_found=found_now,
+                        contradicted_since=since)
+            if retired:
+                self._state(nid, retired_at=now, retired_by="the nightly re-check",
+                            retired_why=retired)
+            self._conn.execute("UPDATE note SET updated_at = ? WHERE id = ?", (now, nid))
+        return self.get(nid)
+
+    _STATE = ("check_state", "checked_at", "check_found", "contradicted_since", "retired_at",
+              "retired_by", "retired_why")
+
+    def _state(self, nid: str, **values: Any) -> None:
+        """Set some of a note's re-check and retirement state (``note_state``); the caller
+        holds the lock."""
+        cols = list(values)
+        self._conn.execute(
+            f"INSERT INTO note_state (note_id, {', '.join(cols)}) VALUES "
+            f"(?, {', '.join('?' for _ in cols)}) ON CONFLICT (note_id) DO UPDATE SET "
+            + ", ".join(f"{c} = excluded.{c}" for c in cols), [nid, *values.values()])
+
+    def widen_markings(self, nid: str, needed: Any) -> bool:
+        """Add the markings ``needed`` to a note's (never narrowed; a note whose markings
+        are unknown already reads as every marking). True when it changed."""
+        with self._lock:
+            row = self._conn.execute("SELECT markings FROM note WHERE id = ?", (nid,)).fetchone()
+            if row is None or row["markings"] is None:
+                return False
+            have = set(json.loads(row["markings"]))
+            if set(needed) <= have:
+                return False
+            self._conn.execute("UPDATE note SET markings = ?, updated_at = ? WHERE id = ?",
+                               (json.dumps(sorted(have | set(needed))), _now(), nid))
+            return True
+
+    def retire(self, nid: str, *, by: str, by_name: Optional[str], why: str,
+               evidence: Sequence[Mapping[str, Any]] = (),
+               release_key: bool = False) -> dict[str, Any]:
+        """Retire a note from what a session or person found (``why`` and its evidence kept
+        as a version row): it stays in the notebook, shown as retired, never deleted.
+        ``release_key``: a seeded note's key is freed (suffixed with when it retired), so a
+        later version of its source that says the same again is a new, current note."""
+        note = self.get(nid)
+        if note.get("retired_at"):
+            raise NoteRefused("this note is already retired")
+        now = _now()
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO note_version (note_id, at, text, evidence, by, by_name, why) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (nid, now, note["text"], json.dumps(list(evidence), ensure_ascii=False,
+                                                    default=str), by, by_name,
+                 "retired: " + why))
+            self._state(nid, retired_at=now, retired_by=by_name or by, retired_why=why)
+            self._conn.execute("UPDATE note SET updated_at = ? WHERE id = ?", (now, nid))
+            if release_key:
+                self._conn.execute("UPDATE note SET seed_key = seed_key || ? WHERE id = ? "
+                                   "AND seed_key IS NOT NULL", (f"~retired@{now}", nid))
+        return self.get(nid)
+
+    def revise_fact(self, nid: str, *, text: str, evidence: Sequence[Mapping[str, Any]],
+                    by: str, by_name: Optional[str], why: str,
+                    handles: Sequence[str] = (), markings: Optional[Sequence[str]] = ()
+                    ) -> dict[str, Any]:
+        """A new text and evidence for a fact from what a session found; the earlier text and
+        evidence are kept (``note_version``). The revised fact is a candidate again, its
+        re-check state starts over and a retired fact is current again. A note about a person
+        is theirs (the people map and their own correction revise it), never this path."""
+        note = self.get(nid)
+        if note.get("about"):
+            raise NoteRefused("a note about a person is revised by the people map or the "
+                              "person, not by a session")
+        now = _now()
+        marks = note.get("markings")
+        merged = None if marks is None or markings is None else sorted(set(marks) | set(markings))
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO note_version (note_id, at, text, evidence, by, by_name, why) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (nid, now, note["text"], json.dumps(note.get("evidence") or [],
+                                                    ensure_ascii=False, default=str),
+                 by, by_name, why))
+            self._conn.execute(
+                "UPDATE note SET text = ?, evidence = ?, handles = ?, markings = ?, "
+                "status = 'candidate', confirmed_by = NULL, confirmed_at = NULL, "
+                "updated_at = ? WHERE id = ?",
+                (text, json.dumps(list(evidence), ensure_ascii=False, default=str),
+                 json.dumps(sorted(set(note.get("handles") or ()) | set(handles))),
+                 None if merged is None else json.dumps(merged), now, nid))
+            self._conn.execute("DELETE FROM note_state WHERE note_id = ?", (nid,))
+        return self.get(nid)
+
+    def strengthen(self, nid: str, *, evidence: Sequence[Mapping[str, Any]],
+                   handles: Sequence[str], markings: Optional[Sequence[str]], by: str,
+                   by_name: Optional[str], run: Optional[str]) -> dict[str, Any]:
+        """A session found what a fact says again: its evidence is added to the fact's (a
+        check it brings is kept when the fact has none; never a second one), the fact
+        carries the markings and handles of both, and the session's agreement is recorded
+        as a check (a session other than the writer's confirms it, ``check``)."""
+        from . import notebook_recheck as rc
+        note = self.get(nid)
+        had_check = rc.check_of(note) is not None
+        added = [e for e in evidence
+                 if not (had_check and isinstance(e, Mapping) and e.get("kind") == rc.CHECK_KIND)]
+        marks = note.get("markings")
+        merged = None if marks is None or markings is None else sorted(set(marks) | set(markings))
+        with self._lock:
+            self._conn.execute(
+                "UPDATE note SET evidence = ?, handles = ?, markings = ?, updated_at = ? "
+                "WHERE id = ?",
+                (json.dumps([*(note.get("evidence") or []), *added], ensure_ascii=False,
+                            default=str),
+                 json.dumps(sorted(set(note.get("handles") or ()) | set(handles))),
+                 None if merged is None else json.dumps(merged), _now(), nid))
+        return self.check(nid, kind="run", holds=True, by=by, by_name=by_name, run=run,
+                          evidence=list(evidence), said="found again by another read")
+
+    def contradict(self, nid: str, *, by_note: str, found: Optional[str], by: str
+                   ) -> dict[str, Any]:
+        """``nid`` no longer holds on the data: a newer fact (``by_note``) whose check holds
+        now says otherwise. Marked contradicted from now (history kept, retired after the
+        grace period like any contradicted fact)."""
+        from . import notebook_recheck as rc
+        return self.record_recheck(nid, state="contradicted",
+                                   found=f"contradicted by {by_note}: {found or ''}".strip(),
+                                   error=None, by=by, grace_days=rc.grace_days())
+
+    def recheck_count(self, nid: str) -> int:
+        with self._lock:
+            return self._conn.execute("SELECT count(*) FROM note_recheck WHERE note_id = ?",
+                                      (nid,)).fetchone()[0]
+
+    def versions(self, nid: str) -> list[dict[str, Any]]:
+        with self._lock:
+            return [{**dict(r), "evidence": json.loads(r["evidence"] or "[]")}
+                    for r in self._conn.execute(
+                        "SELECT at, text, evidence, by, by_name, why FROM note_version "
+                        "WHERE note_id = ? ORDER BY at, rowid", (nid,)).fetchall()]
+
     def set_questions(self, about: str, questions: Sequence[Mapping[str, Any]]) -> None:
         """The questions a person's notes suggest, replacing the ones before (an id is the
         question's own digest, so an unchanged question keeps its tile and its answer)."""
@@ -408,6 +596,23 @@ class NotebookStore:
             made += 1
         return {"made": made, "updated": updated}
 
+    def seeded(self, prefix: str) -> list[dict[str, Any]]:
+        """Every seeded note whose key starts with ``prefix`` (retired ones too), oldest
+        first: what one loader wrote (``operator_api.org_document``)."""
+        with self._lock:
+            return [self._note(r) for r in self._conn.execute(
+                "SELECT * FROM note WHERE substr(seed_key, 1, ?) = ? ORDER BY at, id",
+                (len(prefix), prefix)).fetchall()]
+
+    def restate(self, nid: str, *, evidence: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+        """A newer version of a seeded note's source says the same words: its evidence is
+        the newer version's; its status, checks and corrections are left as they are."""
+        with self._lock:
+            self._conn.execute("UPDATE note SET evidence = ?, updated_at = ? WHERE id = ?",
+                               (json.dumps(list(evidence), ensure_ascii=False, default=str),
+                                _now(), nid))
+        return self.get(nid)
+
     # -- reads --
 
     def _note(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -420,6 +625,14 @@ class NotebookStore:
             for c in self._conn.execute(
                 "SELECT at, kind, holds, by, by_name, run, evidence, said FROM note_check "
                 "WHERE note_id = ? ORDER BY at", (out["id"],))]
+        state = self._conn.execute("SELECT * FROM note_state WHERE note_id = ?",
+                                   (out["id"],)).fetchone()
+        for col in self._STATE:
+            out[col] = state[col] if state is not None else None
+        last = self._conn.execute(
+            "SELECT at, state, found, error, by FROM note_recheck WHERE note_id = ? "
+            "ORDER BY at DESC, rowid DESC LIMIT 1", (out["id"],)).fetchone()
+        out["last_recheck"] = dict(last) if last is not None else None
         return out
 
     def get(self, nid: str) -> dict[str, Any]:
@@ -453,6 +666,28 @@ def store_for(backend: Any) -> NotebookStore:
 
 # ---- who reads what -------------------------------------------------------------------------
 
+def _reference_counts(evidence: Any) -> Optional[dict[str, int]]:
+    """References cited by this check, not the scope or completeness of the search.
+    An absent or unknown list is different from an explicitly empty one. Never
+    copy a stored key, statement, record handle, row count or value into the result.
+    """
+    from operating import taint
+    from . import notebook_recheck as rc
+    if not isinstance(evidence, list):
+        return None
+    counts = {"sql": 0, "record": 0, rc.CHECK_KIND: 0}
+    for item in evidence:
+        if not isinstance(item, Mapping):
+            return None
+        if set(item) == {taint.CARRIED}:
+            continue
+        kind = item.get("kind")
+        if not isinstance(kind, str) or kind not in counts:
+            return None
+        counts[kind] += 1
+    return counts
+
+
 class Reading:
     """The notes one reader may read: every note for the owner; else those whose markings the
     reader holds and every cited record of which the read policy lets them open (decided once
@@ -480,13 +715,20 @@ class Reading:
                    for h in note.get("handles") or ())
 
     def shown(self, note: Mapping[str, Any], read_only: bool = False,
-              store: Optional["NotebookStore"] = None) -> dict[str, Any]:
-        """The note as this reader reads it: its text and evidence cleaned through the people
-        exclusion as it is now, who wrote it, and whether they may confirm it. A note about a
+              store: Optional["NotebookStore"] = None, *, ask_read: bool = False
+              ) -> dict[str, Any]:
+        """The note as this reader reads it: its text and evidence cleaned of secret-looking
+        strings (``feedback.clean``), who wrote it, and whether they may confirm it. A note about a
         person says who, whether it faded or was outranked by their correction, and may be
         checked only by that person or their manager (``store`` reads who that is)."""
         key = getattr(self.reader, "key", None)
-        evidence = _cleaned(note.get("evidence") or [], self.guard)
+        from operating import taint
+        kept = note.get("evidence") or []
+        # the mark of a tainted session that wrote it (``taint.CARRIED``): shown beside the
+        # evidence, and a session reading it is tainted by it
+        untrusted = taint.carried(kept)
+        evidence = _cleaned([e for e in kept if not (isinstance(e, Mapping)
+                                                     and taint.CARRIED in e)], self.guard)
         about = note.get("about")
         if about:
             oid = reader_oid(self.reader)
@@ -507,13 +749,70 @@ class Reading:
                            "said": fb.clean(c.get("said"), self.guard, 10 ** 9)}
                           for c in note.get("checks") or ()],
                "yours": note.get("author") == key,
-               "can_check": can_check}
+               "can_check": can_check,
+               **({taint.CARRIED: sorted(set(untrusted))} if untrusted else {})}
+        if ask_read:   # the Ask's read: what the fact's evidence read (``WHAT_THESE_ARE``)
+            out["read_from"] = read_from(note.get("evidence") or ())
+        # A check can cite sources beyond those of the note. Only the checker
+        # with their own current full grant can see even the counts. Public
+        # notebook payloads keep their existing schema.
+        if ask_read and self.whole and key and not read_only:
+            for check, shown in zip(note.get("checks") or (), out["checks"]):
+                if check.get("by") == key:
+                    shown["cited_references"] = _reference_counts(check.get("evidence"))
+        fact = fact_check(note, self.guard)
+        if fact is not None:
+            out["evidence_check"] = fact
+        if self.whole and store is not None:
+            # the audit, for the owner: who wrote it, when, in which session, every revision
+            # or retirement (who, when, why) and how many times its check was re-run
+            out["audit"] = _cleaned({
+                "written_by": note.get("author_name") or note.get("author"),
+                "writer_key": note.get("author"), "written_at": note["at"],
+                "session": note.get("run"), "updated_at": note.get("updated_at"),
+                "versions": [{k: v[k] for k in ("at", "by_name", "by", "why")}
+                             for v in store.versions(note["id"])],
+                "rechecks": store.recheck_count(note["id"])}, self.guard)
+        if note.get("retired_at"):
+            out["retired"] = {"at": note["retired_at"], "by": note.get("retired_by"),
+                              "why": fb.clean(note.get("retired_why"), self.guard, 10 ** 9)}
         if about:
             out.update(about=about, about_name=(store.person(about) or {}).get("name")
                        if store is not None else None,
                        supported_at=note.get("supported_at"), faded=bool(note.get("faded_at")),
                        outranked=bool(note.get("outranked_by")))
         return out
+
+
+def _carried() -> list[dict[str, Any]]:
+    """The writing session's taint mark as one evidence entry ([] when it read no outside
+    text): the note keeps it whoever reads it later (``operating.taint.mark``)."""
+    from operating import taint
+    got = taint.mark()
+    return [got] if got else []
+
+
+def fact_check(note: Mapping[str, Any], guard: Any = None) -> Optional[dict[str, Any]]:
+    """How a note's stored check stands, as a reader is shown it: none for a note with no
+    check; else its state (``holds``, ``contradicted``, ``unrunnable`` or ``not re-run yet``),
+    when it last ran, what it found then and what the evidence found when the note was
+    written (what changed), since when it has not held and when it retires."""
+    from . import notebook_recheck as rc
+    query = rc.check_of(note)
+    if query is None:
+        return None
+    written = next((e.get("found") for e in note.get("evidence") or ()
+                    if isinstance(e, Mapping) and e.get("kind") == rc.CHECK_KIND), None)
+    last = note.get("last_recheck") or {}
+    out = {"state": note.get("check_state") or "not re-run yet",
+           "checked_at": note.get("checked_at"), "query": query,
+           "found_when_written": written, "found_now": note.get("check_found")}
+    if note.get("check_state") == "unrunnable":
+        out["why_not_run"] = last.get("error")
+    if note.get("contradicted_since"):
+        out["contradicted_since"] = note["contradicted_since"]
+        out["retires_after_days"] = rc.grace_days()
+    return _cleaned(out, guard) if guard is not None else out
 
 
 def reader_oid(reader: Any) -> Optional[str]:
@@ -525,6 +824,10 @@ def reader_oid(reader: Any) -> Optional[str]:
 def _rank(note: Mapping[str, Any]) -> int:
     """How much a note weighs as it is read: the person's own word, then confirmed, then
     candidates; disputed, outranked and faded ones last (kept and shown, never dropped)."""
+    if note.get("retired_at"):
+        return 6
+    if note.get("check_state") == "contradicted":
+        return 5
     if note.get("outranked_by") or note["status"] == "disputed":
         return 4
     if note.get("faded_at"):
@@ -535,7 +838,7 @@ def _rank(note: Mapping[str, Any]) -> int:
 
 
 def _cleaned(value: Any, guard: Any) -> Any:
-    """Every text in ``value`` (evidence: lists and objects of texts) through the exclusion."""
+    """Every text in ``value`` (evidence: lists and objects of texts) through ``feedback.clean``."""
     if isinstance(value, str):
         return fb.clean(value, guard, len(value) or 1) or ""
     if isinstance(value, list):
@@ -574,13 +877,27 @@ def matching(notes: Sequence[Mapping[str, Any]], query: Optional[str],
     return [n for _, _, n in sorted(scored, key=lambda t: (t[0], t[1]))]
 
 
-def readable(backend: Any, reader: Any, query: Optional[str] = None) -> list[dict[str, Any]]:
-    """The notes ``reader`` may read that match ``query``, as they read them."""
+def readable(backend: Any, reader: Any, query: Optional[str] = None,
+             recheck: Optional[dict[str, Any]] = None, *, ask_read: bool = False
+             ) -> list[dict[str, Any]]:
+    """The notes ``reader`` may read that match ``query``, as they read them, heaviest first
+    (contradicted and retired ones last, never dropped). ``recheck`` (a dict): the matched
+    notes whose stored check last ran longer ago than the read window are re-run first
+    (``notebook_recheck.on_read``: only for a full reader's own session) and what happened is
+    set in it."""
     store = store_for(backend)
     notes = store.all()
     reading = Reading(backend, reader, notes)
-    return [reading.shown(n, read_only(reader), store) for n in matching(
-        [n for n in notes if reading.may_read(n)], query, store)]
+    matched = matching([n for n in notes if reading.may_read(n)], query, store)
+    if recheck is not None:
+        from . import notebook_recheck as rc
+        recheck.update(rc.on_read(backend, store, matched,
+                                  whole=reading.whole and not read_only(reader)))
+        fresh = set(recheck.get("rechecked") or ())
+        matched = [store.get(n["id"]) if n["id"] in fresh else n for n in matched]
+    order = {id(n): i for i, n in enumerate(matched)}
+    matched = sorted(matched, key=lambda n: (_rank(n) >= 5, order[id(n)]))
+    return [reading.shown(n, read_only(reader), store, ask_read=ask_read) for n in matched]
 
 
 def readable_note(backend: Any, reader: Any, nid: str) -> dict[str, Any]:
@@ -631,16 +948,15 @@ def about_person(backend: Any, reader: Any, about: str) -> dict[str, Any]:
 # ---- writing -------------------------------------------------------------------------------
 
 def _clean_text(text: Any, guard: Any) -> str:
-    """The note's text as kept, or refused: empty, longer than ``MAX_TEXT``, or holding
-    anything the cleaning withholds (an excluded person, a secret-looking string)."""
+    """The note's text as kept, or refused: empty, longer than ``MAX_TEXT``, or holding a
+    secret-looking string (``feedback.clean``; a person it names is kept)."""
     if not isinstance(text, str) or not text.strip():
         raise NoteRefused("a note needs its text")
     text = text.strip()
     if len(text) > MAX_TEXT:
         raise NoteRefused(f"a note is a short fact: {len(text)} characters, at most {MAX_TEXT}")
     if fb.clean(text, guard, MAX_TEXT) != text:
-        raise NoteRefused("the text names an excluded person or holds a secret-looking string; "
-                          "nothing was kept")
+        raise NoteRefused("the text holds a secret-looking string; nothing was kept")
     return text
 
 
@@ -676,7 +992,8 @@ def _evidence(items: Any, seen: Sequence[Mapping[str, Any]], guard: Any
                 continue
             r = hits[0]
             out.append({"kind": "sql", "result": r.rid, "query": r.sql,
-                        "views": sorted(r.view_columns or ()), "rows": r.total,
+                        "views": sorted(r.reported_views) if r.reported_views is not None else None,
+                        "rows": r.total,
                         "partial": r.partial, "at": _now()})
         elif ref and json.dumps(ref, ensure_ascii=False) in said:
             handle = fb.clean_handle(ref, guard)
@@ -692,6 +1009,139 @@ def _evidence(items: Any, seen: Sequence[Mapping[str, Any]], guard: Any
     return out, handles
 
 
+RELATIONS = ("agrees", "contradicts", "different")
+
+
+def _related(backend: Any, reader: Any, given: Any, seen: Sequence[Mapping[str, Any]]
+             ) -> dict[str, str]:
+    """How the new fact relates to the facts on its subject, as the session judged them:
+    ``{note id: agrees | contradicts | different}``. The session must have read the notebook
+    this session first (a plx.notes read), so it judged against what is there; each id is a
+    current fact it may read (not about a person, not retired)."""
+    if not any(_is_notes(e) and str(((e.get("arguments") or {}) if isinstance(
+            e.get("arguments"), Mapping) else {}).get("action") or "read") == "read"
+               for e in seen):
+        raise NoteRefused("read the notebook on this subject first (action read with its "
+                          "words), then say in related how your fact stands to each fact on "
+                          "the same subject (agrees, contradicts or different; {} when none)")
+    if given is None:
+        given = {}
+    if not isinstance(given, Mapping) or any(v not in RELATIONS for v in given.values()):
+        raise NoteRefused("related: {note id: agrees | contradicts | different}")
+    store = store_for(backend)
+    out = {}
+    for nid, how in given.items():
+        readable_note(backend, reader, str(nid))   # one they may not read: not found
+        note = store.get(str(nid))
+        if note.get("about"):
+            raise NoteRefused(f"{nid} is about a person; it is not related this way")
+        if note.get("retired_at"):
+            raise NoteRefused(f"{nid} is retired (history); relate to current facts")
+        out[str(nid)] = how
+    return out
+
+
+def _against(backend: Any, store: "NotebookStore", against: Sequence[str],
+             check: Mapping[str, Any]) -> None:
+    """Before a fact contradicting ``against`` is kept: each one's own check is re-run now;
+    one that still holds means the data supports both, so neither is changed and the new
+    fact is refused (narrow it, or revise the old one)."""
+    from . import notebook_recheck as rc
+    executor = rc._executor_for(backend)
+    for nid in against:
+        note = store.get(nid)
+        query = rc.check_of(note)
+        if query is None or executor is None:
+            continue
+        execute, close = executor()
+        try:
+            state, found, error = rc.run_check(execute, query)
+        finally:
+            close()
+        store.record_recheck(nid, state=state, found=found, error=error,
+                             by="a contradicting write's re-check",
+                             grace_days=rc.grace_days())
+        if state == "holds":
+            raise NoteRefused(f"{nid}'s own check still holds now ({found}); both hold on the "
+                              "data, so they do not contradict: narrow your fact or revise "
+                              f"{nid}")
+
+
+COMMUNICATIONS = "communications"
+
+
+def _markings(backend: Any, reader: Any, evidence: Sequence[Mapping[str, Any]],
+              seen: Sequence[Mapping[str, Any]]) -> Optional[list[str]]:
+    """The markings a session's fact carries: only those of what its evidence reads
+    (``notebook_recheck.evidence_marks`` of each statement: the record markings of the views
+    it reads and the markings of the columns it names), plus ``communications`` when it reads
+    someone's mail, chats or meetings (shown only to full readers, since those rows'
+    audiences are not kept with the fact). Never the writer's own markings. When the class
+    tables cannot be read, fail closed: every marking the writer held, plus
+    ``communications``. A cited record handle is decided per handle as it is read."""
+    from . import notebook_recheck as rc
+    statements = [str(e.get("query") or "") for e in evidence
+                  if isinstance(e, Mapping) and e.get("kind") in ("sql", "check")]
+    if not statements:
+        return []
+    executor = rc._executor_for(backend)
+    marks: set[str] = set()
+    try:
+        if executor is None:
+            raise LookupError("no database address")
+        execute, close = executor()
+        try:
+            for statement in statements:
+                got = rc.evidence_marks(execute, statement)
+                marks.update(got["marks"])
+                if got["private"]:
+                    marks.add(COMMUNICATIONS)
+        finally:
+            close()
+    except Exception as exc:  # noqa: BLE001 - not decidable: the widest marking, never none
+        import logging
+        logging.getLogger("operator_api.notebook").warning(
+            "notebook: a fact's evidence marks could not be read (%s); it carries every "
+            "marking its writer held and is shown to full readers only", type(exc).__name__)
+        held = fb.served_markings(backend, reader)
+        return None if held is None else sorted(set(held) | {COMMUNICATIONS})
+    return sorted(marks)
+
+
+def _check_item(backend: Any, reader: Any, ref: Any, seen: Sequence[Mapping[str, Any]]
+                ) -> list[dict[str, Any]]:
+    """The stored check a session gives a fact (``check``: the sql://<id> of one of its own
+    plx.sql results whose statement returns one row with ``holds`` and ``found``), run now:
+    kept only when it holds. Only a full reader's own session keeps one (a restricted
+    reader's door would re-run it on rows they may not read). None given: none."""
+    if ref is None or ref == "":
+        return []
+    from . import ask_refs
+    from . import notebook_recheck as rc
+    if read_only(reader) or not fb.owner_open(getattr(reader, "session", None)):
+        raise NoteRefused("only a full reader's own session keeps a self-checking fact; "
+                          "add it without check")
+    cited = _SQL_CITE.match(str(ref).strip())
+    rid = cited.group("rid") if cited else ""
+    hits = [r for k, r in ask_refs.results(seen).items() if k.startswith(rid)] if rid else []
+    if len(hits) != 1 or not hits[0].sql:
+        raise NoteRefused(f"check {ref}: no single plx.sql result of this session with its "
+                          "statement")
+    executor = rc._executor_for(backend)
+    if executor is None:
+        raise NoteRefused("check: no database address here to run it; nothing was kept")
+    execute, close = executor()
+    try:
+        state, found, error = rc.run_check(execute, hits[0].sql)
+    finally:
+        close()
+    if state != "holds":
+        raise NoteRefused(f"check {ref} does not hold now ({state}: {error or found}); a fact "
+                          "is kept with a check that holds when written")
+    return [{"kind": rc.CHECK_KIND, "query": hits[0].sql, "found": found, "at": _now(),
+             "result": hits[0].rid}]
+
+
 def tool(backend: Any, reader: Any) -> Any:
     """``plx.notes`` bound to one reader and one Ask session (``run``: made per session, so
     another session's check is an independent one)."""
@@ -702,8 +1152,13 @@ def tool(backend: Any, reader: Any) -> Any:
         action = str((args or {}).get("action") or "read")
         try:
             if action == "read":
-                notes = readable(backend, reader, args.get("query"))
-                return {"notes": notes, "count": len(notes)}
+                rechecked: dict[str, Any] = {}
+                notes = readable(backend, reader, args.get("query"), recheck=rechecked,
+                                 ask_read=True)
+                out = {"what_these_are": WHAT_THESE_ARE, "notes": notes, "count": len(notes)}
+                if rechecked:
+                    out["recheck"] = rechecked
+                return out
             if read_only(reader):
                 return {"ok": False, "error": "read_only_session",
                         "message": "this session reads the notebook and writes nothing in "
@@ -711,13 +1166,63 @@ def tool(backend: Any, reader: Any) -> Any:
             guard = fb.exclusion()
             evidence, handles = _evidence(args.get("evidence"), seen, guard)
             store = store_for(backend)
+            if action in ("revise", "retire"):
+                nid = str(args.get("id") or "")
+                readable_note(backend, reader, nid)   # a note they may not read: not found
+                said = fb.clean(args.get("said"), guard, MAX_TEXT)
+                if not said:
+                    raise NoteRefused("said: what your reads found that changes this note")
+                who = fb._who(reader, guard)
+                if action == "retire":
+                    note = store.retire(nid, by=reader.key, by_name=who["reader_name"],
+                                        why=said, evidence=evidence)
+                    return {"ok": True, "note": Reading(backend, reader, [note]).shown(note),
+                            "message": "retired: kept in the notebook as history, shown as "
+                                       "retired with why"}
+                text = _clean_text(args.get("text"), guard)
+                evidence = evidence + _check_item(backend, reader, args.get("check"), seen)
+                markings = _markings(backend, reader, evidence, seen)
+                note = store.revise_fact(nid, text=text, evidence=evidence + _carried(),
+                                         by=reader.key, by_name=who["reader_name"], why=said,
+                                         handles=handles, markings=markings)
+                return {"ok": True, "note": Reading(backend, reader, [note]).shown(note),
+                        "message": "revised: the earlier text and evidence are kept; a "
+                                   "candidate until a person agrees or another session "
+                                   "re-verifies it"}
             if action == "add":
                 text = _clean_text(args.get("text"), guard)
+                related = _related(backend, reader, args.get("related"), seen)
+                check = _check_item(backend, reader, args.get("check"), seen)
+                evidence = evidence + check
                 who = fb._who(reader, guard)
+                markings = _markings(backend, reader, evidence, seen)
+                evidence = evidence + _carried()
+                agrees = [nid for nid, how in related.items() if how == "agrees"]
+                against = [nid for nid, how in related.items() if how == "contradicts"]
+                if agrees and against:
+                    raise NoteRefused("a fact both agreeing with and contradicting the notebook: "
+                                      "revise the one that changed instead")
+                if agrees:
+                    kept = [store.strengthen(nid, evidence=evidence, handles=handles,
+                                             markings=markings, by=reader.key,
+                                             by_name=who["reader_name"], run=run)
+                            for nid in agrees]
+                    reading = Reading(backend, reader, kept)
+                    return {"ok": True, "strengthened": [reading.shown(n) for n in kept],
+                            "message": "no new note: your evidence was added to the fact it "
+                                       "agrees with"}
+                if against:
+                    if not check:
+                        raise NoteRefused("a fact that contradicts another is kept only with a "
+                                          "check that holds now (check: your sql://<id> "
+                                          "returning holds and found), so the data decides")
+                    _against(backend, store, against, check[0])
                 note = store.add(text=text, source="ask", author=reader.key,
                                  author_name=who["reader_name"], run=run, evidence=evidence,
-                                 handles=handles,
-                                 markings=fb.served_markings(backend, reader))
+                                 handles=handles, markings=markings)
+                for nid in against:
+                    store.contradict(nid, by_note=note["id"], found=check[0].get("found"),
+                                     by=who["reader_name"] or reader.key)
                 return {"ok": True, "note": Reading(backend, reader, [note]).shown(note),
                         "message": "kept as a candidate until a person agrees or another "
                                    "session re-verifies it"}
@@ -737,7 +1242,7 @@ def tool(backend: Any, reader: Any) -> Any:
                                     "recorded; this session wrote the note, so only a person "
                                     "or another session can confirm it")}
             return {"ok": False, "error": "unknown_action",
-                    "message": "action: read, add or check"}
+                    "message": "action: read, add, check, revise or retire"}
         except NoteRefused as refused:
             return {"ok": False, "error": "refused", "message": str(refused)}
         except RecordNotFound:
@@ -746,28 +1251,81 @@ def tool(backend: Any, reader: Any) -> Any:
     return LocalTool(spec=SPEC, call=call, sees_results=True)
 
 
+# what a fact is, said with every read of them (live 12-14: a confirmed fact read from the
+# order tables, "very few open POs carry a real requested date", was taken as settled and the
+# dates printed on the orders' PDFs were never read): a dated finding of the reads in its
+# evidence (``read_from``), confirmed meaning only that a second read agreed then
+WHAT_THESE_ARE = ("Each fact is what the reads in its evidence found on its date (at), from "
+                  "the tables and files in its read_from; it says nothing of what those reads "
+                  "did not cover. confirmed means a person or a second read agreed then, not "
+                  "that it holds now or covers every source.")
+
 SPEC = {
     "name": TOOL,
     "description": (
         "The company's data notebook: short, dated facts people and earlier sessions learned "
-        "about the data and its systems, each with its evidence and status (candidate, "
-        "confirmed, unconfirmed, disputed). action read {query}: every note whose words match "
-        "(no query: all). action add {text, evidence}: keep something you established this "
-        "session that a later reader of the data would want to know; evidence lists the "
-        "sql://<id> results or record handles of this session's reads that show it; it is a "
-        "candidate until a person agrees or another session re-verifies it. action check "
-        "{id, holds, evidence, said}: you re-read the data behind a note; holds true or false "
-        "as your own reads found."),
+        "about how this company's data and systems behave (which system holds what, pilots "
+        "and test records, source quirks), each with its evidence, who wrote it and its "
+        "status (candidate, confirmed, unconfirmed, disputed). It is shared by everyone's "
+        "Ask, so what belongs in it is lasting company knowledge that a later question on "
+        "another subject would want; a detail that only answers this one question stays in "
+        "the answer. A fact is something the data shows and a later reading could show "
+        "otherwise (dated, with what would change it), not an instruction. "
+        "action read {query}: every fact whose words match (no query: all); a fact with a "
+        "check is re-run first when its last run is old: evidence_check says whether it "
+        "still holds, what it found now and when written, and since when it has not held; "
+        "a contradicted fact retires after a grace period and stays as history. "
+        "action add {text, evidence, related, check}: read the facts on the same subject "
+        "first; related says how yours stands to each of them: agrees (no new fact: your "
+        "evidence strengthens it), contradicts (kept only with a check that holds now while "
+        "theirs does not; theirs is then marked contradicted), or different; evidence lists "
+        "the sql://<id> results or record handles of this session's reads that show it; it "
+        "carries the access of what it rests on (finance, purchasing, mail) and is shown "
+        "only to people who could read that. check: the sql://<id> of your own plx.sql "
+        "result returning one row with holds (true/false) and found (text), so the notebook "
+        "can re-run it; kept when it holds now. "
+        "action check {id, holds, evidence, said}: you re-read the data behind a fact. "
+        "action revise {id, text, evidence, said, check}: new words for a fact your reads "
+        "found changed (the old ones are kept). action retire {id, evidence, said}: your "
+        "reads show it no longer holds."),
     "inputSchema": {
         "type": "object", "additionalProperties": False, "required": ["action"],
         "properties": {
-            "action": {"type": "string", "enum": ["read", "add", "check"]},
+            "action": {"type": "string",
+                       "enum": ["read", "add", "check", "revise", "retire"]},
+            "check": {"type": "string"},
+            "related": {"type": "object",
+                        "additionalProperties": {"type": "string", "enum": list(RELATIONS)}},
             "query": {"type": "string"}, "text": {"type": "string"},
             "id": {"type": "string"}, "holds": {"type": "boolean"},
             "said": {"type": "string"},
             "evidence": {"type": "array", "items": {"type": "string"}}}},
     "annotations": {"readOnlyHint": False, "destructiveHint": False},
 }
+
+
+_SOURCE_TABLE = re.compile(r'\b(portal|filemaker|sage|bc|mission_control)\.(?:"([^"]+)"|(\w+))')
+_CAPTURE_READ = re.compile(r"\b(?:from|join)\s+([a-z_]+)\b", re.IGNORECASE)
+
+
+def read_from(evidence: Sequence[Any]) -> list[str]:
+    """The source tables and captures a fact's evidence read: each ``plx.sql`` query's
+    ``<system>.<table>`` names and the bare capture views it reads, and each cited record's
+    kind of handle. What a fact covers, said beside it (``WHAT_THESE_ARE``)."""
+    from operating.ontology_tools_sql import CAPTURE_VIEWS
+    out: dict[str, None] = {}
+    for item in evidence:
+        if not isinstance(item, Mapping):
+            continue
+        query = str(item.get("query") or "")
+        for m in _SOURCE_TABLE.finditer(query):
+            out[f"{m.group(1)}.{m.group(2) or m.group(3)}"] = None
+        for m in _CAPTURE_READ.finditer(query):
+            if m.group(1) in CAPTURE_VIEWS:
+                out[m.group(1)] = None
+        for view in item.get("views") or ():
+            out[str(view)] = None
+    return list(out)
 
 
 def from_correction(backend: Any, reader: Any, entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
@@ -818,7 +1376,8 @@ def shown(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             continue
         args = event.get("arguments") or {}
         action = str(args.get("action") or "read") if isinstance(args, Mapping) else "read"
-        used = {"read": "read", "add": "added", "check": "checked"}.get(action, "read")
+        used = {"read": "read", "add": "added", "check": "checked", "revise": "revised",
+                "retire": "retired"}.get(action, "read")
         notes = got.get("notes") if isinstance(got.get("notes"), list) else \
             [got["note"]] if isinstance(got.get("note"), Mapping) else []
         for n in notes:
@@ -829,6 +1388,11 @@ def shown(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
             item = out.setdefault(n["id"], {"id": n["id"], "used": used})
             item.update(text=str(n.get("text") or ""), status=str(n.get("status") or ""),
                         can_check=bool(n.get("can_check")))
+            fact = n.get("evidence_check")
+            if isinstance(fact, Mapping) and fact.get("state"):
+                item["check_state"] = str(fact["state"])
+            if n.get("retired"):
+                item["retired"] = True
             if used != "read":
                 item["used"] = used
     return list(out.values())

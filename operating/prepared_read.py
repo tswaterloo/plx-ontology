@@ -250,10 +250,23 @@ class SystemReader:
         table, label_column, label, columns = spec
         record = str(target.get(route["target"][-1]) or "")
         wanted = [f for f in payload if f in columns]
-        row = self.portal()(table, record, [*(columns[f] for f in wanted), label_column,
-                                            "updated_at", "id"])
+        child = "customer_id" in route["target"]
+        if child:
+            customer = target.get("customer_id")
+            if not isinstance(customer, str) or not customer:
+                raise Unreadable("missing customer")
+            parent = self.portal()("app_customer", customer, ["id", "deleted_at"])
+            if not isinstance(parent, Mapping) or parent.get("id") != customer or (
+                    "deleted_at" not in parent or parent["deleted_at"] is not None):
+                raise Unreadable("not the customer")
+        fields = [*(columns[f] for f in wanted), label_column, "updated_at", "id"]
+        if child:
+            fields.append("customer_id")
+        row = self.portal()(table, record, fields)
         if not isinstance(row, Mapping) or str(row.get("id") or "") != record:
             raise Unreadable("not the record")
+        if child and row.get("customer_id") != customer:
+            raise Unreadable("not the customer's record")
         seen = row.get("updated_at")
         if not hasattr(seen, "isoformat"):
             raise Unreadable("no updated_at")

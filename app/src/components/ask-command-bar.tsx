@@ -75,6 +75,8 @@ export interface AskCommandBarProps {
   onChange?: (next: AskOptionalityState) => void;
   /** Optional live text from the Ask input; typing `/` triggers and filters the command menu. */
   inputText?: string;
+  /** The desktop Ask field shares a row with these controls. */
+  composerInput?: React.ReactElement;
   /** Optional externally fetched skills list from `/api/ask/optionality`. */
   skills?: readonly AskSkillSpec[];
   slashOpen?: boolean;
@@ -143,6 +145,7 @@ export function AskCommandBar({
   value,
   onChange,
   inputText = "",
+  composerInput,
   skills = DEPARTMENT_SKILLS,
   slashOpen,
   onSlashOpenChange,
@@ -190,6 +193,12 @@ export function AskCommandBar({
   const toolsBtnRef = React.useRef<HTMLButtonElement>(null);
   const scopeBtnRef = React.useRef<HTMLButtonElement>(null);
   const modeBtnRef = React.useRef<HTMLButtonElement>(null);
+  const inline = Boolean(composerInput);
+  const backToTools = React.useRef<HTMLButtonElement>(null);
+  const currentScope = React.useRef<HTMLButtonElement>(null);
+  const toolsMenu = React.useRef<HTMLDivElement>(null);
+  const modeOrigin = React.useRef<HTMLButtonElement | null>(null);
+  const selectedMode = React.useRef<HTMLButtonElement>(null);
   const slashBtnRef = React.useRef<HTMLButtonElement>(null);
   const skillsBtnRef = React.useRef<HTMLButtonElement>(null);
   const sourcesBtnRef = React.useRef<HTMLButtonElement>(null);
@@ -258,6 +267,9 @@ export function AskCommandBar({
         dismissedSlashRef.current = false;
         setSlashFilter(parsedInput.hasSlash && !parsedInput.args ? parsedInput.filterQuery : "");
       }
+      if (next === "mode") {
+        modeOrigin.current = openMenuRef.current === "tools" ? toolsBtnRef.current : modeBtnRef.current;
+      }
       setOpenMenu(next);
       onSlashOpenChange?.(next === "slash");
       if (next === "slash") setActiveCmdIdx(0);
@@ -276,10 +288,12 @@ export function AskCommandBar({
     const below = window.innerHeight - rect.bottom;
     setAutoDropUp(slot === "bottom" ? true : below < 360 && rect.top > below);
 
+    // The inline bar spans the field. Its end controls stay pinned inside it as the pane resizes.
+    if (inline) return;
     const triggerMap: Record<Exclude<PopoverKind, null>, HTMLButtonElement | null> = {
       tools: toolsBtnRef.current,
       scope: scopeBtnRef.current,
-      mode: modeBtnRef.current,
+      mode: modeBtnRef.current ?? toolsBtnRef.current,
       slash: slashBtnRef.current ?? toolsBtnRef.current,
       skills: skillsBtnRef.current ?? toolsBtnRef.current,
       sources: sourcesBtnRef.current ?? toolsBtnRef.current,
@@ -311,19 +325,33 @@ export function AskCommandBar({
     } else {
       setAnchorLeft(0);
     }
-  }, [isCompactMode, openMenu, slot]);
+  }, [inline, isCompactMode, openMenu, slot]);
 
   const shouldDropUp = dropUp || slot === "bottom" || autoDropUp;
+
+  React.useLayoutEffect(() => {
+    if (!inline) return;
+    if (openMenu === "tools") toolsMenu.current?.querySelector("button")?.focus();
+    if (openMenu === "mode") selectedMode.current?.focus();
+    if (openMenu === "scope") currentScope.current?.focus();
+    if (openMenu === "sources" || openMenu === "format") backToTools.current?.focus();
+  }, [inline, openMenu]);
 
   React.useEffect(() => {
     if (!openMenu) return;
     const handleOutside = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+      if (containerRef.current && (!containerRef.current.contains(event.target as Node) || event.target instanceof HTMLTextAreaElement)) {
         setMenu(null);
       }
     };
     const handleEsc = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setMenu(null);
+      if (event.key !== "Escape") return;
+      setMenu(null);
+      if (inline) {
+        const origin = openMenu === "mode" ? modeOrigin.current
+          : openMenu === "scope" ? scopeBtnRef.current : toolsBtnRef.current;
+        origin?.focus();
+      }
     };
     document.addEventListener("mousedown", handleOutside);
     document.addEventListener("keydown", handleEsc);
@@ -331,7 +359,7 @@ export function AskCommandBar({
       document.removeEventListener("mousedown", handleOutside);
       document.removeEventListener("keydown", handleEsc);
     };
-  }, [openMenu, setMenu]);
+  }, [inline, openMenu, setMenu]);
 
   const effectiveSlashQuery = parsedInput.hasSlash && !slashFilter ? parsedInput.filterQuery : slashFilter;
   const visibleCommands = React.useMemo(
@@ -431,7 +459,11 @@ export function AskCommandBar({
   const hasCustomTools = Boolean(activeSkill) || !allSourcesOn || state.format !== "brief";
   const toolsSubOpen = openMenu === "tools" || openMenu === "slash" || openMenu === "skills" || openMenu === "sources" || openMenu === "format";
 
-  const popoverAnchorStyle = anchorLeft !== null ? ({ left: `${anchorLeft}px` } as React.CSSProperties) : undefined;
+  const popoverAnchorStyle: React.CSSProperties | undefined = inline
+    ? openMenu === "scope" || openMenu === "mode"
+      ? { maxWidth: "100%", left: "auto", right: 0 }
+      : { maxWidth: "100%", left: 0 }
+    : anchorLeft !== null ? { left: anchorLeft } : undefined;
   const popSurface =
     "ask-pop-enter absolute left-0 z-50 rounded-2xl border border-border-strong/80 bg-[var(--w-canvas,var(--bg))] shadow-xl";
 
@@ -444,7 +476,7 @@ export function AskCommandBar({
         "relative",
         openMenu !== null ? "z-50" : slot === "bottom" ? "z-10" : "z-20",
         isCompactMode
-          ? "inline-flex min-w-0 flex-nowrap items-center gap-1"
+          ? composerInput ? "flex min-w-0" : "inline-flex min-w-0 flex-nowrap items-center gap-1"
           : slot === "bottom"
             ? "inline-flex shrink-0 items-center"
             : compact
@@ -454,7 +486,9 @@ export function AskCommandBar({
       )}
     >
       {isCompactMode ? (
-        <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className={composerInput
+          ? "flex w-full min-w-0 flex-wrap items-center gap-1"
+          : "flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"}>
           {/* 1. Unified `+` Tools button: tucks Attach, Commands, Playbooks, Sources, and Output Format cleanly away */}
           <button
             ref={toolsBtnRef}
@@ -465,7 +499,7 @@ export function AskCommandBar({
             title="Attach, commands, playbooks, sources, and output format"
             data-testid="ask-tools-trigger"
             onClick={() => setMenu(toolsSubOpen ? null : "tools")}
-            className={cn(
+            className={composerInput ? "inline-flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--w-ink-2)] hover:bg-[var(--w-hover)] aria-expanded:bg-[var(--w-select)] disabled:opacity-50" : cn(
               COMPACT_PILL_BASE,
               "px-2",
               toolsSubOpen || hasCustomTools
@@ -473,9 +507,9 @@ export function AskCommandBar({
                 : "border-border/75 bg-bg/65 text-muted hover:border-border-strong hover:bg-bg/90 hover:text-fg",
             )}
           >
-            <Plus className="size-3.5 shrink-0" strokeWidth={2.1} aria-hidden />
-            <span className="max-sm:hidden">Tools</span>
-            {hasCustomTools && (
+            <Plus className={composerInput ? "size-5" : "size-3.5 shrink-0"} strokeWidth={2.1} aria-hidden />
+            {!composerInput && <span className="max-sm:hidden">Tools</span>}
+            {!composerInput && hasCustomTools && (
               <span
                 className="size-1.5 rounded-[999px] bg-accent"
                 aria-hidden
@@ -483,6 +517,8 @@ export function AskCommandBar({
               />
             )}
           </button>
+
+          {composerInput}
 
           {/* 2. Single compact Scope dropdown pill replacing the noisy 6-button department tab row */}
           {scopes && scopes.length > 0 && onScopeChange && activeScope && (
@@ -496,109 +532,113 @@ export function AskCommandBar({
               title={activeScope.hint}
               data-testid="ask-scope-trigger"
               onClick={() => setMenu(openMenu === "scope" ? null : "scope")}
-              className={cn(
+              className={composerInput ? "inline-flex h-9 shrink-0 cursor-pointer items-center gap-1 rounded-lg px-2 text-[13px] font-medium text-[var(--w-ink-2)] hover:bg-[var(--w-hover)] aria-expanded:bg-[var(--w-select)] disabled:opacity-50" : cn(
                 COMPACT_PILL_BASE,
                 openMenu === "scope" || activeScope.id !== "all"
                   ? "border-accent/35 bg-accent/10 text-fg"
                   : "border-border/75 bg-bg/65 text-muted hover:border-border-strong hover:bg-bg/90 hover:text-fg",
               )}
             >
-              <Building2 className="size-3 shrink-0 opacity-75" strokeWidth={2} aria-hidden />
-              <span className="text-muted">Scope:</span>
-              <span className="font-semibold text-fg">{activeScope.label}</span>
+              {!composerInput && <Building2 className="size-3 shrink-0 opacity-75" strokeWidth={2} aria-hidden />}
+              {!composerInput && <span className="text-muted">Scope:</span>}
+              <span className={composerInput ? undefined : "font-semibold text-fg"}>{activeScope.label}</span>
               <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
             </button>
           )}
 
           {/* 3. Single compact Mode pill replacing the 5-button mode bar */}
-          <button
-            ref={modeBtnRef}
-            type="button"
-            disabled={disabled}
-            aria-expanded={openMenu === "mode"}
-            aria-haspopup="menu"
-            aria-label={`Mode: ${activeModeSpec.shortLabel}`}
-            title={activeModeSpec.description}
-            data-testid="ask-mode-trigger"
-            onClick={() => setMenu(openMenu === "mode" ? null : "mode")}
-            className={cn(
-              COMPACT_PILL_BASE,
-              openMenu === "mode" || state.mode !== "auto"
-                ? "border-border-strong bg-bg/95 text-fg shadow-xs"
-                : "border-border/75 bg-bg/65 text-muted hover:border-border-strong hover:bg-bg/90 hover:text-fg",
-            )}
-          >
-            <ModeIcon id={state.mode} />
-            <span>{activeModeSpec.shortLabel}</span>
-            <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
-          </button>
+          {(!composerInput || state.mode !== "auto") && (
+            <button
+              ref={modeBtnRef}
+              type="button"
+              disabled={disabled}
+              aria-expanded={openMenu === "mode"}
+              aria-haspopup={inline ? undefined : "menu"}
+              aria-label={`Mode: ${activeModeSpec.shortLabel}`}
+              title={activeModeSpec.description}
+              data-testid="ask-mode-trigger"
+              onClick={() => setMenu(openMenu === "mode" ? null : "mode")}
+              className={cn(
+                COMPACT_PILL_BASE,
+                openMenu === "mode" || state.mode !== "auto"
+                  ? "border-border-strong bg-bg/95 text-fg shadow-xs"
+                  : "border-border/75 bg-bg/65 text-muted hover:border-border-strong hover:bg-bg/90 hover:text-fg",
+              )}
+            >
+              <ModeIcon id={state.mode} />
+              <span>{activeModeSpec.shortLabel}</span>
+              <ChevronDown className="size-3 shrink-0 opacity-70" aria-hidden />
+            </button>
+          )}
 
           {/* Unobtrusive active badges ONLY when a non-default playbook, narrowed sources, or non-brief format is on */}
-          {activeSkill && (
-            <span
-              data-testid="active-skill-chip"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-accent/35 bg-accent/10 px-2 text-[11.5px] text-fg"
-            >
-              <BookOpen className="size-3 text-accent" aria-hidden />
-              <span className="max-w-[110px] truncate font-medium">{activeSkill.title}</span>
-              <button
-                type="button"
-                aria-label={`Clear skill ${activeSkill.title}`}
-                onClick={() => commit({ skillId: null })}
-                className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
+          <div className={composerInput ? "flex w-full flex-wrap gap-1 pl-10 empty:hidden" : "contents"}>
+            {activeSkill && (
+              <span
+                data-testid="active-skill-chip"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-accent/35 bg-accent/10 px-2 text-[11.5px] text-fg"
               >
-                <X className="size-3" aria-hidden />
-              </button>
-            </span>
-          )}
-          {!allSourcesOn && (
-            <span
-              data-testid="active-sources-badge"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-border-strong bg-bg/90 pl-2 pr-1 text-[11.5px] font-medium text-fg"
-            >
-              <button
-                type="button"
-                onClick={() => setMenu("sources")}
-                className="inline-flex items-center gap-1 cursor-pointer"
+                <BookOpen className="size-3 text-accent" aria-hidden />
+                <span className="max-w-[110px] truncate font-medium">{activeSkill.title}</span>
+                <button
+                  type="button"
+                  aria-label={`Clear skill ${activeSkill.title}`}
+                  onClick={() => commit({ skillId: null })}
+                  className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </span>
+            )}
+            {!allSourcesOn && (
+              <span
+                data-testid="active-sources-badge"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-border-strong bg-bg/90 pl-2 pr-1 text-[11.5px] font-medium text-fg"
               >
-                <Database className="size-3 text-accent" aria-hidden />
-                <span>
-                  Sources {sourcesOnCount}/{SOURCE_CHOICES.length}
-                </span>
-              </button>
-              <button
-                type="button"
-                aria-label="Reset sources to all"
-                onClick={() => commit({ sources: [...ALL_MCP_SOURCE_IDS] })}
-                className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                <button
+                  type="button"
+                  onClick={() => setMenu("sources")}
+                  className="inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Database className="size-3 text-accent" aria-hidden />
+                  <span>
+                    Sources {sourcesOnCount}/{SOURCE_CHOICES.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Reset sources to all"
+                  onClick={() => commit({ sources: [...ALL_MCP_SOURCE_IDS] })}
+                  className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </span>
+            )}
+            {state.format !== "brief" && (
+              <span
+                data-testid="active-format-badge"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-border-strong bg-bg/90 pl-2 pr-1 text-[11.5px] font-medium text-fg"
               >
-                <X className="size-3" aria-hidden />
-              </button>
-            </span>
-          )}
-          {state.format !== "brief" && (
-            <span
-              data-testid="active-format-badge"
-              className="inline-flex h-7 shrink-0 items-center gap-1 rounded-[999px] border border-border-strong bg-bg/90 pl-2 pr-1 text-[11.5px] font-medium text-fg"
-            >
-              <button
-                type="button"
-                onClick={() => setMenu("format")}
-                className="inline-flex items-center gap-1 cursor-pointer"
-              >
-                <FormatIcon id={state.format} />
-                <span>{activeFormatSpec.label}</span>
-              </button>
-              <button
-                type="button"
-                aria-label="Reset format to Brief"
-                onClick={() => commit({ format: "brief" })}
-                className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
-              >
-                <X className="size-3" aria-hidden />
-              </button>
-            </span>
-          )}
+                <button
+                  type="button"
+                  onClick={() => setMenu("format")}
+                  className="inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <FormatIcon id={state.format} />
+                  <span>{activeFormatSpec.label}</span>
+                </button>
+                <button
+                  type="button"
+                  aria-label="Reset format to Brief"
+                  onClick={() => commit({ format: "brief" })}
+                  className="rounded-sm p-0.5 text-muted hover:bg-hover hover:text-fg cursor-pointer"
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </span>
+            )}
+          </div>
         </div>
       ) : (
         <div
@@ -740,6 +780,7 @@ export function AskCommandBar({
       {/* Popover: Unified `+` Tools Hub (compact mode) */}
       {openMenu === "tools" && (
         <div
+          ref={toolsMenu}
           role="dialog"
           aria-label="Tools and options"
           data-testid="ask-tools-popover"
@@ -769,6 +810,19 @@ export function AskCommandBar({
               </button>
               <div className="my-1 border-t border-border/70" />
             </>
+          )}
+          {composerInput && (
+            <button
+              type="button"
+              aria-label={`Response mode ${activeModeSpec.shortLabel}`}
+              onClick={() => setMenu("mode")}
+              className="flex w-full cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] text-fg hover:bg-hover"
+            >
+              <ModeIcon id={state.mode} />
+              <span className="flex-1 font-medium">Response mode</span>
+              <span className="text-muted">{activeModeSpec.shortLabel}</span>
+              <ChevronRight className="size-3.5 text-faint" aria-hidden />
+            </button>
           )}
           <button
             type="button"
@@ -837,6 +891,7 @@ export function AskCommandBar({
             return (
               <button
                 key={scope.id}
+                ref={active ? currentScope : undefined}
                 type="button"
                 role="menuitemradio"
                 aria-checked={active}
@@ -844,6 +899,7 @@ export function AskCommandBar({
                 onClick={() => {
                   onScopeChange(scope.id);
                   setMenu(null);
+                  if (inline) scopeBtnRef.current?.focus();
                 }}
                 className={cn(
                   "flex w-full items-start justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition-colors motion-reduce:transition-none cursor-pointer",
@@ -864,7 +920,7 @@ export function AskCommandBar({
       {/* Popover: Compact Mode selector */}
       {openMenu === "mode" && (
         <div
-          role="menu"
+          role={inline ? "group" : "menu"}
           aria-label="Ask mode"
           data-testid="ask-mode-popover"
           style={popoverAnchorStyle}
@@ -882,12 +938,15 @@ export function AskCommandBar({
             return (
               <button
                 key={mode.id}
+                ref={active ? selectedMode : undefined}
                 type="button"
                 aria-pressed={active}
                 data-testid={`ask-mode-${mode.id}`}
                 onClick={() => {
                   commit({ mode: mode.id });
                   setMenu(null);
+                  // Auto removes the inline trigger, so return to the persistent Tools button.
+                  if (inline) (mode.id === "auto" ? toolsBtnRef.current : modeOrigin.current)?.focus();
                 }}
                 className={cn(
                   "flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors motion-reduce:transition-none cursor-pointer",
@@ -928,6 +987,7 @@ export function AskCommandBar({
               {isCompactMode && (
                 <button
                   type="button"
+                  ref={backToTools}
                   aria-label="Back to Tools"
                   onClick={() => setMenu("tools")}
                   className="inline-flex items-center rounded-md p-1 text-muted hover:bg-hover hover:text-fg cursor-pointer"
@@ -1002,6 +1062,8 @@ export function AskCommandBar({
           {isCompactMode && (
             <button
               type="button"
+              ref={backToTools}
+              aria-label="Back to Tools"
               onClick={() => setMenu("tools")}
               className="mb-1 inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer"
             >
@@ -1019,6 +1081,7 @@ export function AskCommandBar({
                 onClick={() => {
                   commit({ format: fmt.id });
                   setMenu(null);
+                  if (inline) toolsBtnRef.current?.focus();
                 }}
                 className={cn(
                   "flex w-full items-start gap-2 rounded-xl px-2.5 py-2 text-left transition-colors motion-reduce:transition-none cursor-pointer",

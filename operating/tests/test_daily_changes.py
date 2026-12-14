@@ -145,6 +145,52 @@ class DailyChanges(unittest.TestCase):
         c.execute("UPDATE ontology.objects SET audience_key = %s WHERE object_id = %s",
                   (old_aud, oid))
 
+    def test_regroup_exhausts_composite_cursor_and_rereads_current_permissions(self):
+        c = self.conn()
+        self.reset(c)
+        self.assertEqual(dc.regroup(c, regroup_chunk=1)["groups"], 0)
+        oid = c.execute("SELECT object_id FROM ontology.objects o WHERE NOT EXISTS ("
+                        "SELECT 1 FROM ontology.people_excluded_objects p "
+                        "WHERE p.object_id=o.object_id) ORDER BY object_id LIMIT 1").fetchone()[0]
+        # Repeated days and repeated IDs, with both exact and partial last slices.
+        with c.cursor() as cur:
+            cur.executemany("INSERT INTO biz.daily_changes_objects "
+                            "(day, object_id, created, changed, removed) VALUES (%s,%s,%s,%s,%s)", [
+                ("2026-11-01", oid, 1, 0, 0), ("2026-11-01", "orphan-a", 2, 0, 0),
+                ("2026-11-01", "orphan-b", 3, 1, 0), ("2026-11-02", oid, 0, 4, 1),
+                ("2026-11-02", "orphan-a", 0, 2, 3), ("2026-11-03", oid, 0, 1, 0)])
+        for size in (2, 4, 1, 100):
+            counts = dc.regroup(c, regroup_chunk=size)
+            self.assertEqual(counts["orphans"], 3)
+            self.assertEqual(c.execute(
+                "SELECT owner_only, sum(created), sum(changed), sum(removed) "
+                "FROM biz.daily_changes GROUP BY owner_only ORDER BY owner_only").fetchall(),
+                [(False, 1, 5, 1), (True, 5, 3, 3)])
+            if size != 2:
+                self.assertEqual((counts["removed_rows"], counts["added_rows"]), (0, 0))
+        # No new versions or daily rows: all three historical days must still move.
+        c.execute("INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, reason) "
+                  "VALUES ('h-regroup-slice', %s, 'own_unit')", (oid,))
+        self.addCleanup(c.execute, "DELETE FROM ontology.people_excluded_objects "
+                        "WHERE l1_handle = 'h-regroup-slice'")
+        dc.regroup(c, regroup_chunk=2)
+        self.assertEqual(c.execute("SELECT count(*) FROM biz.daily_changes "
+                                   "WHERE NOT owner_only").fetchone(), (0,))
+        self.assertEqual(c.execute("SELECT sum(created), sum(changed), sum(removed) "
+                                   "FROM biz.daily_changes").fetchone(), (6, 8, 4))
+
+    def test_slice_reuses_one_bounded_pk_read_without_a_temp_slice_heap(self):
+        c = self.conn()
+        self.reset(c)
+        c.execute("INSERT INTO biz.daily_changes_objects (day, object_id, created) "
+                  "VALUES ('2026-11-01','orphan-first',1), ('2026-11-02','orphan-next',2)")
+        with c.transaction():
+            # A namesake table cannot be truncated or shadow the statement-local CTE.
+            c.execute("CREATE TEMP TABLE dc_slice (sentinel integer) ON COMMIT DROP")
+            c.execute("INSERT INTO dc_slice VALUES (7)")
+            self.assertEqual(dc.regroup(c, regroup_chunk=1)["orphans"], 2)
+            self.assertEqual(c.execute("SELECT * FROM dc_slice").fetchall(), [(7,)])
+
     def test_a_version_whose_object_is_missing_is_counted_and_reported(self):
         c = self.conn()
         self.reset(c)

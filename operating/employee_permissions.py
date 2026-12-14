@@ -54,12 +54,9 @@ clearance, from three sources that are **intersected, never unioned**:
     provider cache's expiry) the complete transitive membership is used and
     nothing is derived. A principal may also declare ``entra_departments``
     (the user's Entra ``department``, compared case-insensitively); like a
-    group it only restricts. A principal may declare ``entra_job_title_keywords``:
-    then an Entra ``jobTitle`` with a word starting with one of them stands in for
-    membership of the rule's Portal departments (``job_title_matches``; the role,
-    access level, scopes and denies still decide), only while the people exclusion
-    the resolver is given is usable, and a person it names holds the principal by
-    neither path. The decision records an enum (``entra_job_title``), never the title. The directory's UPN and mail join the employee's
+    group it only restricts. No job-title word stands in for a department (the keyword
+    path was removed 12-09: membership comes from the Portal departments and explicit
+    owner grants only). The directory's UPN and mail join the employee's
     source identities, so a SharePoint grant to that UPN matches.
 (c) **SharePoint item permissions** -- read GET-only by the reader for each
     item; ``item_acl_allows`` lets an employee read an original only when the
@@ -80,8 +77,9 @@ clearance, from three sources that are **intersected, never unioned**:
     (services/workbench-api/manifest/allowlist.json@12db891 lists no
     ``app_user*`` or ``app_department*`` relation), so it comes from the Portal
     access snapshot; a read without it confirms no membership and clears
-    nothing. The employee's Entra ``department`` (matched to the Portal's
-    department catalogue by name) only narrows: the clearance is the
+    nothing. The employee's Entra ``department`` (matched to the Portal's own
+    ``app_department`` catalogue by name or the Portal's roster alias, read at run time by
+    ``operating.portal_departments``; an unknown one is noted and alarmed) only narrows: the clearance is the
     intersection, so an Entra department the Portal no longer confirms grants
     nothing, and no directory read or an unknown department clears nothing.
     Portal role never widens it.
@@ -192,6 +190,9 @@ _FULL_READ_SCHEME_SCOPE = {"graph-mail": "mail", "sharepoint": "sharepoint",
 _FULL_READ_ACL_KINDS = {"calendar-event": ("mailbox_owner",),
                         "planner-task": ("plan_people",),
                         "meeting-transcript": ("meeting_participants",)}
+# The ACL kinds that list who took part rather than whose data it is: the people exclusion
+# never decides them.
+_PARTICIPANT_ACL_KINDS = frozenset({"plan_people", "meeting_participants"})
 PORTAL_ACCESS_SNAPSHOT_SCHEMA = "plx-portal-access-snapshot/v1"
 DIRECTORY_SOURCE = "graph:directory"
 GROUP_MEMBERSHIP_DERIVED = "group_membership_derived"
@@ -204,16 +205,8 @@ ENTRA_REFUSAL_REASONS = frozenset({"user_not_found", "user_mismatch", "account_d
 GROUP_BASIS_TRANSITIVE, GROUP_BASIS_JOINED_TEAMS, GROUP_BASIS_NONE = (
     "transitive", "joined_teams", "none")
 GROUP_BASES = (GROUP_BASIS_TRANSITIVE, GROUP_BASIS_JOINED_TEAMS, GROUP_BASIS_NONE)
-# portal/src/lib/policies/seed-rules.ts@853df2e:19-38 ROUTING_DEPARTMENTS, unchanged since
-# 790256c (app_department name -> code); the Entra department is matched by name.
-PORTAL_DEPARTMENT_CODES = {name.casefold(): code for name, code in (
-    ("Account Management", "ACCTMGMT"), ("Artwork", "ARTWORK"), ("Compounding", "COMPOUND"),
-    ("Executive", "EXEC"), ("Finance", "FIN"), ("Human Resources", "HR"), ("IT", "IT"),
-    ("Maintenance", "MAINT"), ("Operations", "OPS"), ("Procurement", "PROC"),
-    ("Product Development", "RND"), ("Production", "PROD"), ("Quality", "QUALITY"),
-    ("Quality Assurance", "QA"), ("Quality Control", "QC"),
-    ("QA/QC", "QUALITY"), ("QA / QC", "QUALITY"),
-    ("Sales & Business Development", "SALES"), ("Shipping", "SHIP"), ("Warehouse", "WH"))}
+# The Entra department -> Portal Department code is the Portal's own ``app_department``
+# catalogue read at run time (``operating.portal_departments``), never a copy here.
 def clearance_from_department_codes(codes: Iterable[str]) -> frozenset[str]:
     """The restricted classes these department codes read (file-clearance.ts@790256c:69-78
     clearanceFromDepartmentCodes)."""
@@ -223,17 +216,6 @@ def clearance_from_department_codes(codes: Iterable[str]) -> frozenset[str]:
 
 _GUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 _PRINCIPAL = re.compile(r"^[a-z][a-z0-9_-]{0,31}:[^\s*]{1,160}$")
-_KEYWORD = re.compile(r"[a-z]{3,32}")
-
-
-def job_title_matches(title: Any, keywords: Iterable[str]) -> bool:
-    """True when the Entra job title has a word that starts with one of ``keywords``
-    (case-insensitive): 'Purchasing Manager' and 'Senior Buyer' match purchas and buyer,
-    'Outsourcing Lead' does not match sourcing. No title, or not text: False."""
-    if not isinstance(title, str):
-        return False
-    words = re.findall(r"[a-z]+", title.casefold())
-    return any(word.startswith(k) for word in words for k in keywords)
 _EMAIL = re.compile(r"^[^\s@*]{1,128}@[a-z0-9.-]{1,190}\.[a-z]{2,}$")
 
 
@@ -669,9 +651,6 @@ class PrincipalRule:
     entra_groups: frozenset[str]
     entra_departments: frozenset[str] = frozenset()   # casefolded
     portal_roles: frozenset[str] = frozenset()        # empty: any employee role
-    # A second way to hold the principal (``job_title_matches``): an Entra job title naming
-    # one of these words stands in for the Portal department scope; never for the role.
-    entra_job_title_keywords: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -787,35 +766,26 @@ class FullReadAccess:
     def allows_item(self, scheme: str, source_acl: Any, record: Any = None) -> bool:
         """The item of ``scheme`` with ``source_acl`` under this grant. Mail needs the
         derived mailbox-owner ACL naming the mailbox's object id (the exclusion decides on
-        it), and with ``shared_only`` a mailbox the policy names as shared; Teams needs the
-        captured membership list; SharePoint a completely read permission list, else (one
-        never or partly read) a record whose creator and last modifier are both recorded and
-        decided clear by the exclusion (never opened blind). A person the exclusion names
-        (any identity of the item, as it decides them) is never read."""
+        it: an excluded person's own mailbox is never read), and with ``shared_only`` a
+        mailbox the policy names as shared; Teams needs the captured membership list. Who
+        else an item names (a chat's members, a file's creator, modifier or readers)
+        decides nothing."""
         scope = _FULL_READ_SCHEME_SCOPE.get(scheme)
         if scope is None or not self.covers(scope) or not isinstance(source_acl, Mapping):
             return False
         identities = source_acl.get("identities")
         guard = self.guard()
-        if scope == "sharepoint" and source_acl.get("status") != "read":
-            people = [record.get(k) if isinstance(record, Mapping) else None
-                      for k in ("created_by", "last_modified_by")]
-            if not all(isinstance(v, str) and v.strip() for v in people):
-                return False
-            try:
-                from integrations.people_exclusion import is_object_id
-                decidable = all(is_object_id(v.strip()) or guard.bound or guard.decides(v)
-                                for v in people)
-            except Exception:  # noqa: BLE001 - an undecidable guard opens nothing
-                return False
-            if not decidable or _people_excluded(guard, people):
-                return False
-            identities = identities if isinstance(identities, (list, tuple)) else []
-        elif scope == "sharepoint" and isinstance(record, Mapping) \
-                and isinstance(record.get("created_by"), str) \
-                and record["created_by"].strip() \
-                and _people_excluded(guard, [record["created_by"].strip()]):
-            return False   # a file an excluded person created is theirs: never read
+        if scope == "sharepoint":
+            # a file in an excluded person's OneDrive is their own data: never read; who
+            # else a file names (creator, modifier, readers) decides nothing
+            url = record.get("original_url") if isinstance(record, Mapping) else None
+            owner = re.search(r"/personal/([^/?#]+)", url) if isinstance(url, str) else None
+            if owner is not None:
+                try:
+                    guard.refuse_onedrive_path(owner.group(1))   # raises: excluded/undecided
+                except Exception:  # noqa: BLE001 - excluded or undecidable: withheld
+                    return False
+            return True
         if not isinstance(identities, (list, tuple)) \
                 or any(not isinstance(i, str) for i in identities):
             return False
@@ -828,22 +798,21 @@ class FullReadAccess:
                 return False
             if self.grant.mail_scope == "shared_only" and not folded & self.shared_mailboxes:
                 return False
-        elif scope == "teams" and not folded:
-            return False
-        return not _people_excluded(guard, sorted(folded))
+            if source_acl.get("kind") in _PARTICIPANT_ACL_KINDS:
+                # a Planner task's or a transcript's people took part: participation
+                # withholds nothing
+                return True
+            return not _people_excluded(guard, sorted(folded))   # their own mailbox
+        return bool(folded)   # Teams: the captured membership list, whoever is on it
 
     def allows_stale(self, scheme: str, source_acl: Any, *, modifier: Any = None,
                      onedrive_owner: Any = None) -> bool:
         """An item of ``scheme`` whose captured permission list (``source_acl``; a Teams
-        chat's member list) is older than the capture-age bound, under this grant. The
-        exclusion is exactly a fresh item's, plus the people a stale list cannot vouch
-        for: (c) the exclusion is loaded; (a) no entry of the list the exclusion decides
-        (an object id; an address once bound, or one the captured directory maps) is an
-        excluded person's, as on a fresh item; (b) a recorded last modifier
-        (``modifier``) is decidable and cleared (none recorded: as on a fresh item), and
-        a file in a OneDrive (``onedrive_owner``, its personal-site path) is a listed
-        user's who is not excluded. No other field is required. Anything else stays
-        withheld."""
+        chat's member list) is older than the capture-age bound, under this grant: the
+        exclusion loaded and a file in a OneDrive (``onedrive_owner``, its personal-site
+        path) a listed user's who is not excluded (their own data). Who is on the list or
+        last changed the item decides nothing (2026-11-23).
+        Anything else stays withheld."""
         scope = _FULL_READ_SCHEME_SCOPE.get(scheme)
         if scope is None or not self.covers(scope) or not isinstance(source_acl, Mapping):
             return False
@@ -853,16 +822,17 @@ class FullReadAccess:
                 or any(not isinstance(v, str) or not v.strip() for v in listed):
             return False
         folded = [v.strip().lower() for v in listed]
+        # the exclusion decides a mailbox owner's list (their own data); a list of the people
+        # who took part (a Planner task's, a transcript's) decides nothing. Any other or no
+        # kind is read as a mailbox owner's (fail closed).
+        # only the scheme's own kind counts (a Planner task's plan_people, a transcript's
+        # meeting_participants): a mail item is its mailbox owner's whatever kind it carries
+        kind = source_acl.get("kind")
+        participants = kind in _PARTICIPANT_ACL_KINDS \
+            and kind in _FULL_READ_ACL_KINDS.get(scheme, ("mailbox_owner",))
         try:
-            # The list as a fresh item's is checked: every entry the exclusion decides (an
-            # object id; an address once bound or mapped by the captured directory) must
-            # be clear; the rest is no person it can name, as on a fresh item.
-            if _people_excluded(guard, folded):
-                return False
-            if modifier is not None:
-                if not isinstance(modifier, str) or not guard.decides(modifier) \
-                        or guard.is_excluded(modifier):
-                    return False
+            if scope == "mail" and not participants and _people_excluded(guard, folded):
+                return False   # an excluded person's own mailbox
             if onedrive_owner is not None:
                 guard.refuse_onedrive_path(onedrive_owner)   # raises: excluded/undecided
         except Exception:  # noqa: BLE001 - excluded or undecidable: withheld
@@ -906,7 +876,7 @@ class EmployeePermissionPolicy:
                          "full_read", "shared_mailboxes"})
     _RULE_FIELDS = frozenset({"capability", "resource_type", "department_ids", "company_key",
                               "data_key", "mrp_modules", "entra_groups",
-                              "entra_departments", "entra_job_title_keywords",
+                              "entra_departments",
                               "portal_roles", "note"})
     # A rule without a capability names no Portal resource.
     _RESOURCE_FIELDS = frozenset({"resource_type", "department_ids", "company_key",
@@ -959,14 +929,9 @@ class EmployeePermissionPolicy:
             modules = rule.get("mrp_modules", [])
             groups = rule.get("entra_groups", [])
             entra_departments = rule.get("entra_departments", [])
-            keywords = rule.get("entra_job_title_keywords", [])
-            for value in (departments, modules, groups, entra_departments, keywords):
+            for value in (departments, modules, groups, entra_departments):
                 if not isinstance(value, list):
                     raise ValueError("employee_policy_rule_invalid")
-            if any(not isinstance(k, str) or _KEYWORD.fullmatch(k) is None for k in keywords) \
-                    or (keywords and (capability is None or not departments)):
-                # Lower-case letters only; a title only stands in for a department scope.
-                raise ValueError("employee_policy_job_title_keywords_invalid")
             if set(modules) - set(portal.MRP_MODULES):
                 raise ValueError("employee_policy_mrp_module_unknown")
             company = rule.get("company_key")
@@ -980,7 +945,7 @@ class EmployeePermissionPolicy:
                 name, capability, resource, frozenset(modules),
                 frozenset(_guid(g, "entra_group") for g in groups),
                 frozenset(_text(d, "entra_department").casefold() for d in entra_departments),
-                frozenset(roles or ()), frozenset(keywords))
+                frozenset(roles or ()))
         services = doc.get("service_principal_object_ids", [])
         if not isinstance(services, list):
             raise ValueError("employee_policy_service_principals_invalid")
@@ -1212,9 +1177,6 @@ class PrincipalDecision:
     portal_canonical: str       # effective-access decisive rule
     entra_group: str            # not_required | member | not_member | unavailable
     entra_department: str = "not_required"   # same vocabulary
-    # not_required | member (title names a keyword) | not_member | unavailable (no title
-    # read) | excluded (a person the exclusion names) | exclusion_unavailable
-    entra_job_title: str = "not_required"
 
 
 @dataclass(frozen=True)
@@ -1426,14 +1388,17 @@ class EmployeePermissionResolver:
                  groups: GroupProvider = groups_unavailable, *,
                  directory: DirectoryProvider | None = None,
                  people_exclusion: Any = None,
-                 full_readers: Iterable[str] | None = None) -> None:
+                 full_readers: Iterable[str] | None = None,
+                 departments: Callable[[], Any] | None = None) -> None:
         """``policy``: fixed, or a ``PolicyFile`` read again when its file changes.
         ``full_readers``: the configured full readers (``FULL_READERS_ENV``, read here at
-        start when not given)."""
+        start when not given). ``departments``: the Portal's department catalogue
+        (``operating.portal_departments``; None: the ``PLX_STATE_DIR`` mirror's)."""
         if not isinstance(policy, (EmployeePermissionPolicy, PolicyFile)):
             raise TypeError("employee permission policy required")
         if not callable(portal_access) or not callable(groups) or not (
-                directory is None or callable(directory)):
+                directory is None or callable(directory)) or not (
+                departments is None or callable(departments)):
             raise TypeError("providers must be callable")
         if directory is not None and groups is not groups_unavailable:
             # One Entra input: the directory read carries the membership.
@@ -1443,9 +1408,9 @@ class EmployeePermissionResolver:
         self._groups = groups
         self._directory = directory
         # integrations.people_exclusion.PeopleExclusion: a person it names never holds a
-        # principal whose rule declares entra_job_title_keywords; without a usable one no
-        # job title grants anything (the Portal department path still decides).
+        # full-read grant; without a usable one no full-read grant applies.
         self._exclusion = people_exclusion
+        self._departments = departments
         self._full_readers = full_readers_from(
             os.environ.get(FULL_READERS_ENV) if full_readers is None
             else ",".join(full_readers))
@@ -1469,7 +1434,7 @@ class EmployeePermissionResolver:
         return {"digest": source.digest, "reload_error": None, "reloads": 0,
                 "state": "in_force", "refused_since": None, "alarm_error": None}
 
-    def _title_exclusion(self, principal: EmployeePrincipal) -> str:
+    def _exclusion_state(self, principal: EmployeePrincipal) -> str:
         """``excluded``, ``exclusion_unavailable`` or ``clear`` for this employee."""
         guard = self._exclusion
         try:
@@ -1531,7 +1496,6 @@ class EmployeePermissionResolver:
 
         notes: list[str] = []
         department: str | None = None
-        job_title: str | None = None
         identities = {principal.object_id, access.email}
         derived: frozenset[str] = frozenset()     # positive evidence only
         if self._directory is not None:
@@ -1560,7 +1524,6 @@ class EmployeePermissionResolver:
                 notes += [f"{GROUP_MEMBERSHIP_DERIVED}:{GROUP_BASIS_JOINED_TEAMS}",
                           f"{GROUP_MEMBERSHIP_UNAVAILABLE}:{directory.membership_reason}"]
             department = directory.department.casefold()
-            job_title = directory.job_title
             identities |= {v for v in (directory.user_principal_name, directory.mail) if v}
         else:
             try:
@@ -1602,32 +1565,20 @@ class EmployeePermissionResolver:
             entra_ok = (group in ("not_required", "member")
                         and in_department in ("not_required", "member"))
             allowed = legacy and canonical.allowed and entra_ok
-            title = "not_required"
-            if rule.entra_job_title_keywords:
-                # Second path: the Entra job title stands in for membership of the rule's
-                # Portal departments; the role, access level, scopes and denies still decide.
-                title = self._title_exclusion(principal)
-                if title == "clear":
-                    title = ("unavailable" if job_title is None else
-                             "member" if job_title_matches(job_title,
-                                                           rule.entra_job_title_keywords)
-                             else "not_member")
-                if title == "member" and not allowed:
-                    as_member = replace(state, department_ids=frozenset(state.department_ids)
-                                        | set(rule.resource.department_ids))
-                    t_legacy, t_canonical = _portal_decision(rule, access, as_member)
-                    allowed = t_legacy and t_canonical.allowed and entra_ok
-                    if allowed:
-                        legacy, canonical = t_legacy, t_canonical
-                if title == "excluded":
-                    allowed = False
-                notes.append(f"entra_job_title:{name}:{title}")   # an enum, never the title
             decisions.append(PrincipalDecision(name, allowed, legacy, canonical.rule, group,
-                                               in_department, title))
+                                               in_department))
 
         # The Portal's membership decides; the Entra department only narrows it. An
-        # unconfirmed membership, no directory read or an unknown department: nothing.
-        code = None if department is None else PORTAL_DEPARTMENT_CODES.get(department.strip().casefold())
+        # unconfirmed membership, no directory read or an unknown department: nothing. The
+        # department is named by the Portal's own catalogue; an unknown one is said (note,
+        # log, the portal_departments alarm), never silently cleared.
+        code = None
+        if department is not None:
+            from . import portal_departments
+            named = portal_departments.resolve(department, self._departments)
+            code = named.code
+            if named.loud:
+                notes.append(f"entra_department:{named.status}")
         file_clearance = (clearance_from_department_codes([code] if code else [])
                           & clearance_from_department_codes(access.clearance_departments or ()))
         # QC documents: an admin under both modes (role and access level), else the same
@@ -1653,7 +1604,7 @@ class EmployeePermissionResolver:
         if grant is not None:
             # The people exclusion must be usable and must not name the grantee; else the
             # grant applies to nothing (the employee keeps their own entitlement).
-            state = self._title_exclusion(principal)
+            state = self._exclusion_state(principal)
             if state == "clear":
                 full_read = FullReadAccess(grant, self._exclusion, p.shared_mailboxes)
                 inputs += (("full_read_grant", f"employee_policy:{p.digest[:16]}#full_read",
@@ -1945,7 +1896,7 @@ __all__ = ["DIRECTORY_SOURCE", "EMPLOYEE_IDENTITY_REQUIRED", "EMPLOYEE_PREFIX",
            "full_read_marking_grants", "reader_owner",
            "ENTRA_REFUSAL_REASONS",
            "GROUP_BASES", "GROUP_BASIS_JOINED_TEAMS", "GROUP_BASIS_NONE",
-           "GROUP_BASIS_TRANSITIVE", "GROUP_MEMBERSHIP_DERIVED", "PORTAL_DEPARTMENT_CODES",
+           "GROUP_BASIS_TRANSITIVE", "GROUP_MEMBERSHIP_DERIVED",
            "clearance_from_department_codes",
            "EmployeeAccessRefused", "EmployeeActorGate", "EmployeeRightsUnresolved", "EmployeeEntitlement",
            "EntraDirectoryRead", "EmployeePermissionPolicy", "EmployeePermissionResolver",

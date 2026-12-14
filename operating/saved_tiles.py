@@ -1,6 +1,6 @@
 """Saved-question tiles: a tile on Home or Insights is a question in plain words, never a
 formula. Each person's answer to it is the Ask model's own, reasoned over what that person
-may read, pinned with its working and the data version it read, until that data changes.
+may read, pinned with its working and the data version it read, until the person asks it again.
 
 Kept in one private SQLite file (``saved-tiles.sqlite`` in the API's data directory):
 
@@ -14,6 +14,9 @@ Kept in one private SQLite file (``saved-tiles.sqlite`` in the API's data direct
   ``marks`` (the watermark of every source the answer read: the data version), the reader's
   door mark it was answered under, when it was asked, last seen and last checked, and why
   it was re-asked (``reason``) with the answer it replaced (``before``).
+* ``prefs``: how fresh a person keeps their tiles (``FRESHNESS``), chosen once.
+* ``shared``: an answer readers alike share (``operator_api.tile_refresh.share_key``), with
+  the data version it read.
 
 Statuses: ``wanted`` (to be asked), ``asking`` (a run holds it), ``ready`` (pinned),
 ``failed`` (the run gave no answer; ``note`` says why). Nothing here reads a business
@@ -32,9 +35,18 @@ from typing import Any, Iterable, Optional
 FILE = "saved-tiles.sqlite"
 PLACES = ("home", "insights")
 STATUSES = ("wanted", "asking", "ready", "failed")
+# how fresh a person keeps their tiles: kept as their preference; since 12-09 it asks
+# nothing (a tile is asked only when the person asks, ``TileStore.ask``)
+FRESHNESS = ("live", "hourly", "morning")
+# a shared answer no reader renewed in this long is dropped (its key is no longer read)
+SHARED_KEPT_SECONDS = 7 * 86400.0
 DEFAULT_PREFIX = "d-"
-# a run that holds a row longer than this died with its process: the row is asked again
+# a run beats on its row while it runs (``beat``: every ``HEARTBEAT_SECONDS`` while its session
+# still moves); a row whose run has not beaten for this long died with its process or stalled,
+# and is asked again. A run that beats is never taken from it (12-09: a slow Ask was asked a
+# second and third time at 15 minutes, each paid in full)
 STALE_CLAIM_SECONDS = 900.0
+HEARTBEAT_SECONDS = 60.0
 
 
 class TileRefused(ValueError):
@@ -90,6 +102,21 @@ class TileStore:
         with self._db() as conn:
             row = conn.execute("SELECT * FROM tiles WHERE id = ?", (tile_id,)).fetchone()
         return dict(row) if row else None
+
+    def edit(self, owner: str, tile_id: str, question: str) -> Optional[dict[str, Any]]:
+        """The owner changes their own question's words: every answer to the old words
+        (theirs and each colleague's it was shared with) goes, so each is asked afresh.
+        None: not their question."""
+        text = " ".join(str(question or "").split())
+        if not text:
+            raise TileRefused("Type the question the tile answers.")
+        with self._db() as conn:
+            if conn.execute("UPDATE tiles SET question = ? WHERE owner = ? AND id = ?",
+                            (text, owner, tile_id)).rowcount == 0:
+                return None
+            conn.execute("DELETE FROM answers WHERE tile_id = ?", (tile_id,))
+            row = conn.execute("SELECT * FROM tiles WHERE id = ?", (tile_id,)).fetchone()
+        return dict(row)
 
     def remove(self, owner: str, tile_id: str) -> bool:
         """The owner deletes their own question, every share of it and every answer to it."""
@@ -209,31 +236,45 @@ class TileStore:
 
     def seen(self, reader: str, oid: str, tiles: Iterable[tuple[str, str]],
              now: Optional[float] = None) -> int:
-        """The reader saw these ``(tile_id, question)`` tiles now. A tile with no answer yet is
-        wanted (asked by the background runner); one with an answer is checked against its
-        data version by the runner (``to_check``). Returns how many became wanted."""
+        """The reader saw these ``(tile_id, question)`` tiles now: when, and under which
+        object id, is kept on rows that exist. Seeing never asks (owner 12-09: a tile is
+        asked only when the person adds it or asks it again, ``ask``). Returns 0: nothing
+        became wanted."""
         now = time.time() if now is None else now
-        made = 0
         with self._db() as conn:
-            for tile_id, question in tiles:
-                held = conn.execute("SELECT question FROM answers WHERE tile_id = ? AND "
-                                    "reader = ?", (tile_id, reader)).fetchone()
-                if held is None:
-                    conn.execute(
-                        "INSERT INTO answers (tile_id, reader, oid, question, status, seen_at, "
-                        "wanted_at, reason) VALUES (?, ?, ?, ?, 'wanted', ?, ?, ?)",
-                        (tile_id, reader, oid, question, now, now,
-                         json.dumps({"why": "first"})))
-                    made += 1
-                else:
-                    conn.execute("UPDATE answers SET seen_at = ?, oid = ? WHERE tile_id = ? "
-                                 "AND reader = ?", (now, oid, tile_id, reader))
-        return made
+            for tile_id, _question in tiles:
+                conn.execute("UPDATE answers SET seen_at = ?, oid = ? WHERE tile_id = ? "
+                             "AND reader = ?", (now, oid, tile_id, reader))
+        return 0
+
+    def ask(self, reader: str, oid: str, tile_id: str, question: str, why: str,
+            now: Optional[float] = None) -> bool:
+        """The PERSON asked for this tile (added it, changed its words, pressed Ask again or
+        opened their review or brief): wanted for the background runner, marked
+        ``by: person`` (the runner asks nothing else, ``operator_api.tiles.person_asked``).
+        A row a run already holds is left to it; False then."""
+        now = time.time() if now is None else now
+        reason = json.dumps({"why": why, "by": "person"})
+        with self._db() as conn:
+            held = conn.execute("SELECT status FROM answers WHERE tile_id = ? AND "
+                                "reader = ?", (tile_id, reader)).fetchone()
+            if held is None:
+                conn.execute(
+                    "INSERT INTO answers (tile_id, reader, oid, question, status, seen_at, "
+                    "wanted_at, reason) VALUES (?, ?, ?, ?, 'wanted', ?, ?, ?)",
+                    (tile_id, reader, oid, question, now, now, reason))
+                return True
+            return conn.execute(
+                "UPDATE answers SET status = 'wanted', wanted_at = ?, reason = ?, "
+                "oid = coalesce(nullif(?, ''), oid), seen_at = ? "
+                "WHERE tile_id = ? AND reader = ? AND status != 'asking'",
+                (now, reason, oid, now, tile_id, reader)).rowcount > 0
 
     def want(self, reader: str, tile_id: str, reason: dict[str, Any],
              now: Optional[float] = None) -> bool:
-        """Ask this tile again for this reader (data moved, access changed, or asked by them).
-        A row a run already holds is left to it."""
+        """Want this row again with ``reason`` (the runner's own bookkeeping: a busy run back
+        in line). Only a reason the person gave is ever asked (``ask``). A row a run already
+        holds is left to it."""
         now = time.time() if now is None else now
         with self._db() as conn:
             return conn.execute(
@@ -241,8 +282,20 @@ class TileStore:
                 "WHERE tile_id = ? AND reader = ? AND status != 'asking'",
                 (now, json.dumps(reason), tile_id, reader)).rowcount > 0
 
+    def unwant(self, reader: str, tile_id: str, note: str) -> bool:
+        """A row wanted for a reason the person did not give (left from before 12-09: a data
+        move, an access change, a card look, a retry): never asked. It goes back to what it
+        holds: its answer (``ready``), else no answer (``failed``, ``note`` says why)."""
+        with self._db() as conn:
+            return conn.execute(
+                "UPDATE answers SET status = CASE WHEN answer IS NULL THEN 'failed' ELSE "
+                "'ready' END, note = CASE WHEN answer IS NULL THEN ? ELSE note END, "
+                "claimed_at = NULL WHERE tile_id = ? AND reader = ? AND status IN "
+                "('wanted', 'asking')", (note, tile_id, reader)).rowcount > 0
+
     def wanted(self, now: Optional[float] = None) -> list[dict[str, Any]]:
-        """Rows to ask, oldest first; a claim older than ``STALE_CLAIM_SECONDS`` counts."""
+        """Rows to ask, oldest first; a claim whose run has not beaten for
+        ``STALE_CLAIM_SECONDS`` (``beat``) counts: its run died or stalled."""
         now = time.time() if now is None else now
         if not self.path.exists():
             return []
@@ -253,21 +306,23 @@ class TileStore:
                 (now - STALE_CLAIM_SECONDS,)).fetchall()
         return [self._answer(r) for r in rows]
 
-    def to_check(self) -> list[dict[str, Any]]:
-        """Pinned (or failed) answers seen since they were last checked against their data."""
-        if not self.path.exists():
-            return []
+    def restamp(self, reader: str, tile_id: str, *, door_mark: str, was: str) -> bool:
+        """The pinned answer was decided open under the reader's access now (``ask_reopen``):
+        it is held under ``door_mark`` from here (only while it still holds ``was``)."""
         with self._db() as conn:
-            rows = conn.execute(
-                "SELECT * FROM answers WHERE status IN ('ready', 'failed') AND "
-                "coalesce(seen_at, 0) > coalesce(checked_at, 0) ORDER BY seen_at").fetchall()
-        return [self._answer(r) for r in rows]
+            return conn.execute("UPDATE answers SET door_mark = ? WHERE tile_id = ? AND "
+                                "reader = ? AND door_mark = ? AND answer IS NOT NULL",
+                                (door_mark, tile_id, reader, was)).rowcount > 0
 
-    def checked(self, reader: str, tile_id: str, now: Optional[float] = None) -> None:
-        now = time.time() if now is None else now
+    def release_claims(self) -> int:
+        """Every row a run held, back to wanted (the runner starting: one process runs them,
+        so a claim it finds was held by a run that died with its process, a restart or a
+        deploy, and is asked again now rather than after ``STALE_CLAIM_SECONDS``)."""
+        if not self.path.exists():
+            return 0
         with self._db() as conn:
-            conn.execute("UPDATE answers SET checked_at = ? WHERE tile_id = ? AND reader = ?",
-                         (now, tile_id, reader))
+            return conn.execute("UPDATE answers SET status = 'wanted', claimed_at = NULL "
+                                "WHERE status = 'asking'").rowcount
 
     def claim(self, row: dict[str, Any], now: Optional[float] = None) -> bool:
         """Take a wanted row for one run; another process that took it first keeps it."""
@@ -279,40 +334,168 @@ class TileStore:
                 (now, row["tile_id"], row["reader"], row["status"],
                  row.get("claimed_at") or 0)).rowcount == 1
 
-    def pin(self, reader: str, tile_id: str, *, answer: dict[str, Any],
-            marks: Optional[dict[str, str]], door_mark: Optional[str], as_of: Optional[str],
-            note: str = "", now: Optional[float] = None) -> None:
-        """Pin a fresh answer; the answer it replaces is kept as ``before`` (what changed)."""
+    def beat(self, reader: str, tile_id: str, now: Optional[float] = None) -> bool:
+        """The run holding this row is alive and moving: its claim is renewed (``wanted``
+        counts a claim as dead only ``STALE_CLAIM_SECONDS`` after its last beat)."""
         now = time.time() if now is None else now
         with self._db() as conn:
+            return conn.execute("UPDATE answers SET claimed_at = ? WHERE tile_id = ? AND "
+                                "reader = ? AND status = 'asking'",
+                                (now, tile_id, reader)).rowcount > 0
+
+    @staticmethod
+    def _asked(question: Optional[str]) -> tuple[str, tuple[Any, ...]]:
+        """The row's own words, when the run says which it asked: an answer to words the
+        tile no longer holds (its question changed while the run was out) is never written
+        to it (review 12-08)."""
+        return ("", ()) if question is None else (" AND question = ?", (question,))
+
+    def pin(self, reader: str, tile_id: str, *, answer: dict[str, Any],
+            marks: Optional[dict[str, str]], door_mark: Optional[str], as_of: Optional[str],
+            note: str = "", now: Optional[float] = None,
+            question: Optional[str] = None, reason: Optional[dict[str, Any]] = None) -> bool:
+        """Pin a fresh answer; the answer it replaces is kept as ``before`` (what changed).
+        ``question``: the words the run asked; False (nothing written) when the tile's row
+        holds other words now. ``reason``: why and how it was brought up to date, in place
+        of the one it was wanted for (None: that one stays)."""
+        now = time.time() if now is None else now
+        same, args = self._asked(question)
+        with self._db() as conn:
             held = conn.execute("SELECT answer, as_of, asked_at FROM answers WHERE "
-                                "tile_id = ? AND reader = ?", (tile_id, reader)).fetchone()
+                                "tile_id = ? AND reader = ?" + same,
+                                (tile_id, reader, *args)).fetchone()
+            if held is None:
+                return False
             before = None
             if held is not None and held["answer"]:
                 old = json.loads(held["answer"])
                 before = {"text": str(old.get("direct_answer") or ""), "as_of": held["as_of"],
                           "asked_at": held["asked_at"]}
-            conn.execute(
+            return conn.execute(
                 "UPDATE answers SET status = 'ready', answer = ?, marks = ?, door_mark = ?, "
                 "as_of = ?, asked_at = ?, checked_at = ?, claimed_at = NULL, note = ?, "
-                "before = coalesce(?, before) WHERE tile_id = ? AND reader = ?",
+                "before = coalesce(?, before), reason = coalesce(?, reason) "
+                "WHERE tile_id = ? AND reader = ?" + same,
                 (json.dumps(answer), json.dumps(marks) if marks is not None else None,
                  door_mark, as_of, now, now, note, json.dumps(before) if before else None,
-                 tile_id, reader))
+                 json.dumps(reason) if reason is not None else None,
+                 tile_id, reader, *args)).rowcount > 0
 
     def failed(self, reader: str, tile_id: str, note: str, *,
-               marks: Optional[dict[str, str]] = None, now: Optional[float] = None) -> None:
-        """The run gave no answer: the earlier answer (if any) stays, said as not refreshed."""
+               marks: Optional[dict[str, str]] = None, now: Optional[float] = None,
+               question: Optional[str] = None, reason: Optional[dict[str, Any]] = None) -> bool:
+        """The run gave no answer: the earlier answer (if any) stays, said as not refreshed.
+        ``question``: as ``pin``. ``reason``: in place of the one it was wanted for (None:
+        that one stays); ``operator_api.tiles`` marks it ``failed`` so the next look asks
+        it again."""
         now = time.time() if now is None else now
+        same, args = self._asked(question)
         with self._db() as conn:
-            conn.execute(
+            return conn.execute(
                 "UPDATE answers SET status = CASE WHEN answer IS NULL THEN 'failed' ELSE "
                 "'ready' END, note = ?, checked_at = ?, claimed_at = NULL, "
-                "marks = coalesce(?, marks) WHERE tile_id = ? AND reader = ?",
-                (note, now, json.dumps(marks) if marks is not None else None, tile_id, reader))
+                "marks = coalesce(?, marks), reason = coalesce(?, reason) "
+                "WHERE tile_id = ? AND reader = ?" + same,
+                (note, now, json.dumps(marks) if marks is not None else None,
+                 json.dumps(reason) if reason is not None else None, tile_id, reader,
+                 *args)).rowcount > 0
 
-    def waiting(self, reader: str, tile_id: str, note: str) -> None:
-        """A wanted row that cannot run now (its reader is not signed in): back to wanted."""
+    def waiting(self, reader: str, tile_id: str, note: str,
+                question: Optional[str] = None) -> bool:
+        """A wanted row that cannot run now (its reader is not signed in): back to wanted.
+        ``question``: as ``pin``."""
+        same, args = self._asked(question)
         with self._db() as conn:
-            conn.execute("UPDATE answers SET status = 'wanted', claimed_at = NULL, note = ? "
-                         "WHERE tile_id = ? AND reader = ?", (note, tile_id, reader))
+            return conn.execute("UPDATE answers SET status = 'wanted', claimed_at = NULL, "
+                                "note = ? WHERE tile_id = ? AND reader = ?" + same,
+                                (note, tile_id, reader, *args)).rowcount > 0
+
+    # ---- how fresh a person wants their tiles ------------------------------------------
+
+    def freshness(self, reader: str) -> Optional[str]:
+        """The reader's choice (``FRESHNESS``), None until they made one."""
+        if not self.path.exists():
+            return None
+        with self._db() as conn:
+            row = conn.execute("SELECT freshness FROM prefs WHERE reader = ?",
+                               (reader,)).fetchone()
+        return row["freshness"] if row is not None else None
+
+    def freshness_all(self) -> dict[str, str]:
+        if not self.path.exists():
+            return {}
+        with self._db() as conn:
+            return {r["reader"]: r["freshness"]
+                    for r in conn.execute("SELECT reader, freshness FROM prefs")}
+
+    def set_freshness(self, reader: str, choice: str, now: Optional[float] = None) -> None:
+        if choice not in FRESHNESS:
+            raise TileRefused(f"Tiles are kept fresh {', '.join(FRESHNESS)}.")
+        now = time.time() if now is None else now
+        with self._db() as conn:
+            conn.execute("INSERT INTO prefs (reader, freshness, at) VALUES (?, ?, ?) ON "
+                         "CONFLICT (reader) DO UPDATE SET freshness = excluded.freshness, "
+                         "at = excluded.at", (reader, choice, now))
+
+    # ---- the questions suggested for a reader, made by a model and kept ----------------------
+
+    def suggestions(self, reader: str) -> Optional[dict[str, Any]]:
+        """``questions`` (each ``question``, ``why``), ``made_at`` (None while none was ever
+        made), ``attempted_at`` and ``note`` (why the last attempt gave none); None when
+        nothing was tried for this reader."""
+        if not self.path.exists():
+            return None
+        with self._db() as conn:
+            row = conn.execute("SELECT * FROM suggestions WHERE reader = ?",
+                               (reader,)).fetchone()
+        if row is None:
+            return None
+        return {"questions": json.loads(row["questions"] or "[]"), "made_at": row["made_at"],
+                "attempted_at": row["attempted_at"], "note": row["note"]}
+
+    def set_suggestions(self, reader: str, questions: list[dict[str, Any]], *,
+                        now: Optional[float] = None, note: Optional[str] = None) -> None:
+        """Keep a made set (replacing the one before), or, with no questions and a ``note``,
+        record a failed attempt that keeps the set already held."""
+        now = time.time() if now is None else now
+        with self._db() as conn:
+            if questions:
+                conn.execute(
+                    "INSERT INTO suggestions (reader, questions, made_at, attempted_at, note) "
+                    "VALUES (?, ?, ?, ?, NULL) ON CONFLICT (reader) DO UPDATE SET "
+                    "questions = excluded.questions, made_at = excluded.made_at, "
+                    "attempted_at = excluded.attempted_at, note = NULL",
+                    (reader, json.dumps(questions), now, now))
+            else:
+                conn.execute(
+                    "INSERT INTO suggestions (reader, questions, made_at, attempted_at, note) "
+                    "VALUES (?, '[]', NULL, ?, ?) ON CONFLICT (reader) DO UPDATE SET "
+                    "attempted_at = excluded.attempted_at, note = excluded.note",
+                    (reader, now, note or "no questions made"))
+
+    # ---- answers shared by readers alike (``operator_api.tile_refresh.share_key``) -------
+
+    def share_answer(self, key: str, *, question: str, answer: dict[str, Any],
+              marks: dict[str, str], as_of: Optional[str], now: Optional[float] = None) -> None:
+        """Keep ``answer`` for every reader under ``key``; an entry not renewed for
+        ``SHARED_KEPT_SECONDS`` goes (its key names an access or a version no longer read)."""
+        now = time.time() if now is None else now
+        with self._db() as conn:
+            conn.execute("DELETE FROM shared WHERE asked_at < ?", (now - SHARED_KEPT_SECONDS,))
+            conn.execute("INSERT INTO shared (share_key, question, answer, marks, as_of, "
+                         "asked_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (share_key) DO UPDATE "
+                         "SET question = excluded.question, answer = excluded.answer, "
+                         "marks = excluded.marks, as_of = excluded.as_of, "
+                         "asked_at = excluded.asked_at",
+                         (key, question, json.dumps(answer), json.dumps(marks), as_of, now))
+
+    def shared_answer(self, key: str) -> Optional[dict[str, Any]]:
+        if not self.path.exists():
+            return None
+        with self._db() as conn:
+            row = conn.execute("SELECT * FROM shared WHERE share_key = ?", (key,)).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["answer"], out["marks"] = json.loads(out["answer"]), json.loads(out["marks"])
+        return out

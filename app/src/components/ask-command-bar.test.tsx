@@ -5,6 +5,57 @@ import { ALL_MCP_SOURCE_IDS, DEPARTMENT_SKILLS } from "@/lib/ask-commands";
 import { AskCommandBar, DEFAULT_OPTIONALITY_STATE, type AskOptionalityState } from "./ask-command-bar";
 
 describe("AskCommandBar", () => {
+  it("moves desktop keyboard focus into Response mode and returns to a visible trigger", async () => {
+    const user = userEvent.setup();
+    render(<AskCommandBar slot="compact" onAttachClick={vi.fn()} composerInput={<textarea aria-label="Question" />} />);
+    const tools = screen.getByTestId("ask-tools-trigger");
+    tools.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByTestId("tools-attach-btn")).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole("button", { name: "Response mode Auto" })).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByTestId("ask-mode-auto")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(tools).toHaveFocus();
+    expect(screen.queryByTestId("ask-mode-popover")).toBeNull();
+
+    await user.keyboard("{Enter}{Tab}{Enter}{Tab}{Enter}");
+    expect(tools).toHaveFocus();
+    const mode = screen.getByTestId("ask-mode-trigger");
+    expect(mode).toHaveTextContent("Deep");
+    mode.focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByTestId("ask-mode-deep")).toHaveFocus();
+    await user.keyboard("{Escape}");
+    expect(mode).toHaveFocus();
+    await user.keyboard("{Enter}{Shift>}{Tab}{/Shift}{Enter}");
+    expect(screen.queryByTestId("ask-mode-trigger")).toBeNull();
+    expect(tools).toHaveFocus();
+  });
+
+  it("keeps desktop Scope inside the field and moves focus through both Tools submenus", async () => {
+    const user = userEvent.setup();
+    render(<AskCommandBar slot="compact" composerInput={<textarea aria-label="Question" />}
+      scopes={[{ id: "all", label: "All", hint: "All departments" }]} scopeId="all" onScopeChange={vi.fn()} />);
+    const scope = screen.getByTestId("ask-scope-trigger");
+    await user.click(scope);
+    expect(screen.getByTestId("ask-scope-popover")).toHaveStyle({ right: "0px", maxWidth: "100%" });
+    expect(screen.getByTestId("space-pill-all")).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(scope).toHaveFocus();
+    const tools = screen.getByTestId("ask-tools-trigger");
+    await user.click(tools);
+    for (const trigger of ["mcp-sources-trigger", "format-menu-trigger"]) {
+      await user.click(screen.getByTestId(trigger));
+      expect(screen.getByRole("button", { name: "Back to Tools" })).toHaveFocus();
+      await user.keyboard("{Enter}");
+      expect(screen.getByTestId("ask-tools-popover")).toContainElement(document.activeElement as HTMLElement);
+    }
+    await user.keyboard("{Escape}");
+    expect(tools).toHaveFocus();
+  });
+
   it("switches Ask execution modes cleanly", async () => {
     const onChange = vi.fn();
     render(<AskCommandBar value={DEFAULT_OPTIONALITY_STATE} onChange={onChange} />);

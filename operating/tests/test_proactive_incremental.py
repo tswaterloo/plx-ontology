@@ -542,6 +542,37 @@ class ScopeReach(unittest.TestCase):
     records): a Lot changed three hops from a PO still reads the receipt line's identity
     twin and the second Lot (the scoped read set is a superset, never less)."""
 
+    def test_walk_cache_retains_only_kind_and_ends_across_rules(self):
+        edges = [("twin", "b", "a"), ("line", "b", "c"), ("line", "b", "c"),
+                 ("line", "c", "c"), ("hub", "c", "d"), ("line", "d", "e")]
+        kinds = {"line", "hub", "twin"}
+
+        def touching(ids, types):
+            self.assertEqual(types, sorted(kinds))
+            return [(i, f"link{i}", kind, left, right, "lead", "[]", False)
+                    for i, (kind, left, right) in enumerate(edges)
+                    if left in ids or right in ids]
+
+        st = mock.Mock()
+        st.touching.side_effect = touching
+        spec = pi.Inputs(("Subject",), ("line",), 4, identity=("twin",), hubs=("hub",))
+        cache = {}
+
+        def walk(seed, back):
+            return pi._walk(st, {seed}, spec, back=back, links=cache, types=kinds)
+
+        self.assertEqual(walk("a", True), {"a", "b", "c"})
+        self.assertEqual(walk("a", False), {"a", "b", "c", "d"})
+        self.assertEqual(walk("d", True), {"a", "b", "c", "d", "e"})
+        self.assertEqual(cache["c"], [("line", "b", "c"), ("line", "b", "c"),
+                                      ("line", "c", "c"), ("hub", "c", "d"),
+                                      ("hub", "c", "d")])
+        self.assertEqual(cache["c"].count(("line", "c", "c")), 1)
+        self.assertEqual(cache["c"].count(("line", "b", "c")), 2)
+        self.assertTrue(all(edge in edges for rows in cache.values() for edge in rows))
+        self.assertEqual(walk("none", False), {"none"})
+        self.assertEqual(cache["none"], [])
+
     def test_far_change_reads_the_twin_and_the_second_lot(self):
         patch = mock.patch.object(pe, "declared_qc_links", lambda: (QC_LINK,))
         patch.start()
@@ -710,6 +741,67 @@ class BaseNeighbours(unittest.TestCase):
                             wait=True)
         with sqlite3.connect(pi.changes_path(pe.inbox_path(store))) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM layers").fetchone()[0], 0)
+
+
+class FeedLifetime(unittest.TestCase):
+    def _check(self, *, split, overflow):
+        import gc
+        import weakref
+        from operating.pg import change_feed as cf
+
+        refs = []
+        expected = {}
+
+        def batch(*args, **kwargs):
+            changes = (cf.Change(8, "a", "T", "changed", "cycle", MOMENT),
+                       cf.Change(9, "a", "T", "linked", "cycle", MOMENT),
+                       cf.Change(10, "b", "T", "new", "cycle", MOMENT))
+            feed = cf.Batch(pi.FEED_CONSUMER, "ok", 7, 10, changes,
+                            overflow=overflow, head=20 if overflow else 10)
+            refs.extend(weakref.ref(change) for change in changes)
+            expected.update(pi._feed_payload(feed))
+            return feed
+
+        def whole(*args, **kwargs):
+            gc.collect()
+            self.assertEqual(len(refs), 3)
+            self.assertTrue(all((ref() is None) == split for ref in refs))
+            return {"detectors": {"fixture": {"status": "failed"}}}
+
+        with mock.patch.object(pe, "rules_behind", return_value={"fixture"}), \
+                mock.patch.object(pe, "_Store") as store, \
+                mock.patch.object(pi, "STORE_ONLY", ("fixture",)), \
+                mock.patch.object(pi, "_applied", return_value=set()), \
+                mock.patch.object(pi, "_pointer", return_value=(None, [])), \
+                mock.patch.object(pi, "read_kinds", return_value=frozenset()), \
+                mock.patch.object(pi, "_feed", new=batch), \
+                mock.patch.object(pi, "_last_run_day", return_value=AS_OF.isoformat()), \
+                mock.patch.object(pi, "_judge_whole", new=whole):
+            store.return_value.meta.return_value = "fixture"
+            out, state, returned = pi._compute_core(
+                Path("synthetic"), Path("unused"), None, as_of=AS_OF, clock=lambda: MOMENT,
+                write_inbox=not split, run_watch=False, require_writable_feed=not split,
+                read_cap=10 if overflow else 1)
+        self.assertEqual(out["flooded"], 2)
+        self.assertEqual(state["watch_moved"], ["a", "b"])
+        self.assertEqual(state["feed"], expected)
+        self.assertEqual(state["feed"]["summary"]["rows"], 3)
+        self.assertEqual(state["failed_detectors"], ["fixture"])
+        restored = pi._feed_from_payload(json.loads(json.dumps(state["feed"])))
+        self.assertEqual((restored.start, restored.end, restored.head, restored.overflow),
+                         (7, 10, 20 if overflow else 10, overflow))
+        if split:
+            self.assertIsNone(returned)
+        else:
+            self.assertEqual(returned.summary(), expected["summary"])
+            self.assertEqual(len(returned.changes), 3)
+
+    def test_split_releases_feed_rows_before_whole_and_preserves_cursor(self):
+        self._check(split=True, overflow=True)
+        self._check(split=True, overflow=False)
+
+    def test_fused_writer_keeps_original_batch_for_commit(self):
+        self._check(split=False, overflow=True)
 
 
 class SplitRoundtrip(unittest.TestCase):

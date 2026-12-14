@@ -33,7 +33,7 @@ def _cell(value, *, prop="x", num=None, currency=None, marks="[]", handle="api:/
           unit=None, lineage="test"):
     return bv.Cell(
         value=value, num=num, currency=currency, field_path=prop,
-        rank=1, marks=marks, handle=handle, unit=unit, tax_basis=None, lineage=lineage,
+        recorded_at=None, marks=marks, handle=handle, unit=unit, tax_basis=None, lineage=lineage,
     )
 
 
@@ -251,9 +251,12 @@ class Wave27CUnitTests(unittest.TestCase):
         self.assertEqual(linked_row.values["item_code"], st.values["item_code"])
         self.assertEqual(linked_row.values["product_handle"], st.values["product_handle"])
         self.assertEqual(st.values["product_handle"], st.handle)
-        self.assertEqual(st.values["stock_source"], "bc")
-        # Door v2: stock_source inherits on_hand's finance column mark!
-        self.assertEqual(st.col_marks.get("stock_source"), '["finance"]')
+        # 25d54de440: BC's on-hand is a pilot system's and not read; an item only BC states
+        # has no source (not_stated), never a BC figure
+        self.assertIsNone(st.values["stock_source"])
+        self.assertEqual(st.values["status"], "not_stated")
+        # no source states the figure, so there is no finance mark to inherit either
+        self.assertIsNone(st.col_marks.get("stock_source"))
         # Door v2: linked product & link marks propagated onto sales_order_lines row
         self.assertIn('["item-link"]', linked_row.marks)
         self.assertIn(prod_bc.object_id, linked_row.reads)
@@ -332,7 +335,9 @@ class Wave27CUnitTests(unittest.TestCase):
         )
 
         rows = list(bv._sales_orders(rd, self.AS_OF))
-        by_num = {r.values.get("order_number"): r for r in rows if r.values.get("order_number")}
+        # ea3df4d5eb: copies that state different numbers show every one, joined by " / "
+        by_num = {n: r for r in rows if r.values.get("order_number")
+                  for n in str(r.values["order_number"]).split(" / ")}
         # PO 242 authoritative copies collapsed into ONE unified row!
         unified = by_num["SO-FM-57"]
         self.assertEqual(unified.copies, 3)
@@ -580,8 +585,9 @@ class Wave27CUnitTests(unittest.TestCase):
             linked={"SalesOrder.ordered_by": {}},
             id_types={"SalesOrder": ["SalesOrder.same_record_as", "SalesOrder.erp_order"]},
         )
-        so_rows = {r.values.get("order_number"): r for r in bv._sales_orders(rd_so, self.AS_OF)
-                   if r.values.get("order_number")}
+        so_rows = {n: r for r in bv._sales_orders(rd_so, self.AS_OF)
+                   if r.values.get("order_number")
+                   for n in str(r.values["order_number"]).split(" / ")}   # ea3df4d5eb: copies joined
         self.assertIn('["mcell-mark"]', so_rows["SO-10"].col_link_marks["linked_orders"])
         self.assertIn('["pcell-mark"]', so_rows["SO-10"].col_link_marks["linked_orders"])
         # Cluster-level ambiguity: neither OR-X nor OR-Y absorbed the [fm_c1, fm_c2] cluster
@@ -778,7 +784,10 @@ class Wave27CPostgresDoorV2Tests(unittest.TestCase):
                 "JOIN biz.shipments s ON s.handle = i.shipment_handle "
                 "WHERE i.invoice_number = 'IN-57'"
             ).fetchall()
-            self.assertEqual(joined, [("IN-57", "SO-FM-57", "filemaker,portal,sage", "SH-57")])
+            # the order's copies state different numbers: none picked (every one shown), the
+            # join still holds
+            self.assertEqual(joined, [("IN-57", "SO-FM-57 / OR1000147779",
+                                       "filemaker,portal,sage", "SH-57")])
 
             # 4. People exclusion: excluded SalesOrder empties order_handle & shipment_handle!
             excl_row = c.execute(
@@ -793,7 +802,7 @@ class Wave27CPostgresDoorV2Tests(unittest.TestCase):
                 "FROM biz.sales_order_lines l "
                 "JOIN biz.stock s ON s.item_code = l.item_code AND s.product_handle = l.product_handle"
             ).fetchall()
-            self.assertEqual(sol_stock, [("CG-HR-1OZ", "CG-144-1", Decimal("120"), "bc")])
+            self.assertEqual(sol_stock, [("CG-HR-1OZ", "CG-144-1", None, None)])   # 25d54de440: BC's figure is not read
 
             # 6. R-1531: PO100083 collision eliminated
             pos = {

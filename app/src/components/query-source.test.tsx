@@ -40,6 +40,31 @@ const view = { handle: "sql://x", system: "Sage", label: "How this figure was wo
 describe("a calculation's records behind it", () => {
   beforeEach(() => getSource.mockReset());
 
+  it("a saved row shows fields without claiming a calculation, count or underlying records", () => {
+    const single = {
+      ...view, handle: "sql://" + "ab".repeat(10) + "#saved=0.5." + "c".repeat(64),
+      query: { ...grouped, about: "Saved query row", columns: ["item", "amount", "amount_currency", "handle"],
+        rows: [["Cartons", "120", "CAD", "internal-only"]], row_count: 1 },
+    };
+    render(<QuerySource view={single} below={<button>Return</button>} />);
+    expect(screen.getByTestId("saved-row-fields")).toHaveTextContent("Cartons");
+    expect(screen.getByTestId("saved-row-fields")).toHaveTextContent("CAD");
+    expect(screen.queryByText("internal-only")).toBeNull();
+    expect(screen.queryByTestId("query-how")).toBeNull();
+    expect(screen.queryByTestId("query-records")).toBeNull();
+    expect(screen.getByRole("button", { name: "Return" })).toBeInTheDocument();
+  });
+
+  it("does not present an ambiguous result as a single row", () => {
+    const single = {
+      ...view, handle: "sql://" + "ab".repeat(10) + "#saved=0.5." + "c".repeat(64),
+      query: { ...grouped, rows: [["CAD", "30"], ["CAD", "200"]] },
+    };
+    render(<QuerySource view={single} />);
+    expect(screen.queryByTestId("saved-row-fields")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("isn’t available");
+  });
+
   it("lists one row per document with its line count, each opening the document, and names both counts", () => {
     render(<QuerySource view={view} />);
     expect(screen.getByRole("heading", { name: "Records behind it (3 invoices, 9 lines)" })).toBeTruthy();

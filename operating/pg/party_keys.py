@@ -79,7 +79,8 @@ def _words(key: str) -> set[str]:
 
 def groups(rows: Iterable[Mapping[str, object]]) -> dict[str, list[str]]:
     """handle -> every handle of its business, sorted (itself included), for rows
-    ``{"handle", "name", "email", "website"}``."""
+    ``{"handle", "name", "email", "website"}``; ``name`` is one name or every name the
+    row's copies state (a row whose copies name it differently shows no name)."""
     rows = [r for r in rows if isinstance(r.get("handle"), str)]
     parent = {r["handle"]: r["handle"] for r in rows}
 
@@ -93,23 +94,29 @@ def groups(rows: Iterable[Mapping[str, object]]) -> dict[str, list[str]]:
         ra, rb = find(a), find(b)
         if ra != rb:
             parent[max(ra, rb)] = min(ra, rb)
-    keys = {r["handle"]: name_key(r.get("name")) for r in rows}
+    def names(raw: object) -> tuple[str, ...]:
+        said = raw if isinstance(raw, (list, tuple, set, frozenset)) else (raw,)
+        return tuple(sorted({k for n in said if (k := name_key(n))}))
+    keys = {r["handle"]: names(r.get("name")) for r in rows}
     by_name: dict[str, list[str]] = defaultdict(list)
     by_domain: dict[str, list[str]] = defaultdict(list)
     for r in rows:
-        if keys[r["handle"]]:
-            by_name[keys[r["handle"]]].append(r["handle"])
+        for key in keys[r["handle"]]:
+            by_name[key].append(r["handle"])
         for d in _domains(r.get("email"), r.get("website")):
             by_domain[d].append(r["handle"])
     for held in by_name.values():
         for h in held[1:]:
             join(held[0], h)
+
+    def words(h: str) -> set[str]:
+        return set().union(*(_words(k) for k in keys[h])) if keys[h] else set()
     for held in by_domain.values():
         if len({keys[h] for h in held}) > MAX_DOMAIN_NAMES:
             continue
         for i, a in enumerate(held):
             for b in held[i + 1:]:
-                if _words(keys[a]) & _words(keys[b]):
+                if words(a) & words(b):
                     join(a, b)
     members: dict[str, list[str]] = defaultdict(list)
     for h in parent:
@@ -126,7 +133,7 @@ def fill(rows: Sequence[object]) -> None:
     """Set ``party_handles`` on built view rows (``business_views.Row``: values name, email,
     website and the row's handle) and read every other row of the group into that column
     (its records' audience keys and markings are the column's own class)."""
-    got = groups({"handle": r.handle, "name": r.values.get("name"),
+    got = groups({"handle": r.handle, "name": _names(r),
                   "email": r.values.get("email"), "website": r.values.get("website")}
                  for r in rows)
     by_handle = {r.handle: r for r in rows}
@@ -138,6 +145,15 @@ def fill(rows: Sequence[object]) -> None:
                 continue
             for oid in by_handle[other].objects:
                 row.read_record(oid, "*", column="party_handles")
+
+
+def _names(row: object) -> list[str]:
+    """Every name the row's own copies state (its ``name`` column is empty where they
+    differ), else the column's value."""
+    said = [str(c.value) for rec in getattr(row, "members", ()) for c in
+            rec.cells.get("name", ()) if c.value not in (None, "")]
+    shown = row.values.get("name")
+    return said + ([str(shown)] if shown and str(shown) not in said else [])
 
 
 def merge_same_code_name(

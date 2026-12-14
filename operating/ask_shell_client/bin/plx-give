@@ -1,0 +1,3 @@
+#!/bin/sh
+# plx-give inside the Ask workspace: give files you made to the person (operating/ask_shell.py)
+exec python3 /opt/plx/lib/plx_give.py "$@"

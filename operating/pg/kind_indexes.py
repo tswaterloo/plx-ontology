@@ -30,6 +30,7 @@ import sys
 import time
 from typing import Any, Sequence
 
+from operating.pg import chunk_vectors
 from operating.pg.migrate import (CHUNKS_KIND_HNSW_KINDS, CHUNKS_KIND_HNSW_PREFIX,
                                   chunks_kind_hnsw_ddl)
 
@@ -110,6 +111,8 @@ def build(conn: Any, kinds: Sequence[str] | None = None, *, concurrently: bool =
         raise ValueError("kind_indexes_build_running")
     result: dict[str, Any] = {"built": [], "skipped": [], "failed": None}
     try:
+        if chunk_vectors.read_mode(conn) == "narrow":
+            raise ValueError("kind_indexes_inactive_in_narrow_mode")
         conn.execute("SET statement_timeout = 0")
         conn.execute(f"SET maintenance_work_mem = '{maintenance_work_mem}'")
         conn.execute(f"SET max_parallel_maintenance_workers = {workers}")

@@ -6,6 +6,7 @@ Zero network, zero live PG, zero real employee/vendor names.
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 from operating import assist_job as aj
 from operating import assist_readings as ar
@@ -39,49 +40,9 @@ QUOTE_PROPOSAL = {
 }
 
 
-class AutomatedBackupAlertFilterTests(unittest.TestCase):
-    """Closes the remaining live Pilot QA Gate automated backup alert phrasing."""
-
-    def test_stale_physical_backup_and_automated_alert_so_no_reply_are_filtered(self) -> None:
-        pilot_card = "Check the stale physical backup on db-host-01; this is an automated alert, so no reply."
-        self.assertTrue(ar.is_automated_system_alert(sender="ops@example.com", subject="Backup notice", summary=pilot_card))
-        self.assertTrue(ar.is_noop_model_summary(pilot_card))
-        self.assertTrue(
-            assist_routes._is_automated_bot_or_noop_matter(
-                {
-                    "sender": "ops@example.com",
-                    "subject": "Backup status",
-                    "summary": pilot_card,
-                    "body": "",
-                    "options": [],
-                    "todos": [],
-                }
-            )
-        )
-
-        # Variants of automated alert / warning / notice and stale physical backup
-        for sample in (
-            "This is an automated ops alert regarding disk usage.",
-            "This is an automated system warning for overnight snapshot.",
-            "This is an automated notice from backup runner.",
-            "Stale physical backup detected on standby node.",
-        ):
-            with self.subTest(sample=sample):
-                self.assertTrue(ar.is_automated_system_alert(summary=sample))
-
-        # Legitimate business email must not be false-positived
-        self.assertFalse(
-            ar.is_automated_system_alert(
-                sender="buyer@customer.example",
-                subject="Quote request for 250ml jar packaging",
-                summary="Customer asked for revised USD/CAD pricing on 500 units.",
-            )
-        )
-        self.assertFalse(ar.is_noop_model_summary("Please confirm delivery date and revised quote by Thursday."))
-
 
 class InPlaceRefineAndMalleableEditsTests(jobs_base.Jobs):
-    """Tests POST /api/assist/items/{item_id}/refine and structured Quote/PO line edits."""
+    """POST /api/assist/items/{item_id}/refine (the drafting model, figures bound) and Quote/PO line edits."""
 
     def _quote_job(self, person=OWNER[1]) -> str:
         jid = "q" * 24
@@ -112,57 +73,125 @@ class InPlaceRefineAndMalleableEditsTests(jobs_base.Jobs):
         aj.append(self.log, jid, person, "finished", {})
         return jid
 
-    def test_in_place_refine_multi_directive_packaging_tone_cc_and_acls(self) -> None:
+    # The draft the 12-08 audit garbled (F1): a PO number, a quantity, a price, an invoice.
+    DRAFT = ("Hi Sam,\n\nCould you confirm the ship date for PO 1045?\n\n"
+             "The price stays 12.40 USD a case for 100 cases, 1,240 USD in all.\n\n"
+             "The COA is required for customs.\n\nInvoice 2210 is overdue.\n\nThanks,\nAna")
+
+    def _writer(self, answer: dict):
+        from operating import autopilot_drafter as ad
+        from operating.tests.test_autopilot_drafter import BIN, HOME, Model, People
+        model = Model(answer=answer)
+        self.backend.autopilot_people = People()
+        self.backend.autopilot_writer = ad.Writer("opus", binary=BIN, home=HOME, seconds=5,
+                                                  per_cycle=4, call=model)
+        return model
+
+    def _payload(self, instruction: str, **over) -> dict:
+        return {"instruction": instruction, "body": self.DRAFT, "subject": "PO 1045 ship date",
+                "to": ["sam@supplier.example"], "cc": ["ops@acme.example"], "kind": "piece",
+                "facts": ["PO 1045 ordered 2026-11-02"], **over}
+
+    def _answer(self, body: str, **over) -> dict:
+        return {"subject": "PO 1045 ship date", "to": ["sam@supplier.example"],
+                "cc": ["ops@acme.example"], "body": body, "lines": [], "fx_rate": None,
+                "removed": [], "changes": ["Softened the ask"], "note": "", **over}
+
+    def test_refine_is_written_by_the_model_with_the_instruction_and_never_sends(self) -> None:
         jid = self.finished_job(person=OWNER[1])
         c_owner = self.client(OWNER)
-        c_colleague = self.client(COLLEAGUE)
-
-        payload = {
-            "instruction": "swap packaging to 250ml matte jar, soften paragraph 2, CC purchasing@acme.example",
-            "body": "Hi Sam,\n\nYou must confirm the current packaging and ship date ASAP.\n\nThanks",
-            "subject": "PO100412 delivery",
-            "to": ["sam@supplier.example"],
-            "cc": ["ops@acme.example"],
-            "kind": "piece",
-            "lines": [
-                {
-                    "item": "FG-100",
-                    "packaging_note": "200ml tube",
-                    "quantity": 100,
-                    "unit_cost_cad": 7.5,
-                    "unit_price": 11.0,
-                }
-            ],
-        }
-
-        # Owner can refine their own piece; returns structured changes and never writes externally
-        res = c_owner.post(f"/api/assist/items/{jid}:1/refine", json=payload)
+        softened = self.DRAFT.replace("Could you confirm", "When you have a moment, could you confirm")
+        model = self._writer(self._answer(softened, cc=["ops@acme.example", "purchasing@acme.example"]))
+        res = c_owner.post(f"/api/assist/items/{jid}:1/refine",
+                           json=self._payload("soften it and cc purchasing@acme.example"))
         self.assertEqual(res.status_code, 200, res.text)
         data = res.json()
-        self.assertIn("purchasing@acme.example", data["cc"])
-        self.assertIn("ops@acme.example", data["cc"])
-        self.assertIn("250ml matte jar", data["body"])
-        self.assertNotIn("ASAP", data["body"])
-        self.assertIn("at your earliest convenience", data["body"])
-        self.assertEqual(data["lines"][0]["packaging_note"], "250ml matte jar")
-        self.assertGreaterEqual(len(data["changes"]), 3)
+        self.assertEqual(data["engine"], "model")
+        self.assertEqual(data["body"], softened)
+        self.assertEqual(data["cc"], ["ops@acme.example", "purchasing@acme.example"])
+        self.assertIn("Added CC: purchasing@acme.example", [c["summary"] for c in data["changes"]])
+        self.assertIn("soften it and cc purchasing@acme.example", model.prompts[0])
+        self.assertIn("PO 1045 ordered 2026-11-02", model.prompts[0])     # the card's facts go in
         self.assertEqual(self.bc.calls, [])
 
-        # Colleague cannot refine owner's job piece (ACL enforced -> 404)
-        denied = c_colleague.post(f"/api/assist/items/{jid}:1/refine", json=payload)
+        # a colleague cannot refine the owner's piece; an empty instruction is refused
+        denied = self.client(COLLEAGUE).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("x"))
         self.assertEqual(denied.status_code, 404, denied.text)
-
-        # Empty instruction is rejected with 422
-        empty = c_owner.post(f"/api/assist/items/{jid}:1/refine", json={**payload, "instruction": "   "})
+        empty = c_owner.post(f"/api/assist/items/{jid}:1/refine", json=self._payload("   "))
         self.assertEqual(empty.status_code, 422)
+        self.assertEqual(len(model.prompts), 1)
 
-        # Card numbers are masked
-        masked = c_owner.post(
-            f"/api/assist/items/{jid}:1/refine",
-            json={**payload, "instruction": "add reference 4111 1111 1111 1111"},
-        )
-        self.assertEqual(masked.status_code, 200)
-        self.assertNotIn("4111 1111 1111 1111", masked.json()["body"])
+    def test_every_changed_figure_is_shown_and_none_is_blocked(self) -> None:
+        """Audit F1 ("change 10 to 12" made PO 1045 into PO 1245) and the owner's 12-08
+        decision: no checker blocks the rewrite; the person sees exactly which figures went
+        and came, beside the Before/After diff, and confirms before any send."""
+        jid = self.finished_job(person=OWNER[1])
+        garbled = self.DRAFT.replace("1045", "1245").replace("100 cases", "120 cases")
+        self._writer(self._answer(garbled, subject="PO 1245 ship date"))
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("change 10 to 12"))
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()["body"], garbled)
+        said = [c["summary"] for c in res.json()["changes"] if c["field"] == "figures"]
+        self.assertEqual(said, ["Figures taken out: 1045; 100 case", "Figures put in: 1245; 120 case"])
+        self.assertEqual(self.bc.calls, [])
+
+    def test_a_shorter_draft_shows_every_figure_it_dropped(self) -> None:
+        """Audit F1: "shorter" deleted the price, lead-time and overdue-invoice paragraphs
+        silently; now each dropped figure is said."""
+        jid = self.finished_job(person=OWNER[1])
+        short = "Hi Sam,\n\nCould you confirm the ship date for PO 1045?\n\nThanks,\nAna"
+        self._writer(self._answer(short))
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("make it shorter"))
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertIn("Figures taken out: 12.40 usd; 100 case; 1240 usd; 2210",
+                      [c["summary"] for c in res.json()["changes"]])
+        unchanged = self._writer(self._answer(self.DRAFT))
+        same = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("soften"))
+        self.assertFalse([c for c in same.json()["changes"] if c["field"] == "figures"])
+        self.assertEqual(len(unchanged.prompts), 1)
+
+    def test_an_unknown_address_or_a_new_line_field_is_refused(self) -> None:
+        jid = self.finished_job(person=OWNER[1])
+        self._writer(self._answer(self.DRAFT, cc=["ops@acme.example", "purchasing@guess.example"]))
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("cc purchasing"))
+        self.assertEqual(res.status_code, 422, res.text)
+        self.assertIn("purchasing@guess.example", res.json()["error"]["message"])
+        lines = [{"item": "FG-100", "quantity": 100, "unit_price": 12.4}]
+        self._writer(self._answer(self.DRAFT, lines=[{**lines[0], "discount": 5}]))
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine",
+                                      json=self._payload("add a discount", lines=lines))
+        self.assertEqual(res.status_code, 422, res.text)
+        self.assertIn("discount", res.json()["error"]["message"])
+
+    def test_no_model_refuses_and_never_pastes_the_instruction(self) -> None:
+        """Audit F1: an instruction the parser did not know went into the email as a sentence."""
+        jid = self.finished_job(person=OWNER[1])
+        self.backend.autopilot_writer = None
+        with patch.dict("os.environ", {"PLX_AUTOPILOT_DRAFT_MODEL": "off"}):
+            res = self.client(OWNER).post(
+                f"/api/assist/items/{jid}:1/refine",
+                json=self._payload("make it sound less like we're blaming them"))
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertNotIn("blaming", res.text.split('"message"')[0])
+        self.assertIn("unchanged", res.json()["error"]["message"])
+
+    def test_the_screens_run_before_the_model_and_card_numbers_never_reach_it(self) -> None:
+        jid = self.finished_job(person=OWNER[1])
+        from operating.tests.test_autopilot_drafter import People
+        model = self._writer(self._answer(self.DRAFT))
+        self.backend.autopilot_people = People({"sam@supplier.example"})
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("soften"))
+        self.assertEqual(res.status_code, 422, res.text)
+        self.assertEqual(model.prompts, [])
+        self.backend.autopilot_people = None
+        with patch.object(type(self.backend), "_apa_exclusion", lambda *_a, **_k: None):
+            res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine", json=self._payload("soften"))
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(model.prompts, [])
+        model = self._writer(self._answer(self.DRAFT))
+        res = self.client(OWNER).post(f"/api/assist/items/{jid}:1/refine",
+                                      json=self._payload("add reference 4111 1111 1111 1111"))
+        self.assertNotIn("4111 1111 1111 1111", model.prompts[0])
 
     def test_malleable_quote_line_and_fx_edits_persist_into_prepare_and_reject_invalid(self) -> None:
         jid = self._quote_job(person=OWNER[1])

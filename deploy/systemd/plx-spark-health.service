@@ -9,6 +9,7 @@ Description=PLX Spark hosts health probe
 Type=oneshot
 User=@PLX_USER@
 Group=@PLX_GROUP@
+Environment=SHELL=/bin/sh
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
 # optionally PLX_SPARK_HOSTS, PLX_SPARK_SSH_CONFIG
@@ -20,4 +21,4 @@ Nice=10
 CPUWeight=20
 MemoryMax=256M
 TimeoutStartSec=3min
-UMask=0077
+UMask=0007

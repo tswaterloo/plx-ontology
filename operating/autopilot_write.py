@@ -183,6 +183,8 @@ class Approval:
     # the app, after the page said so): without it an item that would go live is not
     # performed (``needs_confirm``), so a single keystroke or a bulk accept never writes
     confirmed_live: bool = False
+    # Runtime-only reader bound by the prepared desk. Never part of a model action.
+    portal_current: Callable[[Mapping[str, Any]], bool] | None = None
 
 
 def approved_kinds(environ: Mapping[str, str]) -> set[str]:
@@ -1442,6 +1444,13 @@ class Executor:
         self.internal = list(internal_domains)
         self.journal = Journal(self.state / AUDIT_FILE)
 
+    def _internal_domains(self) -> set[str]:
+        """The company's own mail domains (configured and the host's internal list)."""
+        from operating.card_actions import INTERNAL_DOMAINS_ENV
+        return {d.lower() for d in self.internal} | {
+            d.strip().lower().lstrip("@") for d in
+            str(self.environ.get(INTERNAL_DOMAINS_ENV) or "").split(",") if d.strip()}
+
     def _known_domains(self) -> set[str]:
         from operating.card_actions import KNOWN_DOMAINS_ENV, INTERNAL_DOMAINS_ENV
         out = {d.lower() for d in self.internal}
@@ -1578,6 +1587,7 @@ class Executor:
             if held_back:
                 return self._record({**row, "status": "not_routine", "reasons": held_back},
                                     now)
+
         # unattended: never money, a quantity or a date (read before the journal lock)
         committed = [] if approval is not None else ac.unattended(
             action, self.commits, self.environ.get(MASTER_ENV) == "1" and FLAG_SYSTEM.get(
@@ -1596,6 +1606,14 @@ class Executor:
         row["undo_request"] = _audit_view(kind, _journal_safe(undo_plan, wire=True))
         row["undo_waits_for"] = wa.placeholders(undo_plan)
         row["undo_note"] = adapter.undo_note()
+        # Portal does not implement If-Match. Compare the current image outside
+        # the journal lock. Detect observed changes. Replica lag or a later
+        # concurrent change still requires server-side protection.
+        if kind == "portal_write" and approval is not None and approval.confirmed_live is True \
+                and wa.PORTAL_ROUTES[str(action["operation"])].get("record") \
+                and (not approval.portal_current or not approval.portal_current(action)):
+            return self._record({**row, "status": "refused",
+                                 "reasons": ["portal_record_changed_or_unreadable"]}, now)
         gate = WriteGate(self.state / WRITE_GATE_FILE, rules, aliases=self._aliases)
         with self.journal.locked() as held:
             spec = self._spec(str(item.get("autopilot")))
@@ -1645,6 +1663,17 @@ class Executor:
                     if klass != "A":
                         mode, missing, row["live_by"] = (
                             "dry_run", [f"class_{klass}_needs_a_person"], None)
+            if mode == "live" and approval is None:
+                # built from untrusted content (``operating.taint``): an action that says
+                # anything never goes out by itself; it waits for the person's approval
+                from operating import taint
+                waits = taint.needs_person(action, item, self._internal_domains())
+                if waits:
+                    mode, missing, row["live_by"] = "dry_run", waits, None
+            if kind == "portal_write" and mode == "live" and (
+                    approval is None or kind not in approved_kinds(self.environ)
+                    or "portal" not in live_systems(self.state, self.environ)):
+                mode, missing, row["live_by"] = "dry_run", ["portal_needs_live_approval"], None
             if mode != "live":
                 return held.append({"event": "decision", "at": _iso(now), **row,
                                     "mode": "dry_run", "status": "dry_run",
@@ -1662,6 +1691,18 @@ class Executor:
                 return held.append({"event": "decision", "at": _iso(now), **row,
                                     "mode": "dry_run", "status": "needs_confirm",
                                     "reasons": [f"live_needs_confirm:{row['live_by']}"]})
+            if kind == "portal_write":
+                # Only the owner identity checked by approver_refused may act.
+                # Never accept confirmer, time or change id from the model.
+                owner = base["owner"]
+                if approval is None or "@" not in owner or owner != base.get("approved_by"):
+                    return held.append({"event": "decision", "at": _iso(now), **row,
+                                        "status": "refused", "reasons": ["portal_confirmer"]})
+                request = {**request, "headers": {
+                    **request.get("headers", {}),
+                    "X-Workbench-Confirmed-By": owner,
+                    "X-Workbench-Confirmed-At": _iso(now),
+                    "X-Workbench-Change-Id": key}}
             prior = _outcomes(held.rows).get(key)
             if prior in SETTLED or prior in UNSURE:
                 return held.append({"event": "decision", "at": _iso(now), **row,
@@ -1687,6 +1728,9 @@ class Executor:
             held.append({"event": "attempt", "at": _iso(now), **row, "mode": "live",
                          "status": "pending"})
         result = adapter.perform(request, key)
+        # Portal can report an in-flight or partially applied change on retry.
+        if kind == "portal_write" and result.get("http_status") == 409:
+            result = {"status": "unknown", "http_status": 409}
         status = result.get("status")
         if status not in ("done", "failed", "unknown", "not_performed"):
             status = "unknown"
@@ -1738,6 +1782,9 @@ class Executor:
         opened = live_systems(self.state, self.environ)
         live: list[str] = []
         for a in actions_of(item):
+            if a.get("kind") == "portal_write" and (
+                    "portal" not in opened or "portal_write" not in approved):
+                break
             gated = mode == "live" and FLAG_SYSTEM.get(str(a.get("kind"))) in opened
             if a.get("kind") not in KINDS or not (a.get("kind") in approved or gated):
                 break   # run() makes every action after a dry run a dry run too (ACT-002)
@@ -1754,6 +1801,8 @@ class Executor:
         if not done:
             raise ValueError("no done action with this key")
         row = done[-1]
+        if row.get("kind") == "portal_write":
+            raise ValueError("Prepare a new Portal edit and confirm its current values.")
         if not row.get("inverse"):
             raise ValueError("the system has no undo for this action: "
                              + str(row.get("undo_note") or ""))

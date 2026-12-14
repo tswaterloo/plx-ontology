@@ -24,6 +24,7 @@ The statement itself is always in the payload: the app shows it to Advanced read
 Insights does; everyone else reads it in words (``conditions``)."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -84,6 +85,9 @@ class QueryStore:
                  row.get("answer_id"), row["about"], row["statement"],
                  json.dumps(row["columns"]), json.dumps(row["rows"]), int(row["records"]),
                  row.get("as_of"), json.dumps(row["measure"]) if row.get("measure") else None))
+            if row.get("described"):
+                self._conn.execute("INSERT OR IGNORE INTO described (rid, words) VALUES (?, ?)",
+                                   (row["rid"], row["described"]))
 
     def get(self, rid: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -91,6 +95,10 @@ class QueryStore:
         if got is None:
             return None
         out = dict(got)
+        with self._lock:
+            said = self._conn.execute("SELECT words FROM described WHERE rid = ?",
+                                      (rid,)).fetchone()
+        out["described"] = said[0] if said is not None else None
         out["columns"] = json.loads(out["columns"])
         out["rows"] = json.loads(out["rows"])
         out["measure"] = json.loads(out["measure"]) if out.get("measure") else None
@@ -169,6 +177,56 @@ def _tally_from_table(table: Mapping[str, Any]) -> Optional[dict[str, int]]:
     return tally or None
 
 
+_SAVED = re.compile(r"(sql://[0-9a-f]{20})#saved=(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.([0-9a-f]{64})")
+_SAVED_LABEL = "Saved query row"
+_SAVED_NOTE = "The query didn’t identify a single original record."
+
+
+def saved_row(handle: str) -> Optional[tuple[str, int, int]]:
+    """Result, saved slot and original absolute row number. These never grant access."""
+    match = _SAVED.fullmatch(handle)
+    if match is None:
+        return None
+    try:
+        return match[1], int(match[2]), int(match[3])
+    except ValueError:
+        return None
+
+
+def _row_handle(saved: Mapping[str, Any], slot: int, offset: int) -> Optional[str]:
+    """Bind the link to the row as stored, including its column labels and provenance."""
+    rows, columns = saved.get("rows"), saved.get("columns")
+    if not isinstance(rows, list) or not 0 <= slot < len(rows):
+        return None
+    row = rows[slot]
+    if not (isinstance(row, list) and isinstance(columns, list) and columns
+            and len(row) == len(columns)):
+        return None
+    body = [saved["rid"], saved["at"], saved.get("as_of"), saved["statement"],
+            columns, slot, offset, row]
+    digest = hashlib.sha256(json.dumps(body).encode()).hexdigest()
+    return f"sql://{saved['rid']}#saved={slot}.{offset}.{digest}"
+
+
+def _row_links(store: QueryStore, reader: Any, mark: str, table: Mapping[str, Any],
+               slots: set[tuple[int, int]]) -> dict[tuple[int, int], str]:
+    # INSERT OR IGNORE can retain a prior copy. Check the actual saved result once
+    # before advertising any links. Never issue a new read of the underlying data.
+    rid = rid_of(table["result"])
+    saved = store.get(rid) if rid else None
+    if (not saved or saved["reader"] != reader.key or saved.get("door_mark") != mark
+            or saved["statement"] != table["query"] or saved.get("as_of") != table.get("as_of")
+            or saved["columns"] != table.get("columns")):
+        return {}
+    rows = table.get("rows") or []
+    links = {}
+    for slot, offset in slots:
+        handle = _row_handle(saved, slot, offset)
+        if handle and 0 <= slot < len(rows) and rows[slot] == saved["rows"][slot]:
+            links[(slot, offset)] = handle
+    return links
+
+
 def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
          ) -> dict[str, dict[str, Any]]:
     """Keep every query result the answer cites a table of (``CitedTable.result``) for its
@@ -198,12 +256,19 @@ def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
          if isinstance(it, Mapping) and str(it.get("handle") or "").startswith("sql://")}
         if has_evidence else None
     )
+    requested: dict[str, set[tuple[int, int]]] = {}
+    if door_mark and reader.key:
+        for item in getattr(answer, "evidence", ()) or ():
+            origin = getattr(item, "_query_row", None)
+            if origin:
+                requested.setdefault(origin[0], set()).add((origin[1], origin[2]))
     stored: list[Mapping[str, Any]] = []
     for t in tables:
         try:
             store.put({"rid": rid_of(t["result"]), "at": _iso_now(), "reader": reader.key,
                        "door_mark": door_mark, "answer_id": data.get("answer_id"),
                        "about": str(t.get("about") or ""), "statement": t["query"],
+                       "described": t.get("described"),
                        "columns": list(t.get("columns") or []),
                        "rows": list(t.get("rows") or []),
                        "records": int(t.get("records") or len(t.get("rows") or [])),
@@ -248,6 +313,12 @@ def keep(backend: Any, reader: Any, answer: Any, door_mark: Optional[str]
         kept[t["result"]] = {"systems": systems, "system": system_of_tally(tally or {}),
                              "words": describe(t["query"], list(t.get("columns") or []),
                                                systems)}
+        slots = requested.get(t["result"])
+        if slots and door_mark:
+            try:
+                kept[t["result"]]["row_links"] = _row_links(store, reader, door_mark, t, slots)
+            except (sqlite3.Error, TypeError, ValueError) as error:
+                LOG.warning("ask queries: saved row links unavailable (%s)", type(error).__name__)
     return kept
 
 
@@ -269,6 +340,19 @@ def finish(answer: Any, kept: Mapping[str, Mapping[str, Any]], advanced: bool) -
     out = []
     for it in items:
         h = getattr(it, "handle", "")
+        origin = getattr(it, "_query_row", None)
+        if (origin and h.startswith("record://") and not it.open_url and not it.external_url):
+            rid, slot, offset = origin
+            row = kept.get(rid, {}).get("row_links", {}).get((slot, offset))
+            if row:
+                from .serving import open_url
+                it = it.model_copy(update={
+                    "handle": row, "open_url": open_url(row), "system": "Query",
+                    "kind": _SAVED_LABEL, "title": f"{_SAVED_LABEL} · {it.title}",
+                    "no_link": _SAVED_NOTE, "opens_copy": True, "copy_label": _SAVED_LABEL,
+                    "external_label": None,
+                })
+                changed = True
         if not h.startswith("sql://"):
             out.append(it)
             continue
@@ -951,9 +1035,10 @@ def _records(backend: Any, reader: Any, trace: Mapping[str, Any], sql: str, offs
     from .portal_ids import finder as portal_ids_finder
     asked = [{"handle": h, "_fields": {}} for h in dict.fromkeys(h for h in handles if h)]
     fill_portal_ids(asked, portal_ids_finder(backend))   # a Portal row's live-Portal id
+    from .ask_evidence import link_reader_for
     links = resolve_external_links_batch(
         [{"handle": a["handle"], "fields": a["_fields"]} for a in asked],
-        state_dir=getattr(backend, "state_dir", None))
+        state_dir=getattr(backend, "state_dir", None), reader=link_reader_for(backend, reader))
     records = []
     for r, target in zip(rows, handles):
         if not target:
@@ -1091,14 +1176,69 @@ def _access_changed(backend: Any, reader: Any, kept: Mapping[str, Any]) -> bool:
         return False
 
 
+def _row_current(backend: Any, reader: Any, saved: Mapping[str, Any],
+                 slot: int, offset: int) -> bool:
+    """Verify exactly one original result row under this reader's current grants.
+
+    A raw source may mask cells independently of a view's permission digest. A
+    changed position, value or label cannot stand for the row the answer read.
+    Only the stored statement and the verified integer offset enter the read.
+    """
+    from . import insights
+    from .errors import UserFacing
+    from .simple_ask import _column_names
+
+    statement = saved["statement"].strip().rstrip(";").strip()
+    query = f"SELECT * FROM (\n{statement}\n) AS saved_result OFFSET {offset} LIMIT 1"
+    try:
+        current = insights.read_sql(backend, reader, query)
+    except UserFacing:
+        return False
+    # Validate the bounded response before normalization. _rows_of drops
+    # malformed entries, and True compares equal to a numeric count of one.
+    if not isinstance(current, Mapping) or "error" in current or current.get("truncated"):
+        return False
+    count = current.get("row_count", 1)
+    if type(count) is not int or count != 1:
+        return False
+    rows, columns = current.get("rows"), current.get("columns")
+    if not (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], Mapping)
+            and not rows[0].get("truncated") and isinstance(columns, list)):
+        return False
+    cells = rows[0].get("cells")
+    if not isinstance(cells, list) or len(cells) != len(columns):
+        return False
+
+    def complete(value: Any) -> bool:
+        if isinstance(value, Mapping):
+            return not value.get("truncated") and isinstance(value.get("untrusted_text"), str)
+        if isinstance(value, list):
+            return all(complete(cell) for cell in value)
+        return value is None or isinstance(value, (str, int, float))
+
+    return (all(isinstance(c, (str, Mapping)) and complete(c) for c in columns)
+            and all(complete(cell) for cell in cells)
+            and _column_names(columns) == saved["columns"]
+            and _rows_of(current) == [saved["rows"][slot]])
+
+
 def kept_for(backend: Any, reader: Any, handle: str) -> dict[str, Any]:
     """The kept result ``handle`` when it was kept for this reader; else ``RecordNotFound``
     (another reader's, unknown and never kept read the same)."""
-    rid = rid_of(handle)
+    row = saved_row(handle)
+    rid = rid_of(row[0] if row else handle)
     store = store_for(backend) if rid else None
     kept = store.get(rid) if store is not None and rid else None
     if kept is None or kept.get("reader") != getattr(reader, "key", None):
         raise RecordNotFound("citation_unresolvable_for_actor")
+    if row:
+        door = getattr(backend, "_ask_door_mark", None)
+        mark = kept.get("door_mark")
+        if (not mark or not callable(door) or door(reader) != mark
+                or _row_handle(kept, row[1], row[2]) != handle
+                or not _row_current(backend, reader, kept, row[1], row[2])):
+            raise RecordNotFound("citation_unresolvable_for_actor")
+        kept = {**kept, "rows": [kept["rows"][row[1]]], "records": 1}
     return kept
 
 
@@ -1120,6 +1260,15 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
         handle = at_rows.group(1)
         focus = [int(x) for x in at_rows.group(2).split(",") if x]
     kept = kept_for(backend, reader, handle)
+    if saved_row(handle):
+        # Only this exact row, verified by kept_for. No statement or adjacent rows.
+        q = m.SourceQuery(about=_SAVED_LABEL, reads=[_SAVED_LABEL], conditions=[],
+                          answered_at=kept["at"], rows_from="answer", rows_note=_SAVED_NOTE,
+                          columns=kept["columns"], rows=kept["rows"], row_count=1)
+        return m.SourceView(handle=handle, system="Query", label=_SAVED_LABEL, kind="text",
+                            title=_SAVED_LABEL, text=_SAVED_NOTE, query=q,
+                            as_of=kept.get("as_of") or kept["at"])
+    from operating.pg import raw_sources
     sql = kept["statement"]
     known = tuple(bv.VIEWS)
     work = sql_work.work(sql, known) or {"views": [], "filters": [], "more_filters": 0}
@@ -1136,6 +1285,10 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
             focus_labels = [str(kept["rows"][i][0] if kept["rows"][i] else "") for i in focus
                             if 0 <= i < len(kept["rows"])]
     reads, conditions, grouped = worded(sql, kept["columns"])
+    if kept.get("described"):
+        # how the figure was got, in the session's own words (owner 12-09): what people read
+        # in place of conditions worded from the statement; the statement stays Advanced only
+        conditions, grouped = [str(kept["described"])], []
     measure = kept.get("measure") if isinstance(kept.get("measure"), Mapping) else None
     door_fn = getattr(backend, "_ask_door_mark", None)
     door_now = door_fn(reader) if callable(door_fn) else None
@@ -1143,17 +1296,28 @@ def open_source(backend: Any, reader: Any, handle: str, text_offset: int,
     columns, rows = kept["columns"], kept["rows"]
     rows_from, note = "answer", None
     whole = len(rows) >= int(kept.get("records") or 0)
-    if text_offset == 0 and not (same_door and whole):
+    # Paging changes only the records underneath. Every page also returns the
+    # result rows. A stale door or per-row raw permissions require a live read
+    # on every page, even when the answer had the whole result.
+    verify = not same_door or raw_sources.named_any(sql)
+    if verify or (text_offset == 0 and not whole):
         try:
+            from .simple_ask import _column_names
             again = insights.read_sql(backend, reader, sql)
-            columns = [str(c) for c in again.get("columns") or []]
+            columns = _column_names(again.get("columns") or [])
             rows, rows_from = _rows_of(again), "now"
+            if verify and focus:
+                # Do not disclose old group labels or use them to look up
+                # records unless the focused rows are still visible in full.
+                if columns != kept["columns"] or any(
+                        i >= len(kept["rows"]) or kept["rows"][i] not in rows for i in focus):
+                    raise RecordNotFound("citation_unresolvable_for_actor")
             note = ("Read again now with your access, which has changed since the answer was "
                     "given." if not same_door and _access_changed(backend, reader, kept)
                     else f"Read again now: the answer kept {len(kept['rows'])} of its "
-                    f"{kept['records']} rows." if same_door else "Read again now.")
+                    f"{kept['records']} rows." if same_door and not whole else "Read again now.")
         except UserFacing as error:
-            if not same_door:
+            if verify:
                 raise RecordNotFound("citation_unresolvable_for_actor") from None
             note = (f"Only the {len(rows)} rows the answer kept are shown; reading the rest "
                     f"again failed: {error.message}")

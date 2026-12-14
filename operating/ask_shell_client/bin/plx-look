@@ -1,0 +1,3 @@
+#!/bin/sh
+# plx-look inside the Ask workspace: render a file and show its pages (operating/ask_shell.py)
+exec python3 /opt/plx/lib/plx_look.py look "$@"

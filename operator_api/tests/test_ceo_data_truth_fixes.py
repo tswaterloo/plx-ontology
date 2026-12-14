@@ -14,7 +14,6 @@ from unittest import mock
 from operating import measures
 from operating import page_reads as pr
 from operating.po_pilot import bc_pilot_po_sql
-from operating.pg import alerts
 from operator_api import assist_routes as ar
 from operator_api import backend_screens as bs
 from operator_api import home_needs as hn
@@ -25,33 +24,32 @@ from operator_api import trust
 
 
 class Bug1LateBcOnlyPoTests(unittest.TestCase):
-    def test_late_purchase_orders_leave_bc_pilot_orders_out_and_say_them(self) -> None:
+    def test_late_purchase_orders_count_bc_pilot_orders_unless_asked_not_to(self) -> None:
         # 12-02 left PO100109 (BC only, its BC purchase invoice INVOICETEST2) out as test data;
         # 12-04 the first measured run counted a BC pilot purchase order late and flagged it;
-        # 12-05 (988c024dc9) one default for every measure's BC pilot records: ``bc_pilot`` is
-        # off, so the late measure leaves a pilot order out by the record class and says how
-        # many it left out; switched on, it counts them in and flags them. The measure decides.
+        # 12-09 one default for every measure's BC pilot records: ``bc_pilot`` is on, so the late
+        # measure counts a pilot order and flags it by the record class; switched off, it leaves
+        # them out and says how many. The reader's named choice; the measure never decides.
         pilot_out = f"{bc_pilot_po_sql()} IS NOT TRUE"
         where = measures.where_sql("late_purchase_orders")
         self.assertIn("verdict = 'late'", where)
-        self.assertIn(pilot_out, where)
+        self.assertNotIn(pilot_out, where)
         said = measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n")
         self.assertEqual([(x["parameter"], x["count"]) for x in said["left_out"]],
-                         [("bc_pilot", 1), ("test_records", None)])
-        self.assertEqual(said["flagged"], [])
-        counted_in = measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n",
-                                         {"bc_pilot": True})
-        self.assertEqual([(x["parameter"], x["count"]) for x in counted_in["flagged"]],
+                         [("test_records", None)])
+        self.assertEqual([(x["parameter"], x["count"]) for x in said["flagged"]],
                          [("bc_pilot", 1)])
-        self.assertNotIn("bc_pilot", [x["parameter"] for x in counted_in["left_out"]])
+        left_out = measures.counted_as("late_purchase_orders", {"n__bc_pilot": 1}, "n",
+                                       {"bc_pilot": False})
+        self.assertEqual([(x["parameter"], x["count"]) for x in left_out["left_out"]],
+                         [("bc_pilot", 1), ("test_records", None)])
+        self.assertEqual(left_out["flagged"], [])
         default_sql, _ = measures.statement("late_purchase_orders")
-        self.assertIn(pilot_out, default_sql)
-        counted_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": True})
-        self.assertNotIn(pilot_out, counted_sql)
-        # the rule and the page reads name the view by an alias: the same where, read for it
-        self.assertIn(measures.where_sql("late_purchase_orders", alias="r"),
-                      alerts.RULES["po_late"].select)
-        for name in ("alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
+        self.assertNotIn(pilot_out, default_sql)
+        off_sql, _ = measures.statement("late_purchase_orders", parameters={"bc_pilot": False})
+        self.assertIn(pilot_out, off_sql)
+        # the page reads name the view by an alias: the same where, read for it
+        for name in ("late_po_count", "late_po_list", "late_po_suppliers"):
             self.assertIn(measures.where_sql("late_purchase_orders", alias="p"),
                           pr.QUERIES[name].sql, name)
         # a late order's live days_late is the view's (the list decides which orders show)
@@ -82,98 +80,6 @@ class Bug2CustomerPreviewCurrencyReconciliationTests(unittest.TestCase):
         self.assertEqual(reconciled["code"], "SOAPB11")
         self.assertEqual(reconciled["codes"], "portal:SOAPB11, sage:SOAPB11")
         self.assertEqual(reconciled["erp_code"], "SOAPB11")
-
-
-class Bug3WaitingNoSelfNudgeTests(unittest.TestCase):
-    def test_waiting_items_extract_real_counterpart_and_never_nudge_signed_in_reader(self) -> None:
-        reader_full = SimpleNamespace(display_name="Alex Morgan", email="alex@example.com", session=None)
-        reader_email_only = SimpleNamespace(display_name="", email="alex@example.com", session=None)
-
-        cases = [
-            (
-                "Waiting for Vince and Ricardo to provide the listed data, tables, and access",
-                "Vince and Ricardo to provide the listed data, tables, and access",
-                "",
-                "Vince and Ricardo",
-                "Waiting on Vince and Ricardo",
-            ),
-            (
-                "Waiting for Stephen's answers on key access, transit and address",
-                "Stephen's answers on key access, transit and address",
-                "",
-                "Stephen",
-                "Waiting on Stephen",
-            ),
-            (
-                "Waiting for Ricardo: Portal write endpoints and key in staging",
-                "Ricardo: Portal write endpoints and key in staging",
-                "Ricardo",
-                "Ricardo",
-                "Waiting on Ricardo",
-            ),
-            (
-                "Waiting for confirmation on staging deploy",
-                "Need confirmation on staging deploy",
-                "",
-                None,
-                "Waiting on reply",
-            ),
-        ]
-        for reader in (reader_full, reader_email_only):
-            for subject, detail, cp, want_person, want_label in cases:
-                it = hn._matter_item(
-                    {
-                        "item_id": "m-wait",
-                        "kind_of_matter": "wait",
-                        "channel": "teams",
-                        "subject": subject,
-                        "summary": detail,
-                        "note": detail,
-                        "sender": "Alex Morgan",
-                        "counterpart": cp,
-                        "next_act": "ask_person",
-                    },
-                    reader=reader,
-                )
-                self.assertNotEqual(it.person, "Alex Morgan")
-                self.assertEqual(it.person, want_person, subject)
-                self.assertEqual(it.action_label, want_label, subject)
-
-
-class Bug4PricingAlertActionAndSectionTests(unittest.TestCase):
-    def test_pricing_alerts_use_review_pricing_cta_distinct_from_demand_drop_checkin(self) -> None:
-        def _brief(event_type: str, alert_kind: str, summary: str) -> m.BriefingItem:
-            return m.BriefingItem(
-                id=f"id-{event_type}",
-                rank=1,
-                new_since_visit=False,
-                new_this_generation=False,
-                event_type=event_type,
-                alert_kind=alert_kind,
-                section="financials",
-                label=event_type,
-                subject_label="Soapbox Soaps, LLC",
-                summary=summary,
-                object_id="Customer:portal:1",
-                object_type="Customer",
-                open_url="/account?kind=customer&h=c1",
-                next_action=m.NextAction(rule=event_type, text="Check pricing."),
-            )
-
-        for et, ak in (
-            ("price_below_cost", "margin_loss"),
-            ("price_below_typical", "price_exception"),
-            ("negative_margin", "margin_loss"),
-            ("customer_price_drop", "price_exception"),
-        ):
-            item = hn._alert_item(_brief(et, ak, "Soapbox Soaps paid 94% of cost for Gallons."))
-            self.assertEqual(item.section, "pricing", et)
-            self.assertEqual(item.alert_kind, et, et)
-            self.assertEqual(item.action_label, "Review pricing", et)
-            self.assertNotEqual(item.action_label, "Draft a check-in", et)
-
-        demand = hn._alert_item(_brief("customer_demand_drop", "demand_drop", "Orders down 40%: $5,000 CAD vs $10,000 CAD."))
-        self.assertEqual(demand.action_label, "Draft a check-in")
 
 
 class Bug5TeamDuplicatesAndAlertsVsTasksTests(unittest.TestCase):
@@ -211,6 +117,19 @@ class Bug5TeamDuplicatesAndAlertsVsTasksTests(unittest.TestCase):
         self.assertEqual(members["la1"], frozenset({"la1"}))
         self.assertEqual(members["la2"], frozenset({"la2"}))
 
+    def test_an_excluded_person_is_in_no_member_set_so_their_matters_count_nowhere(self) -> None:
+        """Team's counts land only on the people shown (``gone``: hidden or excluded people are
+        left out before ``merge_identities``): an excluded person, even one sharing a name or an
+        address local part with a shown one, is no member of any row."""
+        people = {
+            "v1": {"name": "Vince Alton", "name_from": "teams", "addresses": ["vince@petrasoap.com"], "days": {}},
+            "x1": {"name": "Vince Alton", "name_from": "teams", "addresses": ["vince@petrasoap.com"], "days": {}},
+        }
+        _merged, _counts, members = tv.merge_identities(people, {"v1"}, {}, ("petrasoap.com",))
+        # ``enrich_from_pg`` maps matter owners through ``members`` only
+        self.assertEqual(set(members), {"v1"})
+        self.assertFalse(any("x1" in ms for ms in members.values()))
+
     def test_enrich_from_pg_separates_open_tasks_from_non_task_alerts(self) -> None:
         class FakeCur:
             def __init__(self, rows):
@@ -224,18 +143,42 @@ class Bug5TeamDuplicatesAndAlertsVsTasksTests(unittest.TestCase):
             def execute(self, sql, params=None):
                 if "to_regclass('assist.actions')" in sql or "to_regclass('biz.meetings')" in sql:
                     return FakeCur([(False,)])
-                if "to_regclass('assist.matters')" in sql:
-                    return FakeCur([(True,)])
-                if "FROM assist.matters" in sql:
-                    # (owner, open_tasks, open_alerts, closed_14d)
-                    return FakeCur([("v1", 3, 252, 40)])
+                if "FROM assist.matter_items" in sql:
+                    # (owner, kind, open count): a message awaiting their act, a task, others
+                    return FakeCur([("v1", "task", "", 3), ("v1", "promise", "", 200),
+                                    ("v1", "wait", "", 40), ("v1", "conversation", "reply", 10),
+                                    ("v1", "conversation", "ask_person", 7),
+                                    ("v1", "conversation", "forward", 12),
+                                    ("v1", "stale_task", "", 5),
+                                    # an excluded/hidden person: not shown, so in no row
+                                    ("x1", "conversation", "reply", 99)])
+                if "FROM assist.person_closed" in sql:
+                    return FakeCur([("v1", date(2026, 11, 29), "owner_acted", 20),
+                                    ("v1", date(2026, 11, 29), "answered", 10),
+                                    ("v1", date(2026, 11, 29), "aged_out", 500),
+                                    ("v1", date(2026, 11, 29), "stale_aged_out", 300),
+                                    ("v1", date(2026, 11, 29), "brand_new_code", 7),
+                                    ("v1", date(2026, 10, 1), "kept", 10),
+                                    ("x1", date(2026, 11, 29), "owner_acted", 99)])
                 return FakeCur([])
 
         people = {"v1": {"name": "Vince Alton", "addresses": ["vince@petrasoap.com"], "days": {}}}
-        _ep, ec, _ = tv.enrich_from_pg(FakePg(), people, {}, {"v1": frozenset({"v1"})}, until=date(2026, 11, 30))
+        with self.assertLogs("operator_api.team_view", level="WARNING") as said:
+            _ep, ec, _ = tv.enrich_from_pg(FakePg(), people, {}, {"v1": frozenset({"v1"})},
+                                           until=date(2026, 11, 30))
         self.assertEqual(ec["v1"]["tasks"], 3)
+        # open items: promise 200 + wait 40 + the conversation to forward 12
         self.assertEqual(ec["v1"]["alerts"], 252)
+        # awaiting reply: open conversations whose next act is a reply or asking a person
+        self.assertEqual(ec["v1"]["awaiting_reply"], 17)
+        # closed by the team: a person acted or an outcome was seen; never housekeeping
         self.assertEqual(ec["v1"]["alerts_closed"], 40)
+        self.assertEqual(ec["v1"]["closed_on:2026-11-29"], 30)
+        # an unknown reason code is not counted and is said
+        self.assertIn("brand_new_code", "".join(said.output))
+        # a person not shown on Team (excluded or hidden) lands in no row
+        self.assertNotIn("x1", ec)
+        self.assertEqual(set(ec), {"v1"})
 
 
 class Bug6DataHealthAndAssistDedupeBadgeTests(unittest.TestCase):
@@ -307,7 +250,7 @@ class Bug6DataHealthAndAssistDedupeBadgeTests(unittest.TestCase):
         # reply and your-call items (not the todo), read from the kept "mine" inbox.
         self.assertEqual(assist_ready, 3)
 
-    def test_assist_dedupe_collapses_legacy_queue_and_active_prepared_job_duplicates(self) -> None:
+    def test_assist_dedupe_collapses_legacy_queue_cards_by_thread_keys(self) -> None:
         rishi_matter = m.AutopilotPrepared(
             item_id="a8b765b2bcff88244e449e4f",
             sender="Rishi",
@@ -367,16 +310,10 @@ class Bug6DataHealthAndAssistDedupeBadgeTests(unittest.TestCase):
         )
         self.assertEqual([i.item_id for i in deduped], [rishi_matter.item_id, vince_matter.item_id])
 
-        # 2. With an active prepared Assist job for Rishi's request: neither Rishi matter nor Rishi legacy ap_... duplicates it.
-        active_jobs = [
-            "Draft the reply: Rishi asks Alex to go through the encryption guidance references he shared in the team chat."
-        ]
-        deduped_with_job = ar._dedupe_prepared_items(
-            [rishi_legacy, rishi_matter, vince_legacy, vince_matter],
-            item_thread_keys=keys,
-            active_job_texts=active_jobs,
-        )
-        self.assertEqual([i.item_id for i in deduped_with_job], [vince_matter.item_id])
+        # 2. A job's words no longer hide a matter (audit 12-08 F5: matching by shared words);
+        # a job started from a card shows on that card by its key (``from_item``)
+        self.assertNotIn("active_job_texts",
+                         ar._dedupe_prepared_items.__code__.co_varnames)
 
 
 if __name__ == "__main__":

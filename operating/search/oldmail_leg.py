@@ -102,7 +102,8 @@ def _store_lists(sc: Any, scope: dict[str, Any], vectors: Sequence[Sequence[floa
         return [], [], {}
     dense = rt.dense(sc, own, vectors, model, n, ef_search=ef_search,
                      timeout_ms=STATEMENT_MS) if vectors else []
-    words = rt.bm25(sc, own, list(texts), n) if texts else []
+    # the store is not the box's index: its own words list, never the box's search process
+    words = rt.bm25(sc, own, list(texts), n, box_index=False) if texts else []
     ids = sorted({c for c, _ in dense} | {c for c, _ in words})
     meta = {r[0]: tuple(r[1:]) for r in sc.execute(
         "SELECT chunk_id, object_id, kind, audience_key, markings, source_handle "

@@ -47,4 +47,12 @@ fi
 /data/venv/bin/python3 -m operating.pg.comm_text apply --file "$back/rows.jsonl.gz"
 apply_rc=$?
 rm -f "$back/rows.jsonl.gz"
+# A later ExecCondition skip can replace systemd's success between alarm polls.
+# Only the unit's own runner records a completed refresh. The apply command
+# returns success after pg.commit(), even when the source had no new rows.
+if [ "$apply_rc" = 0 ] && [ -n "${INVOCATION_ID:-}" ] && [ "${SYSTEMD_EXEC_PID:-}" = "$$" ]; then
+  /data/venv/bin/python3 -m operating.ops_alarms_timers record-ok \
+    --state-dir "${PLX_STATE_DIR:-/data/plx-state}" --unit plx-comm-text.service \
+    || echo "comm_text: completion could not be recorded" >&2
+fi
 exit "$apply_rc"

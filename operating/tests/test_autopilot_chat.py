@@ -33,6 +33,11 @@ class People:
     def identity_clear(self, who: str) -> bool:
         return who not in self.barred
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
     def unit_clear(self, unit: str) -> bool:
         return unit not in self.barred_units
 

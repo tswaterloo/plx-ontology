@@ -30,7 +30,7 @@ dropped and counted. Listings carry ``completeness`` (truncation is never silent
 Lead lookup: ``find_by_number`` returns every record whose number (or
 another allowlisted number field such as ``externalDocumentNumber``) equals
 the value, with ``ambiguous`` and ``status``; it never picks one and never
-asserts identity (``integrations.bc_case_evidence`` adds the Portal caveats).
+asserts identity.
 
 Money and quantities stay exact: every JSON number (integer or not) is parsed
 as Decimal and stored as its decimal text, so one field never mixes int and

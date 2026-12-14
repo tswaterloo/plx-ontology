@@ -243,6 +243,294 @@ class MirrorTestCase(unittest.TestCase):
         return {item["key"][next(iter(item["key"]))]: item for item in result["rows"]}
 
 
+class RefreshCountTests(MirrorTestCase):
+    REL = "public.app_purchase_order"
+
+    def assert_counts(self, mirror, present, absent):
+        state = mirror._state(self.REL)
+        self.assertEqual((state["row_count"], state["absent_count"]), (present, absent))
+        physical = mirror._db.execute(
+            "SELECT COUNT(*) - COUNT(absent_since_capture), COUNT(absent_since_capture) "
+            "FROM row_current WHERE relation = ?", (self.REL,)).fetchone()
+        self.assertEqual(tuple(physical), (present, absent))
+
+    def test_incremental_replaces_runs_without_recounting_unrelated_rows(self):
+        mirror = self.mirror()
+        self.assertEqual(mirror.refresh(OPS, self.REL)["refreshed_now"], "lazy_fill")
+        self.assert_counts(mirror, 3, 0)
+        rows = self.fake.tables[self.REL]
+        rows.extend([dict(rows[0], status="second"), dict(rows[0], id="new")])
+        traced = []
+        mirror._db.set_trace_callback(traced.append)
+        result = mirror.refresh(OPS, self.REL)
+        mirror._db.set_trace_callback(None)
+        self.assertEqual(result["refreshed_now"], "incremental")
+        self.assertFalse(any("SUM(absent_since_capture" in sql for sql in traced))
+        self.assert_counts(mirror, 5, 0)
+        # A full pass repairs the duplicate, then a later incremental sees no rows.
+        rows.pop(3)
+        mirror.refresh(OPS, self.REL, full=True)
+        self.assert_counts(mirror, 4, 0)
+        rows.clear()
+        self.assertEqual(mirror.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        self.assert_counts(mirror, 4, 0)
+
+    def test_empty_incremental_recounts_stale_positive_baseline_once(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        self.fake.tables[self.REL].clear()
+        for marker_present in (False, True):
+            with self.subTest(marker_present=marker_present):
+                with mirror._write():
+                    if not marker_present:
+                        mirror._db.execute("DELETE FROM count_mark WHERE name = ?",
+                                           (f"row-count-v1:{self.REL}",))
+                    mirror._db.execute("UPDATE relation_state SET row_count = 1 WHERE relation = ?",
+                                       (self.REL,))
+                for expected in (1, 0):
+                    traced = []
+                    mirror._db.set_trace_callback(traced.append)
+                    result = mirror.refresh(OPS, self.REL)
+                    mirror._db.set_trace_callback(None)
+                    self.assertEqual(result["refreshed_now"], "incremental")
+                    self.assertEqual(sum("SUM(absent_since_capture" in sql for sql in traced),
+                                     expected)
+                    self.assert_counts(mirror, 3, 0)
+
+    def test_checkpoints_left_in_mirror_meta_move_once_and_stay_verified(self):
+        """12-13: the row-count checkpoints moved out of mirror_meta (every write there moves
+        the mirror's own change counter, so each refresh re-fingerprinted every relation).
+        A file the 12-12 code left opens with its checkpoint moved, still verified (no
+        recount), and a refresh that changed nothing moves no change counter."""
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        name = f"row-count-v1:{self.REL}"
+        value = mirror._count_mark(name)
+        self.assertIsNotNone(value)
+        with mirror._write():   # as the 12-12 code left the file
+            mirror._db.execute("INSERT INTO mirror_meta VALUES (?, ?)", (name, value))
+        mirror._db.execute("DROP TABLE count_mark")
+        reopened = self.mirror()
+        self.assertIsNone(reopened._meta(name))
+        self.assertEqual(reopened._count_mark(name), value)
+        self.assertTrue(reopened._counts_current(reopened._state(self.REL)))
+        counters = dict(reopened._db.execute("SELECT relation, n FROM relation_change"))
+        traced = []
+        reopened._db.set_trace_callback(traced.append)
+        self.assertEqual(reopened.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        reopened._db.set_trace_callback(None)
+        self.assertEqual(sum("SUM(absent_since_capture" in sql for sql in traced), 0)
+        self.assertEqual(dict(reopened._db.execute("SELECT relation, n FROM relation_change")),
+                         counters)
+        self.assert_counts(reopened, 3, 0)
+
+    def _paused_recount(self, mirror, expected):
+        def pause(_deadline):
+            saved = mirror._count_mark(f"row-recount-v1:{self.REL}")
+            return bool(saved and json.loads(saved)["present"] >= expected)
+
+        with patch.object(mirror, "_past", side_effect=pause):
+            result = mirror.refresh(OPS, self.REL)
+        self.assertEqual(result["refresh_error_code"], "sync_budget_exhausted")
+        self.assertFalse(mirror._counts_current(mirror._state(self.REL)))
+        saved = json.loads(mirror._count_mark(f"row-recount-v1:{self.REL}"))
+        self.assertEqual(saved["present"], expected)
+
+    def test_recount_resumes_twice_across_connections_without_a_writer_lock(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        self.fake.tables[self.REL].clear()
+        mirror._db.execute("DELETE FROM count_mark WHERE name = ?",
+                           (f"row-count-v1:{self.REL}",))
+        original = mirror._state(self.REL)["last_capture_id"]
+        reads = []
+        for expected in (1, 2, None):
+            worker = self.mirror(merge_batch_rows=1)
+
+            def trace(sql):
+                if "SUM(absent_since_capture" in sql:
+                    reads.append(worker._db.in_transaction)
+
+            worker._db.set_trace_callback(trace)
+            if expected is not None:
+                self._paused_recount(worker, expected)
+                self.assertEqual(mirror._state(self.REL)["last_capture_id"], original)
+            else:
+                self.assertEqual(worker.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+            worker._db.set_trace_callback(None)
+        self.assertEqual(reads, [False] * 4)  # three one-row ranges and an empty tail
+        self.assert_counts(mirror, 3, 0)
+        self.assertTrue(mirror._counts_current(mirror._state(self.REL)))
+        self.assertIsNone(mirror._count_mark(f"row-recount-v1:{self.REL}"))
+
+    def test_drain_after_last_recount_range_preserves_staged_incremental(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        previous = mirror._state(self.REL)["last_capture_id"]
+        mirror._db.execute("DELETE FROM count_mark WHERE name = ?",
+                           (f"row-count-v1:{self.REL}",))
+        rows = self.fake.tables[self.REL]
+        rows.append(dict(rows[0], id="new"))
+        ready = threading.Event()
+        prepare = mirror._prepare_counts
+
+        def drain_after_count(*args):
+            prepare(*args)
+            ready.set()
+
+        with (patch.object(mirror, "_prepare_counts", side_effect=drain_after_count),
+              patch.object(source_mirror.drain, "requested", side_effect=ready.is_set),
+              patch.object(mirror, "_merge_stage") as merge):
+            result = mirror.refresh(OPS, self.REL)
+            merge.assert_not_called()
+        self.assertEqual(result["refresh_error_code"], "sync_budget_exhausted")
+        stored = mirror._state(self.REL)
+        self.assertEqual(stored["last_capture_id"], previous)
+        self.assertTrue(mirror._counts_current(stored))
+        self.assert_counts(mirror, 3, 0)
+        pending = mirror._progress(self.REL)
+        self.assertIsNone(pending["cursor"])
+        self.assertGreater(pending["rows_received"], 0)
+        resumed = self.mirror()
+        with patch.object(resumed, "_read_page") as read:
+            self.assertEqual(resumed.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+            read.assert_not_called()
+        self.assertEqual(resumed._state(self.REL)["last_capture_id"], pending["capture_id"])
+        self.assert_counts(resumed, 4, 0)
+        self.assertIsNone(resumed._progress(self.REL))
+
+    def test_recount_discards_progress_after_a_key_scan(self):
+        mirror = self.mirror(merge_batch_rows=1)
+        mirror.refresh(OPS, self.REL)
+        mirror._db.execute("DELETE FROM count_mark WHERE name = ?",
+                           (f"row-count-v1:{self.REL}",))
+        self.fake.tables[self.REL].clear()
+        self._paused_recount(mirror, 1)
+        self.clock.advance(60)
+        self.mirror().scan_absence(OPS, self.REL)
+        self.assertEqual(mirror.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        self.assert_counts(mirror, 0, 3)
+        self.assertTrue(mirror._counts_current(mirror._state(self.REL)))
+
+    def test_key_scan_updates_only_a_verified_count_checkpoint(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        self.clock.advance(60)
+        self.fake.tables[self.REL].pop()
+        mirror.scan_absence(OPS, self.REL)
+        self.assert_counts(mirror, 2, 1)
+        self.assertTrue(mirror._counts_current(mirror._state(self.REL)))
+        with mirror._write():
+            mirror._db.execute("UPDATE relation_state SET row_count = 5 WHERE relation = ?",
+                               (self.REL,))
+        self.clock.advance(60)
+        self.fake.tables[self.REL].pop()
+        mirror.scan_absence(OPS, self.REL)
+        self.assertFalse(mirror._counts_current(mirror._state(self.REL)))
+        self.assertEqual(mirror.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        self.assert_counts(mirror, 1, 2)
+
+    def test_untrusted_count_moving_back_to_stored_totals_cannot_skip_recount(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        self.clock.advance(60)
+        self.fake.tables[self.REL].pop()
+        mirror.scan_absence(OPS, self.REL)
+        self.assert_counts(mirror, 2, 1)
+        with mirror._write():
+            mirror._db.execute(
+                "UPDATE relation_state SET row_count = 3, absent_count = 0 WHERE relation = ?",
+                (self.REL,))
+        self.clock.advance(60)
+        self.fake.tables[self.REL].pop()
+        mirror.scan_absence(OPS, self.REL)
+        # State says (2, 1) again. The physical relation now contains (1, 2).
+        self.assertFalse(mirror._counts_current(mirror._state(self.REL)))
+        self.assertEqual(mirror.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        self.assert_counts(mirror, 1, 2)
+        self.assertTrue(mirror._counts_current(mirror._state(self.REL)))
+
+    def test_incremental_counts_key_scan_committed_just_before_writer_lock(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        other = self.mirror()
+        self.clock.advance(60)
+        self.fake.tables[self.REL].pop()  # outside the incremental overlap
+        finish, begin = mirror._finish, mirror._begin
+
+        def scan_then_begin():
+            self.assertEqual(other.scan_absence(OPS, self.REL)["keys_missing"], 1)
+            begin()
+
+        def delayed(*args, **kwargs):
+            with patch.object(mirror, "_begin", side_effect=scan_then_begin):
+                return finish(*args, **kwargs)
+
+        with patch.object(mirror, "_finish", side_effect=delayed):
+            result = mirror.refresh(OPS, self.REL)
+        self.assertEqual(result["refreshed_now"], "incremental")
+        self.assert_counts(mirror, 2, 1)
+
+    def test_resumed_incremental_counts_returned_rows_once_after_rollback(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        rows = self.fake.tables[self.REL]
+        original = rows.pop(0)
+        self.clock.advance(60)
+        mirror.scan_absence(OPS, self.REL)
+        self.assert_counts(mirror, 2, 1)
+        rows.extend([original, dict(original, id="new")])
+        merge = mirror._merge_stage
+
+        def interrupted(*args, **kwargs):
+            merge(*args, **kwargs)
+            raise RuntimeError("interrupted after row writes")
+
+        with patch.object(mirror, "_merge_stage", side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, "interrupted after row writes"):
+                mirror.refresh(OPS, self.REL)
+        self.assert_counts(mirror, 2, 1)
+        self.assertIsNotNone(mirror._progress(self.REL))
+        reopened = self.mirror()
+        self.assertEqual(reopened.refresh(OPS, self.REL)["refreshed_now"], "incremental")
+        self.assert_counts(reopened, 4, 0)
+        self.assertEqual(reopened._db.execute(
+            "SELECT COUNT(*) FROM row_removal WHERE relation = ? AND until IS NOT NULL",
+            (self.REL,)).fetchone()[0], 1)
+
+    def test_incremental_missing_baseline_rolls_back_then_full_refresh_recovers(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        rows = self.fake.tables[self.REL]
+        rows.append(dict(rows[0], id="new"))
+        finish = mirror._finish
+
+        def lost_state(*args, **kwargs):
+            with patch.object(mirror, "_state", return_value=None):
+                return finish(*args, **kwargs)
+
+        with patch.object(mirror, "_finish", side_effect=lost_state):
+            with self.assertRaises(MirrorError) as failed:
+                mirror._refresh(self.REL, "plx")
+        self.assertEqual(failed.exception.code, "capture_superseded")
+        self.assert_counts(mirror, 3, 0)
+        mirror.refresh(OPS, self.REL, full=True)
+        self.assert_counts(mirror, 4, 0)
+
+    def test_full_refresh_opens_removals_only_for_new_absences(self):
+        mirror = self.mirror()
+        mirror.refresh(OPS, self.REL)
+        with patch.object(mirror, "_start_removals", wraps=mirror._start_removals) as start:
+            mirror.refresh(OPS, self.REL, full=True)
+            start.assert_not_called()
+            self.fake.tables[self.REL].pop()
+            mirror.refresh(OPS, self.REL, full=True)
+            self.assert_counts(mirror, 2, 1)
+            mirror.refresh(OPS, self.REL, full=True)
+            self.assert_counts(mirror, 2, 1)
+            start.assert_called_once()
+
+
 class FillAndRefreshTests(MirrorTestCase):
     def test_lazy_fill_pages_once_then_serves_from_mirror(self):
         mirror = self.mirror(page_size=2)
@@ -2420,6 +2708,37 @@ class PagingRunawayTests(MirrorTestCase):
                               retry_delay_seconds=0, **options)
         self.addCleanup(mirror.close)
         return mirror, release
+
+    def test_a_drain_ends_a_long_lock_wait_as_a_spent_budget_with_its_progress_kept(self):
+        # 12-11: every deploy restarted the ingest; the Portal capture never drained, waited
+        # up to 120 s on the mirror's write lock, was killed at the host's 60 s bound and
+        # never recorded, so Portal freshness stood still all day
+        from integrations import drain
+        self.addCleanup(drain.reset)
+        mirror, release = self.locking_mirror(10.0)
+        asked = threading.Timer(0.5, drain.request)
+        asked.start()
+        self.addCleanup(asked.join)
+        started = time.monotonic()
+        with patch("integrations.source_mirror.LOCK_WAIT_SLICE_SECONDS", 0.2, create=True):
+            report = mirror.sync(OPS, relations=[self.REL])
+        self.assertLess(time.monotonic() - started, 3.0)       # not the holder's 10 s
+        run = report["runs"][0]
+        self.assertEqual((run["outcome"], run["failure_class"]), ("budget_exhausted", "budget"))
+        self.assertEqual(self.db().execute(
+            "SELECT pages FROM sync_progress WHERE relation = ?", (self.REL,)).fetchone(), (1,))
+        drain.reset()
+        release[0].join()
+        again = mirror.sync(OPS, relations=[self.REL])["runs"][0]
+        self.assertEqual((again["outcome"], again["resumed"]), ("captured", True))
+
+    def test_a_drain_before_a_relation_starts_stops_the_run_there(self):
+        from integrations import drain
+        self.addCleanup(drain.reset)
+        _numbered(self.fake, self.REL, 9)
+        drain.request()
+        run = self.mirror(page_size=3).sync(OPS, relations=[self.REL])["runs"][0]
+        self.assertEqual((run["outcome"], run["failure_class"]), ("budget_exhausted", "budget"))
 
     def test_a_lock_held_past_the_allowance_fails_the_relation_as_store_busy(self):
         mirror, release = self.locking_mirror(1.5)

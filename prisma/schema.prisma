@@ -2,7 +2,7 @@
 // Source: the production structure (a structure-only dump restored into a
 // throwaway cluster), which equals operating/pg/migrations plus
 // PRODUCTION_ONLY_INDEXES in tools/gen_prisma.py.
-// Migrations: sha256 c4e84841b100b427fe9a55b83ef29d224f33f636feb39fe99983345f1a88bddf (operating/pg/migrations).
+// Migrations: sha256 b706de387a3a219ca6f520f9197715ac80fa151de7ddc2493744788e0a8bffe1 (operating/pg/migrations).
 // The Workbench does not use Prisma Client: this file describes the database for
 // readers who know Prisma. Reads go through operating/ (docs/data-model.md).
 //
@@ -53,6 +53,7 @@
 //   ontology.applied_owned_seq_seq
 //   ontology.change_cycles_cycle_id_seq
 //   ontology.change_feed_seq_seq
+//   ontology.document_reading_undo_seq_seq
 //   ontology.link_marks_dirty_seq_seq
 //   ontology.link_rows_row_no
 //   ontology.link_skeletons_id
@@ -164,6 +165,63 @@ model chunk_words {
   chunk    text_chunks             @relation("chunk_words_chunk", fields: [chunk_id], references: [chunk_id])
 
   @@index([words], map: "chunk_words_words", type: Gin)
+  @@schema("ontology")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// check document_object_types_confidence_check: CHECK ((confidence = ANY (ARRAY['high'::text, 'medium'::text, 'low'::text])))
+model document_object_types {
+  object_id  String   @id
+  held_as    String
+  read_as    String
+  doc_key    String
+  confidence String
+  run_id     String
+  at         DateTime @db.Timestamptz(6)
+
+  @@index([doc_key], map: "document_object_types_by_doc")
+  @@index([run_id], map: "document_object_types_by_run")
+  @@schema("ontology")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// check document_reading_undo_what_check: CHECK ((what = ANY (ARRAY['object_type'::text, 'own_issued_retired'::text])))
+model document_reading_undo {
+  run_id   String
+  what     String
+  row_data Json
+  at       DateTime @default(now()) @db.Timestamptz(6)
+  seq      BigInt   @id @default(autoincrement())
+
+  @@index([run_id, what], map: "document_reading_undo_by_run")
+  @@schema("ontology")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// check document_readings_check: CHECK (((status <> 'ok'::text) OR ((record_type IS NOT NULL) AND (kind IS NOT NULL) AND (confidence IS NOT NULL))))
+/// check document_readings_confidence_check: CHECK ((confidence = ANY (ARRAY['high'::text, 'medium'::text, 'low'::text])))
+/// check document_readings_route_check: CHECK ((route = ANY (ARRAY['local'::text, 'escalated'::text])))
+/// check document_readings_status_check: CHECK ((status = ANY (ARRAY['ok'::text, 'failed'::text])))
+model document_readings {
+  doc_key       String   @id
+  read_ver      Int
+  status        String
+  reason        String?
+  model         String
+  route         String
+  kind          String?
+  record_type   String?
+  issuer        Json?
+  recipient     Json?
+  parties       Json?
+  about         Json?
+  confidence    String?
+  why           String?
+  held_as       String[]
+  text_chars    Int
+  local_reading Json?
+  read_at       DateTime @db.Timestamptz(6)
+
   @@schema("ontology")
 }
 
@@ -946,6 +1004,26 @@ model vector_mode {
   changed_at DateTime @default(now()) @db.Timestamptz(6)
 
   @@schema("search")
+}
+
+view document_reading_of {
+  object_id  String?
+  held_as    String?
+  read_as    String?
+  supersedes Boolean?
+  confidence String?
+  kind       String?
+  issuer     Json?
+  recipient  Json?
+  parties    Json?
+  about      Json?
+  why        String?
+  model      String?
+  route      String?
+  read_at    DateTime? @db.Timestamptz(6)
+  doc_key    String?
+
+  @@schema("ontology")
 }
 
 view links {

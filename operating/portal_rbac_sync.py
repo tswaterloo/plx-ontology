@@ -1,7 +1,7 @@
 """Portal RBAC L1-L5 live feed sync client (rbac-plan.md §2-§3).
 
 Fetches ``GET /api/internal/mc/people`` using ``PLX_PORTAL_PEOPLE_URL`` and
-``PLX_PORTAL_PEOPLE_TOKEN`` (never hardcoding URLs or tokens), normalizes each person's
+``PLX_PORTAL_PEOPLE_TOKEN`` (both required), normalizes each person's
 Portal RBAC fields (``access_level`` L1-L5, Entra binding, ``department_memberships``,
 ``access_scopes``, ``policy_denies``, ``mrp_*``, ``authz_version``), and atomically writes
 the existing ``plx-portal-access-snapshot/v1`` file with real ``accessLevel`` populated.
@@ -23,13 +23,16 @@ import sys
 import tempfile
 from typing import Any, Callable, Mapping, Optional, Sequence
 import urllib.error
-import urllib.request
 
+from integrations import http
 from operating import employee_permissions as ep
 from operating import employee_permissions_portal as portal
 
 PORTAL_PEOPLE_URL_ENV = "PLX_PORTAL_PEOPLE_URL"
 PORTAL_PEOPLE_TOKEN_ENV = "PLX_PORTAL_PEOPLE_TOKEN"
+# Portal's mc-people.ts limits this privileged feed to its canonical production
+# origin. Pin the entire destination before building the bearer header, with no fallback.
+PORTAL_PEOPLE_ENDPOINT = "https://www.plxcustomer.io/api/internal/mc/people"
 DEFAULT_MAX_AGE_MINUTES = 30.0
 FUTURE_SKEW_MINUTES = 5.0
 HTTP_TIMEOUT_SECONDS = 15.0
@@ -349,44 +352,49 @@ def fetch_portal_people(
     url: Optional[str] = None,
     token: Optional[str] = None,
     timeout: float = HTTP_TIMEOUT_SECONDS,
-    opener: Optional[Callable[[urllib.request.Request, float], bytes]] = None,
+    opener: Optional[Callable[[http.Request, float], bytes]] = None,
 ) -> Any:
     """Fetch ``GET /api/internal/mc/people`` using ``PLX_PORTAL_PEOPLE_URL`` + ``PLX_PORTAL_PEOPLE_TOKEN``."""
-    resolved_url = (url if url is not None else os.environ.get(PORTAL_PEOPLE_URL_ENV, "")).strip()
+    resolved_url = url if url is not None else os.environ.get(PORTAL_PEOPLE_URL_ENV, "")
     resolved_token = (token if token is not None else os.environ.get(PORTAL_PEOPLE_TOKEN_ENV, "")).strip()
-    if not resolved_url:
+    if not resolved_url.strip():
         raise PortalRbacSyncError("portal_people_url_missing", f"{PORTAL_PEOPLE_URL_ENV} is not set")
     if not resolved_token:
         raise PortalRbacSyncError("portal_people_token_missing", f"{PORTAL_PEOPLE_TOKEN_ENV} is not set")
 
-    req = urllib.request.Request(
-        resolved_url,
-        method="GET",
-        headers={
-            "Authorization": f"Bearer {resolved_token}",
-            "Accept": "application/json",
-            "User-Agent": "plx-workbench-rbac-sync/1",
-        },
-    )
+    if resolved_url != PORTAL_PEOPLE_ENDPOINT:
+        raise PortalRbacSyncError("portal_people_url_invalid")
+    if not resolved_token.isascii() or not resolved_token.isprintable():
+        raise PortalRbacSyncError("portal_people_token_invalid")
+
     try:
-        if opener is not None:
-            raw_bytes = opener(req, timeout)
-        else:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
-                status = getattr(resp, "status", 200)
-                if status != 200:
-                    raise PortalRbacSyncError(f"portal_people_http_{status}")
-                raw_bytes = resp.read()
-    except PortalRbacSyncError:
-        raise
+        raw_bytes = http.get_https_bytes(
+            resolved_url,
+            {
+                "Authorization": f"Bearer {resolved_token}",
+                "Accept": "application/json",
+                "User-Agent": "plx-workbench-rbac-sync/1",
+            },
+            timeout_seconds=timeout,
+            opener=opener,
+        )
+    except http.SourceHttpError as exc:
+        raise PortalRbacSyncError(f"portal_people_http_{exc.status}") from None
+    except http.SourceResponseTooLarge:
+        raise PortalRbacSyncError("portal_people_response_too_large") from None
+    except http.SourceUnavailable:
+        raise PortalRbacSyncError("portal_people_invalid_response") from None
+    except ValueError:
+        raise PortalRbacSyncError("portal_people_request_invalid") from None
     except urllib.error.HTTPError as exc:
+        exc.close()
         raise PortalRbacSyncError(f"portal_people_http_{exc.code}") from None
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise PortalRbacSyncError(f"portal_people_network_error:{type(exc).__name__}") from None
 
     try:
         return json.loads(raw_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise PortalRbacSyncError(f"portal_people_invalid_json:{type(exc).__name__}") from None
 
 
@@ -396,7 +404,7 @@ def sync_portal_people(
     url: Optional[str] = None,
     token: Optional[str] = None,
     timeout: float = HTTP_TIMEOUT_SECONDS,
-    opener: Optional[Callable[[urllib.request.Request, float], bytes]] = None,
+    opener: Optional[Callable[[http.Request, float], bytes]] = None,
     now: Optional[datetime] = None,
     audit_log_path: Optional[str | Path] = None,
 ) -> SyncResult:

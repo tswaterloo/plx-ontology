@@ -3,8 +3,8 @@
 import { shouldSkipPrefetch } from "./api";
 import { onSessionReset } from "./session-cache";
 
-/** Debounce before hover intent triggers a background prefetch (a quick pass-over costs nothing). */
-export const HOVER_PREFETCH_MS = 250;
+/** Debounce before hover intent triggers a background prefetch (fast pass-overs cost 0; real hovers warm before click). */
+export const HOVER_PREFETCH_MS = 85;
 
 const timers = new Map<string, ReturnType<typeof setTimeout>>();
 

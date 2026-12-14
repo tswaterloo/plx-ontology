@@ -34,6 +34,8 @@ import {
   isNonMetricColumn,
   isRecordNumber,
   openRecordByNumber,
+  isUnmatched,
+  useUnmatchedVersion,
   stripFocusPrefix,
 } from "./answer-format";
 import { isLookupMetadataTable } from "./ask-answer-helpers";
@@ -53,6 +55,7 @@ import { AnswerStateCards } from "./answer-state-cards";
 import { ChartView, type AskChart, type ChartReference } from "./charts/chart-view";
 import { chartToTable, fileName, toCsv } from "./charts/export";
 import { openHref as openInTab } from "@/lib/api-links";
+import { useLater } from "@/lib/use-later";
 
 export { isLookupMetadataTable };
 
@@ -1007,6 +1010,15 @@ export function spacedName(name: string): string {
   return name.replace(/\(\s*\(/g, "(").replace(/([A-Za-z.])\s*\((?=[A-Za-z])/g, "$1 (");
 }
 
+const DAY_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A calendar day as people read it ("27 Nov 2026", as the evidence says rows); anything else as given. */
+function saidDay(v: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(v.trim());
+  if (!m || +m[2] < 1 || +m[2] > 12) return v;
+  return `${+m[3]} ${DAY_MONTHS[+m[2] - 1]} ${m[1]}`;
+}
+
 function extractTimeline(
   answer: Answer | undefined,
   table: NormalizedTable | null,
@@ -1087,6 +1099,12 @@ function extractTimeline(
     }
   };
 
+  // the record numbers dated evidence items stand for (their titles: "Purchase order PO5483 · ...")
+  const evidenceNumbers = new Set(
+    evidence
+      .filter((it) => (it.when ?? "").trim())
+      .flatMap((it) => it.title.split(/[\s·,]+/).filter(isRecordNumber).map((w) => w.toLowerCase())),
+  );
   if (table && table.rows.length > 0) {
     const hasValidDate = (ci: number) => table.rows.some((r) => parseDateMs(r[ci]) !== null);
     let dateColIdx = table.columns.findIndex(
@@ -1109,7 +1127,7 @@ function extractTimeline(
           .map((col, ci) =>
             ci === dateColIdx || ci === labelColIdx || row[ci] == null
               ? ""
-              : `${colLabel(stripMarkdownEmphasis(col))}: ${stripMarkdownEmphasis(formatCellValue(row[ci], col))}`,
+              : `${colLabel(stripMarkdownEmphasis(col))} ${saidDay(stripMarkdownEmphasis(formatCellValue(row[ci], col)))}`,
           )
           .filter(Boolean)
           .slice(0, 4)
@@ -1129,6 +1147,9 @@ function extractTimeline(
             break;
           }
         }
+        // a record the answer's evidence also lists is said once, as the evidence says it
+        // (its row in words, ``ask_evidence._row_snapshot``)
+        if (recordRef && evidenceNumbers.has(recordRef.value.toLowerCase())) return;
         pushUnique({
           id: `row-${idx}`,
           dateRaw: String(rawDate),
@@ -1185,7 +1206,7 @@ function extractTimeline(
             }),
           )
         : null;
-    const openUrl = ext ?? safeHref(item.open_url) ?? safeHref(fallbackExact) ?? null;
+    const openUrl = item.can_open === false ? null : ext ?? safeHref(item.open_url) ?? safeHref(fallbackExact) ?? null;
     // an event names its party: the item's own, else the name the answer's rows give its code
     const code = (item.who ? null : extractRecordIdentity({ handle: item.handle, system: item.system, label: item.kind, title: item.title, who: item.who }).partyCode)?.trim().toUpperCase();
     const named = code ? partyNames.get(code) : undefined;
@@ -1406,6 +1427,9 @@ export function AskDisplaySwitcher({
   priorEvidence,
   className,
 }: AskDisplaySwitcherProps) {
+  const later = useLater();
+  // a number found to match no record is plain text from then on (``markUnmatched``)
+  useUnmatchedVersion();
   const { openRecord } = useW();
   const [internalView, setInternalView] = React.useState<AskDisplayFormatId>(defaultView);
   React.useEffect(() => {
@@ -1516,16 +1540,8 @@ export function AskDisplaySwitcher({
   }, [tableFilter]);
 
   const chartMetricCols = React.useMemo(() => getChartableNumericColumns(table), [table]);
-  // rows that are records chart only as readings over time (dots by date, the headline's metric)
-  const readingsEarly = React.useMemo(
-    () => ((answer?.charts ?? []).length > 0 ? null : readingsChart(table, answer, chartMetricCol)),
-    [answer, chartMetricCol, table],
-  );
-  const readingsMetric = readingsEarly?.metric ?? null;
   const activeMetricCol =
-    readingsMetric != null
-      ? readingsMetric
-      : chartMetricCol != null && chartMetricCols.includes(chartMetricCol)
+    chartMetricCol != null && chartMetricCols.includes(chartMetricCol)
       ? chartMetricCol
       : table && chartMetricCols.length > 0
         ? defaultMetricColumn(table, chartMetricCols)
@@ -1616,16 +1632,13 @@ export function AskDisplaySwitcher({
   );
   const effectiveChartKind: SwitcherChartKind = chartKindOverride ?? autoChartKind;
 
-  // rows that are records chart only as readings over time (dots by date, the headline's metric)
-  const readings = readingsEarly;
+  // a chart is one the answer drew (``answer.charts``: the model chose to make it); the app
+  // never makes one from a table's rows (owner 12-09: charts nobody asked for)
   const activeChart: AskChart | null = React.useMemo(() => {
-    if (baseServerChart) {
-      if (chartKindOverride === null) return baseServerChart;
-      return applyChartKindOverride(baseServerChart, chartKindOverride);
-    }
-    if (readings) return readings.chart;
-    return deriveChart(table, effectiveChartKind, activeMetricCol);
-  }, [activeMetricCol, baseServerChart, chartKindOverride, effectiveChartKind, readings, table]);
+    if (!baseServerChart) return null;
+    if (chartKindOverride === null) return baseServerChart;
+    return applyChartKindOverride(baseServerChart, chartKindOverride);
+  }, [baseServerChart, chartKindOverride]);
 
   const availableChartKinds = React.useMemo(() => {
     const hasMultiSeries =
@@ -1658,7 +1671,7 @@ export function AskDisplaySwitcher({
     const csv = toCsv(table.columns, filteredAndSortedRows);
     if (await copyText(csv)) {
       setCopiedCsv(true);
-      setTimeout(() => setCopiedCsv(false), 1800);
+      later(() => setCopiedCsv(false), 1800);
     }
   };
 
@@ -1715,7 +1728,7 @@ export function AskDisplaySwitcher({
   // a chart the answer drew always shows; one made here from the table only when its rows are
   // groups to compare (one row per invoice or order is a list, not a chart: 12-05 owner)
   const groupedRows = Boolean(table && !rowsAreRecords(table));
-  const canShowChart = serverCharts.length > 0 || Boolean(readings) || Boolean(activeChart && table && !rowsAreRecords(table));
+  const canShowChart = serverCharts.length > 0;
   const canShowCards = totalCardCount > 0;
   const canShowTimeline = timelineItems.length > 0;
   const canShowEvidence =
@@ -1783,6 +1796,7 @@ export function AskDisplaySwitcher({
   const embedded = briefContent !== undefined;
 
   const openEvidenceItem = (item: EvidenceItem) => {
+    if (item.can_open === false) return;
     const ext = safeHref(item.external_url) ?? (item.handle.startsWith("https://") ? safeHref(item.handle) : null);
     if (ext) {
       openInTab(ext);
@@ -2223,7 +2237,7 @@ export function AskDisplaySwitcher({
                       activeChart.series?.[0]?.name,
                       activeChart.x,
                     );
-                    const finding = readings ? readings.finding : chartFinding(activeChart);
+                    const finding = chartFinding(activeChart);
                     return (
                       <div className="min-w-0">
                         <p
@@ -2291,7 +2305,7 @@ export function AskDisplaySwitcher({
                         )}
                       </div>
                     )}
-                    {!readings && (<div className="relative">
+                    {(<div className="relative">
                       <button
                         type="button"
                         aria-haspopup="menu"
@@ -2342,7 +2356,7 @@ export function AskDisplaySwitcher({
                     </div>)}
                   </div>
                 </div>
-                <ChartView chart={activeChart} reference={readings?.reference ?? undefined} peakExplained={!readings && chartFinding(activeChart) !== null} />
+                <ChartView chart={activeChart} peakExplained={chartFinding(activeChart) !== null} />
                 {((serverCharts.length === 0 && chartMetricCols.length > 6) ||
                   (typeof activeChart.rows === "number" &&
                     typeof activeChart.shown === "number" &&
@@ -2423,7 +2437,9 @@ export function AskDisplaySwitcher({
                   <>
                     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                       {visibleTableCards.map((row, idx) => {
-                        const rowTarget = findRowRecordTarget(table, row, subjects);
+                        const found = findRowRecordTarget(table, row, subjects);
+                        // a number the shell found no record for opens nothing: the card is not a link
+                        const rowTarget = found?.kind === "number" && isUnmatched(found.value) ? null : found;
                         const isExpanded = Boolean(expandedCards[idx]);
                         const shownCols = isExpanded ? [...cardColumns, ...hiddenCardColumns] : cardColumns;
                         const canClickCard = Boolean(rowTarget || hiddenCardColumns.length > 0);
@@ -2594,6 +2610,7 @@ export function AskDisplaySwitcher({
                               </button>
                             ) : (
                               <Link
+                                prefetch={false}
                                 href={wi.openUrl}
                                 className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
                               >
@@ -2630,11 +2647,12 @@ export function AskDisplaySwitcher({
                       <article
                         key={`${item.handle}-${idx}`}
                         data-testid={`display-card-${idx}`}
-                        onClick={(e) => {
+                        onClick={item.can_open === false ? undefined : (e) => {
                           if ((e.target as HTMLElement | null)?.closest("a, button")) return;
                           openEvidenceItem(item);
                         }}
-                        className="flex cursor-pointer flex-col justify-between gap-2 rounded-lg border border-border bg-surface/50 p-3 transition-colors hover:border-border-strong hover:bg-surface/80"
+                        className={cn("flex flex-col justify-between gap-2 rounded-lg border border-border bg-surface/50 p-3",
+                          item.can_open !== false && "cursor-pointer transition-colors hover:border-border-strong hover:bg-surface/80")}
                       >
                         <div className="space-y-1">
                           <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -2658,7 +2676,9 @@ export function AskDisplaySwitcher({
                           )}
                         </div>
                         <div className="flex items-center justify-end gap-2 pt-0.5">
-                          {extHref ? (
+                          {item.can_open === false ? (
+                            <span className="text-[11.5px] text-muted">{item.no_link}</span>
+                          ) : extHref ? (
                             <a
                               href={extHref}
                               target="_blank"
@@ -2720,6 +2740,7 @@ export function AskDisplaySwitcher({
                       </button>
                       {safeSubHref && (
                         <Link
+                          prefetch={false}
                           href={safeSubHref}
                           title="Open full page"
                           aria-label={`Open full page for ${sub.label}`}
@@ -2787,8 +2808,8 @@ export function AskDisplaySwitcher({
                               const tid = `timeline-open-${item.id}`;
                               if (item.external && safeUrl) return <a href={safeUrl} target="_blank" rel="noopener noreferrer" data-testid={tid} className={cls}>{inner}</a>;
                               if (internalSheet) return <button type="button" data-testid={tid} onClick={() => openRecord(internalSheet.handle, internalSheet.page)} className={cls}>{inner}</button>;
-                              if (safeUrl) return <Link href={safeUrl} data-testid={tid} className={cls}>{inner}</Link>;
-                              if (item.recordRef) return <button type="button" data-testid={tid} onClick={() => openRecordByNumber(item.recordRef!.value, item.recordRef!.kind)} className={cls}>{inner}</button>;
+                              if (safeUrl) return <Link prefetch={false} href={safeUrl} data-testid={tid} className={cls}>{inner}</Link>;
+                              if (item.recordRef && !isUnmatched(item.recordRef.value)) return <button type="button" data-testid={tid} onClick={() => openRecordByNumber(item.recordRef!.value, item.recordRef!.kind)} className={cls}>{inner}</button>;
                               return null;
                             })()}
                           </div>
@@ -2812,10 +2833,10 @@ export function AskDisplaySwitcher({
                               {item.title}
                             </button>
                           ) : safeUrl ? (
-                            <Link href={safeUrl} className="hover:text-accent hover:underline">
+                            <Link prefetch={false} href={safeUrl} className="hover:text-accent hover:underline">
                               {item.title}
                             </Link>
-                          ) : item.recordRef ? (
+                          ) : item.recordRef && !isUnmatched(item.recordRef.value) ? (
                             <button
                               type="button"
                               onClick={() => openRecordByNumber(item.recordRef!.value, item.recordRef!.kind)}
@@ -2893,6 +2914,7 @@ export function AskDisplaySwitcher({
                         </button>
                         {safeSubHref && (
                           <Link
+                            prefetch={false}
                             href={safeSubHref}
                             title="Open full page"
                             aria-label={`Open full page for ${sub.label}`}
@@ -2977,16 +2999,6 @@ export function AskDisplaySwitcher({
                         <p className="text-[12px] leading-5 text-muted" data-testid="data-read-conditions">
                           {sentence(conditionsClause(ct.work?.said))}
                         </p>
-                      )}
-                      {ct.query && (
-                        <details className="text-[11.5px]">
-                          <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                            Inspect SQL
-                          </summary>
-                          <pre className="mt-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/70 bg-bg px-3 py-2 font-mono text-[11px] leading-relaxed text-muted">
-                            {ct.query}
-                          </pre>
-                        </details>
                       )}
                     </div>
                   );

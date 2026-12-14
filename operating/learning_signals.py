@@ -199,11 +199,74 @@ def _body(st: Any, oid: str) -> Optional[str]:
         return None
 
 
+_PARTICIPANT_KEYS = ("sender", "from", "to", "cc", "bcc", "to_addresses", "cc_addresses",
+                     "attendees", "organizer", "members", "participants", "mailbox", "owner")
+
+
+def _tuning(people: Any) -> Any:
+    """The exclusion as a learning run applies it (business rule 2026-11-21): a participant it
+    does not clear bars the item."""
+    return people.for_tuning()
+
+
+def participants_of(*rows: Mapping[str, Any]) -> tuple[str, ...]:
+    """EVERY identity an event names (sender, To, Cc, Bcc, attendees, members, any shape):
+    what ``Signal.people`` holds, so the learning bar (``Signal.cleared``) sees a partner who
+    only took part in the thread, not the sender alone (business rule 2026-11-21)."""
+    from .excluded_people import _GUID, strings
+    found: dict[str, None] = {}
+    for row in rows:
+        for key in _PARTICIPANT_KEYS:
+            for v in strings(row.get(key)) if isinstance(row, Mapping) else ():
+                v = v.strip().lower()
+                if "@" in v or _GUID.match(v):
+                    found[v] = None
+    return tuple(found)
+
+
+def thread_participants(st: Any, people: Any, conversations: Iterable[str]
+                        ) -> dict[str, tuple[str, ...]]:
+    """conversation -> every identity on any message of it (mail: sender, To, Cc; a Teams
+    chat: its captured members), read in one pass; learning bars an item whose thread names
+    a partner anywhere."""
+    from . import autopilot_records as ar
+    from . import proactive_threads as pt
+    convs = {c for c in conversations if c}
+    out: dict[str, tuple[str, ...]] = {}
+    mail = {c for c in convs if not c.startswith("teams:")}
+    members: dict = {}
+    if mail:
+        try:
+            members = pt._members(st, mail, True)
+        except Exception:  # noqa: BLE001 - no word index (Postgres): matched by value
+            members = pt._members(st, mail, False)
+    every = sorted({o for c in mail for o in members.get(c, ())})
+    rows: dict = {}
+    for start in range(0, len(every), 2000):
+        rows.update(ar._read(st, every[start:start + 2000],
+                             ("sender", "to_addresses", "cc_addresses")))
+    for c in mail:
+        got = []
+        for oid in members.get(c, ()):
+            r = rows.get(oid) or {}
+            got += list(ar._addresses(ar._v(r, "sender")) or [])
+            got += list(ar._addresses(ar._v(r, "to_addresses")) or [])
+            got += list(ar._addresses(ar._v(r, "cc_addresses")) or [])
+        out[c] = tuple(dict.fromkeys(a.lower() for a in got))
+    chats = getattr(people, "chat_members", None) or {}
+    for c in convs - mail:
+        out[c] = tuple(str(m).lower() for m in chats.get(c[len("teams:chat:"):], ()) or ())
+    return out
+
+
 def item_signals(items: Iterable[Mapping[str, Any]], events: Mapping[str, Mapping[str, Any]],
                  *, reply_of: Callable[[Mapping[str, Any], Mapping[str, Any]],
                                        Optional[tuple[str, str, str]]],
-                 now: datetime, left_hours: float = LEFT_HOURS) -> list[L.Signal]:
-    """Signals of prepared items (module doc). ``reply_of(item, event)``: the owner's reply
+                 now: datetime, left_hours: float = LEFT_HOURS,
+                 thread_people: Optional[Mapping[str, tuple[str, ...]]] = None
+                 ) -> list[L.Signal]:
+    """Signals of prepared items (module doc). ``Signal.people`` holds every participant of
+    the event and of its thread (``participants_of``, ``thread_participants``). ``reply_of(item, event)``: the owner's reply
     (id, at, text) in the item's thread, or None."""
     out: list[L.Signal] = []
     for item in items:
@@ -219,7 +282,10 @@ def item_signals(items: Iterable[Mapping[str, Any]], events: Mapping[str, Mappin
         conv = str(event.get("conversation_id") or "")
         if conv:
             base["thread"] = L.digest("thread", conv)[:16]
-        people = (sender.lower(),) if "@" in sender else ()
+        people = tuple(dict.fromkeys((
+            *((sender.lower(),) if "@" in sender else ()),
+            *participants_of(event, happened),
+            *((thread_people or {}).get(conv, ())))))
         texts = (str(event.get("subject") or happened.get("subject") or ""),)
         draft, channel = _draft_body(work)
         reply = None
@@ -314,7 +380,9 @@ def from_queue(queue_path: Path, st: Any, people: Any, *, now: datetime
             return chats.get(teams_want(item, event))
         return found.get(want(item, event))
 
-    return item_signals(items, events, reply_of=reply_of, now=now)
+    convs = {str(e.get("conversation_id") or "") for e in events.values()}
+    return item_signals(items, events, reply_of=reply_of, now=now,
+                        thread_people=thread_participants(st, people, convs))
 
 
 def from_reply_drafts(kept_path: Path, st: Any, people: Any) -> list[L.Signal]:
@@ -335,7 +403,8 @@ def from_reply_drafts(kept_path: Path, st: Any, people: Any) -> list[L.Signal]:
     rows: dict[str, Any] = {}
     for start in range(0, len(ids), 2000):
         rows.update(ar._read(st, ids[start:start + 2000],
-                             ("conversation_id", "sent_at", "sender", "subject")))
+                             ("conversation_id", "sent_at", "sender", "subject",
+                              "to_addresses", "cc_addresses")))
     wants: dict[tuple[str, str], tuple[str, str, frozenset]] = {}
     for k in kept:
         r = rows.get(k["object_id"]) or {}
@@ -344,6 +413,7 @@ def from_reply_drafts(kept_path: Path, st: Any, people: Any) -> list[L.Signal]:
         if conv and at and mine:
             wants[(k["owner"], k["object_id"])] = (conv, at, mine)
     found = replies_in_threads(st, wants.values())
+    threads = thread_participants(st, people, {w[0] for w in wants.values()})
     out: list[L.Signal] = []
     for k in kept:
         want = wants.get((k["owner"], k["object_id"]))
@@ -358,7 +428,11 @@ def from_reply_drafts(kept_path: Path, st: Any, people: Any) -> list[L.Signal]:
         out.append(L.Signal(
             kind="draft_sent", person=str(k["owner"]), at=at,
             ref=f"assist:{L.digest(k['owner'], k['object_id'])[:24]}",
-            people=(sender,) if "@" in sender else (), texts=(subject,),
+            people=tuple(dict.fromkeys((
+                *((sender,) if "@" in sender else ()),
+                *(a.lower() for f in ("to_addresses", "cc_addresses")
+                  for a in ar._addresses(ar._v(r, f)) or ()),
+                *threads.get(want[0] if want else "", ())))), texts=(subject,),
             data={"autopilot": "assistant", "channel": "mail",
                   "sender": L.sender_key(sender), "message": k["object_id"],
                   "thread": L.digest("thread", want[0])[:16] if want else None,
@@ -457,7 +531,7 @@ def collect(state_dir: Path, *, store: Optional[str] = None, source: Optional[st
         try:
             from . import autopilot as ap
             from . import proactive_engine as pe
-            people = pe._people(Path(store))
+            people = _tuning(pe._people(Path(store)))
             st = ap._store(store, source)
             try:
                 got = from_queue(queue, st, people, now=now)
@@ -477,7 +551,7 @@ def collect(state_dir: Path, *, store: Optional[str] = None, source: Optional[st
         try:
             from . import autopilot as ap
             from . import proactive_engine as pe
-            people = pe._people(Path(store))
+            people = _tuning(pe._people(Path(store)))
             st = ap._store(store, source)
             try:
                 got = from_reply_drafts(kept, st, people)

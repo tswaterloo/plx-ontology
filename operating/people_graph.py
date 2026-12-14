@@ -28,28 +28,23 @@ to a conversation the reader may not read is never formed, not even counted.
 * An external address (a domain outside the tenant's) is a counterpart, never a person of
   ours; F19 reads it to match the party.
 
-**People exclusion, fail closed.** Every observed identity passes the people guard
-(``integrations.people_exclusion``) before it may name a person: an object id is decided by the
-guard; an address through the object ids the captured directory records beside it (and the
-capture's own exclusion: ``MailCaptureStore.withheld_mailboxes``, the guard and the
-department deny list), else by a guard bound to the tenant directory; an address in a tenant
-domain nothing can decide, a name the guard cannot decide, and everything while the guard is
-unavailable are withheld. A record naming a withheld identity in any role (a message an
-excluded person sent or is addressed or copied on, an approval they decided) is withheld
-whole, as the capture drops such a message: it forms no person, no lead and no count, and
-every plan entry of that record leaves the answer (``withhold``: the executor drops those
-entries), so an excluded person never appears in the answer. A name alone that matches no
-cleared person withholds its own entry. Only undecided
-identities (never excluded ones) add the gap ``participants_not_cleared``, which names no
-count and makes the answer partial (the withheld record may be the latest message or another
-role).
+**People exclusion (business rule 2026-11-21).** Who merely took part in a record (sent, received
+or was copied on a message, decided an approval, was in a chat) is never withheld: an excluded
+person resolves as the person they are, and a tenant address no captured mailbox holds is a
+tenant person by address (``tenant_address``). Only an unreadable people exclusion
+(everything is then withheld, fail closed), an address two mailboxes share or a malformed one
+(``undecided``) keeps a record out: it forms no person, no lead and no count, and every plan
+entry of that record leaves the answer (``withhold``). A name alone that matches no person
+withholds its own entry. Undecided identities add the gap ``participants_undecided``, which
+names no count and makes the answer partial. A person's OWN mailbox stays private to staff
+at the mailbox gate, not here.
 
 **Teams conversations.** A chat the plan reached (the chat of a message naming the record,
 ``TeamsChatMessage.in_chat``) names its participants (``TeamsChat.participants``, identity
 ``teams_members``): each is resolved by its Entra object id, the shared key, its display name
 read beside it. The chat is gated per conversation unit like its messages, so a reader who
-cannot read it never reaches its participants; a chat naming a participant the exclusion
-withholds or cannot clear is withheld whole (decision item 4). Channels are not read for
+cannot read it never reaches its participants; a chat naming a participant that cannot be
+resolved to one person is withheld whole (decision item 4). Channels are not read for
 participants: a channel's membership is its team's, often everyone.
 
 **Answer (F18, engine ``people_on_record``).** Up to ``MAX_PEOPLE`` people, ranked by what
@@ -140,32 +135,21 @@ def _lower(value: Any) -> str | None:
 
 
 class PeopleDirectory:
-    """The captured directory under the people exclusion (module doc).
+    """The captured directory (module doc): who an observed identity is.
 
-    ``guard``: the host's ``PeopleExclusion``. ``mailboxes``: the captured mailbox rows
-    (``mailbox_id``, ``upn``, ``identities``: the JSON list or a list). ``withheld``: the
-    mailbox ids the capture's own exclusion withholds now (None: every one, the capture could
-    not decide). ``internal_domains``: the tenant's mail domains beside those of the captured
-    mailboxes. ``address_guard``: a zero-argument callable returning a guard bound to the
-    tenant directory (or None), asked only for a tenant address no mailbox holds.
-    ``tenant_withheld``: digest -> kind of every address the tenant holds that its listing
-    does not clear as one person's (``people_exclusion.mail_capture_tenant_withheld``; None:
-    not recorded recently). Without a bound guard, a tenant-domain address is then decided by
-    the recorded listing (``guard.decides``), and one neither the listing nor that record
-    holds is an address the tenant does not hold at all (a former employee's, a removed
-    alias): no current person of ours, so it withholds nothing."""
+    ``guard``: the host's ``PeopleExclusion``; it only says whether the exclusion can be
+    read at all (``unavailable``: nothing resolves). Who merely took
+    part in a message, meeting or chat is never withheld, so an excluded person resolves as
+    the person they are; their own mailbox is kept from staff by the mailbox gate, not here.
+    ``mailboxes``: the captured mailbox rows (``mailbox_id``, ``upn``, ``identities``: the
+    JSON list or a list). ``internal_domains``: the tenant's mail domains beside those of the
+    captured mailboxes. A tenant-domain address no mailbox holds is a tenant person by
+    address only (``verified`` ``tenant_address``); an identity two mailboxes record, or a
+    malformed one, is ``undecided``."""
 
     def __init__(self, guard: Any, mailboxes: Iterable[Mapping[str, Any]] = (), *,
-                 withheld: Iterable[str] | None = (), internal_domains: Iterable[str] = (),
-                 address_guard: Callable[[], Any] | None = None,
-                 tenant_withheld: Mapping[str, str] | None = None) -> None:
+                 internal_domains: Iterable[str] = ()) -> None:
         self.guard = guard
-        self._tenant_withheld = tenant_withheld
-        self._address_guard = address_guard
-        self._bound: Any = None
-        self._asked = False
-        self._withheld_all = withheld is None
-        withheld_ids = {_lower(m) for m in withheld or ()} - {None}
         self._boxes: dict[str, dict[str, Any]] = {}
         self._by_identity: dict[str, str] = {}
         domains = {_lower(d) for d in internal_domains} - {None}
@@ -183,11 +167,10 @@ class PeopleDirectory:
                                                       *(identities or [])]) if v}
             addresses = frozenset(v for v in values if v.count("@") == 1)
             domains |= {a.rsplit("@", 1)[1] for a in addresses}
-            self._boxes[box] = {"withheld": box in withheld_ids, "values": values,
-                                "addresses": addresses, "upn": _lower(row.get("upn")),
-                                "oids": frozenset(v for v in values if _GUID.match(v))}
+            self._boxes[box] = {"values": values, "addresses": addresses,
+                                "upn": _lower(row.get("upn"))}
             for value in values:
-                # An identity two mailboxes record is no one's key: both are withheld.
+                # An identity two mailboxes record is no one's key.
                 self._by_identity[value] = box if value not in self._by_identity else ""
         self.domains = frozenset(domains)
 
@@ -195,7 +178,7 @@ class PeopleDirectory:
     def from_runtime(cls, runtime: Any) -> "PeopleDirectory":
         """The directory of a case runtime: its people guard, its mail capture's mailboxes
         (read-only; none when the host holds no capture) and its mail scope's internal
-        domains, with the runtime's bound address guard (``CaseRuntime.address_exclusion``)."""
+        domains."""
         from integrations.capture_mail import MailCaptureStore, store_exists
         guard = getattr(runtime, "people_exclusion", None)
         directory = getattr(runtime, "mail_capture_dir", None)
@@ -213,17 +196,11 @@ class PeopleDirectory:
         a host without one, so only the guard and the tenant domains decide)."""
         guard = getattr(runtime, "people_exclusion", None)
         rows: list[dict[str, Any]] = []
-        withheld: list[str] | None = []
         if store is not None:
-            withheld = store.withheld_mailboxes(guard)
             rows = [dict(r) for r in store.db.execute(
                 "SELECT mailbox_id, upn, identities FROM mailboxes ORDER BY mailbox_id")]
         scope = getattr(runtime, "mail_scope", None)
-        bound = getattr(runtime, "address_exclusion", None)
-        return cls(guard, rows, withheld=withheld,
-                   internal_domains=getattr(scope, "internal_domains", ()) or (),
-                   address_guard=bound if callable(bound) else None,
-                   tenant_withheld=_recorded_withheld(store))
+        return cls(guard, rows, internal_domains=getattr(scope, "internal_domains", ()) or ())
 
     @property
     def unavailable(self) -> str | None:
@@ -233,41 +210,13 @@ class PeopleDirectory:
             return "excluded_people_oids_absent"
         return self.guard.unavailable
 
-    def _excluded(self, guard: Any, values: Iterable[str]) -> bool | None:
-        from integrations.people_exclusion import ExclusionUnavailable
-        try:
-            return bool(guard.excluded(values))
-        except ExclusionUnavailable:
-            return None
-
-    def _bound_guard(self) -> Any:
-        if self.guard is not None and getattr(self.guard, "bound", False):
-            return self.guard
-        if not self._asked:
-            self._asked = True
-            try:
-                found = self._address_guard() if self._address_guard is not None else None
-            except Exception:  # noqa: BLE001 - no bound guard: addresses stay undecided
-                found = None
-            self._bound = found if getattr(found, "bound", False) and not getattr(
-                found, "unavailable", None) else None
-        return self._bound
-
     def _mailbox(self, box: str) -> Resolution:
         entry = self._boxes[box]
-        if self._withheld_all or entry["withheld"]:
-            return _WITHHELD
-        excluded = self._excluded(self.guard, entry["oids"])
-        if excluded is None or excluded:
-            return _WITHHELD if excluded else _UNDECIDED
-        bound = self._bound_guard()
-        if bound is not None and self._excluded(bound, entry["addresses"]) is not False:
-            return _WITHHELD
         return Resolution(PERSON, f"mailbox:{box}", "directory_mailbox", entry["addresses"],
                           entry["upn"])
 
     def address(self, value: Any) -> Resolution:
-        """One mail address (module doc). An address two mailboxes record is withheld."""
+        """One mail address (module doc). An address two mailboxes record is undecided."""
         if self.unavailable:
             return _WITHHELD
         address = mail_address(value) if isinstance(value, str) else None
@@ -281,39 +230,7 @@ class PeopleDirectory:
         domain = address.rsplit("@", 1)[1]
         if domain not in self.domains:
             return Resolution(EXTERNAL)
-        bound = self._bound_guard()
-        if bound is None:
-            return self._recorded(address)
-        excluded = self._excluded(bound, [address])
-        if excluded is None:
-            return _UNDECIDED
-        return _WITHHELD if excluded else Resolution(
-            PERSON, f"address:{address}", "tenant_address", frozenset({address}))
-
-    def _recorded(self, address: str) -> Resolution:
-        """A tenant-domain address no captured mailbox holds, with no bound guard: decided
-        by the tenant listing the capture recorded (an address it holds: that listed
-        person's, or excluded), else by the record of the tenant's uncleared addresses
-        (absent from it too: the tenant holds no such address now), else undecided."""
-        guard = self.guard
-        try:
-            listed = guard.decides(address)
-        except Exception:  # noqa: BLE001 - undecidable
-            listed = False
-        if listed:
-            excluded = self._excluded(guard, [address])
-            if excluded is None:
-                return _UNDECIDED
-            return _WITHHELD if excluded else Resolution(
-                PERSON, f"address:{address}", "tenant_listing", frozenset({address}))
-        recorded = self._tenant_withheld
-        if recorded is None:
-            return _UNDECIDED
-        from integrations.people_exclusion import address_digest
-        kind = recorded.get(address_digest(address))
-        if kind is not None:
-            return _WITHHELD if kind == "excluded" else _UNDECIDED
-        return Resolution(PERSON, f"address:{address}", "tenant_unheld", frozenset({address}))
+        return Resolution(PERSON, f"address:{address}", "tenant_address", frozenset({address}))
 
     def object_id(self, value: Any) -> Resolution:
         """One Entra object id: decided by the guard, then its captured mailbox if any."""
@@ -322,28 +239,12 @@ class PeopleDirectory:
         oid = _lower(value)
         if oid is None or not _GUID.match(oid):
             return _UNDECIDED
-        excluded = self._excluded(self.guard, [oid])
-        if excluded is None or excluded:
-            return _WITHHELD if excluded else _UNDECIDED
         box = self._by_identity.get(oid)
         if box == "":
             return _UNDECIDED
         if box:
             return self._mailbox(box)
         return Resolution(PERSON, f"oid:{oid}", "object_id")
-
-
-def _recorded_withheld(store: Any) -> Mapping[str, str] | None:
-    """The tenant's uncleared addresses the mail capture of ``store`` recorded
-    (``people_exclusion.mail_capture_tenant_withheld``), or None."""
-    root = getattr(store, "root", None)
-    if root is None:
-        return None
-    from integrations.people_exclusion import mail_capture_tenant_withheld
-    try:
-        return mail_capture_tenant_withheld(Path(root).parent)
-    except Exception:  # noqa: BLE001 - unreadable: decides nothing
-        return None
 
 
 def directory_of(runtime: Any) -> Callable[[], PeopleDirectory | None] | None:
@@ -818,8 +719,8 @@ def _resolution_step(person: _Person) -> str:
     return {"directory_mailbox": "identity verified: one captured directory mailbox holds "
                                  "every address and object id joined here (shared keys)",
             "object_id": "identity verified: one Entra object id (no captured mailbox)",
-            "tenant_address": "identity verified: one tenant address (no captured mailbox), "
-                              "cleared by the directory-bound people guard"}[person.verified]
+            "tenant_address": "one tenant address (no captured mailbox): a tenant person by "
+                              "address only, not matched to a directory mailbox"}[person.verified]
 
 
 def _person_entries(run: _Run, people: Sequence[_Person], name: str,
@@ -894,10 +795,10 @@ def people_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[
     _collect(run, args["records"])
     run.settle_names()
     if run.undecided:
-        run.gap("participants_not_cleared", "inaccessible", name,
-                "a participant the people exclusion could not decide (a tenant address no "
-                "captured mailbox holds, or a name alone) is not named here, and the entry "
-                "that carried it is withheld; it may hold a later or another role, so the "
+        run.gap("participants_undecided", "inaccessible", name,
+                "a participant that could not be resolved to one person (an address two "
+                "mailboxes share, or a malformed one) is not named here, and the entry that "
+                "carried it is left out; it may hold a later or another role, so the "
                 "answer is partial")
     if run.unverified:
         run.gap("participant_unverified", "unknown", name,
@@ -1042,8 +943,7 @@ def said_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
                 got if isinstance(got, list) else [got] if got is not None else [])) if a]
         states = [resolution.state, *(directory.address(a).state for a in recipients)]
         if WITHHELD in states or UNDECIDED in states:
-            # A message an excluded or uncleared person sent, or is addressed or copied on,
-            # is withheld whole (the capture's own rule).
+            # A message whose sender or recipient is no one resolvable person is left out.
             run.withhold |= _record_entries(run, oid)
             run.undecided = run.undecided or UNDECIDED in states
             continue
@@ -1066,10 +966,10 @@ def said_run(args: Mapping[str, Any], evidence: Mapping[str, Sequence[Mapping[st
         found.append((when, oid, person, [time["name"], *said, sender["name"]],
                       {"how": how, "sender": sender}))
     if run.undecided:
-        run.gap("participants_not_cleared", "inaccessible", name,
-                "a message whose sender or recipient the people exclusion could not decide is "
-                "withheld whole; it may be a later message to the party, so the answer is "
-                "partial")
+        run.gap("participants_undecided", "inaccessible", name,
+                "a message whose sender or recipient could not be resolved to one person (an "
+                "address two mailboxes share, or a malformed one) is left out; it may be a "
+                "later message to the party, so the answer is partial")
     if run.unverified:
         run.gap("participant_unverified", "unknown", name,
                 "a sender value was not re-read as stated for this reader, so it names nobody")

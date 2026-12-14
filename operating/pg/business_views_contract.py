@@ -7,19 +7,14 @@ re-exports every name here, so a view module reads them from there as before.
 * C3, class: every view whose rows are business records is classed by default
   (``record_class.classed_rows``; ``business_views.view(unclassed=...)`` says why a view is
   not).
-* C5, unknown is NULL: a value a source writes into a field nobody filled (its declared
-  blank, ``BLANKS``: one rule per source binding and field kind, each with the source's own
-  signal that the value means "not entered") is no value. The one reading of a cell
-  (``business_views.pick``, the first copy stating a property, and ``money``) reads a
-  declared blank as stated by none: the next copy's value is read, else the column is
-  NULL, never the default. A date a source writes as ``0`` is no date (``to_date``). A real
-  0 (a free line, a paid invoice) is no declared blank and stays 0; a 0 whose meaning the
-  source does not say is left as it is (never guessed blank). A rule may hold only on a
-  record whose other cells say so (``Blank.when``: a Sage miscellaneous-charge line's 0 unit
-  price). Which columns are often 0 and what each 0 means (blank, real or ambiguous) is
-  declared per column in ``business_views_zeros`` and measured after every build. A view
-  that declares which columns a basis vouches for (``view(stated=...)``) never serves
-  ``stated`` beside a NULL value: the basis is emptied and the count said (``stated_rows``).
+* C5, a stated value is kept: a value a source states, 0 included, is served as stated (the
+  one reading of a cell, ``business_views.pick``, and ``money``). A source's likely unset
+  default (``UNSET_READINGS``: its evidence, never applied) is served as evidence beside the
+  column (``business_views_zeros``), and the reader judges whether a 0 means "unknown". Only a
+  date a source writes as ``0`` is no date (``to_date``, ``BLANKS``): a date column cannot hold
+  0. A view that declares which columns a basis vouches for (``view(stated=...)``) never
+  serves ``stated`` beside a NULL value: the basis is emptied and the count said
+  (``stated_rows``).
 * C4, units: every quantity column states its unit, as money its currency: a sibling unit
   column, a fixed unit with its basis, or a declared unknown with the reason
   (``business_views_units``); an unpaired one is a gap reported in ``column_health`` and
@@ -66,7 +61,10 @@ FIELD_KINDS = (PRICE, CREDIT_LIMIT, COST, QUANTITY, AMOUNT, DATE)
 
 @dataclass(frozen=True)
 class Blank:
-    """A value a source writes into a field nobody filled (its default): no value.
+    """A source's reading of a value it writes into a field nobody filled (its default).
+    ``UNSET_READINGS`` hold the evidence for numeric columns and are NEVER applied: the stated
+    0 stays in the view and the evidence is served beside it (``business_views_zeros``), for
+    the reader to judge. Only ``BLANKS`` (a date column that cannot hold 0) is applied.
 
     ``binding``: the source binding (``Rec.binding``) whose default it is (a trailing ``.``
     or ``_`` names every binding of that prefix); ``kind``: the field kind (``FIELD_KINDS``);
@@ -86,7 +84,7 @@ class Blank:
     when: tuple[tuple[str, str], ...] = ()
 
 
-BLANKS: tuple[Blank, ...] = (
+UNSET_READINGS: tuple[Blank, ...] = (
     Blank("bc.customers", CREDIT_LIMIT, ("0",),
           "Business Central's Credit Limit (LCY) is 0 by default and 0 means no credit limit "
           "is set (BC runs no credit check at 0): a 0 states no limit, never a limit of 0 "
@@ -112,10 +110,6 @@ BLANKS: tuple[Blank, ...] = (
           "the same records state quantities on sales orders on 358 and on order on 37, so a "
           "0 there is the field's default and no commitment figure: a 0 states no committed "
           "quantity, never one of 0", ("row.qtycommit",)),
-    Blank("portal.sage_", DATE, ("0", "00000000"),
-          "Sage writes 0 into a YYYYMMDD date field nobody filled (a document's paid, expiry "
-          "or due date): no date. 0 is never a date in any source, so to_date reads it as "
-          "none wherever it comes from"),
     Blank("gen.public.project", QUANTITY, ("0",),
           "FileMaker's project brief numbers are filled on 2026 projects only, and there 0 "
           "never stands beside a stated brief figure: of the 20 projects stating a MOQ, the "
@@ -179,6 +173,15 @@ BLANKS: tuple[Blank, ...] = (
           "12-07): a 0 is no on-order figure", ("row.amtordered_c",)),
 )
 
+# The one blank left: a date column cannot hold the number 0, so Sage's 0 in a YYYYMMDD field
+# is read as no date (the source keeps its 0; nothing numeric is ever blanked).
+BLANKS: tuple[Blank, ...] = (
+    Blank("portal.sage_", DATE, ("0", "00000000"),
+          "Sage writes 0 into a YYYYMMDD date field nobody filled (a document's paid, expiry "
+          "or due date): no date. 0 is never a date in any source, so to_date reads it as "
+          "none wherever it comes from"),
+)
+
 @dataclass(frozen=True)
 class StatedCurrency:
     """The currency taken for the money of a field its record carries no currency cell for:
@@ -221,64 +224,10 @@ def stated_currency(binding: str | None, cell: Cell | None) -> str | None:
 
 
 DATE_BLANKS = frozenset(v for b in BLANKS if b.kind == DATE for v in b.values)
-# the numeric rules by source field path (``declared_blank`` is on every ``pick``)
-_BY_FIELD: dict[str, tuple[Blank, ...]] = {}
-for _b in BLANKS:
-    if _b.kind != DATE:
-        for _f in _b.fields:
-            _BY_FIELD[_f] = (*_BY_FIELD.get(_f, ()), _b)
-
 
 def _of_binding(blank: Blank, binding: str) -> bool:
     b = blank.binding
     return binding == b or (b.endswith((".", "_")) and binding.startswith(b))
-
-
-def _states(rec: Rec | None, prop: str, want: str) -> bool:
-    """Whether ``rec`` states ``want`` in ``prop`` (numbers as numbers, text case-folded;
-    trailing ``?`` accepts the property absent or matching; leading ``>=`` compares as date or
-    number)."""
-    if rec is None:
-        return False
-    optional = want.endswith("?")
-    target = want[:-1] if optional else want
-    cell = rec.cell(prop)
-    if cell is None or (cell.num is None and _text(cell.value) is None):
-        return optional
-    if target.startswith(">="):
-        bound = target[2:]
-        bound_date = to_date(bound)
-        if bound_date is not None:
-            have_date = to_date(cell.value)
-            return have_date is not None and have_date >= bound_date
-        bound_num = to_decimal(bound)
-        have_num = to_decimal(cell.num if cell.num is not None else cell.value)
-        return bound_num is not None and have_num is not None and have_num >= bound_num
-    have = to_decimal(cell.num if cell.num is not None else cell.value)
-    if have is not None and to_decimal(target) is not None:
-        return have == to_decimal(target)
-    return (_text(cell.value) or "").casefold() == target.casefold()
-
-
-def declared_blank(binding: str | None, cell: Cell | None, rec: Rec | None = None
-                   ) -> Blank | None:
-    """The declared blank (``BLANKS``) ``cell`` of a record of ``binding`` holds, or None:
-    the cell's value is that source's default for a field nobody filled. A rule with a
-    condition (``Blank.when``) holds only when ``rec``, the cell's record, states it."""
-    if cell is None or not binding:
-        return None
-    rules = _BY_FIELD.get(cell.field_path)
-    if not rules:
-        return None
-    for rule in rules:
-        if not _of_binding(rule, binding):
-            continue
-        if rule.when and not all(_states(rec, p, v) for p, v in rule.when):
-            continue
-        value = to_decimal(cell.num if cell.num is not None else cell.value)
-        if value is not None and any(value == Decimal(v) for v in rule.values):
-            return rule
-    return None
 
 
 # --------------------------------------------------------------------------- C7 marks
@@ -579,10 +528,7 @@ def money(row: Row, column: str, cell: Cell | None, rec: Rec | None,
           currency: tuple[Cell | None, Rec | None] | None = None) -> None:
     """A money column and its ``<column>_currency``: the cell's own currency, else the
     record's currency cell; no currency known leaves the amount out (never mixed). A cell
-    holding its source's declared blank (``declared_blank``: BC's 0 credit limit) is no
-    amount: both columns NULL, never the default."""
-    if rec is not None and declared_blank(rec.binding, cell, rec) is not None:
-        cell = None
+    stating 0 keeps its 0 (a stated figure is never blanked)."""
     amount = to_decimal(cell.num if cell is not None and cell.num is not None
                         else (cell.value if cell is not None else None))
     code = to_currency(cell.currency) if cell is not None else None

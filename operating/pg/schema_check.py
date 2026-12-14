@@ -8,7 +8,7 @@ from typing import Any
 
 import psycopg
 
-from operating.pg import config
+from operating.pg import chunk_vectors, config
 
 DIM = "halfvec(DIM)"  # resolved to the configured embedding dimension
 
@@ -89,8 +89,6 @@ CONTRACT_TRIGGERS = tuple(f"{table}_{what}_generation" for table in
 
 def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
     """Every way the database differs from the contract (empty: it matches)."""
-    from operating.pg import chunk_vectors
-
     problems: list[str] = []
     model = model or config.embed_model()
     try:
@@ -101,17 +99,29 @@ def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
         "SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull, "
         "a.attgenerated FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'search' "
-        "AND c.relkind = 'r' AND a.attnum > 0 AND NOT a.attisdropped").fetchall()
+        "AND c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped").fetchall()
     actual: dict[str, dict[str, tuple[str, bool, str]]] = {}
     for table, column, typ, notnull, generated in rows:
         actual.setdefault(table, {})[column] = (typ, notnull, generated)
-    for table, columns in CONTRACT_COLUMNS.items():
+    chunk_vectors.clear_cache()
+    is_narrow = chunk_vectors.narrow(conn)
+    contract = CONTRACT_COLUMNS.copy()
+    if is_narrow:
+        # During the transition any retained inline columns must still have their
+        # declared types. The partitioned parent now defines the active dimension.
+        contract["chunk_vectors"] = {
+            "kind": ("text", True), "content_sha": ("text", True),
+            "embed_model": ("text", True), "embedding": (DIM, True),
+        }
+    for table, columns in contract.items():
         have = actual.get(table)
         if have is None:
             problems.append(f"table_missing:search.{table}")
             continue
         for column, (typ, notnull) in columns.items():
             if column not in have:
+                if is_narrow and table == "chunks" and column in ("embedding", "embed_model"):
+                    continue
                 problems.append(f"column_missing:search.{table}.{column}")
                 continue
             want = f"halfvec({want_dim})" if typ == DIM else typ
@@ -123,8 +133,6 @@ def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
             problems.append(f"column_unexpected:search.{table}.{column}")
     if "chunks" in actual and actual["chunks"].get("tsv", ("", False, ""))[2] != "s":
         problems.append("column_not_generated:search.chunks.tsv")
-    chunk_vectors.clear_cache()
-    is_narrow = chunk_vectors.narrow(conn)
     indexes = {name: (table, am, definition) for name, table, am, definition in conn.execute(
         "SELECT i.relname, t.relname, am.amname, pg_get_indexdef(i.oid) FROM pg_index x "
         "JOIN pg_class i ON i.oid = x.indexrelid JOIN pg_class t ON t.oid = x.indrelid "
@@ -138,25 +146,22 @@ def check(conn: psycopg.Connection, *, model: str | None = None) -> list[str]:
             problems.append(f"index_missing:search.{name}")
         elif got[0] != table or got[1] != am or mentions not in got[2]:
             problems.append(f"index_differs:search.{name}:{got[2]}")
-    if is_narrow:
-        if conn.execute("SELECT to_regclass('search.chunk_vectors')").fetchone()[0] is None:
-            problems.append("table_missing:search.chunk_vectors")
-        else:
-            parts = chunk_vectors.attached(conn)
-            if not parts:
-                problems.append("chunk_vectors_partitions_missing:search.chunk_vectors")
-            for _kind, part_table in sorted(parts.items()):
-                expected = f"{part_table}_hnsw"
-                has_hnsw = any(
-                    tbl == part_table and am == "hnsw" and "embedding halfvec_cosine_ops" in idef
-                    for tbl, am, idef in indexes.values()
-                )
-                if not has_hnsw:
-                    got = indexes.get(expected)
-                    if got is None:
-                        problems.append(f"index_missing:search.{expected}")
-                    else:
-                        problems.append(f"index_differs:search.{expected}:{got[2]}")
+    if is_narrow and "chunk_vectors" in actual:
+        parts = chunk_vectors.attached(conn)
+        if not parts:
+            problems.append("chunk_vectors_partitions_missing:search.chunk_vectors")
+        for _kind, part_table in sorted(parts.items()):
+            expected = f"{part_table}_hnsw"
+            has_hnsw = any(
+                tbl == part_table and am == "hnsw" and "embedding halfvec_cosine_ops" in idef
+                for tbl, am, idef in indexes.values()
+            )
+            if not has_hnsw:
+                got = indexes.get(expected)
+                if got is None:
+                    problems.append(f"index_missing:search.{expected}")
+                else:
+                    problems.append(f"index_differs:search.{expected}:{got[2]}")
     triggers = {name for (name,) in conn.execute(
         "SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid "
         "JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'search' "
@@ -183,8 +188,17 @@ def summary(conn: psycopg.Connection) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for table in ("chunks", "entities", "query_log", "feedback"):
         out[table] = conn.execute(f"SELECT count(*) FROM search.{table}").fetchone()[0]
-    out["chunks_embedded"] = conn.execute(
-        "SELECT count(*) FROM search.chunks WHERE embedding IS NOT NULL").fetchone()[0]
     row = conn.execute("SELECT model, dim FROM search.embedding_config").fetchone()
+    if chunk_vectors.read_mode(conn) == "narrow":
+        # Count chunks, not distinct vectors. Multiple readers can share a text,
+        # and vectors for previous models or changed texts can await pruning.
+        out["chunks_embedded"] = conn.execute(
+            "SELECT count(*) FROM search.chunks c WHERE EXISTS ("
+            "SELECT 1 FROM search.chunk_vectors v WHERE v.kind = c.kind "
+            "AND v.content_sha = c.content_sha AND v.embed_model = %s)",
+            (row[0] if row else None,)).fetchone()[0]
+    else:
+        out["chunks_embedded"] = conn.execute(
+            "SELECT count(*) FROM search.chunks WHERE embedding IS NOT NULL").fetchone()[0]
     out["embedding"] = {"model": row[0], "dim": row[1]} if row else None
     return out

@@ -462,20 +462,22 @@ export function CreateInsightModal({
       }
 
       const chartWithSql = collectedCharts.find((c) => Boolean(c.sql && c.sql.trim()));
-      const citedWithSql = finalAnswer?.cited?.find((c) => Boolean(c.query && c.query.trim()));
-      const resolvedSql = (chartWithSql?.sql ?? citedWithSql?.query ?? "").trim();
+      // a table the answer cited pins by its stored result and the answer's words for it (the
+      // statement stays on the server: people are never sent one)
+      const citedResult = finalAnswer?.cited?.find((c) => Boolean(c.result));
+      const resolvedSql = (chartWithSql?.sql ?? "").trim();
 
-      if (!resolvedSql) {
+      if (!resolvedSql && !citedResult?.result) {
         const directMsg = finalAnswer?.direct_answer?.trim();
         setError(
           directMsg
-            ? `${directMsg} (No SQL query was returned. Refine your prompt, enter SQL below, or open in Ask.)`
-            : "Ask answered without a live SQL query. Refine your prompt, enter SQL below, or click Open in Ask.",
+            ? `${directMsg} (Ask did not read a table this can show live. Refine your prompt or open it in Ask.)`
+            : "Ask answered without reading a table this can show live. Refine your prompt or open it in Ask.",
         );
         return;
       }
 
-      setCustomSql(resolvedSql);
+      if (resolvedSql) setCustomSql(resolvedSql);
       setGenStatus("Saving live insight...");
 
       const derivedChart = chartKind === "auto" && chartWithSql
@@ -495,7 +497,9 @@ export function CreateInsightModal({
       const created = await saveInsight({
         title: finalTitle,
         question: cleanPrompt.slice(0, 2000),
-        sql: resolvedSql,
+        ...(resolvedSql
+          ? { sql: resolvedSql }
+          : { result: citedResult!.result!, ...(citedResult?.described ? { described: citedResult.described.slice(0, 600) } : {}) }),
         chart: derivedChart,
         schedule,
         notify: schedule ? notify : "never",

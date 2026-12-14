@@ -141,3 +141,56 @@ class RawRelationsThroughTheDoor(Fixture, unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class OwnerReadsEverySchema(Fixture, unittest.TestCase):
+    """Migration 0121_ask_full_reader on an ephemeral store: THE owner's statement naming a
+    business schema itself reads as ``sql_views.FULL_ROLE`` (SELECT-only); every other reader
+    is told the schemas are the owner's before anything is read, and the role writes nothing."""
+
+    @classmethod
+    def setUpClass(cls):
+        import psycopg
+        from operating.pg.migrate import MIGRATIONS_DIR
+        super().setUpClass()
+        with psycopg.connect(cls.dsn, autocommit=True) as c:
+            c.execute((MIGRATIONS_DIR / "0121_ask_full_reader.sql").read_text())
+
+    def test_the_owner_reads_the_schemas_as_the_select_only_role(self):
+        from operating.pg import sql_views
+        sql = ("SELECT current_user AS who, (SELECT count(*) FROM ontology.objects) AS n, "
+               "(SELECT count(*) FROM records) AS through_the_door")
+        got = self.call({"sql": sql}, FULL, owner=True, model=True)
+        self.assertNotIn("error", got, got)
+        who, n, door = got["rows"][0]["cells"]
+        self.assertEqual(who, sql_views.FULL_ROLE)
+        self.assertGreater(int(n), 0)
+        self.assertGreater(int(door), 0)
+        # a statement over the views alone reads as the AI's reader, unchanged
+        plain = self.call({"sql": "SELECT current_user AS who"}, FULL, owner=True, model=True)
+        self.assertEqual(plain["rows"][0]["cells"][0], sql_views.ROLE)
+        listed = self.call({"describe": "ontology"}, FULL, owner=True)
+        self.assertIn("ontology.objects", listed["relations"])
+
+    def test_no_other_reader_reaches_a_schema_and_the_role_writes_nothing(self):
+        import psycopg
+        from operating.pg import sql_views
+        for actor in (FULL, OPS):     # a full reader who is not the owner, staff
+            for args, code in (({"sql": "SELECT count(*) FROM ontology.objects"}, "invalid_sql"),
+                               ({"sql": "SELECT count(*) FROM \"ontology\".objects"},
+                                "invalid_sql"),
+                               ({"describe": "ontology.objects"}, "not_readable")):
+                got = self.call(args, actor, model=True)
+                self.assertEqual(got.get("error", {}).get("code"), code, args)
+                self.assertIn("owner", got["error"]["message"])
+        # the owner's statement is checked as any other: no way to set the role back or out
+        got = self.call({"sql": "SELECT set_config('role', 'plx_sql_internal', true) FROM "
+                                "ontology.objects"}, FULL, owner=True, model=True)
+        self.assertEqual(got["error"]["code"], "invalid_sql")
+        with psycopg.connect(self.dsn) as c:
+            c.execute(f"SET LOCAL ROLE {sql_views.FULL_ROLE}")
+            for statement in ("DELETE FROM ontology.objects",
+                              "CREATE TABLE ontology.plx_probe (x int)"):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege, msg=statement):
+                    with c.transaction():
+                        c.execute(statement)

@@ -20,7 +20,9 @@ disk holds one copy plus at most one piece in flight:
   frames laid over it, ``snapshot``) streamed through zstd straight into the copy, while
   ``PRAGMA integrity_check`` runs on the same snapshot (no plain copy on any disk);
 - ``blobs/<store>-<shard>.tar.zst``: each content-addressed blob shard (``sha256/<xx>``),
-  rewritten only when its file list changed (blobs never change under a name);
+  rewritten only when its file list changed (blobs never change under a name).
+  Surviving names keep their previous tar order and additions follow them, so an
+  insertion near the front of the alphabet need not change the compressed prefix;
 - ``files.tar.zst``: the loose files (case originals, census and fact files, audit lines);
 - ``lists/<piece>.gz``: the member names of each archive (what the next run must keep);
 - ``manifest.json``: every piece's sha256, sizes, member count and when it was written,
@@ -92,12 +94,14 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import zlib
 from typing import Any
 
 STATE = Path(os.environ.get("PLX_STATE_DIR") or "/data/plx-state")
@@ -223,7 +227,8 @@ def plain_stream(path: Path, key: str, sealed: bool):
 
     def pump() -> None:
         try:
-            with open(path, "rb") as src, os.fdopen(wfd, "wb") as sink:
+            # Close the writer even if the source cannot open, so the reader sees EOF.
+            with os.fdopen(wfd, "wb") as sink, open(path, "rb") as src:
                 fs.open_stream(src, sink.write, SEAL, key)
         except BrokenPipeError:
             pass
@@ -557,6 +562,10 @@ def snapshot(source: Path, stage: Path):
             os.close(fd)
 
 
+class HeldListingUnavailable(Exception):
+    """Neither the verified listing nor the archived names could be read."""
+
+
 class Run:
     def __init__(self, root: Path, stage: Path, min_free: int,
                  budget: int | None = None) -> None:
@@ -574,6 +583,7 @@ class Run:
             self.old = {}
             self.prior_complete = False
         self.pieces: dict[str, Any] = dict(self.old.get("pieces", {}))
+        self._last_listing: tuple[str, str, list[str]] | None = None
         self.skipped: dict[str, str] = {}
         self.written = self.kept = 0
         # store -> the keys of this run's pack snapshot (``pack_keys``)
@@ -818,18 +828,22 @@ class Run:
     def tar(self, key: str, base: Path, names: list[str], raw: int,
             store: str | None = None) -> None:
         tmp = self.root / (key + ".tmp")
-        listing = "\n".join(sorted(names)) + "\n"
+        if store is None:
+            names = sorted(names)   # loose files retain their original ordering
+        listing = "".join(n + "\n" for n in names)
         with tempfile.NamedTemporaryFile("w", dir=self.stage, delete=False) as handle:
             handle.write(listing)
         try:
             with open(tmp, "wb") as out:
-                # An appended log is fine (exit 1); a file gone since the listing is left out
-                # (--ignore-failed-read) and not counted as a member.
+                # Only the loose files include append-only logs. Every immutable
+                # shard member must be readable and unchanged throughout tar.
+                flags = ["--ignore-failed-read", "--warning=no-file-changed",
+                         "--warning=no-failed-read"] if store is None else ["--verbatim-files-from"]
                 tar = subprocess.Popen(["tar", "-C", str(base), "--no-recursion",
-                                        "--ignore-failed-read", "--warning=no-file-changed",
-                                        "--warning=no-failed-read", "-cf", "-",
+                                        *flags, "-cf", "-",
                                         "-T", handle.name], stdout=subprocess.PIPE,
-                                       stdin=subprocess.DEVNULL)
+                                       stdin=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL if store is not None else None)
                 if SEAL is None:
                     zstd = subprocess.run([*ZSTD, "-c"], stdin=tar.stdout, stdout=out, check=False)
                     zcode = zstd.returncode
@@ -843,14 +857,25 @@ class Run:
                     if zcode == 0:
                         sealer.close()
                 tar.stdout.close()
-                if tar.wait() not in (0, 1) or zcode != 0:
+                tcode = tar.wait()
+                if zcode != 0 or (store is None and tcode not in (0, 1)):
                     raise RuntimeError(f"archive_failed:{key}")
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
         finally:
             os.unlink(handle.name)
-        names = [n for n in names if (base / n).is_file()]
+        if store is not None and tcode != 0:
+            tmp.unlink(missing_ok=True)
+            self.skipped[key] = "source_unreadable"
+            return
+        present = [n for n in names if (base / n).is_file()]
+        if store is not None and len(present) != len(names):
+            # Never publish a different list from the one submitted to tar.
+            tmp.unlink(missing_ok=True)
+            self.skipped[key] = "source_changed"
+            return
+        names = present
         lost = self.lost(key, names, store)
         if lost:   # a file gone since the listing: keep the old copy
             tmp.unlink(missing_ok=True)
@@ -864,11 +889,73 @@ class Run:
     def _names_path(self, key: str) -> Path:
         return self.root / "lists" / (key.replace("/", "_") + ".gz")
 
+    def _blob_listing(self, key: str, *, empty_tar_verified: bool = False) -> list[str] | None:
+        """Verify a single shard's cached order against the held manifest. A missing or
+        bad cache cannot supply paths or certify deletions. Keep just the current list
+        in memory for the existing before/after loss checks."""
+        piece = self.pieces.get(key, {})
+        digest = piece.get("listing")
+        if not digest:
+            return None
+        if self._last_listing and self._last_listing[:2] == (key, digest):
+            return self._last_listing[2]
+        path = self._names_path(key)
+        try:
+            parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            finally:
+                os.close(parent)
+            with os.fdopen(fd, "rb") as file, gzip.GzipFile(fileobj=file) as stream:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size == 0:
+                    return None
+                check = hashlib.sha256()
+                names = []
+                for line in stream:
+                    check.update(line)
+                    names.append(line.decode().rstrip("\n"))
+            # Early v1 writers hashed one newline for an empty shard but saved
+            # an empty gzip listing. Only a successful empty tar listing can
+            # confirm this. Never cache the exception as a reusable order.
+            if (empty_tar_verified and not names and self.old.get("format") == "plx-capture-backup/v1"
+                    and type(piece.get("members")) is int and piece["members"] == 0
+                    and digest == hashlib.sha256(b"\n").hexdigest()):
+                return []
+            if (check.hexdigest() != digest or len(names) != piece.get("members")
+                    or len(set(names)) != len(names)):
+                return None
+        except (OSError, EOFError, UnicodeError, zlib.error):
+            return None
+        self._last_listing = key, digest, names
+        return names
+
+    def _blob_archive_present(self, key: str) -> bool:
+        """Cheap reuse check. The full restore test checks for same-size corruption."""
+        size = self.pieces.get(key, {}).get("bytes")
+        try:
+            st = (self.root / key).lstat()
+        except OSError:
+            return False
+        return (stat.S_ISREG(st.st_mode) and type(size) is int and size > 0
+                and st.st_size == size)
+
     def old_names(self, key: str) -> set[str] | None:
         """The member names of the copy now held (None: no copy)."""
-        if not (self.root / key).exists():
+        if key.startswith("blobs/"):
+            # A verified list still constrains replacement of a broken archive.
+            names = self._blob_listing(key)
+            if names is not None:
+                return set(names)
+            if key not in self.pieces and not os.path.lexists(self.root / key):
+                return None
+            if not self._blob_archive_present(key):
+                raise HeldListingUnavailable(key)
+        elif not (self.root / key).exists():
             return None
         try:
+            if key.startswith("blobs/"):
+                raise OSError("blob listing unavailable")
             with gzip.open(self._names_path(key), "rt") as handle:
                 return {line.rstrip("\n") for line in handle if line.strip()}
         except OSError:   # a copy written before the lists: read the archive once
@@ -883,8 +970,24 @@ class Run:
                     with contextlib.suppress(OSError):
                         tar.stdin.close()
                 if tar.wait() != 0 or code != 0:
+                    if key.startswith("blobs/"):
+                        raise HeldListingUnavailable(key)
                     return set()
                 listing.seek(0)
+                if key.startswith("blobs/"):
+                    raw = listing.read()
+                    held = self.pieces[key]
+                    if held.get("listing") and hashlib.sha256(raw).hexdigest() != held["listing"]:
+                        if not raw and self._blob_listing(key, empty_tar_verified=True) == []:
+                            return set()
+                        raise HeldListingUnavailable(key)
+                    try:
+                        names = raw.decode().splitlines()
+                    except UnicodeError:
+                        raise HeldListingUnavailable(key) from None
+                    if held.get("members") is not None and len(names) != held["members"]:
+                        raise HeldListingUnavailable(key)
+                    return set(names)
                 return {line.decode().rstrip("\n") for line in listing if line.strip()}
 
     def lost(self, key: str, names: list[str], store: str | None = None) -> int:
@@ -950,7 +1053,7 @@ class Run:
         path.parent.mkdir(mode=0o700, exist_ok=True)
         tmp = path.with_suffix(".tmp")
         with gzip.open(tmp, "wt") as handle:
-            handle.write("".join(n + "\n" for n in sorted(names)))
+            handle.write("".join(n + "\n" for n in names))
         os.chmod(tmp, 0o600)
         os.replace(tmp, path)
 
@@ -983,20 +1086,33 @@ class Run:
             for sub in sorted(p for p in shard.iterdir() if p.is_dir()):
                 entries += sorted(str(p.relative_to(base)) for p in sub.rglob("*")
                                   if p.is_file() and not p.is_symlink())
-            listing = hashlib.sha256(("\n".join(sorted(entries)) + "\n").encode()).hexdigest()
+            # Rank only the live scan. Never submit a cached name to tar or add a
+            # missing member back. Legacy lists already record the sorted tar order.
+            previous = self._blob_listing(key)
+            rank = {name: i for i, name in enumerate(previous or [])}
+            entries.sort(key=lambda name: (rank.get(name, len(rank)), name))
+            listing = hashlib.sha256("".join(n + "\n" for n in entries).encode()).hexdigest()
             before = self.pieces.get(key)
-            if before and before.get("listing") == listing and (self.root / key).exists() \
+            if previous is not None and before and before.get("listing") == listing \
+                    and self._blob_archive_present(key) \
                     and bool(before.get("sealed")) == (SEAL is not None):
                 self.kept += 1
                 before["current_at"] = _now().isoformat(timespec="seconds")
                 continue
-            lost = self.lost(key, entries, store)
-            if lost:   # a blob its store still lists is gone: the shard is not copied
-                self.skipped[key] = f"source_missing:{lost}"
-                continue
-            raw = sum((base / e).stat().st_size for e in entries)
-            if self.fits(key, raw):
-                self.tar(key, base, entries, raw, store)
+            try:
+                lost = self.lost(key, entries, store)
+                if lost:   # a blob its store still lists is gone: the shard is not copied
+                    self.skipped[key] = f"source_missing:{lost}"
+                    continue
+                try:
+                    raw = sum((base / e).stat().st_size for e in entries)
+                except OSError:
+                    self.skipped[key] = "source_unreadable"
+                    continue
+                if self.fits(key, raw):
+                    self.tar(key, base, entries, raw, store)
+            except HeldListingUnavailable:
+                self.skipped[key] = "held_blob_listing_unreadable"
 
 
 def pack_keys(held: sqlite3.Connection, target: Path) -> sqlite3.Connection:
@@ -1160,7 +1276,7 @@ def restore_test(now: dt.datetime | None = None) -> tuple[int, dict[str, Any]]:
     digest_only: list[str] = []
     for key, info in sorted(manifest.get("pieces", {}).items()):
         path = root / key
-        if not path.is_file() or _sha256(path) != info["sha256"]:
+        if path.is_symlink() or not path.is_file() or _sha256(path) != info["sha256"]:
             problems.append(f"digest:{key}")
             continue
         if key.startswith("db/") and info.get("raw_sha256") and info.get("raw_bytes") \

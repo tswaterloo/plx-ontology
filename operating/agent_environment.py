@@ -49,7 +49,8 @@ def telemetry_name(name: str) -> bool:
             and "HEADERS" not in name and "CLIENT_KEY" not in name)
 
 
-def agent_environment(environ: Mapping[str, str], *, caller: str | None = None) -> dict[str, str]:
+def agent_environment(environ: Mapping[str, str], *, caller: str | None = None,
+                      require: bool = True) -> dict[str, str]:
     """The environment of an agent session: ``ENV_ALLOW`` and ``LC_*`` only, the login
     from ``TOKEN_ALIAS`` when the canonical name is absent or empty, and the metering
     settings when telemetry is on (tagged with the calling module or explicit ``caller``)."""
@@ -57,6 +58,14 @@ def agent_environment(environ: Mapping[str, str], *, caller: str | None = None) 
            if name in ENV_ALLOW or name.startswith("LC_")}
     if not env.get(TOKEN) and environ.get(TOKEN_ALIAS):
         env[TOKEN] = environ[TOKEN_ALIAS]
+    # the app's model account in use now (UAT, else COS while UAT is over its limit:
+    # operating.model_account); a job given neither keeps what it had
+    from .model_account import choose, require as require_account
+    if require:   # an app job never uses HOME's login (a tool host that runs no model: False)
+        require_account({**environ, TOKEN: env.get(TOKEN, "")})
+    _account, token = choose({**environ, TOKEN: env.get(TOKEN, "")})
+    if token:
+        env[TOKEN] = token
     if str(environ.get(TELEMETRY) or "").strip() not in ("", "0", "false"):
         env.update({name: value for name, value in environ.items() if telemetry_name(name)})
         tag_caller = caller or (sys._getframe(1).f_globals.get("__name__") or "?")

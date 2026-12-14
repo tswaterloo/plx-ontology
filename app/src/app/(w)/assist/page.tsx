@@ -88,6 +88,7 @@ import { CardEvidencePanel } from "@/components/card-evidence";
 import { InPlaceRefineBar } from "@/components/autopilot/in-place-refine";
 import { PreparedFeedback } from "@/components/autopilot/prepared-feedback";
 import { Dialog, DropdownMenu } from "radix-ui";
+import { useLater } from "@/lib/use-later";
 
 const loadAuditView = () => import("@/components/autopilot/audit");
 const loadAutopilotView = () => import("@/components/autopilot/area");
@@ -1252,6 +1253,7 @@ function SuggestionDetailCard({
   onOpenWorkflows?: () => void;
   hideWhyTrace?: boolean;
 }) {
+  const later = useLater();
   const { tell, openRecord } = useW();
   const recipient = resolveSugRecipient(s.draft?.to as SuggestionDraft["to"] | string | string[] | null | undefined);
   const [draftTo, setDraftTo] = useState(recipient.email);
@@ -1290,7 +1292,7 @@ function SuggestionDetailCard({
     void navigator.clipboard?.writeText(text);
     setCopied(true);
     tell({ text: `Copied draft: ${headline}` });
-    setTimeout(() => setCopied(false), 1500);
+    later(() => setCopied(false), 1500);
   };
 
   const turnIntoWorkflow = async () => {

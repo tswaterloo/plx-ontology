@@ -1,9 +1,9 @@
 """The one read of the receivable and payable documents behind the cash alerts and the forecast
 (``operating.pg.cash_reads``) on a throwaway Postgres holding the receivable and supplier views and
-the permission classes: a Sage document and the invoice it is linked to are one document, a pilot
-or test document and a row no AI reader may open are left out, a credit memo's remaining is the
-view's own, an unstated figure is None (never 0), and two views disagreeing on an open document's
-balance state nothing.
+the permission classes: a Sage document and the invoice it is linked to are one document, a test
+document and a row no AI reader may open are left out (a pilot one is kept, owner 12-09), a credit memo's remaining is the
+view's own, an unstated figure is None (never 0), and two views stating an open document's balance
+differently: none is chosen (None) and both are kept in ``copies``.
 
 SYNTHETIC rows only; evidence label: isolated-fixture."""
 from __future__ import annotations
@@ -130,7 +130,7 @@ class CashReads(unittest.TestCase):
         self.assertEqual([r["oids"] for r in self.book()],
                          [["RelSageArOpenDocument:d"], ["SalesInvoice:other"]])
 
-    def test_a_document_and_its_invoice_disagreeing_on_an_open_remaining_state_nothing(self):
+    def test_a_document_and_its_invoice_stating_two_open_balances_keep_both(self):
         agree = self.invoice("SalesInvoice:a", "40")
         self.document("RelSageArOpenDocument:a", "40", link=agree)
         differ = self.invoice("SalesInvoice:b", "40")
@@ -141,6 +141,12 @@ class CashReads(unittest.TestCase):
         self.assertEqual(got["RelSageArOpenDocument:a"]["remaining"], "40")
         self.assertIsNone(got["RelSageArOpenDocument:b"]["remaining"])
         self.assertNotIn("remaining", got["RelSageArOpenDocument:b"]["cells"])
+        # neither view's balance is chosen; both are kept with their view and handle
+        self.assertEqual(sorted((c["view"], c["handle"], c["remaining"])
+                                for c in got["RelSageArOpenDocument:b"]["copies"]),
+                         sorted([("receivable_documents", got["RelSageArOpenDocument:b"]["handle"],
+                                  "35"), ("sales_invoices", differ, "40")]))
+        self.assertNotIn("copies", got["RelSageArOpenDocument:a"])
         self.assertIsNone(got["RelSageArOpenDocument:c"]["remaining"])   # open here, paid there
 
     def test_the_system_is_the_views_source_with_sage_first(self):
@@ -153,13 +159,15 @@ class CashReads(unittest.TestCase):
         self.supplier("SalesInvoice:x", "1")
         self.assertEqual(self.book(cash_reads.PAYABLE)[0]["system"], "sage")
 
-    def test_a_pilot_test_or_withheld_document_is_left_out(self):
+    def test_a_test_or_withheld_document_is_left_out_and_a_pilot_one_kept(self):
+        # no default pilot exclusion (owner 12-09, a1867b7c62): a pilot document is counted
         self.invoice("SalesInvoice:pilot", "9", record_class="pilot")
         self.invoice("SalesInvoice:test", "9", record_class="test")
         self.invoice("SalesInvoice:finance", "9", access=2)
         self.invoice("SalesInvoice:no-ai", "9", ai_ok=False)
         self.invoice("SalesInvoice:real", "9")
-        self.assertEqual([r["oids"] for r in self.book()], [["SalesInvoice:real"]])
+        self.assertEqual([r["oids"] for r in self.book()],
+                         [["SalesInvoice:pilot"], ["SalesInvoice:real"]])
 
     def test_a_credit_memos_remaining_is_the_views_not_its_total(self):
         self.invoice("SalesInvoice:cm", "-20", kind="credit_note", total="-120")
@@ -194,7 +202,8 @@ class CashReads(unittest.TestCase):
         self.supplier("RelSageApOpenDocument:b", "0", paid=True)
         self.supplier("PurchaseInvoice:pilot", "5", record_class="pilot")
         got = {r["oids"][0]: r for r in self.book(cash_reads.PAYABLE)}
-        self.assertEqual(sorted(got), ["RelSageApOpenDocument:a", "RelSageApOpenDocument:b"])
+        self.assertEqual(sorted(got), ["PurchaseInvoice:pilot", "RelSageApOpenDocument:a",
+                                       "RelSageApOpenDocument:b"])   # pilot kept (12-09)
         self.assertEqual((got["RelSageApOpenDocument:a"]["po"], got["RelSageApOpenDocument:a"]["remaining"]),
                          ("PO7", None))
         self.assertEqual((got["RelSageApOpenDocument:b"]["status"], got["RelSageApOpenDocument:b"]["remaining"]),

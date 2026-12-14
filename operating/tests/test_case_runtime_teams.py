@@ -373,8 +373,8 @@ class TeamsCitationTests(TeamsHostCase):
         """TeamsChat, TeamsChannel and Team project from the conversation records, with
         name, times and participants (Entra object ids, display names); each reader sees a
         conversation and its participants only as it sees its messages, a message links to
-        its conversation, and a participant excluded after the capture withholds the
-        conversation whole (the case runtime's people exclusion on every read)."""
+        its conversation, and a participant excluded after the capture changes nothing (owner
+        decisions 2026-11-21 and 2026-11-23)."""
         seen: dict = {}
         for actor in (tct.MEMBER, tct.COS_ONLY, tct.VINCE_ONLY, tct.OUTSIDER, WITHHELD):
             host = self.host(actor)
@@ -423,16 +423,15 @@ class TeamsCitationTests(TeamsHostCase):
         channel = seen[tct.MEMBER]["TeamsChannel"][0]["values"][0]["citation"]["l1_handle"]
         self.assertTrue(self.gate(tct.COS_ONLY, handle))
         # The chat's other participant is excluded after the capture: the chat object and its
-        # participants are withheld from every reader, as its messages are.
+        # participants are read as before.
         for excluded, cited in ((tct.U_OTHER, handle), (tct.U_VINCE, channel)):
             guarded = CaseRuntime(self.tmp.name, client=None,
                                   audience=AudienceMap({}, tenant="plx"), tenant="plx",
                                   live=LiveReaders(self.audience),
                                   people_exclusion=PeopleExclusion([excluded]))
             self.addCleanup(guarded.close)
-            self.assertIsNone(oi.citation_rows(guarded)(cited, tct.MEMBER), excluded)
-            with self.assertRaises(Exception):
-                guarded.resolve_citation(cited, tct.MEMBER)
+            self.assertIsNotNone(oi.citation_rows(guarded)(cited, tct.MEMBER), excluded)
+            guarded.resolve_citation(cited, tct.MEMBER)
 
     def test_a_chat_without_a_captured_membership_is_not_projected_or_resolved(self):
         handle = self.visible(tct.COS_ONLY, tct.CHAT)[0]["citation"]

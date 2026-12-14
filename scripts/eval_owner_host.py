@@ -284,7 +284,6 @@ def from_live(config: Path, out: Path, claims: Mapping[str, str], *,
     except (OSError, ValueError, KeyError, TypeError):
         raise ValueError("live_host_config_reader_unreadable") from None
     if offline_directory and any(rule.entra_groups or rule.entra_departments
-                                 or rule.entra_job_title_keywords
                                  for rule in policy.rules.values()):
         # Without the directory such a principal would resolve differently: the run would
         # not read with the reader's own grants.

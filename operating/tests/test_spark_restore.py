@@ -77,3 +77,38 @@ class SparkRestore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PolicyRoles(unittest.TestCase):
+    """Row-security policies name roles, and roles are cluster-wide (never in a dump): a
+    restore into another cluster creates them first, or pg_restore stops at the first policy
+    (12-11: the nightly restore test failed on every set after policies named plx_rls_*)."""
+
+    SQL = '''
+CREATE POLICY plx_rls_class ON biz.customers AS PERMISSIVE FOR SELECT TO plx_rls_reader
+  USING (access_class = ANY (current_setting('plx.classes')::text[]));
+CREATE POLICY plx_rls_full ON biz.customers TO plx_rls_full, "plx_rls_auditor" USING (true);
+CREATE POLICY open_all ON biz.notes TO PUBLIC USING (true);
+CREATE POLICY ins ON biz.notes FOR INSERT TO plx_rls_full WITH CHECK (true);
+'''
+
+    def test_the_roles_named_by_policies_public_left_out(self):
+        self.assertEqual(sr.policy_roles(self.SQL),
+                         ["plx_rls_auditor", "plx_rls_full", "plx_rls_reader"])
+        self.assertEqual(sr.policy_roles("CREATE TABLE x (a int);"), [])
+
+    def test_the_roles_are_created_before_the_restore_and_bad_names_refused(self):
+        f = Fake()
+        d = tempfile.NamedTemporaryFile(delete=False)
+        d.write(b"x")
+        d.close()
+        sr.restore_on("sb4ec", Path(d.name), {"biz.a": 5}, "plx_restore_test_1", runner=f,
+                      roles=["plx_rls_full", "plx_rls_reader"])
+        made = [i for i, c in enumerate(f.calls) if "CREATE ROLE" in c]
+        restore = next(i for i, c in enumerate(f.calls) if "pg_restore --exit-on-error" in c)
+        self.assertEqual(len(made), 2)
+        self.assertTrue(all(i < restore for i in made))
+        self.assertTrue(any("CREATE ROLE plx_rls_full NOLOGIN" in f.calls[i] for i in made))
+        with self.assertRaises(sr.SparkRestoreError):
+            sr.restore_on("sb4ec", Path(d.name), {"biz.a": 5}, "plx_restore_test_1",
+                          runner=Fake(), roles=["x; DROP DATABASE plx"])

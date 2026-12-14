@@ -314,7 +314,6 @@ class Threads(Engine):
         mail(w, day(5), sender=APPROVER, to=(OURS,), body="Approved.", conversation="conv-2",
              n=3)
         mail(w, day(6), sender="no-reply@synth-tool.example", conversation="conv-3", n=4)
-        mail(w, day(6), cc=(BOSS,), conversation="conv-4", n=5)          # excluded person
         mail(w, day(6), mailbox=EXCLUDED_OID, conversation="conv-5", n=6)  # excluded box
         mail(w, day(6), body="No approval needed, FYI.", conversation="conv-6", n=7)
         mail(w, day(0), conversation="conv-7", n=8)                      # not waited yet
@@ -332,8 +331,21 @@ class Threads(Engine):
         self.assertIn(gap["object_id"], {asked, *event["messages"]})
         self.assertNotIn("margin", json.dumps(gap))
         self.assertNotIn("please approve", json.dumps(gap).lower())
-        skipped = summary["not_evaluated"][pt.APPROVALS]
-        self.assertEqual(skipped.get("participants_not_cleared"), 1)
+
+    def test_an_excluded_person_taking_part_is_served_but_a_tuning_run_skips_it(self):
+        # Who took part decides nothing when serving; the same engine
+        # run for tuning, eval or learning skips an item an excluded person is on
+        w = World()
+        taken = mail(w, day(6), cc=(BOSS,), conversation="conv-4", n=5)
+        summary = self.run_rules(w)
+        self.assertEqual({g["object_id"] for g in self.kinds(pt.APPROVAL_KIND)}, {taken})
+        self.assertIsNone(summary["not_evaluated"].get(pt.APPROVALS, {}).get(
+            "participants_not_cleared"))
+        w = World()
+        mail(w, day(6), cc=(BOSS,), conversation="conv-4", n=5)
+        summary = self.run_rules(w, people=people().for_tuning())
+        self.assertEqual(self.kinds(pt.APPROVAL_KIND), [])
+        self.assertEqual(summary["not_evaluated"][pt.APPROVALS]["participants_not_cleared"], 1)
 
     def test_the_people_exclusion_unavailable_blocks_both_rules(self):
         w, _ = self.approval_world()
@@ -456,14 +468,14 @@ class Threads(Engine):
                 chase(w, 901, to=(OUTSIDE,))                           # a party, not a colleague
                 chase(w, 902, body="Following up: any update on the sample {i}?",
                       subject="Sample {i}")                            # not about an order
-                chase(w, 903, to=(APPROVER, BOSS))                     # an excluded person on it
+                want.add(chase(w, 903, to=(APPROVER, BOSS)))   # an excluded person on it: served
                 started = time.monotonic()
                 summary = self.run_rules(w)
                 self.assertLess(time.monotonic() - started, 60)
                 self.assertEqual(summary["detectors"][pt.INTERNAL_CHASES], "complete")
                 gaps = self.kinds(pt.INTERNAL_CHASE_KIND)
                 self.assertEqual({g["object_id"] for g in gaps}, want)
-                self.assertEqual(len(gaps), n)
+                self.assertEqual(len(gaps), n + 1)
                 self.assertNotIn("any update on the ETA", json.dumps(gaps))
         self.assertEqual(self.kinds(pt.INTERNAL_CHASE_KIND, may_read=lambda key: False), [])
         summary = self.run_rules(w, people=people(unavailable=True))
@@ -513,11 +525,14 @@ class Threads(Engine):
         teams("c1", OURS_OID, "Adding the quote here.", 5)            # the asker again
         teams("c2", OURS_OID, "Can you approve the label budget today?", 6, (APPROVER_OID,))
         teams("c2", APPROVER_OID, "Approved.", 5)                      # answered
-        teams("c3", OURS_OID, "Can you approve the budget?", 6, (EXCLUDED_OID,))  # excluded
+        mentioned = teams("c3", OURS_OID, "Can you approve the budget?", 6, (EXCLUDED_OID,))
         self.run_rules(w)
-        (gap,) = [g for g in self.kinds(pt.APPROVAL_KIND) if g["event"]["channel"] == "teams"]
-        self.assertEqual((gap["object_id"], gap["event"]["waiting_on"]), (asked, [APPROVER_OID]))
-        self.assertEqual(self.kinds(pt.APPROVAL_KIND, may_read=lambda k: k != "teams:chat:c1"),
+        got = {g["object_id"]: g for g in self.kinds(pt.APPROVAL_KIND)
+               if g["event"]["channel"] == "teams"}
+        # an excluded person mentioned in a chat is served like anyone
+        self.assertEqual(set(got), {asked, mentioned})
+        self.assertEqual(got[asked]["event"]["waiting_on"], [APPROVER_OID])
+        self.assertEqual(self.kinds(pt.APPROVAL_KIND, may_read=lambda k: not k.startswith("teams:chat:")),
                          [])
 
     def test_a_reply_past_the_threads_read_limit_leaves_the_ask_unjudged_never_unanswered(
@@ -610,9 +625,12 @@ class Threads(Engine):
         w.link("Email.sent_by_customer", lead, customer, "lead")    # a lead link: unsettled
         hidden = mail(w, day(4), sender=OUTSIDE, to=(OURS,), cc=(BOSS,), body=chase,
                       conversation="pc-5", n=505)
-        w.link("Email.sent_by_customer", hidden, customer)          # the excluded person
+        w.link("Email.sent_by_customer", hidden, customer)          # the excluded person: served
         self.run_rules(w)
-        (gap,) = self.kinds(pt.PARTY_CHASE_KIND)
+        gaps = self.kinds(pt.PARTY_CHASE_KIND)
+        self.assertEqual(len(gaps), 2)
+        self.assertIn(hidden, {g["object_id"] for g in gaps})
+        (gap,) = [g for g in gaps if g["object_id"] != hidden]
         self.assertIn(gap["object_id"], (waiting, copy))
         self.assertEqual({k: gap["event"][k] for k in ("family", "party_kind", "party")},
                          {"family": "payment_invoice", "party_kind": "customer",

@@ -1,7 +1,8 @@
 """Row-level security off vs on (``operating.pg.rls``), on a writable COPY of the store: the
 same real reads per reader, each run with RLS off and on, compared row for row and timed.
 
-Never against the served database: it turns RLS on and off (``rls.enable`` / ``disable``)
+Never against the served database, except ``--as-is`` (read-only: the served database as it
+is, before and after ``enable``, nothing switched or dropped): otherwise it turns RLS on and off (``rls.enable`` / ``disable``)
 and at the end removes it (``rls.drop``). It prints and writes only digests, row counts and
 timings: no query word, address or row value.
 
@@ -189,6 +190,18 @@ def reads_for(name: str, scope: Any, probe: dict[str, Any]) -> list[tuple[str, C
     for label, stmt in sql:
         out.append((label, lambda pg, t, stmt=stmt: ts.scoped_read(
             pg, ts.Door(grant), lambda p: p.execute(stmt).fetchall(), 0)))
+    if scope.full:
+        # THE owner's Ask naming a business schema itself (``sql_views.FULL_ROLE``,
+        # ``plx_ask_full``): a full reader by RLS's full policy, never by a superuser login
+        wide = [("sql_full:emails", f"SELECT handle FROM biz.emails WHERE subject ILIKE "
+                                    f"'%{w0}%' ORDER BY handle LIMIT 500"),
+                ("sql_full:mail_count", "SELECT count(*) FROM biz.emails"),
+                ("sql_full:orders", "SELECT count(*), sum(1) FROM biz.purchase_orders"),
+                ("sql_full:chunks", "SELECT count(*) FROM search.chunks WHERE "
+                                    "chunk_id < 200000")]
+        for label, stmt in wide:
+            out.append((label, lambda pg, t, stmt=stmt: ts.scoped_read(
+                pg, ts.Door(grant), lambda p: p.execute(stmt).fetchall(), 0, wide=True)))
     page = [("page:orders", "SELECT handle FROM sales_orders ORDER BY handle LIMIT 300"),
             ("page:items", "SELECT count(*) FROM page_items")]
     for label, stmt in page:
@@ -231,7 +244,8 @@ def reads_for(name: str, scope: Any, probe: dict[str, Any]) -> list[tuple[str, C
 # --------------------------------------------------------------------------- the run
 
 
-def run(dsn: str, rounds: int, seed: int, only: list[str]) -> dict[str, Any]:
+def run(dsn: str, rounds: int, seed: int, only: list[str],
+        as_is: bool = False) -> dict[str, Any]:
     import psycopg
 
     from operating import ontology_tools_sql as ts
@@ -252,9 +266,15 @@ def run(dsn: str, rounds: int, seed: int, only: list[str]) -> dict[str, Any]:
     failing_off: dict[tuple[str, str], str] = {}
     order = [("off", "on"), ("on", "off")] * rounds
     order = [("off",)] + order[:rounds]   # one warm-up pass, not counted
+    if as_is:
+        # the database as it is (the served one before and after ``enable``): nothing
+        # switched, nothing dropped; each round reads in the session's own mode
+        now_on = rls.switch_on(admin)
+        order = [("on" if now_on else "off",)] * (rounds + 1)
     for r, modes in enumerate(order):
         for mode in modes:
-            (rls.enable if mode == "on" else rls.disable)(admin)
+            if not as_is:
+                (rls.enable if mode == "on" else rls.disable)(admin)
             conns: list[Any] = []
 
             def fresh() -> tuple[Any, Any]:
@@ -306,6 +326,16 @@ def run(dsn: str, rounds: int, seed: int, only: list[str]) -> dict[str, Any]:
             finally:
                 for c in conns:
                     c.close()
+    if as_is:
+        admin.close()
+        return {"as_is": order[0][0], "reads": [
+            {"reader": n, "read": lbl, "ms": [round(x["ms"], 1) for x in c[order[0][0]]],
+             "digests": sorted({x["digest"] for x in c[order[0][0]]}),
+             "rows": c[order[0][0]][0]["rows"] if c[order[0][0]] else None,
+             "errors": sorted({x["error"] for x in c[order[0][0]] if x["error"]})}
+            for (n, lbl), c in sorted(results.items())],
+            "left_out_failing": [f"{n} {lbl}: {why}" for (n, lbl), why
+                                 in sorted(failing_off.items())]}
     rls.drop(admin)
     left = rls.status(admin)
     admin.close()
@@ -357,16 +387,63 @@ def summarize(results: dict, left: dict) -> dict[str, Any]:
                                 "policies": sum(v["policies"] for v in left["tables"].values())}}
 
 
+def diff(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
+    """Two ``--as-is`` snapshots of the same reads (before and after a change): per read,
+    whether its rows are the same (count and digest) and its median time after/before."""
+    b = {(r["reader"], r["read"]): r for r in before["reads"]}
+    out, same, ratios = [], 0, []
+    for r in after["reads"]:
+        o = b.get((r["reader"], r["read"]))
+        if o is None:
+            continue
+        ok = r["rows"] == o["rows"] and r["digests"] == o["digests"] and not r["errors"]
+        same += ok
+        ratio = (statistics.median(r["ms"]) / max(statistics.median(o["ms"]), 0.1)
+                 if r["ms"] and o["ms"] else None)
+        if ratio is not None:
+            ratios.append(ratio)
+        out.append({"reader": r["reader"], "read": r["read"], "same_rows": ok,
+                    "rows": [o["rows"], r["rows"]], "ratio": round(ratio, 2) if ratio else None,
+                    "errors": r["errors"]})
+    return {"same_rows": f"{same} of {len(out)}",
+            "ratio_p50": round(_pct(ratios, .5), 2) if ratios else None,
+            "ratio_p90": round(_pct(ratios, .9), 2) if ratios else None,
+            "slower_1_25x": [f"{x['reader']} {x['read']} {x['ratio']}" for x in out
+                             if x["ratio"] and x["ratio"] > 1.25],
+            "different": [f"{x['reader']} {x['read']} {x['rows']}" for x in out
+                          if not x["same_rows"]]}
+
+
 def main(argv: list[str] | None = None) -> int:
+    if argv is None:
+        argv = sys.argv[1:]
+    if argv and argv[0] == "--diff":
+        with open(argv[1], encoding="utf-8") as a, open(argv[2], encoding="utf-8") as b:
+            sys.stdout.write(json.dumps(diff(json.load(a), json.load(b)), indent=1) + "\n")
+        return 0
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--dsn", required=True, help="a superuser login to the COPY")
     ap.add_argument("--rounds", type=int, default=3)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--reader", action="append", default=[])
     ap.add_argument("--out")
+    ap.add_argument("--as-is", action="store_true",
+                    help="read the database as it is (switch untouched, nothing dropped): the "
+                         "served database before and after enable; read-only")
     args = ap.parse_args(argv)
     os.environ["PLX_PG_DSN"] = args.dsn
-    got = run(args.dsn, args.rounds, args.seed, args.reader)
+    got = run(args.dsn, args.rounds, args.seed, args.reader, as_is=args.as_is)
+    if args.as_is:
+        text = json.dumps(got, indent=1)
+        if args.out:
+            with open(args.out, "w", encoding="utf-8") as fh:
+                fh.write(text + "\n")
+        ms = sorted(m for r in got["reads"] for m in r["ms"])
+        sys.stdout.write(json.dumps({"as_is": got["as_is"], "reads": len(got["reads"]),
+                                     "p50": _pct(ms, .5), "p90": _pct(ms, .9),
+                                     "errors": sum(bool(r["errors"]) for r in got["reads"]),
+                                     "left_out_failing": got["left_out_failing"]}) + "\n")
+        return 0
     text = json.dumps(got, indent=1)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as fh:

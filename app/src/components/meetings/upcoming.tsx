@@ -2,6 +2,7 @@
 
 import { SlideSeg } from "@/app/(w)/glass";
 import { ArrowUpRight, Building2, Calendar, ChevronLeft, ChevronRight, ListChecks, Lock, MapPin, Search, Truck, Users, Video, X } from "@/lib/icons";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useRead } from "@/lib/use-read";
@@ -41,7 +42,9 @@ import {
   whenOf,
   zonedParts,
 } from "./calendar";
-import { MeetingSheet } from "./meeting-sheet";
+
+import { fastLazy } from "@/lib/fast-lazy";
+const MeetingSheet = fastLazy(() => import("./meeting-sheet").then((m) => m.MeetingSheet));
 
 type Layout = "agenda" | "week";
 type MeetingFilter = "all" | "external" | "carried";
@@ -236,7 +239,7 @@ function UpcomingLoaded() {
       ) : (
         <Week meetings={filtered} now={now} onOpen={setOpen} />
       )}
-      <MeetingSheet meeting={open} now={now} onClose={() => setOpen(null)} />
+      {open && <MeetingSheet meeting={open} now={now} onClose={() => setOpen(null)} />}
     </div>
   );
 }
@@ -439,6 +442,7 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
         )}
         {!m.private && (
           <Link
+            prefetch={false}
             href="/ask?port=1"
             onClick={() => {
               const title = m.object.label;
@@ -476,7 +480,7 @@ function AgendaRow({ m, now, onOpen }: { m: UpcomingMeeting; now: Date; onOpen: 
 export function PartyLink({ p }: { p: ObjectRef }) {
   const Icon = p.type === "Supplier" ? Truck : Building2;
   return (
-    <Link href={safeHref(p.open_url) ?? objectHref(p.type, p.object_id)} className="inline-flex items-center gap-1 font-medium text-accent hover:underline" onClick={(e) => e.stopPropagation()}>
+    <Link prefetch={false} href={safeHref(p.open_url) ?? objectHref(p.type, p.object_id)} className="inline-flex items-center gap-1 font-medium text-accent hover:underline" onClick={(e) => e.stopPropagation()}>
       <Icon className="size-3.5" strokeWidth={1.8} aria-hidden />
       {p.label}
     </Link>

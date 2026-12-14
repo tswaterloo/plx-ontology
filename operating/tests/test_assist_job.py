@@ -516,6 +516,10 @@ class WebLinkAndAccessTests(unittest.TestCase):
             def identity_clear(address):
                 return address == "alex@plx.example"
 
+            @staticmethod
+            def participant_clear(_who):
+                return True   # who took part decides nothing (business rule 2026-11-21)
+
         sess = object.__new__(aj.Sessions)
         sess.person = "alex"
         sess.people = _People()
@@ -542,9 +546,9 @@ class WebLinkAndAccessTests(unittest.TestCase):
             "net pay, total deductions, or HR tables) using AES-256-GCM. "
             "Contact author@lu.se for the Lund University benchmark. Example card 4111 1111 1111 1111."
         )
-        # Confirm this exact text would have triggered internal pay_or_hr / excluded_in_thread screening
+        # this exact text still triggers the pay_or_hr screen; an address in it decides nothing
         self.assertEqual(sess.screen(article_body), "pay_or_hr")
-        self.assertEqual(sess.screen("Contact author@lu.se for details"), "excluded_in_thread")
+        self.assertIsNone(sess.screen("Contact author@lu.se for details"))
         fake_fetch = {
             "ok": True,
             "url": article_url,
@@ -588,8 +592,9 @@ class WebLinkAndAccessTests(unittest.TestCase):
             sess.screen("Internal payroll pay stub for Jan: gross pay $4000, net pay $3100, total deductions $900"),
             "pay_or_hr",
         )
-        self.assertEqual(sess.screen("Forwarded from exec@plx.example about Q4"), "excluded_in_thread")
-        self.assertEqual(sess.screen("Forwarded from unknown@external.example"), "excluded_in_thread")
+        # who wrote or is named in a thread decides nothing (business rule 2026-11-21)
+        self.assertIsNone(sess.screen("Forwarded from exec@plx.example about Q4"))
+        self.assertIsNone(sess.screen("Forwarded from unknown@external.example"))
         self.assertIsNone(sess.screen("PO 90412 delivery confirmed with alex@plx.example"))
 
     def test_split_public_web_reads_and_trace_url_extraction(self):
@@ -676,6 +681,10 @@ class ShortRefsAreKeptAsHandles(unittest.TestCase):
             @staticmethod
             def identity_clear(_who):
                 return True
+
+            @staticmethod
+            def participant_clear(_who):
+                return True   # who took part decides nothing (business rule 2026-11-21)
 
         sess = object.__new__(aj.Sessions)
         sess.person, sess.people, sess.assistant, sess.notes_of = "alex", People(), Assistant(), None

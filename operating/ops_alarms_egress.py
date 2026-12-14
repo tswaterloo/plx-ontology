@@ -48,12 +48,21 @@ def egress_check(state: Path, now: datetime, installed: bool) -> Optional[Check]
                        + f" (every minute; target {AGE_MINUTES:g} min)")
         check["level"] = "critical"
         return check
-    pace = status.get("pace_15m")
+    # the pace the alarm judges: without the nightly jobs held to their own day budget
+    # (``day_judged``; a meter before 12-10 reports only the whole pace)
+    paced = "pace_15m_paced" in status
+    pace = status.get("pace_15m_paced") if paced else status.get("pace_15m")
     top = ", ".join(f"{u.get('unit')} ${u.get('usd_day')}/day" for u in (status.get("units") or [])[:3])
     recent = [s for s in status.get("stopped_log") or ()
               if isinstance(s, dict) and now.timestamp() - float(s.get("at") or 0) < 3600]
-    line = (f"box egress ${pace}/day over the last 15 min "
-            f"(${status.get('pace_60m')}/day over the hour); top: {top or 'none'}")
+    line = (f"box egress ${pace}/day over the last 15 min"
+            + (f" without the nightly jobs held to their own day budget (${status.get('pace_15m')}/day"
+               " with them)" if paced else "")
+            + f" (${status.get('pace_60m')}/day over the hour); top: {top or 'none'}")
+    judged = [j for j in status.get("day_judged") or () if isinstance(j, dict)]
+    if judged:
+        line += "; held to their day budget: " + "; ".join(
+            f"{j.get('unit')} {j.get('gb_day')} of {j.get('budget_gb_day')} GB/day" for j in judged)
     if status.get("over_budget"):
         line += "; over budget or unlisted: " + "; ".join(status["over_budget"][:4])
     if recent:

@@ -268,7 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     from operating import autopilot as ap
     from operating import proactive_engine as pe
-    people = pe._people(Path(a.store))
+    people = pe._people(Path(a.store)).for_tuning()   # learning bars partner-touched items
     guard = L.Guard.from_env(people)
     if not guard.available:
         print(json.dumps({"status": "blocked", "reason": "people_exclusion_unavailable"}))

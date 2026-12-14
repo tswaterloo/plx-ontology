@@ -3,7 +3,7 @@
   "integrations.capture_mail._FOLDER_LISTING_DDL": "6acefe9f1fb5ddeb0e9bbc726e570e6fe23c94f21809947d2b35c49e0fcad5f9",
   "integrations.capture_mail._PRIORITY_DDL": "4df68f6f214c7099b008924f88dc7c30ee85055ec4cb981233e8800d51c2d1cb",
   "integrations.source_mirror._CHANGE_DDL": "ca24924c078f8a57bf2d0a0e7037626d58699fbd6a75dfe9784cd4da5f9ed80a",
-  "integrations.source_mirror._DDL": "adfd87e996819c3c12bed2c4588b055cf952133b42d9e597f6408de2546de1a7",
+  "integrations.source_mirror._DDL": "14c60028aec0ba191641f9deffb4084a8e292f13a3de208f8aa1d5b617961161",
   "operating.cases._CURSOR_DDL": "3091a740fc1caeb80835235843b89082d407ba46615b7cb8ada6fb04d8e20a1c",
   "operating.cases._DDL": "96735626ddc0729e8d9036204ff576247520afcbe626e1c01cba05edb5b8360e",
   "operating.host._LEDGER_DDL": "35092c77eaf7c01f5863cac50e5da60ed4030f080939dfb4572acb6f9f29af33",
@@ -212,6 +212,18 @@
    ],
    [
     "table",
+    "described",
+    "described",
+    "CREATE TABLE described (rid TEXT PRIMARY KEY, words TEXT NOT NULL)"
+   ],
+   [
+    "table",
+    "door_parts",
+    "door_parts",
+    "CREATE TABLE door_parts (\n  mark TEXT PRIMARY KEY, reader TEXT NOT NULL, at TEXT NOT NULL, body BLOB NOT NULL)"
+   ],
+   [
+    "table",
     "query",
     "query",
     "CREATE TABLE query (\n  rid TEXT PRIMARY KEY, at TEXT NOT NULL, reader TEXT NOT NULL, door_mark TEXT,\n  answer_id TEXT, about TEXT NOT NULL, statement TEXT NOT NULL,\n  columns TEXT NOT NULL, rows TEXT NOT NULL, records INTEGER NOT NULL,\n  as_of TEXT, measure TEXT)"
@@ -303,14 +315,6 @@
     "days",
     "days",
     "CREATE TABLE days (day TEXT PRIMARY KEY, finished_at TEXT, summary TEXT)"
-   ]
-  ],
-  "briefs": [
-   [
-    "table",
-    "weeks",
-    "weeks",
-    "CREATE TABLE weeks (reader TEXT NOT NULL, week TEXT NOT NULL, grant_key TEXT NOT NULL, stored_at TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY (reader, week))"
    ]
   ],
   "capture_mail": [
@@ -1332,6 +1336,18 @@
    ],
    [
     "table",
+    "prefs",
+    "prefs",
+    "CREATE TABLE prefs (reader TEXT PRIMARY KEY, freshness TEXT NOT NULL, at REAL NOT NULL)"
+   ],
+   [
+    "table",
+    "shared",
+    "shared",
+    "CREATE TABLE shared (share_key TEXT PRIMARY KEY, question TEXT NOT NULL, answer TEXT NOT NULL, marks TEXT NOT NULL, as_of TEXT, asked_at REAL NOT NULL)"
+   ],
+   [
+    "table",
     "shares",
     "shares",
     "CREATE TABLE shares (tile_id TEXT NOT NULL, recipient_key TEXT NOT NULL, recipient_email TEXT NOT NULL, recipient_name TEXT NOT NULL, recipient_oid TEXT NOT NULL, owner_name TEXT NOT NULL, at REAL NOT NULL, PRIMARY KEY (tile_id, recipient_key))"
@@ -1566,6 +1582,18 @@
    ],
    [
     "index",
+    "note_recheck_note",
+    "note_recheck",
+    "CREATE INDEX note_recheck_note ON note_recheck (note_id, at)"
+   ],
+   [
+    "index",
+    "note_version_note",
+    "note_version",
+    "CREATE INDEX note_version_note ON note_version (note_id, at)"
+   ],
+   [
+    "index",
     "person_question_about",
     "person_question",
     "CREATE INDEX person_question_about ON person_question (about)"
@@ -1581,6 +1609,24 @@
     "note_check",
     "note_check",
     "CREATE TABLE note_check (\n  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL,\n  kind TEXT NOT NULL CHECK (kind IN ('person','run')),\n  holds INTEGER NOT NULL CHECK (holds IN (0, 1)),\n  by TEXT NOT NULL, by_name TEXT, run TEXT, evidence TEXT NOT NULL DEFAULT '[]', said TEXT)"
+   ],
+   [
+    "table",
+    "note_recheck",
+    "note_recheck",
+    "CREATE TABLE note_recheck (\n  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL,\n  state TEXT NOT NULL CHECK (state IN ('holds','contradicted','unrunnable')),\n  found TEXT, error TEXT, by TEXT NOT NULL)"
+   ],
+   [
+    "table",
+    "note_state",
+    "note_state",
+    "CREATE TABLE note_state (\n  note_id TEXT PRIMARY KEY REFERENCES note (id),\n  check_state TEXT CHECK (check_state IN ('holds','contradicted','unrunnable')),\n  checked_at TEXT, check_found TEXT, contradicted_since TEXT,\n  retired_at TEXT, retired_by TEXT, retired_why TEXT)"
+   ],
+   [
+    "table",
+    "note_version",
+    "note_version",
+    "CREATE TABLE note_version (\n  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL, text TEXT NOT NULL,\n  evidence TEXT NOT NULL, by TEXT NOT NULL, by_name TEXT, why TEXT)"
    ],
    [
     "table",

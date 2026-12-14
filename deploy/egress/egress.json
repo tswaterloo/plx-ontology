@@ -1,0 +1,18 @@
+{
+ "schema": "plx-egress/v1",
+ "mode": "log",
+ "uids": [
+  "plx-workbench"
+ ],
+ "units": [
+  "plx-ingest.service",
+  "plx-jobq-worker.service",
+  "plx-autopilot-fast-serve.service",
+  "plx-assist-worker.service",
+  "plx-assist-job.service",
+  "plx-reply-drafts.service",
+  "plx-graph-subscriptions.service"
+ ],
+ "direct": [],
+ "units_mode": "log"
+}

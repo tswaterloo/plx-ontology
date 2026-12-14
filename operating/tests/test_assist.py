@@ -22,6 +22,9 @@ class People:
             value = self.directory[value]
         return value not in self.excluded
 
+    def participant_clear(self, who):
+        return True   # who took part decides nothing (business rule 2026-11-21)
+
 
 def intent(name, side="supplier"):
     return assist.Intent(text=f"email {name}", channel="mail", verb="tell", mentions=[name],
@@ -33,18 +36,18 @@ DIRECTORY = {"me@plx.test": ME, "boss@plx.test": BOSS,
 
 
 class OutsideRecipientTests(unittest.TestCase):
-    def test_excluded_person_on_outside_address_from_sent_mail_is_withheld(self):
+    def test_excluded_person_on_outside_address_from_sent_mail_is_offered_like_anyone(self):
         sent = [{"to": ["dana@acme-parts.com"], "cc": []}]
         got = assist.resolve(intent("Acme"), me=ME, people=People(DIRECTORY, {BARRED}),
                              sent=sent)
-        self.assertEqual(got.to, [])
-        self.assertEqual(got.withheld, 1)
+        self.assertEqual(got.to, ["dana@acme-parts.com"])
+        self.assertEqual(got.withheld, 0)
 
-    def test_excluded_person_on_party_address_is_withheld(self):
+    def test_excluded_person_on_party_address_is_offered_like_anyone(self):
         got = assist.resolve(intent("Acme"), me=ME, people=People(DIRECTORY, {BARRED}),
                              sent=[], party=lambda n, s: {"dana@acme-parts.com"})
-        self.assertEqual(got.to, [])
-        self.assertEqual(got.withheld, 1)
+        self.assertEqual(got.to, ["dana@acme-parts.com"])
+        self.assertEqual(got.withheld, 0)
 
     def test_clear_outside_address_still_resolves(self):
         got = assist.resolve(intent("Acme"), me=ME, people=People(DIRECTORY),
@@ -143,7 +146,8 @@ class HistoryRecipientTests(unittest.TestCase):
         got = self.resolve("email Atlas: cabinet", sent)
         self.assertEqual((got.to, self.asked(got)), ([], ["amy@atlas.example",
                                                           "joe@atlas.example"]))
-        # the main contact excluded: withheld, never filled in, never offered
+        # the main contact excluded: who took part decides nothing, so they are offered like
+        # anyone; the mail does not settle one contact, so none is filled in
         sent = [{"to": ["dana@atlas.example"], "subject": "a"}] * 3 + \
             [{"to": ["joe@atlas.example"], "subject": "b"}]
         people = People(dict(NAMES, **{"dana@atlas.example": BARRED}), {BARRED})
@@ -151,12 +155,12 @@ class HistoryRecipientTests(unittest.TestCase):
         got = assist.resolve(assist.parse("email Atlas: cabinet"), me=ME, people=people,
                              sent=sent, roles={})
         self.assertEqual((got.to, self.asked(got), got.withheld),
-                         ([], ["joe@atlas.example"], 1))
+                         ([], ["dana@atlas.example", "joe@atlas.example"], 0))
 
-    def test_excluded_person_reached_through_received_mail_is_withheld(self):
+    def test_excluded_person_reached_through_received_mail_is_withheld_from_nothing(self):
         sent = [{"in": True, "from": "dana@acme-parts.com", "to": [], "subject": "Acme quote"}]
         got = self.resolve("email Acme: quote", sent, excluded={BARRED})
-        self.assertEqual((got.to, got.withheld), ([], 1))
+        self.assertEqual((got.to, got.withheld), ([], 0))
 
     def test_own_name_is_a_note_to_self_unless_another_is_written_to(self):
         to_self = [{"to": ["vince@plx.test"], "subject": "note"}] * 3
@@ -176,9 +180,10 @@ class HistoryRecipientTests(unittest.TestCase):
         got = self.resolve("email Laura: OT", even)
         self.assertEqual(got.to, [])
         self.assertEqual(sorted(got.choices["Laura"]), ["laura.a@plx.test", "laura@plx.test"])
-        # one of them excluded: never offered, never picked by mail volume
+        # one of them excluded: still offered, as the other (who took part decides nothing)
         got = self.resolve("email Laura: OT", even, excluded={LAURA_A})
-        self.assertEqual((got.to, got.withheld), (["laura@plx.test"], 1))
+        self.assertEqual((got.to, got.withheld), ([], 0))
+        self.assertEqual(sorted(got.choices["Laura"]), ["laura.a@plx.test", "laura@plx.test"])
 
 
     def test_the_company_own_name_is_no_topic(self):
@@ -205,7 +210,7 @@ class WhoElseTests(unittest.TestCase):
         people.internal = ("plx.test",)
         return assist.resolve(assist.parse(line), me=ME, people=people, sent=sent, roles={})
 
-    def test_a_usual_cc_is_filled_in_an_occasional_one_asked_an_excluded_one_never(self):
+    def test_a_usual_cc_is_filled_in_an_occasional_one_asked(self):
         sent = [{"to": ["joe@atlas.example"], "cc": ["boss@plx.test"], "subject": f"w{n}"}
                 for n in range(4)]
         sent[0] = dict(sent[0], cc=["boss@plx.test", "amy@atlas.example",
@@ -213,9 +218,9 @@ class WhoElseTests(unittest.TestCase):
         got = self.resolve("email Atlas: cabinet", sent, excluded={BARRED})
         self.assertEqual((got.to, got.cc), (["joe@atlas.example"], ["boss@plx.test"]))
         cc_ask = [q for q in got.ask if q["field"] == "cc"]
-        self.assertEqual([q["candidates"] for q in cc_ask], [["amy@atlas.example"]])
-        self.assertEqual(got.withheld, 1)
-        self.assertNotIn("dana@atlas.example", str(got))
+        self.assertEqual([q["candidates"] for q in cc_ask],
+                         [["amy@atlas.example", "dana@atlas.example"]])
+        self.assertEqual(got.withheld, 0)
 
     def test_the_reader_s_recipient_lessons_take_people_off_and_put_them_first(self):
         sent = [{"to": ["joe@atlas.example"], "cc": ["boss@plx.test"], "subject": f"w{n}"}
@@ -257,14 +262,13 @@ class WhoElseTests(unittest.TestCase):
         # a colleague the reader copies on mail going outside: a Cc of their own
         self.assertEqual(got.cc, ["boss@plx.test"])
 
-    def test_an_excluded_typed_address_is_said_without_naming_them(self):
+    def test_an_excluded_persons_typed_address_is_used_like_anyones(self):
         made = assist.draft(assist.parse("email dana@atlas.example: cabinet"),
                             self.resolve("email dana@atlas.example: cabinet", [],
                                          excluded={BARRED}), [])
-        self.assertEqual(made["to"], [])
-        self.assertIn("Someone this message would go to can't be added here: check the "
-                      "recipients", made["gaps"])
-        self.assertNotIn("dana", " ".join(made["gaps"]))
+        self.assertEqual(made["to"], ["dana@atlas.example"])
+        self.assertNotIn("Someone this message would go to can't be added here: check the "
+                         "recipients", made["gaps"])
 
     def test_a_tapped_candidate_resolves_to_that_address_with_its_habit(self):
         sent = [{"to": ["joe@atlas.example", "amy@atlas.example"], "subject": f"w{n}"}
@@ -272,9 +276,9 @@ class WhoElseTests(unittest.TestCase):
         got = self.resolve("email joe@atlas.example: cabinet", sent)
         self.assertEqual(got.to, ["joe@atlas.example", "amy@atlas.example"])
         self.assertTrue(got.outside)
-        # a tapped address of an excluded person: withheld, nothing filled in
+        # a tapped address of an excluded person is used like anyone's
         got = self.resolve("email dana@atlas.example: cabinet", sent, excluded={BARRED})
-        self.assertEqual((got.to, got.withheld), ([], 1))
+        self.assertEqual((got.to, got.withheld), (["dana@atlas.example"], 0))
 
     def test_draft_says_every_question_on_the_recipients(self):
         sent = [{"to": ["amy@atlas.example"], "subject": "a"},
@@ -493,17 +497,17 @@ class ReplyRecipientTests(unittest.TestCase):
                                        "boss@plx.test": "mail:h2"})
         self.assertEqual((got.ask, got.withheld, got.outside), ([], 0, True))
 
-    def test_an_excluded_person_is_left_off_unnamed_and_an_excluded_sender_leaves_nobody(self):
+    def test_an_excluded_person_is_replied_to_like_anyone(self):
         got = self.reply("joe@atlas.example", ["dana@acme-parts.com"], ["boss@plx.test"],
                          excluded=(BARRED, BOSS))
-        self.assertEqual((got.to, got.cc, got.withheld), (["joe@atlas.example"], [], 2))
-        self.assertNotIn("dana", str(got))
-        self.assertNotIn("boss@", str(got))
+        self.assertEqual((got.to, got.cc, got.withheld),
+                         (["joe@atlas.example", "dana@acme-parts.com"], ["boss@plx.test"], 0))
         got = self.reply("dana@acme-parts.com", ["amy@atlas.example"], ["boss@plx.test"])
-        self.assertEqual((got.to, got.cc, got.ask, got.withheld), ([], [], [], 1))
-        # an address of ours the directory cannot decide: withheld, never guessed clear
+        self.assertEqual((got.to, got.withheld),
+                         (["dana@acme-parts.com", "amy@atlas.example"], 0))
+        # an address of ours the directory does not hold is an ordinary recipient
         got = self.reply("joe@atlas.example", cc=["new.hire@plx.test"])
-        self.assertEqual((got.cc, got.withheld), ([], 1))
+        self.assertEqual((got.cc, got.withheld), (["new.hire@plx.test"], 0))
 
     def test_unavailable_exclusion_or_reader_not_cleared_refuses(self):
         for people in (strict_people(self.PEOPLE, unavailable=True), strict_people({}), None):
@@ -597,5 +601,6 @@ class ResolveCapsTests(unittest.TestCase):
         got = assist.resolve(assist.parse("weekly update to the team"), me=ME, people=people,
                              sent=[], roles={"ops": members})
         self.assertEqual(len(got.to), assist.MAX_TO)
-        self.assertFalse({"me@plx.test", "me.alias@plx.test", "dana@plx.test"} & set(got.to))
-        self.assertEqual(got.withheld, 1)
+        # the reader is never on their own team's list; an excluded member is an ordinary one
+        self.assertFalse({"me@plx.test", "me.alias@plx.test"} & set(got.to))
+        self.assertEqual(got.withheld, 0)

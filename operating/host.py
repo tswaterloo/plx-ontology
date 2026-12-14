@@ -1114,11 +1114,12 @@ class Host:
         from integrations.live_source_guard import LiveSourceAudience
         return LiveSourceAudience.from_file(self.config.capture_audience)
 
-    def _graph(self) -> tuple[Any, Any]:
+    def _graph(self, *, capture: bool | str = False) -> tuple[Any, Any]:
         from integrations.graph_read import build_graph
         from integrations.live_source_guard import BoundedBackoff
         return build_graph(self.environ, sender=self.sender,
-                           retry=BoundedBackoff(sleep=self.sleep, budget_seconds=60))
+                           retry=BoundedBackoff(sleep=self.sleep, budget_seconds=60),
+                           capture=capture)
 
     # -- sources ------------------------------------------------------------------
 
@@ -1216,7 +1217,7 @@ class Host:
 
         scope = capture_mail.CaptureScope.from_file(entry.get("scope")
                                                     or capture_mail.DEFAULT_SCOPE)
-        api, _transport = self._graph()
+        api, _transport = self._graph(capture="mail")   # a mail capture: keeps every message
         store = capture_mail.MailCaptureStore(self.state_dir)
         try:
             capture = capture_mail.MailCapture(

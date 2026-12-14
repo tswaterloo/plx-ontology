@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -33,6 +34,13 @@ DRIFT_EVERY_DAYS = 7
 PG_DATA_ENV = "PLX_OPS_PG_DATA_DIR"
 DISK_ENV = "PLX_OPS_DISK_PATH"   # the disk the growth forecast and free-space check read
 FORECAST_TIERS = ((3, "critical"), (7, "high"))   # days to full -> level; else warning
+# The capacity plan (owner 12-13: the disks must last a year untouched): one point per UTC
+# day and disk, the day's lowest free space (builds and copies swing a day by tens of GB;
+# the lows are what is left), kept ``CAPACITY_KEEP_DAYS``; the rate is the slope of the
+# completed days' lows over ``CAPACITY_WINDOW_DAYS`` and over ``CAPACITY_RECENT_DAYS``.
+CAPACITY_KEEP_DAYS, CAPACITY_WINDOW_DAYS, CAPACITY_RECENT_DAYS = 400, 28, 7
+CAPACITY_MIN_DAYS = 7
+CAPACITY_DISKS = ("/", "/data", "/data2")
 
 
 def disk_usage(path: str) -> tuple[int, int]:
@@ -68,10 +76,17 @@ def pg_table_sizes(dsn: str) -> dict[str, int]:
 
 PG_HEALTH_SQL = {
     "xid_age": "SELECT max(age(datfrozenxid))::bigint FROM pg_database",
-    "dead": """SELECT schemaname || '.' || relname, n_dead_tup, n_live_tup,
-                      extract(epoch FROM now() - greatest(last_autovacuum, last_vacuum))
-               FROM pg_stat_user_tables WHERE n_dead_tup > 1000000
-               ORDER BY n_dead_tup DESC LIMIT 5""",
+    # live rows as autovacuum counts them: the planner's reltuples, never below the
+    # statistics' n_live_tup. Statistics are reset by a crash (12-10), after which
+    # n_live_tup counts only rows written since and last_autovacuum is empty: 12-13
+    # ontology.value_cells (745M rows) read as 1.46M dead of 2.0M live, "never vacuumed",
+    # 0.2% dead and far under its own autovacuum threshold.
+    "dead": """SELECT s.schemaname || '.' || s.relname, s.n_dead_tup,
+                      greatest(s.n_live_tup, c.reltuples::bigint),
+                      extract(epoch FROM now() - greatest(s.last_autovacuum, s.last_vacuum))
+               FROM pg_stat_user_tables s JOIN pg_class c ON c.oid = s.relid
+               WHERE s.n_dead_tup > 1000000
+               ORDER BY s.n_dead_tup DESC LIMIT 5""",
     "long_vacuum": """SELECT count(*) FROM pg_stat_activity
                       WHERE backend_type = 'autovacuum worker'
                         AND now() - xact_start > interval '6 hours'""",
@@ -104,8 +119,16 @@ DIR_ROOT = "/data"
 
 def dir_sizes(root: str = DIR_ROOT, depth: int = DIR_DEPTH,
               seconds: float = DIR_WALK_SECONDS) -> dict[str, int]:
+    """Allocated file blocks on this filesystem, charging shared files once.
+
+    Worktrees share dependency files by hard link. Walk directories in a stable
+    order so the same directory gets credit while the link set is unchanged.
+    Never follow a bind mount into the backup or capture volume.
+    """
     deadline = time.monotonic() + seconds
     totals: dict[str, int] = {}
+    seen: set[tuple[int, int]] = set()
+    device = os.stat(root).st_dev
     base = len(Path(root).parts)
     for here, dirs, files in os.walk(root, onerror=lambda _e: None):
         if time.monotonic() > deadline:
@@ -114,13 +137,22 @@ def dir_sizes(root: str = DIR_ROOT, depth: int = DIR_DEPTH,
         key = str(Path(*parts[:base + depth])) if len(parts) >= base + depth else None
         if key is None:
             key = here   # files directly in a shallower directory count under it
-        for name in files:
+        for i, name in enumerate(files):
+            if i % 1024 == 0 and time.monotonic() > deadline:
+                raise TimeoutError(f"walk of {root} over {seconds:g} s")
             try:
                 st = os.lstat(os.path.join(here, name))
             except OSError:
                 continue
+            if st.st_dev != device or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_nlink > 1:
+                identity = st.st_dev, st.st_ino
+                if identity in seen:
+                    continue
+                seen.add(identity)
             totals[key] = totals.get(key, 0) + st.st_blocks * 512
-        dirs[:] = [d for d in dirs if not os.path.ismount(os.path.join(here, d))]
+        dirs[:] = sorted(d for d in dirs if not os.path.ismount(os.path.join(here, d)))
     return totals
 
 
@@ -152,8 +184,9 @@ def _slope_per_day(points: Sequence[tuple[float, float]]) -> float:
 def growth_floors(environ: Mapping[str, str]) -> dict[str, float]:
     """The floor (bytes) of each forecast target's file system: the one table in
     ``operating.disk_floor`` (``/data``'s is the disk budget's)."""
-    from operating.disk_floor import disk_floor_bytes
+    from operating.disk_floor import disk_floor_bytes, mount_floor_bytes
     return {"/data": float(disk_floor_bytes(environ.get(DISK_ENV) or "/data", environ)),
+            "/data2": float(mount_floor_bytes("/data2", environ)),
             "/": float(disk_floor_bytes("/", environ)),
             "postgres": float(disk_floor_bytes(environ.get(PG_DATA_ENV) or "/data/pg",
                                                environ))}
@@ -161,7 +194,7 @@ def growth_floors(environ: Mapping[str, str]) -> dict[str, float]:
 
 def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
                   environ: Mapping[str, str], dsn: Optional[str]) -> dict[str, Any]:
-    """Adds one sample per target (``/data``, ``/``, the Postgres database) when the last
+    """Adds one sample per target (data, mounted cold volume, root, Postgres) when the last
     is ``GROWTH_EVERY_MINUTES`` old; keeps ``GROWTH_KEEP_DAYS``. A sample is
     ``[epoch, used, free]``; for Postgres ``used`` is the database's size and ``free`` its
     data directory's filesystem's free space. An unreadable target adds nothing."""
@@ -170,6 +203,10 @@ def growth_sample(held: dict[str, Any], now: datetime, probes: "Probes",
     stamp = now.timestamp()
     data = environ.get(DISK_ENV) or "/data"
     targets_ = {"/data": lambda: probes.disk_usage(data), "/": lambda: probes.disk_usage("/")}
+    # A directory on the root disk when the cold mount is missing must never
+    # contribute a root sample to this series. mount_check reports missing mounts.
+    if os.path.ismount("/data2"):
+        targets_["/data2"] = lambda: probes.disk_usage("/data2")
     if dsn:
         pg_dir = environ.get(PG_DATA_ENV) or "/data/pg"
         targets_["postgres"] = lambda: (probes.pg_size(dsn), probes.disk_usage(pg_dir)[1])
@@ -230,32 +267,36 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
     the jobs that write there are refused or stopped; 0 when not given) at the last
     ``GROWTH_WINDOW_DAYS``' rate (least squares over the samples); a breach under
     ``disk_forecast_days`` (high under 7, critical under 3; already under the floor is 0
-    days). Unknown while there are fewer than ``GROWTH_MIN_SAMPLES`` samples over
+    days). Above the floor, unknown while there are fewer than ``GROWTH_MIN_SAMPLES`` samples over
     ``GROWTH_MIN_SPAN_HOURS``. ``growers`` (``top_growers``) are named in the Postgres
     forecast: the tables to look at first."""
     bound = t["disk_forecast_days"]
     out = []
     since = now.timestamp() - GROWTH_WINDOW_DAYS * 86400
-    for name in ("/data", "/", "postgres"):
+    for name in ("/data", "/", "postgres", "/data2"):
+        if name == "/data2" and not growth.get(name):
+            continue
         points = [p for p in growth.get(name) or () if p[0] >= since]
         key = f"disk_forecast:{name}"
-        if len(points) < GROWTH_MIN_SAMPLES or \
-                points[-1][0] - points[0][0] < GROWTH_MIN_SPAN_HOURS * 3600:
+        floor = float((floors or {}).get(name) or 0.0)
+        # A measured floor breach needs no trend history.
+        if not points or (points[-1][2] > floor and (
+                len(points) < GROWTH_MIN_SAMPLES or
+                points[-1][0] - points[0][0] < GROWTH_MIN_SPAN_HOURS * 3600)):
             if name != "postgres" or points:
                 out.append(_check(key, None, bound, None, "days", "collecting samples"))
             continue
         rate = _slope_per_day([(p[0], p[1]) for p in points])
         free = points[-1][2]
-        floor = float((floors or {}).get(name) or 0.0)
         what = "the Postgres database's disk" if name == "postgres" else name
         line = f"its {_gb(floor)} floor" if floor else "full"
+        note = _swing_note(points) if name == "/data" else ""
         if free <= floor:
-            days = 0.0
+            horizon = days = 0.0
             detail = (f"{what} is already under {line} ({_gb(free)} free): jobs that write "
                       "there are refused or stopped" if floor else f"{what} is full")
         elif rate <= 0:
             detail = f"{what}: not growing at the least-squares rate ({_gb(free)} free)"
-            note = _swing_note(points) if name == "/data" else ""
             if note:
                 detail += "; " + note
             if name == "/data" and dir_growers:
@@ -265,26 +306,100 @@ def forecast_checks(growth: Mapping[str, Sequence[Sequence[float]]], now: dateti
             out.append(_check(key, None, bound, False, "days", detail))
             continue
         else:
-            days = round((free - floor) / rate, 1)
+            horizon = (free - floor) / rate
+            days = round(horizon, 1)
             reach = f"reaches {line}" if floor else "fills"
             detail = (f"{what} {reach} in about {days:g} days at {_gb(rate)}/day "
                       f"({_gb(free)} free"
                       + (f"; full in about {round(free / rate, 1):g} days)" if floor else ")"))
+        if note:
+            detail += "; " + note
         if name in ("/data", "postgres"):
-            note = _swing_note(points)
-            if name == "/data" and note:
-                detail += "; " + note
             named = growers if name == "postgres" else dir_growers
             if named:
                 detail += "; growing most: " + ", ".join(
                     table if rate_ is None else f"{table} +{rate_ / 1024 ** 3:.1f} GB/day"
                     for table, rate_ in named)
-        check = _check(key, days, bound, days < bound, "days", detail)
-        if days < bound:
-            check["level"] = next((lv for limit, lv in FORECAST_TIERS if days < limit),
+        check = _check(key, days, bound, horizon < bound, "days", detail)
+        if horizon < bound:
+            check["level"] = next((lv for limit, lv in FORECAST_TIERS if horizon < limit),
                                   "warning")
         out.append(check)
     return out
+
+
+def capacity_lows(held: Mapping[str, Any], growth: Mapping[str, Sequence[Sequence[float]]]
+                  ) -> dict[str, list[list[float]]]:
+    """``{disk: [[utc_day_epoch, lowest_free_bytes], ...]}``: the held daily lows with the
+    growth samples folded in (a day's low only ever goes down), ``CAPACITY_KEEP_DAYS``
+    kept. The growth series keeps two weeks; these keep the year the plan is about."""
+    lows: dict[str, list[list[float]]] = {}
+    for disk in CAPACITY_DISKS:
+        days = {int(p[0]): float(p[1]) for p in (held.get("capacity_lows") or {}).get(disk)
+                or ()}
+        for point in growth.get(disk) or ():
+            day = int(point[0] // 86400 * 86400)
+            days[day] = min(days.get(day, float(point[2])), float(point[2]))
+        if days:
+            newest = max(days)
+            lows[disk] = [[d, days[d]] for d in sorted(days)
+                          if d > newest - CAPACITY_KEEP_DAYS * 86400]
+    return lows
+
+
+def capacity_checks(lows: Mapping[str, Sequence[Sequence[float]]], now: datetime,
+                    t: Mapping[str, float], floors: Optional[Mapping[str, float]] = None
+                    ) -> list[Check]:
+    """``disk_capacity:<disk>``: days until the disk's daily low reaches its floor at the
+    faster of its last ``CAPACITY_WINDOW_DAYS``' and last ``CAPACITY_RECENT_DAYS``' rates
+    (least squares over completed UTC days); a breach (warning) under
+    ``disk_capacity_days`` (365), so both slow growth that would fill it within the year and
+    a new grower show within a week. The detail says both rates and the most a day may grow
+    for the disk to last the target. Unknown under ``CAPACITY_MIN_DAYS`` completed days."""
+    target = t["disk_capacity_days"]
+    today = now.timestamp() // 86400 * 86400
+    out = []
+    for disk in CAPACITY_DISKS:
+        done = [(p[0], p[1]) for p in lows.get(disk) or () if p[0] < today]
+        key = f"disk_capacity:{disk}"
+        window = [p for p in done if p[0] >= today - CAPACITY_WINDOW_DAYS * 86400]
+        if len(window) < CAPACITY_MIN_DAYS:
+            if disk != "/data2" or window:
+                out.append(_check(key, None, target, None, "days",
+                                  f"collecting daily lows ({len(window)} of "
+                                  f"{CAPACITY_MIN_DAYS} days)"))
+            continue
+        recent = [p for p in window if p[0] >= today - CAPACITY_RECENT_DAYS * 86400]
+        # free space falling is growth: the rate is the negated slope of the lows
+        long_rate = -_slope_per_day(window)
+        short_rate = -_slope_per_day(recent) if len(recent) >= 3 else long_rate
+        rate = max(long_rate, short_rate)
+        floor = float((floors or {}).get(disk) or 0.0)
+        free = window[-1][1]
+        room = free - floor
+        budget = max(room, 0.0) / target
+        said = (f"{disk}: daily low {_gb(free)} free ({_gb(max(room, 0))} above its "
+                f"{_gb(floor)} floor); growth {_rate(long_rate)} over {len(window)} days, "
+                f"{_rate(short_rate)} over the last {len(recent)}; "
+                f"{target:g} days allow {_rate(budget)}")
+        if room <= 0:
+            out.append(dict(_check(key, 0.0, target, True, "days",
+                                   said + "; already at its floor"), level="warning"))
+            continue
+        if rate <= 0:
+            out.append(_check(key, None, target, False, "days", said + "; not growing"))
+            continue
+        days = room / rate
+        check = _check(key, round(days, 1), target, days < target, "days",
+                       said + f"; reaches the floor in about {days:,.0f} days")
+        if days < target:
+            check["level"] = "warning"
+        out.append(check)
+    return out
+
+
+def _rate(per_day: float) -> str:
+    return f"{'+' if per_day >= 0 else '-'}{abs(per_day) / 1024 ** 3:.2f} GB/day"
 
 
 def _swing_note(points: Sequence[Sequence[float]]) -> str:
@@ -481,8 +596,10 @@ def slow_checks(held: dict[str, Any], now: datetime, t: Mapping[str, float],
     dir_growers: list[Any] = top_growers(held.get("dir_sizes") or (), now)
     if dir_unread:
         dir_growers.append((dir_unread, None))
-    return (forecast_checks(held["growth"], now, t, growth_floors(environ), growers,
-                            dir_growers)
+    held["capacity_lows"] = capacity_lows(held, held["growth"])
+    floors = growth_floors(environ)
+    return (forecast_checks(held["growth"], now, t, floors, growers, dir_growers)
+            + capacity_checks(held["capacity_lows"], now, t, floors)
             + [mount_check(read_fstab(environ.get("PLX_OPS_FSTAB") or FSTAB))]
             + (pg_health_checks(pg, t) if dsn else []) + [drift_check(drift, t)])
 

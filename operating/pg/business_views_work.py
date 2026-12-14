@@ -26,8 +26,8 @@ from urllib.parse import unquote
 
 from operating.pg import access_classes as ac
 from operating.pg.business_views import (
-    BUSINESS_SCHEMES, Cell, Reader, Rec, Row, Thing, _binds, _marks, _marks_size,
-    _text, pick, to_date, view,
+    BUSINESS_SCHEMES, Cell, Reader, Rec, Row, Thing, _binds, _text, add_cell, cells_sql,
+    order_cells, pick, to_date, view,
 )
 
 SHAREPOINT_LIST_SCHEMES = ("sharepoint-list",)
@@ -122,7 +122,7 @@ def _work_records(
     schemes: Sequence[str],
 ) -> dict[str, Rec]:
     """Read held records of ``object_type`` whose current version handle scheme is in
-    ``schemes`` (same removal, hidden, authority-sort, and ``covered_ver`` rules as
+    ``schemes`` (same removal, hidden, cell order, and ``covered_ver`` rules as
     ``Reader.records`` + ``generic_records``)."""
     gone = rd.removed(object_type) | rd.hidden()
     scheme_set = set(schemes)
@@ -137,17 +137,7 @@ def _work_records(
     pool: dict[Any, Any] = {}
     same = pool.setdefault
     rows = rd._rows(
-        "SELECT o.object_id, o.binding_id, o.audience_key, v.ver, v.l1_handle, v.markings AS vm, "
-        "COALESCE(s.lineage, v.lineage) AS lineage, f.property, f.field_path, c.value, "
-        "c.value_num, c.currency, k.authority_rank, k.markings AS km, k.unit, k.tax_basis "
-        "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
-        "AND v.superseded_at IS NULL "
-        "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-        "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
-        "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
-        "JOIN value_fields f ON f.field = c.field "
-        "JOIN value_kinds k ON k.kind = c.kind "
-        f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})",
+        cells_sql(props, "v.ver, "),
         {"t": object_type, **_binds("p", props)},
     )
     for row in rows:
@@ -172,18 +162,8 @@ def _work_records(
         if lineage:
             lineage = same(lineage, lineage)
             rec.lineages.add(lineage)
-        rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
-            row["value"], row["value_num"], same(row["currency"], row["currency"]),
-            same(row["field_path"] or "", row["field_path"] or ""),
-            row["authority_rank"] if row["authority_rank"] is not None else 1 << 30,
-            same(row["km"] or "[]", row["km"] or "[]"), handle,
-            same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]),
-            lineage,
-        ))
-    for rec in out.values():
-        for cells in rec.cells.values():
-            cells.sort(key=lambda c: (c.rank, _marks_size(rec.handles.get(c.handle, "")),
-                                      c.field_path, c.handle, str(c.value)))
+        add_cell(rec, row, handle, lineage, same)
+    order_cells(out.values())
     return out
 
 
@@ -397,7 +377,7 @@ def _merge_col_marks(row: Row, column: str, cells: Sequence[Cell]) -> None:
     ],
     reads=("SharePointListItem", "ExpenseReceipt", "VendorInvoiceEntry"),
     covers=False,
-    version=3,
+    version=4,
     grain=("list_id", "item_id"),
 )
 def _sharepoint_list_items(rd: Reader, as_of: dt.date) -> Iterator[Row]:

@@ -70,7 +70,7 @@ from .door_value import door_value
 LOG = logging.getLogger("operator_api.ask")
 
 ANSWER_CACHE_ENV = "PLX_ASK_ANSWER_CACHE"
-ANSWER_CACHE_VERSION = 1
+ANSWER_CACHE_VERSION = 2
 ANSWER_CACHE_MAX_ENTRIES = 256
 ANSWER_CACHE_MAX_AGE_SECONDS = 24 * 3600.0
 CACHE_PG_CONNECT_TIMEOUT = 2
@@ -164,8 +164,9 @@ def enabled(environ: Mapping[str, str] = os.environ) -> bool:
 
 
 def normalize_question(question: str) -> str:
-    """Canonical form of a question for exact-repeat matching (whitespace folded, case-folded)."""
-    return " ".join(str(question or "").split()).casefold()
+    """Keep every character of a nonblank question. Case and spacing can be data."""
+    text = str(question or "")
+    return text if text.strip() else ""
 
 
 def _format_as_of(as_of: Optional[str]) -> Optional[str]:
@@ -452,7 +453,8 @@ def resolve_door_state(asker: Any, session: Any, *, backend: Any = None,
         return None, False
     try:
         access = doors.access_mark(reader)
-        dv = door_value(reader, access)
+        own = getattr(doors, "walk_equals_own", None)
+        dv = door_value(reader, access, as_own=bool(callable(own) and own(reader)))
     except Exception as exc:  # noqa: BLE001 - fail closed on door lookup failure
         LOG.warning("ask_answer_cache: door_value unreadable: %s", type(exc).__name__)
         return None, False
@@ -620,8 +622,6 @@ def extract_sources(ran: Any) -> tuple[Optional[frozenset[str]], str]:
         return None, "stopped"
     if getattr(ran, "failure", None):
         return None, "failure"
-    if getattr(ran, "unverified", None):
-        return None, "unverified"
     if getattr(ran, "clarify", None) is not None:
         return None, "clarify"
     if getattr(ran, "asked", None):
@@ -1841,6 +1841,7 @@ class AnswerCache:
             "blocks": copy.deepcopy(list(getattr(ran, "blocks", None) or ())),
             "raw": copy.deepcopy(getattr(ran, "raw", None)),
             "checked": copy.deepcopy(getattr(ran, "checked", None)),
+            "presentation": copy.deepcopy(getattr(ran, "presentation", None)),
         }
         entry = CachedEntry(
             key=key,
@@ -1898,6 +1899,7 @@ def to_simple_run(entry: CachedEntry, *, seconds: float) -> Any:
         working=list(d["working"]),
         coverage=copy.deepcopy(d["coverage"]),
         blocks=copy.deepcopy(d.get("blocks") or []),
+        presentation=copy.deepcopy(d.get("presentation")),
         raw=copy.deepcopy(d.get("raw")),
         checked=copy.deepcopy(d.get("checked")),
         cached=True,

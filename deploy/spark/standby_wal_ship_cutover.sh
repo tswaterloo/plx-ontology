@@ -41,6 +41,9 @@ case $cmd in
     sudo install -m 644 "$rel/deploy/spark/egress_budget.json" /usr/local/lib/plx-ops/egress_budget.json
     # 1) the standby stops streaming (it keeps polling restore_command)
     on_spark "[ -f $bak ] || cp $conf $bak; sed -i \"s|^primary_conninfo = .*|primary_conninfo = ''   # fed by plx-standby-wal-ship@ (undo: $bak)|\" $conf"
+    # replay now reads restore_command, bounded by max_standby_archive_delay (default 30 s): it
+    # gets the streaming bound, or every Spark read meeting a vacuum record is cancelled
+    on_spark "grep -q '^max_standby_archive_delay' $conf || echo \"max_standby_archive_delay = \$(sed -n 's/^max_standby_streaming_delay *= *\([^ #]*\).*/\1/p' $conf | head -1)\" >> $conf"
     hup_standby
     # 2) the stream's tunnel off, 3) the batches on (they conflict: systemd stops the other)
     sudo systemctl disable --now "plx-spark-standby-tunnel@$spark"

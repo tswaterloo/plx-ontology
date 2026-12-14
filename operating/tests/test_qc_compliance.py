@@ -88,7 +88,7 @@ def world() -> tuple[RecentWorld, dict]:
         task(w, "Synthetic campaign review", due, None, plan="Marketing")
         task(w, "Synthetic scale calibration", due, due, plan="Maintenance")
     # an excluded person's task is never counted
-    task(w, "Synthetic hidden check", 20, None, assignee=EXCLUDED_OID)
+    task(w, "Synthetic hidden check", 20, None, assignee=EXCLUDED_OID)   # a partner's: served
     # production slots: completed, past start and still committed, upcoming, cancelled,
     # a staging test slot and a status word no one mapped
     ids["slot_done"] = slot(w, "Completed", 40)
@@ -133,13 +133,15 @@ class QcCompliance(engine_tests.Engine):
         self.assertEqual(cal["on_time_share"], "55.6")   # 5 of 9
         self.assertEqual({k: area["sanitation"][k] for k in ("on_time", "late", "missed")},
                          {"on_time": 2, "late": 1, "missed": 0})
-        self.assertEqual(got["checks"]["not_recurring"], 1)
+        # the annual review and the partner's one task: who a task is assigned to decides
+        # nothing when serving (owner 2026-11-21/23, ccf523b514)
+        self.assertEqual(got["checks"]["not_recurring"], 2)
         for row in [got["checks"]["totals"], *got["checks"]["by_area"],
                     *got["checks"]["by_month"]]:   # the shares of each figure add up
             self.assertEqual(sum(row[s] for s in qc.STATUSES[:4]), row["judged"])
         by_month = got["checks"]["by_month"]
         self.assertEqual(sum(r["judged"] for r in by_month), got["checks"]["totals"]["judged"])
-        self.assertEqual(got["not_counted"]["person_not_cleared"], 1)
+        self.assertNotIn("person_not_cleared", got["not_counted"])   # served, counted above
         self.assertEqual(got["not_counted"]["tasks_not_quality"], 3)
         sched = got["schedule"]
         self.assertEqual({k: sched["totals"][k] for k in qc.SLOT_STATES},

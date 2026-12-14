@@ -1,46 +1,45 @@
 "use client";
 
-import dynamic from "next/dynamic";
-import { ArrowRight, BarChart3, Bookmark, Brain, Check, ChevronRight, Code2, Copy, CornerDownRight, Download, Ellipsis, FileText, FolderUp, ListChecks, Mail, PanelRightOpen, Pin, ShieldAlert, ShieldCheck, StickyNote, Table2, Workflow } from "@/lib/icons";
+import { BarChart3, Bookmark, Brain, Check, Copy, CornerDownRight, Download, Ellipsis, FileText, ListChecks, Mail, Pin, RotateCw, ShieldAlert, ShieldCheck, StickyNote, Workflow } from "@/lib/icons";
 import { pinToHome } from "@/lib/home-pins";
 import { tableToMarkdown } from "@/lib/ask-port";
 import { CopyMarkdownButton, PortToChartsButton, PortToSwitchButton, ReadAloudButton, ShareAnswerButton } from "./ask-answer-actions";
-import { AskDisplaySwitcher, extractAllTables } from "./ask-display-switcher";
-import { deduplicateEvidence, summarizeEvidenceGroups } from "./evidence-list";
+import { extractAllTables } from "./ask-display-switcher";
 import { TableScrollCue } from "./table-scroll-cue";
-import { AnswerSources, citationMarks, orderSources, StatusLine, statusOf, type Source } from "./answer-sources";
-import { CiteScope, splitCites, CiteMarks } from "@/lib/citations";
+import { answerMarks, citationMarks, clickedSources, orderSources, type FigureLinks } from "./answer-sources";
+import { useAskWorkspace } from "@/lib/ask-workspace";
+import { useDesktopShell } from "./use-desktop-shell";
+import { AnswerContextPanel, MadeCards, viewKey, viewTitle, type AnswerContext, type ContextView } from "./answer-context";
+import { CiteScope, splitCites, CiteMarks, type FigureClick } from "@/lib/citations";
 import { parseStructuredOptions, StructuredOptionsCards } from "./answer-parts";
-import type { AskDisplayFormatId } from "@/lib/ask-commands";
-import { amountColumns, groupAmountCell, colLabel, formatCellValue, groupWorking, isIdColumn, isMonthStartColumn, isRecordNumber, Proof, RecordCell } from "@/components/answer-format";
+import { amountColumns, groupAmountCell, colLabel, formatCellValue, isIdColumn, isMonthStartColumn, isRecordNumber, RecordCell } from "@/components/answer-format";
 import Link from "next/link";
-import { Fragment, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { formatDate, plural, safeHref } from "@/lib/format";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { plural} from "@/lib/format";
 import { useReveal } from "@/lib/reveal";
 import { parseMarkdown } from "@/lib/markdown";
-import { savedUser, toggleSaved, useSaved } from "@/lib/saved";
-import type { ActionResult, Answer, CardActionOffer, EmailDraftPrepared, StatementRead } from "@/lib/types";
-import { ASSIST_JOB_CONFIRM, getSharePointFolders, prepareEmailDraft, readStatement, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem, type SharePointFolderInfo } from "@/lib/api";
+import { SIDEBAR_PINS_MAX, useSidebarPins } from "@/lib/sidebar-pins";
+import { readerKeyFromAuth } from "@/components/ui/sidebar-pin-button";
+import { useW } from "@/app/(w)/shell";
+import type { ActionResult, Answer, CardActionOffer, EmailDraftPrepared} from "@/lib/types";
+import { ASSIST_JOB_CONFIRM, prepareEmailDraft, requestAssistJob, saveInsight, saveInsightAnswer, saveMemory, type InsightAnswerSaveItem} from "@/lib/api";
 import { plainError } from "@/lib/errors";
-import { fileName, saveCsv, toCsv } from "@/components/charts/export";
-import { ShowWork } from "./query-work";
+import { chartToTable, fileName, saveCsv, toCsv } from "@/components/charts/export";
 import { ActionDialog } from "./card-actions";
 import { ExcelExportButton } from "./excel-export-button";
-import { DefinitionLines } from "./definition-lines";
 import { conditionsClause, listed, windowsOf } from "@/lib/plain-working";
-import { AnswerCharts, pinChartSpec, type AskChart, withoutChartBlocks } from "./answer-chart";
-import { AskDrafts, AttachmentNotes } from "./ask-drafts";
+import { AnswerCharts, formatChartTableNumber, pinChartSpec, type AskChart, withoutChartBlocks } from "./answer-chart";
+import { AttachmentNotes } from "./ask-drafts";
 import { AskSchedulePopover } from "./ask-schedule-popover";
 import { WorkItems } from "./work-items";
 import { AnswerExtras, hasExtras } from "./answer-extras";
 import { Feedback } from "./feedback";
 import { PreparedChanges } from "./prepared-change";
 import { ProposalCards } from "./proposal-cards";
-import type { ArtifactBadgeType, GalleryArtifact } from "./artifacts/artifacts-studio";
 import { ErrorNotice } from "./ui/notice";
+import { Sheet } from "./ui/sheet";
 import { useViewingAs } from "./view-as";
 import { useAuth } from "@/components/auth";
-import { checkedLine } from "@/lib/checked";
 import { isOpsReader } from "@/components/shell-access";
 import { cn } from "@/lib/cn";
 import { inlines, splitTables, type Segment } from "@/lib/markdown";
@@ -51,15 +50,6 @@ import { artifactsFromAnswer, filterHiddenTableColumns, knownAnswerRecords, type
 import { reportHref } from "@/lib/api";
 export { reportHref };
 export { artifactsFromAnswer, knownAnswerRecords, type CanvasArtifact, type Cited };
-
-const SharePointUploadPopover = dynamic(() =>
-  import("./artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
-);
-
-/** Pure: how many records the Sources line opens to. */
-export function sourceCount(cited: Cited[] | null | undefined): number {
-  return (cited ?? []).reduce((n, t) => n + t.records, 0);
-}
 
 /** ``written``: a table the answer wrote (its cells' **bold** is bold, never shown as asterisks); else rows as read from the records, shown as they are. */
 // a code, number, currency amount, date, or short status stays on one line: the table scrolls
@@ -256,43 +246,6 @@ function Table({ head: rawHead, rows: rawRows, caption, written = false, exportT
 
 const FIRST_ROWS = 100;
 
-/** Structured result profile strip for one cited source (GG2): rows read, time range, views/sources, and coverage note. */
-function SourceProfile({ t }: { t: Cited }) {
-  const p = t.profile;
-  if (!p) return null;
-  const views = (p.views ?? []).length > 0 ? (p.views ?? []) : (t.work?.views ?? []);
-  const rowsText = p.exact === false
-    ? `At least ${p.rows_read.toLocaleString("en-US")} ${p.rows_read === 1 ? "row" : "rows"} read`
-    : p.rows_shown < p.rows_read
-      ? `${p.rows_read.toLocaleString("en-US")} rows read (showing ${p.rows_shown.toLocaleString("en-US")})`
-      : `${p.rows_read.toLocaleString("en-US")} ${p.rows_read === 1 ? "row" : "rows"} read`;
-  return (
-    <div className="rounded-lg border border-border/70 bg-surface/50 px-3 py-2 text-[12px] text-muted" data-testid="source-profile">
-      <dl className="flex flex-wrap gap-x-4 gap-y-1">
-        <div className="flex items-baseline gap-1.5">
-          <dt className="text-faint">Rows read</dt>
-          <dd className="font-medium text-fg tabular-nums">{rowsText}</dd>
-        </div>
-        {p.time_range && (
-          <div className="flex items-baseline gap-1.5">
-            <dt className="text-faint">Time range</dt>
-            <dd className="text-fg tabular-nums">{p.time_range}</dd>
-          </div>
-        )}
-        {views.length > 0 && (
-          <div className="flex items-baseline gap-1.5">
-            <dt className="text-faint">Sources consulted</dt>
-            <dd className="text-fg">{views.map((v) => colLabel(v)).join(", ")}</dd>
-          </div>
-        )}
-      </dl>
-      {p.coverage_note && (
-        <p className="mt-1 text-risk" data-testid="source-coverage-note">{p.coverage_note}</p>
-      )}
-    </div>
-  );
-}
-
 const FRIENDLY_SOURCE_NAMES: Record<string, string> = {
   graph_mail: "Outlook mail",
   mail: "Outlook mail",
@@ -329,114 +282,47 @@ export function humanizeSourceName(raw: string): string {
   return /^[a-z]/.test(trimmed) ? trimmed[0].toUpperCase() + trimmed.slice(1) : trimmed;
 }
 
+const RAW_SQL_FRAGMENT_RE =
+  /\b(?:ILIKE|LIKE|SIMILAR\s+TO|COALESCE|TO_JSONB|DATE_TRUNC|AT\s+TIME\s+ZONE|IS\s+NOT\s+TRUE|IS\s+TRUE|IS\s+NOT\s+NULL|IS\s+NULL|SELECT|FROM|WHERE|CAST)\b|ARRAY\s*\[|ANY\s*\(|::[a-z_]+|->>|->|<>|'%[^']*%'|\b[a-z]{1,4}\.[a-z_]+\b|\(\s*pilot\s*\)|\bis_test\b/i;
+
+
+/** Coverage rows and missing/uncaptured coverage summary shown inside the expandable Sources panel (GG2). */
+/** One missing piece as the model wrote it (its ```gap block, ``ask_blocks``): its own short
+ * phrase for what is missing, then its own phrase for where it would be kept or who can fill
+ * it in; no fixed sentence around them (owner 12-09). Only the first letter is raised and a
+ * closing stop added. The list carries one "Not on record" label (``GapList``). */
+export function gapLine(g: { what: string; where_it_would_live?: string | null }): string {
+  const what = g.what.trim();
+  const where = (g.where_it_would_live ?? "").trim().replace(/[.;:,\s]+$/, "");
+  const head = what ? `${what[0].toUpperCase()}${what.slice(1)}`.replace(/[.;:,\s]+$/, "") : "";
+  return where ? `${head}: ${where}.` : `${head}.`;
+}
+
+/** What the records lack, as the model said it, under one "Not on record" label. */
+function GapList({ items, className, testId }: { items: NonNullable<Answer["not_found"]>; className?: string; testId: string }) {
+  return (
+    <div className={className} data-testid={testId}>
+      <p>Not on record</p>
+      <ul className="space-y-0.5">
+        {items.map((g, i) => <li key={i}>{gapLine(g)}</li>)}
+      </ul>
+    </div>
+  );
+}
+
 /** Strip internal "(no window recorded by the read)" filler from coverage period labels. */
 export function cleanCoveragePeriod(period?: string | null): string | null {
   if (!period) return null;
   const cleaned = period
     .replace(/\(\s*no window recorded by the read\s*\)/gi, "")
     .replace(/\bno window recorded by the read\b/gi, "")
-    .replace(/^[\s;,:–—-]+|[\s;,:–—-]+$/g, "")
+    .replace(/^[\s;,:\u2013\u2014-]+|[\s;,:\u2013\u2014-]+$/g, "")
     .replace(/\s*;\s*;\s*/g, "; ")
     .replace(/\s{2,}/g, " ")
     .trim();
   return cleaned || null;
 }
 
-const RAW_SQL_FRAGMENT_RE =
-  /\b(?:ILIKE|LIKE|SIMILAR\s+TO|COALESCE|TO_JSONB|DATE_TRUNC|AT\s+TIME\s+ZONE|IS\s+NOT\s+TRUE|IS\s+TRUE|IS\s+NOT\s+NULL|IS\s+NULL|SELECT|FROM|WHERE|CAST)\b|ARRAY\s*\[|ANY\s*\(|::[a-z_]+|->>|->|<>|'%[^']*%'|\b[a-z]{1,4}\.[a-z_]+\b|\(\s*pilot\s*\)|\bis_test\b/i;
-
-
-/** True when an untraced entry is only a benign arithmetic count/sum/year/percentage rather than a genuine grounding conflict. */
-function isBenignUntracedEntry(item: string): boolean {
-  const s = item.trim();
-  if (!s) return true;
-  if (/^(?:19|20)\d{2}$/.test(s)) return true; // calendar year
-  if (/^\d{1,3}$/.test(s)) return true; // small count/ordinal
-  if (/^[+-]?\d+(?:\.\d+)?%$/.test(s)) return true; // derived percentage
-  if (/\b(?:total|subtotal|sum|count|net|combined|average|avg|diff(?:erence)?|days?|months?|weeks?|years?|rows?|items?|orders?|invoices?|lines?)\b/i.test(s)) {
-    return true;
-  }
-  return false;
-}
-
-/** Coverage rows and missing/uncaptured coverage summary shown inside the expandable Sources panel (GG2). */
-function SourcesCoverage({ coverage, notFound }: { coverage: NonNullable<Answer["coverage"]>; notFound: NonNullable<Answer["not_found"]> }) {
-  if (coverage.length === 0 && notFound.length === 0) return null;
-  return (
-    <div className="space-y-1.5 rounded-lg border border-border/70 bg-surface/50 px-3 py-2 text-[12px]" data-testid="sources-coverage">
-      <p className="proof-label">Coverage</p>
-      {coverage.length > 0 && (
-        <ul className="space-y-1 text-fg">
-          {coverage.map((p, i) => {
-            const period = cleanCoveragePeriod(p.period);
-            return (
-              <li key={i} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 border-t border-border/60 pt-1 first:border-0 first:pt-0">
-                <span className="min-w-0">
-                  {partName(p)}
-                  {period ? <span className="text-muted"> ({period})</span> : null}
-                </span>
-                <span className="shrink-0 text-muted tabular-nums">{partLine(p)}</span>
-              </li>
-            );
-          })}
-        </ul>
-      )}
-      {notFound.length > 0 && (
-        <ul className="space-y-0.5 border-t border-border/60 pt-1.5 text-muted first:border-0 first:pt-0" data-testid="sources-coverage-gaps">
-          {notFound.map((g, i) => (
-            <li key={i}>
-              Not captured: {g.what} (expected in {g.where_it_would_live}).
-            </li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-/** One source of an answer: its rows, what its query reads and filters on (each filter can be changed, read again as the reader), and the query itself. */
-function CitedSource({ t }: { t: Cited }) {
-  const [again, setAgain] = useState<StatementRead | null>(null);
-  const tRows = t.rows ?? [];
-  const tCols = t.columns ?? [];
-  const caption = again
-    ? `Read again with your filters: ${plural(again.row_count, "row")}${again.truncated ? " (more not shown)" : ""}${again.as_of ? `, as of ${formatDate(again.as_of)}` : ""}`
-    : `${t.about}${t.as_of ? `, as of ${formatDate(t.as_of)}` : ""}${tRows.length < t.records ? ` (first ${tRows.length} of ${t.records})` : ""}`;
-  const rows = again ? again.rows : tRows;
-  const totalRows = again ? (again.total_rows ?? (again.truncated ? null : again.row_count)) : t.records;
-  const truncated = again ? (again.truncated || (again.total_rows != null && again.rows.length < again.total_rows)) : tRows.length < t.records;
-  return (
-    <div className="space-y-1.5">
-      <SourceProfile t={t} />
-      <Table
-        head={again ? again.columns : tCols}
-        rows={rows}
-        caption={caption}
-        exportTitle={t.about}
-        sql={again ? again.sql : t.query}
-        asOf={again ? again.as_of : t.as_of}
-        totalRows={totalRows}
-        truncated={truncated}
-      />
-      {t.query && t.work && (
-        <ShowWork
-          work={t.work}
-          testId="simple-work"
-          read={async (edits) => setAgain(await readStatement(t.query ?? "", edits))}
-          onReset={() => setAgain(null)}
-        />
-      )}
-      {t.query && (
-        <details className="text-[12px]" data-testid="simple-query">
-          <summary className="cursor-pointer text-muted">Query</summary>
-          <pre className="mt-1 overflow-x-auto whitespace-pre-wrap rounded border border-border p-2 font-mono">{again ? again.sql : t.query}</pre>
-        </details>
-      )}
-    </div>
-  );
-}
-
-/** The answer as written: prose in the body face, its tables as tables. */
 /** One part of the question as read (Ask plan A3b-4): read with what it found, or not read. */
 export function partLine(p: { reads?: number; found?: number; matched?: number | null; more?: boolean | null }): string {
   if (!p.reads) return "not read";
@@ -449,13 +335,6 @@ export function partLine(p: { reads?: number; found?: number; matched?: number |
   return found ? `${found.toLocaleString()} found` : "nothing found";
 }
 
-/** A name inside a sentence: lower-case first letter, unless it is a proper name or an
- * acronym ("Sage 300 invoices", "PO lines", "Outlook mail" stay as they are). */
-export function midName(n: string): string {
-  if (!n || /^[A-Z]{2}/.test(n) || /^(?:Outlook|Microsoft|SharePoint|Sage|Business Central|Portal|FileMaker|Mission Control|Teams)\b/.test(n)) return n;
-  return n[0].toLowerCase() + n.slice(1);
-}
-
 /** A coverage part as people name it: its business views in words ("Sales invoice lines",
  * "Customer balances"), never a table name or the "Read:" prefix. */
 export function partName(p: { part: string; sources?: readonly string[] | null }): string {
@@ -463,6 +342,29 @@ export function partName(p: { part: string; sources?: readonly string[] | null }
   if (views.length === 0) return humanizeSourceName(p.part);
   const names = [...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))];
   return listed(names.map((n, i) => (i === 0 ? n : midName(n))));
+}
+
+/** What was read that no step says: a part of the question not read, a search, or one that
+ * read only some of what matched ("40 read; at least 54 match"); a part whose every view a
+ * step reads is that step's, with its own count. Never left out silently. */
+export function readNotes(answer: Answer): string[] {
+  const stepViews = new Set((answer.cited ?? []).filter((t) => !!t.query || !!t.work).flatMap((t) => (t.work?.views ?? []).map((v) => v.toLowerCase())));
+  return (answer.coverage ?? [])
+    .filter((p) => {
+      const views = (p.sources ?? []).length > 0 ? p.sources ?? [] : [p.part.replace(/^read:\s*/i, "")];
+      return !p.reads || p.more || !views.every((v) => stepViews.has(v.trim().toLowerCase()));
+    })
+    .map((p) => {
+      const period = cleanCoveragePeriod(p.period);
+      return `${p.reads ? "Also read" : "Not read:"} ${midName(partName(p))}${period ? ` (${period})` : ""}${p.reads ? `: ${partLine(p)}` : ""}.`;
+    });
+}
+
+/** A name inside a sentence: lower-case first letter, unless it is a proper name or an
+ * acronym ("Sage 300 invoices", "PO lines", "Outlook mail" stay as they are). */
+export function midName(n: string): string {
+  if (!n || /^[A-Z]{2}/.test(n) || /^(?:Outlook|Microsoft|SharePoint|Sage|Business Central|Portal|FileMaker|Mission Control|Teams)\b/.test(n)) return n;
+  return n[0].toLowerCase() + n.slice(1);
 }
 
 /** The second check of the answer against the records (Ask plan A4), in one line: what it found and how long it took;
@@ -515,138 +417,6 @@ export function InspectLine({ inspect }: { inspect: NonNullable<Answer["inspect"
       )}
     </div>
   );
-}
-
-type VerificationMeta = {
-  cov: NonNullable<Answer["coverage"]>;
-  rawUntraced: string[];
-  working: string[];
-  chk: Answer["check"];
-  showUntracedLine: boolean;
-  /** the answer against its own ledger of what was asked (server ``ask_ledger``): its one
-   * line, and each fact found but not stated or form not kept */
-  coverageLine: string | null;
-  notStated: string[];
-};
-
-/** The answer's coverage of what was asked, as the server says it: the line (a warning when
- * something found is not stated) and every finding, each once. */
-function CoverageLines({ line, notStated }: { line: string | null; notStated: string[] }) {
-  if (!line && notStated.length === 0) return null;
-  return (
-    <div className="space-y-1 text-[15px]" data-testid="answer-coverage">
-      {line && <p className={notStated.length > 0 ? "text-risk" : "text-muted"}>{line}</p>}
-      {notStated.length > 0 && (
-        <ul className="list-disc space-y-0.5 pl-5 text-fg" data-testid="answer-not-stated">
-          {notStated.map((s, i) => <li key={i}>{s}</li>)}
-        </ul>
-      )}
-    </div>
-  );
-}
-
-/** The "Sources & verification" / "Needs review" panel under an answer: the check, the
- * steps, the figures' working, the queries (``sqlSources``: none when the same panel's
- * data tables already show each query), what was read and any figure not traced. One body
- * for both places the panel opens. */
-function VerificationBody({ meta, inspect, steps, sqlSources, sources }: {
-  meta: VerificationMeta;
-  inspect: NonNullable<Answer["inspect"]> | null;
-  steps: string[];
-  sqlSources: Cited[];
-  sources?: { ordered: Source[]; cited: Cited[]; stepOf: ReadonlyMap<number, number>; scope: string; leftOut?: Answer["sources_left_out"] };
-}) {
-  const shownSteps = steps.filter((st) => !meta.working.includes(st));
-  const proofSql = new Set(groupWorking(meta.working).groups.map((g) => g.sql));
-  // what was read that no step says: a part of the question not read, a search, or one that
-  // read only some of what matched ("40 read; at least 54 match"); a part whose every view a
-  // step reads is that step's, with its own count
-  const stepViews = new Set((sources?.cited ?? []).filter((t) => !!t.query).flatMap((t) => (t.work?.views ?? []).map((v) => v.toLowerCase())));
-  const readNotes = meta.cov
-    .filter((p) => {
-      const views = (p.sources ?? []).length > 0 ? p.sources ?? [] : [p.part.replace(/^read:\s*/i, "")];
-      return !p.reads || p.more || !views.every((v) => stepViews.has(v.trim().toLowerCase()));
-    })
-    .map((p) => {
-      const period = cleanCoveragePeriod(p.period);
-      return `${p.reads ? "Also read" : "Not read:"} ${midName(partName(p))}${period ? ` (${period})` : ""}${p.reads ? `: ${partLine(p)}` : ""}.`;
-    });
-  const viewNames = (t: Cited) => {
-    const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
-    return listed([...new Set(views.map((v) => humanizeSourceName(v)).filter(Boolean))].map(midName));
-  };
-  const status = statusOf(meta.chk, inspect, checkLine);
-  const showSql = sqlSources.some((src) => !proofSql.has((src.query ?? "").trim()));
-  const howCount = shownSteps.length + readNotes.length;
-  return (
-    <>
-      <StatusLine {...status} />
-      <CoverageLines line={meta.coverageLine} notStated={meta.notStated} />
-      {sources && (sources.ordered.length > 0 || !!sources.leftOut) && (
-        <AnswerSources sources={sources.ordered} cited={sources.cited} stepOf={sources.stepOf} steps={steps} viewNames={viewNames} scope={sources.scope} leftOut={sources.leftOut} />
-      )}
-      {(howCount > 0 || meta.working.length > 0 || showSql) && (
-        <details className="group border-t border-border pt-3" data-testid="how-calculated">
-          <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-[14px] font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
-            <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-            <span>How it was read{shownSteps.length > 0 ? ` (${plural(shownSteps.length, "step")})` : ""}</span>
-          </summary>
-          <div className="mt-2 space-y-3 text-[15px] leading-[1.55] text-muted">
-            {/* the steps in words; the statements themselves only under "Inspect SQL" */}
-            <div className="space-y-3" data-testid="how-calculated-steps">
-            {shownSteps.length > 0 && (
-              <ol className="list-decimal space-y-1 pl-5">
-                {shownSteps.map((step, i) => <li key={i}>{step}</li>)}
-              </ol>
-            )}
-            {readNotes.length > 0 && (
-              <ul className="space-y-1" data-testid="simple-coverage">
-                {readNotes.map((n, i) => <li key={i}>{n}</li>)}
-              </ul>
-            )}
-            {meta.working.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="text-meta font-semibold text-fg">Figures checked against the rows read</p>
-                <Proof lines={meta.working} testId="simple-working" />
-              </div>
-            )}
-            </div>
-            {showSql && (
-              <details data-testid="how-calculated-sql">
-                <summary className="cursor-pointer font-medium text-muted hover:text-fg">
-                  Inspect SQL ({sqlSources.length})
-                </summary>
-                <div className="mt-1.5 space-y-2">
-                  {sqlSources.map((s, i) => (
-                    <div key={i} className="space-y-0.5">
-                      <p className="text-meta text-muted">{humanizeSourceName(s.about)}</p>
-                      <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg bg-surface-2 p-3 font-mono text-[12px] leading-5">{s.query}</pre>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-          </div>
-        </details>
-      )}
-      {meta.showUntracedLine && (
-        <p className="text-risk" data-testid="simple-untraced">
-          Not traced to a record: {meta.rawUntraced.join(", ")}.
-        </p>
-      )}
-    </>
-  );
-}
-
-export function checkLine(c: NonNullable<Answer["check"]>): string {
-  const n = plural(c.claims ?? 0, "statement");
-  switch (c.status) {
-    case "checked": return `Checked against what was read: nothing found wrong (${Math.round(c.seconds ?? 0)} s).`;
-    case "repaired": return `Checked against what was read: ${n} sent back for correction.`;
-    case "flagged": return `Checked against what was read: the check found a conflict or could not confirm ${n}; shown as written.`;
-    case "disagrees": return `Checked against what was read: ${n}; it still disagrees with what is noted under the answer.`;
-    default: return `Not checked against what was read: ${c.why ?? "the check did not run"}.`;
-  }
 }
 
 const CHART_TOKEN = /\[\[chart:(\d+)\]\]/g;
@@ -739,35 +509,21 @@ function renderProseWithInlineCharts(
   return parts;
 }
 
-/** Pure: a written table that only repeats a chart's own rows (one row per point, one column per
- *  series beside the label). The chart's card shows those rows under Table, so it is not shown twice. */
+/** Suppress only an exact copy of the chart's Table view. Keep the written
+ * table if it carries other dates, units, citations, or more precise values. */
 export function sameAsChart(head: string[], rows: string[][], charts: AskChart[]): boolean {
-  return charts.some((c) => !c.panels?.length && c.kind !== "table" && c.labels.length >= 2 && rows.length === c.labels.length
-    && head.length === c.series.length + 1
-    && rows.every((r, i) => sameLabel(r[0], c.labels[i])));
-}
-const norm = (v: unknown) => String(v ?? "").trim().toLowerCase().replace(/[*_`]/g, "");
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-/** The month a label names (1 to 12), from "Mar", "March 2026", "2026-03" or a bare "3". */
-function monthOf(v: string): number | null {
-  const w = MONTHS.findIndex((m) => v.startsWith(m));
-  if (w >= 0) return w + 1;
-  const iso = /^\d{4}-(\d{2})/.exec(v);
-  if (iso) return Number(iso[1]);
-  return /^\d{1,2}$/.test(v) && Number(v) >= 1 && Number(v) <= 12 ? Number(v) : null;
-}
-function sameLabel(a: unknown, b: unknown): boolean {
-  const x = norm(a), y = norm(b);
-  if (!x || !y) return false;
-  if (x === y || x.startsWith(y) || y.startsWith(x)) return true;
-  const mx = monthOf(x), my = monthOf(y);
-  return mx != null && mx === my;
-}
-
-/** Where the answer's items blocks stood: the text split at each ``[[items]]`` line. */
-export const ITEMS_MARK = /\n*^[ \t]*\[\[items\]\][ \t]*$\n*/m;
-export function splitItemMarks(text: string): string[] {
-  return text.split(new RegExp(ITEMS_MARK.source, "gm"));
+  return charts.some((chart) => {
+    if (chart.panels?.length || chart.kind === "table" || chart.labels.length < 2 || rows.length !== chart.labels.length) return false;
+    const table = chartToTable(chart);
+    if (head.length !== table.columns.length || !head.every((name, j) => name === table.columns[j])) return false;
+    return rows.every((row, i) => row.length === head.length && row.every((text, j) => {
+      const cell = table.rows[i][j];
+      if (typeof cell !== "number") return text === (cell ?? "");
+      const shown = formatChartTableNumber(cell, chart.currency);
+      // A rounded display can agree with the written number even when the values differ.
+      return text === shown && Number(shown.split(" ")[0].replaceAll(",", "")) === cell;
+    }));
+  });
 }
 
 export function AnswerText({
@@ -794,7 +550,7 @@ export function AnswerText({
 
   if (allCharts.length === 0) {
     return (
-      <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
+      <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-answer-prose="" data-testid="simple-answer-text">
         {segments.map((s, i) =>
           s.kind === "table" ? (
             <Table key={i} head={s.head} rows={s.rows} written knownRecords={knownRecords} />
@@ -925,7 +681,7 @@ export function AnswerText({
   }
 
   return (
-    <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-testid="simple-answer-text">
+    <div className={muted ? "min-w-0 max-w-full space-y-3 text-muted" : "min-w-0 max-w-full space-y-3"} data-answer-prose="" data-testid="simple-answer-text">
       {nodes}
     </div>
   );
@@ -962,13 +718,14 @@ export function stepsOf(answer: Answer): { steps: string[]; stepOf: Map<number, 
     if (citedAt >= 0) stepOf.set(citedAt, seen.get(clean)!);
   };
   const viaMeasure = new Set<string>();
-  for (const t of answer.cited ?? []) if (t.query && t.measure?.id) viaMeasure.add(t.measure.id);
+  for (const t of answer.cited ?? []) if ((t.query || t.work) && t.measure?.id) viaMeasure.add(t.measure.id);
   for (const d of answer.definitions ?? []) {
     if (!viaMeasure.has(d.id)) add(`Used ${ownedBy(d.owner)} definition of ${d.name}.`);
   }
   for (const [ci, t] of (answer.cited ?? []).entries()) {
     citedAt = ci;
-    if (!t.query) continue;
+    // a statement's read (its ``work``; its text is not sent to staff, owner 12-09), never a search
+    if (!t.query && !t.work) continue;
     const views = (t.work?.views ?? []).length > 0 ? t.work!.views : (t.profile?.views ?? []);
     const names = [...new Set((views.length > 0 ? views : [t.about]).map((v) => humanizeSourceName(v)).filter(Boolean))];
     const label = names.length > 0 ? listed(names.map(midName)) : "the records";
@@ -1026,15 +783,18 @@ const SEND_OFFER: CardActionOffer = { kind: "send_email", label: "Send email", o
  *  it), then placed on your Home as a module the next time Home opens. */
 function PinAnswerToHome({ answer, chart, className = UTIL_BTN }: { answer: Answer; chart?: AskChart; className?: string }) {
   const [state, setState] = useState<"idle" | "saving" | "done" | "failed">("idle");
-  const table = (answer.cited ?? []).find((t) => !!t.query);
-  const sql = chart?.sql || table?.query;
-  if (!sql) return null;
-  const title = (chart?.title || table?.about || answer.question || "Pinned answer").slice(0, 160);
+  // a chart pins its statement; a table pins by the result the answer cited (``sql://<id>``)
+  // and the answer's own plain words for it: the statement stays on the server
+  const table = (answer.cited ?? []).find((t) => !!t.result);
+  const sql = chart?.sql || null;
+  if (!sql && !table?.result) return null;
+  const title = (chart?.title || table?.described || table?.about || answer.question || "Pinned answer").slice(0, 160);
   const pin = async () => {
     if (state === "saving") return;
     setState("saving");
     try {
-      const created = await saveInsight({ title, question: (answer.question || "").slice(0, 2000), sql, chart: chart ? pinChartSpec(chart) : { kind: "table" } as Parameters<typeof saveInsight>[0]["chart"], schedule: "", notify: "never" });
+      const source = sql ? { sql } : { result: table!.result!, ...(table?.described ? { described: table.described.slice(0, 600) } : {}) };
+      const created = await saveInsight({ title, question: (answer.question || "").slice(0, 2000), ...source, chart: chart ? pinChartSpec(chart) : { kind: "table" } as Parameters<typeof saveInsight>[0]["chart"], schedule: "", notify: "never" });
       pinToHome({ type: chart && ["kpi", "line", "area"].includes(String(chart.kind)) ? "kpi" : "insight", insight: created.id, title });
       setState("done");
     } catch {
@@ -1143,31 +903,35 @@ function SaveAsInsightsPageButton({ answer, charts, question, className = UTIL_B
   );
 }
 
-function SaveAnswerButton({ question, conversationId }: { question: string; conversationId?: string | null }) {
-  const saved = useSaved();
-  const [localOn, setLocalOn] = useState(false);
+/** Save keeps this chat in the sidebar's Pinned list (the one place the app lists what a
+ * person kept; the same list the header's "Pin to sidebar" writes), so Save always does what
+ * it says (owner 12-09: "the Save button does nothing"). */
+function SaveAnswerButton({ question, conversationId, className }: { question: string; conversationId?: string | null; className: string }) {
+  const { state } = useAuth();
+  const { tell } = useW();
+  const { isPinned, toggle } = useSidebarPins(readerKeyFromAuth(state.status === "signed-in" ? state.me : null));
   const clean = question.trim();
-  if (!clean) return null;
-  const key = `q:${clean}`;
-  const persisted = saved.some((s) => s.key === key);
-  const on = savedUser() ? persisted : localOn;
-  const href = conversationId ? `/ask?c=${encodeURIComponent(conversationId)}` : "/ask";
+  if (!clean || !conversationId) return null;
+  const id = `ask:${conversationId}`;
+  const href = `/ask?c=${encodeURIComponent(conversationId)}`;
+  const on = isPinned(id) || isPinned(href);
 
   return (
     <button
       type="button"
       aria-pressed={on}
-      aria-label={on ? "Remove saved answer" : "Save answer"}
-      title={on ? "Saved in your bookmarks" : "Save answer"}
+      aria-label={on ? "Remove from your sidebar" : "Save to your sidebar"}
+      title={on ? "Saved in your sidebar" : "Save to your sidebar"}
       data-testid="answer-save-btn"
       onClick={() => {
-        if (savedUser()) {
-          toggleSaved({ key, kind: "question", label: clean, href });
-        } else {
-          setLocalOn((v) => !v);
+        const res = toggle({ id, label: clean.slice(0, 72), href, kind: "ask" });
+        if (res.limitReached) {
+          tell({ text: `Your sidebar holds ${SIDEBAR_PINS_MAX} saved items. Remove one to save another.` });
+          return;
         }
+        tell({ text: res.pinned ? "Saved to your sidebar." : "Removed from your sidebar." });
       }}
-      className={`${UTIL_BTN}${on ? " border-border bg-surface-2/80 text-fg" : ""}`}
+      className={`${className}${on ? " border-border bg-surface-2/80 text-fg" : ""}`}
     >
       <Bookmark className={`size-3.5 shrink-0${on ? " fill-current" : ""}`} strokeWidth={2} aria-hidden />
       <span>{on ? "Saved" : "Save"}</span>
@@ -1338,87 +1102,13 @@ function SaveInstructionPanel({
   );
 }
 
-function SqlInspectPanel({ sources }: { sources: Cited[] }) {
-  const panelRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    const raf = window.requestAnimationFrame(() => {
-      panelRef.current?.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
-    });
-    return () => window.cancelAnimationFrame(raf);
-  }, []);
-
-  if (sources.length === 0) return null;
-  return (
-    <div
-      ref={panelRef}
-      className="order-last mt-2 w-full space-y-2.5 rounded-xl border border-border bg-surface/80 p-3"
-      data-testid="footer-sql-panel"
-    >
-      {sources.map((s, i) => (
-        <div key={i} className="space-y-1">
-          <p className="text-[11.5px] font-medium text-muted">{s.about}</p>
-          <pre className="overflow-x-auto whitespace-pre-wrap rounded-lg border border-border bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
-            {s.query}
-          </pre>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-const ARTIFACT_ICON = {
-  chart: BarChart3,
-  table: Table2,
-  document: FileText,
-} as const;
-
-function ArtifactStreamCard({
-  artifact,
-  active,
-  onOpen,
-}: {
-  artifact: CanvasArtifact;
-  active: boolean;
-  onOpen: (artifact: CanvasArtifact) => void;
-}) {
-  const Icon = ARTIFACT_ICON[artifact.kind];
-  // a made document has its report page: one click from the card, not only from the panel
-  const first = artifact.kind === "document" ? artifact.documents?.[0] : undefined;
-  const report = first ? reportHref(first.download_url) : null;
-  return (
-    <div
-      data-testid="artifact-card"
-      data-artifact-kind={artifact.kind}
-      data-active={active ? "" : undefined}
-      className="artifact-card group flex items-center gap-3.5 rounded-[14px] border px-4 py-3"
-    >
-      <span className="artifact-glyph" aria-hidden>
-        <Icon className="size-[18px]" strokeWidth={2.2} />
-      </span>
-      <div className="min-w-0 flex-1">
-        <p className="truncate whitespace-nowrap text-[15px] leading-5 font-semibold text-fg" title={artifact.title}>{artifact.title ? artifact.title[0].toUpperCase() + artifact.title.slice(1) : artifact.title}</p>
-        <p className="truncate whitespace-nowrap text-[13px] leading-5 text-muted">{artifact.subtitle}</p>
-      </div>
-      {report ? (
-        <a href={report} target="_blank" rel="noreferrer" className="btn shrink-0" data-testid="artifact-report-link">
-          <span>Open report</span>
-        </a>
-      ) : null}
-      <button
-        type="button"
-        onClick={() => onOpen(artifact)}
-        data-testid="open-side-panel"
-        aria-pressed={active}
-        className="btn shrink-0"
-      >
-        <PanelRightOpen className="size-4 shrink-0" strokeWidth={2} aria-hidden />
-        <span className="artifact-label-long">{active ? "Viewing in side panel" : "Open in side panel"}</span>
-        {/* a narrow answer column keeps a word on the button, never an unlabelled icon */}
-        <span className="artifact-label-short">{active ? "Viewing" : "Open"}</span>
-      </button>
-    </div>
-  );
+// Move the same actions between the phone row and the desktop menu, without
+// duplicating buttons, keyboard stops or subscriptions to saved conversations.
+const phoneFooter = () => window.matchMedia?.("(max-width: 767px)").matches ?? false;
+function watchFooterWidth(update: () => void) {
+  const media = window.matchMedia?.("(max-width: 767px)");
+  media?.addEventListener("change", update);
+  return () => media?.removeEventListener("change", update);
 }
 
 /** The simple Ask's answer: persistent collapsible Thought process, answer body, artifact cards, Sources, and a unified horizontal action bar. */
@@ -1432,17 +1122,15 @@ export function SimpleAnswer({
   busy,
   thinking = false,
   status,
-  checking,
   progress,
   onAsk,
   onDeeper,
   onRetry,
+  onAskAgain,
   onOpenArtifact,
   activeArtifactId,
   noteRecord,
   showNote = false,
-  displayFormat,
-  turnSteps,
   priorEvidence,
   priorRecords,
 }: {
@@ -1455,41 +1143,45 @@ export function SimpleAnswer({
   busy: boolean;
   thinking?: boolean;
   status?: string;
-  /** What the session is checking the answer shown against, while it checks it. */
-  checking?: string;
   progress?: ReactNode;
   onAsk?: (q: string) => void;
   onDeeper?: () => void;
   onRetry?: () => void;
+  /** A finished answer asked again as it was (its scope, context and files), as a new turn;
+   * this answer stays as it is. */
+  onAskAgain?: () => void;
   onOpenArtifact?: (artifact: CanvasArtifact) => void;
   activeArtifactId?: string | null;
   noteRecord?: string;
   showNote?: boolean;
-  displayFormat?: AskDisplayFormatId;
-  turnSteps?: string[];
   priorEvidence?: NonNullable<Answer["evidence"]>;
   priorRecords?: ReadonlySet<string>;
 }) {
   const viewing = useViewingAs();
   // written out from the top as it comes (``useReveal``: the reply reaches the browser whole).
   // While still in "thinking" phase without a final answer, keep any narration inside Progress rather than leaking CoT outside.
+  // the work reading again after words were shown as the answer: those words stay where
+  // they were, dimmed and said to be a draft, until new words come (owner 12-09: "half the
+  // answer appears, then it goes away")
+  const draft = !answer && thinking && !!streamed.trim();
+  // words of a run that failed or was stopped before its answer: never final, so dimmed the
+  // same way (the turn's error or notice is said under them)
+  const unfinished = !answer && !busy && !!streamed.trim();
   const visibleSourceText = answer
     ? answer.direct_answer
-    : thinking
+    : thinking && !draft
       ? ""
       : withoutChartBlocks(streamed);
   const text = useReveal(visibleSourceText, busy);
-  // the session's own check of the answer shown: live while it checks, then how it ended
-  const selfCheck = checkedLine(answer?.checked, answer ? null : checking);
-  const [activeView, setActiveView] = useState<AskDisplayFormatId>(displayFormat ?? "brief");
-  useEffect(() => {
-    setActiveView(displayFormat ?? "brief");
-  }, [displayFormat]);
+  const ask = useAskWorkspace();
+  const narrow = useSyncExternalStore(watchFooterWidth, phoneFooter, () => false);
+  const inlineActions = !ask || narrow;
+  const desktop = useDesktopShell();
+  const [draftPickOpen, setDraftPickOpen] = useState(false);
   const [moreOpen, setMoreOpen] = useState(false);
   const [morePlacement, setMorePlacement] = useState<"up" | "down">("up");
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteSavedKind, setNoteSavedKind] = useState<"fact" | "instruction" | null>(null);
-  const [sqlOpen, setSqlOpen] = useState(false);
   const [emailBusy, setEmailBusy] = useState(false);
   const [emailDraft, setEmailDraft] = useState<EmailDraftPrepared | null>(null);
   const [emailNote, setEmailNote] = useState<string | null>(null);
@@ -1509,6 +1201,7 @@ export function SimpleAnswer({
 
   const toggleMore = () => {
     if (!moreOpen) {
+      setDraftPickOpen(false);
       const rect = moreButtonRef.current?.getBoundingClientRect();
       setMorePlacement(rect && rect.top < 360 ? "down" : "up");
       setMoreOpen(true);
@@ -1523,7 +1216,10 @@ export function SimpleAnswer({
       if (moreRef.current && !moreRef.current.contains(e.target as Node)) setMoreOpen(false);
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setMoreOpen(false);
+      if (e.key === "Escape") {
+        setMoreOpen(false);
+        moreButtonRef.current?.focus();
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -1538,46 +1234,20 @@ export function SimpleAnswer({
     () => knownAnswerRecords(answer, priorEvidence, priorRecords),
     [answer, priorEvidence, priorRecords],
   );
-  const dedupedEvidence = useMemo(
-    () => deduplicateEvidence(answer?.evidence ?? []),
-    [answer?.evidence],
-  );
-  const evidenceGroups = useMemo(
-    () => summarizeEvidenceGroups(dedupedEvidence),
-    [dedupedEvidence],
-  );
-  const n = sourceCount(cited);
-  const nonSearchCited = dedupedEvidence.length > 0
-    ? cited.filter((t) => !!t.query || t.about !== "mail, Teams and documents")
-    : cited;
-  const sourcesSummaryCount = dedupedEvidence.length > 0 ? dedupedEvidence.length : n;
-  const sourcesSummaryNoun = dedupedEvidence.length > 0 ? "source" : "record";
   // Inline charts in Brief come strictly from intentional server-provided charts (never auto-synthesized from intermediate lookup tables).
   const activeCharts = (answer?.charts && answer.charts.length > 0 ? answer.charts : charts) ?? [];
   const chartQuestion = answer?.question ?? question;
   const pinnableChart = activeCharts.find((c) => !!c.sql);
   const followUps = (answer?.follow_ups ?? []).filter((q) => typeof q === "string" && q.trim().length > 0);
   const stepRead = answer ? stepsOf(answer) : { steps: [] as string[], stepOf: new Map<number, number>() };
-  const steps = stepRead.steps;
   const sqlSources = cited.filter((t) => !!t.query);
   const answerQuestion = (answer?.question || question || "").trim();
   const artifacts = (!busy || activeCharts.length > 0) && !answer?.clarify && !answer?.assistant_unavailable
     ? artifactsFromAnswer(answer, activeCharts, answerQuestion, turnId ?? answer?.answer_id ?? "turn")
     : [];
   const chartArtifact = artifacts.find((a) => a.kind === "chart") ?? null;
-  // Never double-render an inline chart or table as a duplicate bottom card; keep stream cards for generated documents only.
-  const streamArtifacts = artifacts.filter((a) => a.kind === "document");
   const openChartPanel = onOpenArtifact && chartArtifact ? () => onOpenArtifact(chartArtifact) : undefined;
   const chartPanelActive = Boolean(chartArtifact && activeArtifactId === chartArtifact.id);
-  const hasMdTable = useMemo(
-    () =>
-      !busy &&
-      !!answer?.direct_answer &&
-      splitTables(answer.direct_answer).some(
-        (b) => b.kind === "table" && b.head.length > 0 && b.rows.length > 0,
-      ),
-    [busy, answer?.direct_answer],
-  );
   const hasStructuredOptions = useMemo(
     () => Boolean(!busy && answer?.direct_answer && parseStructuredOptions(answer.direct_answer)),
     [busy, answer?.direct_answer],
@@ -1623,21 +1293,6 @@ export function SimpleAnswer({
     setMoreOpen(false);
   };
 
-  const hasStructured =
-    !busy &&
-    !!answer &&
-    !answer.clarify &&
-    !answer.assistant_unavailable &&
-    (cited.some((c) => c.columns.length > 0 && c.rows.length > 0) ||
-      dedupedEvidence.length > 0 ||
-      activeCharts.length > 0 ||
-      (answer.subjects?.length ?? 0) > 0 ||
-      (answer.facts?.length ?? 0) > 0 ||
-      (answer.work_items?.length ?? 0) > 0 ||
-      (answer.state_cards?.length ?? 0) > 0 ||
-      sqlSources.length > 0 ||
-      hasMdTable ||
-      (priorEvidence?.length ?? 0) > 0);
   const inspectData = answer?.inspect && answer.inspect.status !== "not_checked" ? answer.inspect : null;
   const cleanInspect = useMemo(() => {
     if (!inspectData) return null;
@@ -1648,23 +1303,42 @@ export function SimpleAnswer({
     return { ...inspectData, plain: cleanedPlain || inspectData.plain };
   }, [inspectData]);
 
-  const openEmailDraft = async () => {
+  // the emails the answer drafted (its ```email blocks): Draft email opens one as written
+  const emailDrafts = answer?.email_drafts ?? [];
+  const openEmailDraft = async (which?: number) => {
     if (!answer || emailBusy) return;
     setMoreOpen(false);
+    setDraftPickOpen(false);
     setEmailBusy(true);
     setEmailError(null);
     setEmailNote(null);
+    const drafted = which !== undefined ? emailDrafts[which] : undefined;
     try {
-      const got = await prepareEmailDraft({
-        title: (answer.question || "Workbench answer").trim(),
-        summary: normalizeCurrencyTrailingZeros(answer.direct_answer || ""),
-        charts: (answer.charts ?? []).length > 0 ? ((answer.charts ?? []) as unknown as Record<string, unknown>[]) : undefined,
-        citations: cited
-          .filter((t) => t.query)
-          .map((t) => ({ label: t.about, sql: t.query, count: t.records ?? t.rows?.length ?? 0 })),
-        format: (answer.charts ?? []).length > 0 ? "xlsx" : "docx",
-        attach_file: false,
-      });
+      const got = await prepareEmailDraft(
+        drafted
+          ? {
+              // the email as the answer wrote it: its subject, recipients and body; with no
+              // address on record the card proposes no recipient
+              title: (drafted.subject || answer.question || "Workbench answer").trim().slice(0, 200),
+              summary: "",
+              to: (drafted.to ?? [])[0] ?? null,
+              also_to: (drafted.to ?? []).slice(1),
+              cc: drafted.cc ?? [],
+              body: drafted.body,
+              format: "docx",
+              attach_file: false,
+            }
+          : {
+              title: (answer.question || "Workbench answer").trim(),
+              summary: normalizeCurrencyTrailingZeros(answer.direct_answer || ""),
+              charts: (answer.charts ?? []).length > 0 ? ((answer.charts ?? []) as unknown as Record<string, unknown>[]) : undefined,
+              citations: cited
+                .filter((t) => t.query)
+                .map((t) => ({ label: t.about, sql: t.query, count: t.records ?? t.rows?.length ?? 0 })),
+              format: (answer.charts ?? []).length > 0 ? "xlsx" : "docx",
+              attach_file: false,
+            },
+      );
       setEmailDraft(got);
     } catch (err) {
       setEmailError(plainError(err));
@@ -1684,102 +1358,93 @@ export function SimpleAnswer({
     );
   };
 
-  const [provenanceOpen, setProvenanceOpen] = useState(false);
-  // the sources numbered as the list shows them; the answer's text carries their numbers
-  const orderedSources = useMemo(() => orderSources(dedupedEvidence), [dedupedEvidence]);
-  const sourceGroups = useMemo(() => summarizeEvidenceGroups(orderedSources), [orderedSources]);
+  // the sources numbered as the marks in the answer's text; a number, a figure, How I got this
+  // or a made item opens the one panel beside the answer (owner 12-09, layout A with C's panel)
+  const orderedSources = useMemo(() => orderSources(answer?.evidence ?? []), [answer?.evidence]);
   const citeScope = answer?.answer_id ?? "";
-  const markedText = useMemo(() => (text && !busy ? citationMarks(text, orderedSources) : text), [text, busy, orderedSources]);
-  // the answer's items blocks print where each stood in its text (``[[items]]``); a group with
-  // no place (an answer kept before) prints under the answer
-  const textParts = useMemo(() => splitItemMarks(markedText ?? ""), [markedText]);
-  const placedItems = (at: number) => (answer?.work_items ?? []).filter((g) => g.at === at);
-  const unplacedItems = (answer?.work_items ?? []).filter((g) => typeof g.at !== "number" || g.at >= textParts.length - 1);
-  useEffect(() => {
-    // a number in the answer was clicked: open this answer's sources
-    const on = (e: Event) => {
-      const d = (e as CustomEvent<{ scope: string }>).detail;
-      if (d && citeScope && d.scope === citeScope) setProvenanceOpen(true);
+  const isFigure = useCallback(
+    (f: string) => !(knownRecords && recordIndexKeys(f).some((k) => knownRecords.has(k))),
+    [knownRecords],
+  );
+  const { markedText, figureLinks } = useMemo(() => {
+    const figureLinks: FigureLinks = new Map();
+    const markedText = !text || busy ? text
+      : answerMarks(text, orderedSources, hasStructuredOptions ? false : isFigure, figureLinks);
+    return { markedText, figureLinks };
+  }, [text, busy, orderedSources, hasStructuredOptions, isFigure]);
+  // anything How I got this would show: its link is offered only then
+  const hasContext = !!answer && (orderedSources.length > 0 || (answer.cited ?? []).length > 0 || !!answer.sources_left_out
+    || [answer.extras?.why, answer.extras?.assumptions, answer.extras?.also_found, answer.inspect?.not_stated, answer.definitions, answer.coverage, answer.check?.disagrees]
+      .some((x) => (x?.length ?? 0) > 0) || !!answer.inspect?.coverage || !!answer.checked?.why);
+  const openContext = (view: ContextView) => {
+    if (!answer) return;
+    const ctx: AnswerContext = {
+      answer,
+      sources: orderedSources,
+      steps: stepRead.steps,
+      stepOf: stepRead.stepOf,
+      readNotes: readNotes(answer),
+      view,
+      onReviewEmail: viewing ? undefined : (i) => void openEmailDraft(i),
     };
-    window.addEventListener("workbench:show-source", on);
-    return () => window.removeEventListener("workbench:show-source", on);
-  }, [citeScope]);
+    const art: CanvasArtifact = {
+      id: `ctx:${answer.answer_id}:${viewKey(view)}:${Date.now()}`,
+      kind: "context",
+      title: viewTitle({ answer, sources: orderedSources }, view),
+      subtitle: "",
+      question: answerQuestion,
+      context: ctx,
+    };
+    if (onOpenArtifact) onOpenArtifact(art);
+    else setOwnPanel(art);
+  };
+  // with no panel beside the answer (an answer shown outside the Ask page) it opens as a sheet
+  const [ownPanel, setOwnPanel] = useState<CanvasArtifact | null>(null);
+  const openRef = useRef(openContext);
+  openRef.current = openContext;
+  useEffect(() => {
+    const onSource = (e: Event) => {
+      const d = (e as CustomEvent<{ scope: string; n: number; group?: number[] }>).detail;
+      if (d && citeScope && d.scope === citeScope) openRef.current({ k: "source", n: d.n, group: d.group });
+    };
+    const onFigure = (e: Event) => {
+      const d = (e as CustomEvent<FigureClick>).detail;
+      if (!d || !citeScope || d.scope !== citeScope) return;
+      const group = clickedSources(figureLinks, d.figure, d.button);
+      openRef.current({ k: "figure", figure: d.figure, group });
+    };
+    window.addEventListener("workbench:show-source", onSource);
+    window.addEventListener("workbench:show-figure", onFigure);
+    return () => {
+      window.removeEventListener("workbench:show-source", onSource);
+      window.removeEventListener("workbench:show-figure", onFigure);
+    };
+  }, [citeScope, figureLinks]);
+  const openMade = activeArtifactId?.startsWith(`ctx:${citeScope}:`) ? activeArtifactId.slice(`ctx:${citeScope}:`.length).replace(/:\d+$/, "") : null;
 
   const canExport = !!answer && !answer.clarify && Boolean(answer.direct_answer || cited.length > 0 || (answer.charts ?? []).length > 0);
 
-  const hasVerificationDetails = Boolean(
-    answer &&
-      ((answer.coverage ?? []).length > 0 ||
-        (answer.untraced ?? []).length > 0 ||
-        (answer.working ?? []).length > 0 ||
-        steps.length > 0 ||
-        !!answer.check ||
-        !!answer.sources_left_out ||
-        !!answer.inspect?.coverage ||
-        !!cleanInspect),
+  // the answer's opening paragraph, then what it made (an email, a draft, a file) as cards that
+  // open in the panel, then the rest; an opening that is no plain paragraph keeps the cards first
+  const split = useMemo(() => {
+    const t = markedText ?? "";
+    const cut = t.indexOf("\n\n");
+    const lead = cut > 0 ? t.slice(0, cut) : t;
+    const plain = lead.trim() && !/^\s*(?:[|>#`]|[-*•]\s|\d+[.)]\s)/.test(lead) && !/\[\[chart:\d+\]\]/.test(lead);
+    return plain ? { lead, rest: cut > 0 ? t.slice(cut + 2) : "" } : { lead: "", rest: t };
+  }, [markedText]);
+  const made = answer && !busy ? <MadeCards answer={answer} open={openMade} onOpen={openContext} /> : null;
+  const answerText = (t: string, withCharts: boolean) => (
+    <AnswerText
+      text={t}
+      charts={withCharts ? activeCharts : []}
+      chartQuestion={chartQuestion}
+      onOpenChartPanel={openChartPanel}
+      chartPanelActive={chartPanelActive}
+      onChooseOption={onAsk}
+      knownRecords={knownRecords}
+    />
   );
-  const hasSourcesDisclosure = Boolean(
-    answer &&
-      (dedupedEvidence.length === 0
-        ? cited.length > 0
-        : nonSearchCited.length > 0 || (answer.coverage ?? []).length > 0 || (answer.cited_more ?? 0) > 0),
-  );
-
-  // Deduplicated verification state: never flash amber "Needs review" for benign arithmetic sums/counts
-  // and never repeat the same untraced figure notice 3 times inside the drawer.
-  const verificationMeta = useMemo(() => {
-    if (!answer) return null;
-    const cov = answer.coverage ?? [];
-    const rawUntraced = answer.untraced ?? [];
-    // the check sorts the untraced figures against the rows read (``inspect.not_found``):
-    // only those no read holds count; a turn kept before that has only the raw list
-    const sorted = Array.isArray(cleanInspect?.not_found);
-    const significantUntraced = (sorted ? cleanInspect?.not_found ?? [] : rawUntraced).filter((u) => !isBenignUntracedEntry(u));
-    const chk = answer.check;
-    // Filter out duplicate "not in any result read: ..." lines from Proof working so it never prints 3x
-    const working = (answer.working ?? []).filter((w) => !/^not in any result read\s*:/i.test(w.trim()));
-    const inspectMentionsUntraced = sorted || Boolean(
-      cleanInspect?.plain && /\b(?:not tied|not traced|untraced|not in any)\b/i.test(cleanInspect.plain),
-    );
-    const hasConflict =
-      chk?.status === "flagged" ||
-      chk?.status === "disagrees" ||
-      cleanInspect?.status === "disagrees";
-    const checkPassed =
-      chk?.status === "checked" || chk?.status === "repaired" || cleanInspect?.status === "agrees";
-    // read from the answer's own inspect (shown whatever its figure status): a fact found
-    // but not stated always needs review
-    const notStated = answer.inspect?.not_stated ?? [];
-    const coverageLine = answer.inspect?.coverage || null;
-    const flagged = hasConflict || notStated.length > 0 || (!checkPassed && significantUntraced.length > 0);
-    const showUntracedLine =
-      rawUntraced.length > 0 && !inspectMentionsUntraced && (flagged || significantUntraced.length > 0);
-    const foundCount =
-      dedupedEvidence.length > 0
-        ? dedupedEvidence.length
-        : n > 0
-          ? n
-          : cov.reduce((acc, p) => acc + (p.found ?? 0), 0);
-    const label = flagged
-      ? "Needs review"
-      : checkPassed
-        ? "Verified"
-        : steps.length > 0
-          ? "How this was calculated"
-          : "Read summary";
-    return {
-      cov,
-      rawUntraced,
-      working,
-      chk,
-      flagged,
-      showUntracedLine,
-      foundCount,
-      label,
-      coverageLine,
-      notStated,
-    };
-  }, [answer, cleanInspect, dedupedEvidence.length, n, steps.length]);
 
   const briefBody = answer?.assistant_unavailable ? (
     <ErrorNotice
@@ -1789,25 +1454,26 @@ export function SimpleAnswer({
     />
   ) : (
     <>
+      {draft && text && (
+        <p className="text-[12px] text-muted" data-testid="answer-draft-note">
+          Still working: this draft may change before the answer is final.
+        </p>
+      )}
       {text ? (
+        <div
+          className={cn("space-y-4", (draft || unfinished) && "opacity-70")}
+          data-answer-complete={answer && !busy && text === visibleSourceText ? "" : undefined}
+          data-testid={draft || unfinished ? "answer-draft" : undefined}
+        >
         <CiteScope.Provider value={citeScope}>
-        {textParts.map((part, k) => (
-          <Fragment key={k}>
-            {k > 0 ? <WorkItems groups={placedItems(k - 1)} /> : null}
-            {part.trim() ? (
-              <AnswerText
-                text={part}
-                charts={k === 0 ? activeCharts : []}
-                chartQuestion={chartQuestion}
-                onOpenChartPanel={openChartPanel}
-                chartPanelActive={chartPanelActive}
-                onChooseOption={onAsk}
-                knownRecords={knownRecords}
-              />
-            ) : null}
-          </Fragment>
-        ))}
+          {split.lead && <div className="answer-lead">{answerText(split.lead, false)}</div>}
+          {made}
+          {split.rest && answerText(split.rest, true)}
+          {!split.rest && activeCharts.length > 0 && (
+            <AnswerCharts charts={activeCharts} question={chartQuestion} onOpenPanel={openChartPanel} panelActive={chartPanelActive} />
+          )}
         </CiteScope.Provider>
+        </div>
       ) : (
         <>
           {activeCharts.length > 0 && (
@@ -1818,186 +1484,32 @@ export function SimpleAnswer({
               panelActive={chartPanelActive}
             />
           )}
+          {made}
           {busy && !progress && <p className="text-[13px] text-muted">{status ?? "Working on it"}</p>}
         </>
-      )}
-      {onOpenArtifact && streamArtifacts.length > 0 && (
-        <div className="space-y-2" data-testid="artifact-cards">
-          {streamArtifacts.map((art) => (
-            <ArtifactStreamCard
-              key={art.id}
-              artifact={art}
-              active={activeArtifactId === art.id}
-              onOpen={onOpenArtifact}
-            />
-          ))}
-        </div>
       )}
       {answer && hasExtras(answer.extras) && (
         <CiteScope.Provider value={citeScope}>
           <AnswerExtras extras={answer.extras} mark={(t) => citationMarks(t, orderedSources)} />
         </CiteScope.Provider>
       )}
-      {answer && unplacedItems.length > 0 && <WorkItems groups={unplacedItems} />}
+      {answer && (answer.work_items ?? []).length > 0 && <WorkItems groups={answer.work_items ?? []} />}
       {busy && !progress && text && status && <p className="text-[12px] text-muted">{status}</p>}
       {answer && (answer.attachments ?? []).length > 0 && <AttachmentNotes items={answer.attachments ?? []} />}
       {answer && (answer.not_found ?? []).length > 0 && (
-        <ul className="space-y-1 text-[13px] text-muted" data-testid="simple-gaps">
-          {(answer.not_found ?? []).map((g, i) => (
-            <li key={i}>
-              Not on record: {g.what} (would be kept in {g.where_it_would_live}).
-            </li>
-          ))}
-        </ul>
+        <GapList items={answer.not_found ?? []} testId="simple-gaps" className="space-y-1 text-[12.5px] text-muted" />
       )}
-      {answer && <DefinitionLines definitions={answer.definitions ?? []} testId="simple-definitions" />}
       {cleanInspect && cleanInspect.status === "disagrees" && <InspectLine inspect={cleanInspect} />}
-      {answer && dedupedEvidence.length > 0 && (
-        <section
-          className="space-y-2 border-t border-border/50 pt-2.5 text-[12.5px]"
-          aria-label="Chain of custody"
-          data-testid="chain-of-custody"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-muted">
-              {verificationMeta?.flagged && (
-                <ShieldAlert className="size-3.5 shrink-0 text-risk" strokeWidth={2} aria-hidden />
-              )}
-              {/* the sources as the list counts them (one per thread, one per set of like records), every system named */}
-              <span className="font-medium text-fg tabular-nums">{plural(orderedSources.length, "source")}</span>
-              {sourceGroups.length > 0 && (
-                <span className="text-muted tabular-nums">
-                  · {sourceGroups.map((g) => `${g.label} ${g.count}`).join(", ")}
-                </span>
-              )}
-              {/* a thread's messages and like records are one source each: the records behind them said too */}
-              {dedupedEvidence.length > orderedSources.length && (
-                <span className="text-muted tabular-nums">· {dedupedEvidence.length.toLocaleString("en-US")} records and messages read</span>
-              )}
-            </div>
-            {/* -mx-2: the buttons' own padding never moves their words off the column's edges */}
-            <div className="-mx-2 flex shrink-0 items-center gap-1.5">
-              {(hasVerificationDetails || hasSourcesDisclosure) && (
-                <button
-                  type="button"
-                  onClick={() => setProvenanceOpen((v) => !v)}
-                  aria-expanded={provenanceOpen}
-                  data-testid="provenance-toggle"
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-muted transition-colors hover:bg-surface-2 hover:text-fg cursor-pointer"
-                >
-                  <span>{verificationMeta?.flagged ? "Needs review" : "Sources & verification"}</span>
-                  <ChevronRight
-                    className={cn("size-3.5 shrink-0 text-faint transition-transform duration-150", provenanceOpen && "rotate-90")}
-                    strokeWidth={2}
-                    aria-hidden
-                  />
-                </button>
-              )}
-              {hasStructured && (
-                <button
-                  type="button"
-                  onClick={() => setActiveView("evidence")}
-                  data-testid="chain-of-custody-view-all"
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-0.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft/60 cursor-pointer"
-                >
-                  <span>View all</span>
-                  <ArrowRight className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-                </button>
-              )}
-            </div>
-          </div>
-          {provenanceOpen && verificationMeta && (
-            <div
-              className="w-full space-y-4 rounded-[10px] border border-border bg-raised px-6 py-5 text-[15px] text-fg [&_:is(p,ol,ul)]:!max-w-none"
-              data-testid="simple-verification"
-            >
-              {/* the panel's data tables show each query: no second list of the same SQL */}
-              <VerificationBody
-                meta={verificationMeta}
-                inspect={cleanInspect}
-                steps={steps}
-                sqlSources={hasSourcesDisclosure && nonSearchCited.length > 0 ? [] : sqlSources}
-                sources={{ ordered: orderedSources, cited: answer.cited ?? [], stepOf: stepRead.stepOf, scope: citeScope, leftOut: answer.sources_left_out }}
-              />
-              {hasSourcesDisclosure && nonSearchCited.length > 0 && (
-                <details className="group" data-testid="simple-sources">
-                  <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 font-medium text-muted hover:text-fg [&::-webkit-details-marker]:hidden">
-                    <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-                    <span>Data tables &amp; SQL ({plural(nonSearchCited.length, "table")})</span>
-                  </summary>
-                  <div className="space-y-3 pt-2.5">
-                    {nonSearchCited.map((t, i) => (
-                      <CitedSource key={i} t={t} />
-                    ))}
-                    {(answer.cited_more ?? 0) > 0 && (
-                      <p className="text-[12px] text-muted" data-testid="simple-sources-more">
-                        {plural(answer.cited_more ?? 0, "more result")} read, not listed here.
-                      </p>
-                    )}
-                  </div>
-                </details>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-      {answer && dedupedEvidence.length === 0 && (hasVerificationDetails || hasSourcesDisclosure) && (
-        <div className="flex flex-wrap items-start gap-x-2 gap-y-1.5 pt-0.5" data-testid="simple-provenance">
-          {hasVerificationDetails && verificationMeta && (() => {
-            const parts = [
-              verificationMeta.label,
-              verificationMeta.foundCount > 0 ? plural(verificationMeta.foundCount, "source") : null,
-            ].filter(Boolean);
-            return (
-              <details className="group rounded-xl border border-transparent transition-all duration-150 open:w-full open:border-border open:bg-surface/55" data-testid="simple-verification">
-                <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg group-open:w-full group-open:rounded-xl group-open:border-transparent group-open:px-3 group-open:py-2 group-open:hover:bg-hover/60 [&::-webkit-details-marker]:hidden">
-                  {verificationMeta.flagged ? (
-                    <ShieldAlert className="size-3.5 shrink-0 text-risk" strokeWidth={2} aria-hidden />
-                  ) : (
-                    <ShieldCheck className="size-3.5 shrink-0 text-ok" strokeWidth={2} aria-hidden />
-                  )}
-                  <span className="tabular-nums">{parts.join(" · ")}</span>
-                  <ChevronRight className="ml-0.5 size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:ml-auto group-open:rotate-90" strokeWidth={2} aria-hidden />
-                </summary>
-                <div className="space-y-3.5 border-t border-border/60 px-4 py-3.5 text-[13px] leading-5">
-                  <VerificationBody meta={verificationMeta} inspect={cleanInspect} steps={steps} sqlSources={sqlSources}
-                    sources={{ ordered: [], cited: answer.cited ?? [], stepOf: stepRead.stepOf, scope: citeScope, leftOut: answer.sources_left_out }} />
-                </div>
-              </details>
-            );
-          })()}
-          {hasSourcesDisclosure && (
-            <details className="group open:w-full" data-testid="simple-sources">
-              <summary className="inline-flex h-7 cursor-pointer list-none items-center gap-1.5 rounded-lg border border-transparent px-2 py-1 text-[12px] font-medium text-muted transition-all duration-150 hover:border-border hover:bg-surface-2 hover:text-fg [&::-webkit-details-marker]:hidden">
-                <ChevronRight className="size-3.5 shrink-0 text-faint transition-transform duration-150 group-open:rotate-90" strokeWidth={2} aria-hidden />
-                <span>{`Sources (${plural(sourcesSummaryCount, sourcesSummaryNoun)})`}</span>
-              </summary>
-              <div className="space-y-3 pt-2.5 pb-2 pl-2">
-                <SourcesCoverage coverage={answer.coverage ?? []} notFound={answer.not_found ?? []} />
-                {nonSearchCited.map((t, i) => (
-                  <CitedSource key={i} t={t} />
-                ))}
-                {(answer.cited_more ?? 0) > 0 && <p className="text-[12px] text-muted" data-testid="simple-sources-more">{plural(answer.cited_more ?? 0, "more result")} read, not listed here.</p>}
-              </div>
-            </details>
-          )}
-        </div>
-      )}
-      {answer && (answer.drafts ?? []).length > 0 && <AskDrafts drafts={answer.drafts ?? []} record={null} />}
       {answer && (answer.proposals ?? []).length > 0 && <ProposalCards proposals={answer.proposals} />}
-      {answer && (answer.documents ?? []).length > 0 && (() => {
-        const answerDocs = answer.documents ?? [];
-        const singleDocInCard = Boolean(onOpenArtifact && streamArtifacts.length > 0 && answerDocs.length === 1);
-        if (singleDocInCard) {
-          const singleChanges = answerDocs[0]?.changes ?? [];
-          if (singleChanges.length === 0) return null;
-          return (
-            <div className="mt-1 border-l border-border pl-3 text-[13px]" data-testid="document-changes">
+      {answer && (answer.documents ?? []).some((d) => (d.changes ?? []).length > 0) && (
+        <div className="space-y-2" data-testid="document-changes">
+          {(answer.documents ?? []).filter((d) => (d.changes ?? []).length > 0).map((d) => (
+            <div key={d.download_url} className="border-l border-border pl-3 text-[13px]">
               <p className="text-muted">
-                {singleChanges.length === 1 ? "1 change" : `${singleChanges.length} changes`} from the original
+                {(answer.documents ?? []).length > 1 ? `${d.name}: ` : ""}{(d.changes ?? []).length === 1 ? "1 change" : `${(d.changes ?? []).length} changes`} from the original
               </p>
               <ol className="space-y-1">
-                {singleChanges.map((c, i) => (
+                {(d.changes ?? []).map((c, i) => (
                   <li key={i}>
                     <span className="text-muted">{c.field}: </span>
                     {c.before && <del className="text-late">{c.before}</del>}
@@ -2007,155 +1519,113 @@ export function SimpleAnswer({
                 ))}
               </ol>
             </div>
-          );
-        }
-        return (
-          <ul className="space-y-1 text-[13px]" data-testid="simple-documents">
-            {answerDocs.map((d) => {
-              const safeDocHref = safeHref(d.download_url);
-              return (
-                <li key={d.download_url}>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {safeDocHref ? (
-                      <a className="font-medium text-fg underline decoration-border-strong underline-offset-4 transition-colors hover:decoration-fg" href={safeDocHref} download={d.name}>
-                        {d.name}
-                      </a>
-                    ) : (
-                      <span className="font-medium text-fg">{d.name}</span>
-                    )}
-                    <span className="text-muted">{Math.max(1, Math.round(d.size / 1024))} KB</span>
-                    {reportHref(d.download_url) && (
-                      <a className="text-muted underline decoration-border-strong underline-offset-4 hover:text-fg" href={reportHref(d.download_url) ?? undefined} target="_blank" rel="noreferrer" data-testid="document-report-link">
-                        Open as report
-                      </a>
-                    )}
-                    <AskDocumentSharePointButton name={d.name} downloadUrl={d.download_url} />
-                  </div>
-                  {(d.changes ?? []).length > 0 && (
-                    <div className="mt-1 border-l border-border pl-3" data-testid="document-changes">
-                      <p className="text-muted">
-                        {(d.changes ?? []).length === 1 ? "1 change" : `${(d.changes ?? []).length} changes`} from the original
-                      </p>
-                      <ol className="space-y-1">
-                        {(d.changes ?? []).map((c, i) => (
-                          <li key={i}>
-                            <span className="text-muted">{c.field}: </span>
-                            {c.before && <del className="text-late">{c.before}</del>}
-                            {c.before && c.after && " "}
-                            {c.after && <ins className="text-ok no-underline">{c.after}</ins>}
-                          </li>
-                        ))}
-                      </ol>
-                    </div>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        );
-      })()}
-      {answer && (answer.prepared ?? []).length > 0 && <PreparedChanges ids={answer.prepared ?? []} />}
-      {answer && !answer.clarify && !answer.assistant_unavailable && followUps.length > 0 && (
-        <section className="space-y-2" aria-label="Ask next" data-testid="simple-follow-ups">
-          <p className="proof-label">Ask next</p>
-          <div className="flex flex-wrap gap-1.5">
-            {followUps.map((q) => (
-              <button
-                key={q}
-                type="button"
-                onClick={() => onAsk?.(q)}
-                disabled={!onAsk}
-                className="inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-xl border border-border bg-surface/65 px-3 py-1.5 text-left text-[12.5px] text-muted transition-all duration-150 hover:border-border-strong hover:bg-surface hover:text-fg active:scale-[0.99] disabled:cursor-default disabled:opacity-60 cursor-pointer"
-              >
-                <CornerDownRight className="size-3 shrink-0 text-faint" strokeWidth={2} aria-hidden />
-                <span className="truncate">{q}</span>
-              </button>
-            ))}
-          </div>
-        </section>
+          ))}
+        </div>
       )}
+      {answer && (answer.prepared ?? []).length > 0 && <PreparedChanges ids={answer.prepared ?? []} />}
+    </>
+  );
+
+  const directSources = ask && desktop && !!onOpenArtifact && orderedSources.length > 0;
+  const sourceCount = orderedSources.length + (orderedSources.length === 1 ? " source" : " sources");
+  const contextAction = answer && !answer.clarify && hasContext && (
+    <div className="ask-evidence-actions inline-flex items-center">
+      <button
+        type="button"
+        onClick={() => openContext({ k: "how" })}
+        data-testid="answer-how-open"
+        className={cn(UTIL_BTN, ask && "md:mr-1 md:pl-1")}
+        title="How I got this"
+      >
+        How I got this{" "}
+        {!inlineActions && !directSources && orderedSources.length > 0 && (
+          <span className="text-[12px] font-normal text-muted"> · {sourceCount}</span>
+        )}
+      </button>
+      {directSources && (
+        <button
+          type="button"
+          data-testid="answer-sources-open"
+          className={UTIL_BTN}
+          onClick={() => openContext({ k: "how", section: "sources" })}
+        >
+          <FileText aria-hidden className="size-4" />
+          {sourceCount}
+        </button>
+      )}
+    </div>
+  );
+  const actionClass = inlineActions ? UTIL_BTN : MENU_ITEM_BTN;
+  const secondaryActions = answer && !answer.clarify && (
+    <>
+      {canExport && !viewing && (
+        <div className={inlineActions ? "relative inline-flex items-center" : "flex flex-col"}>
+          <button
+            type="button"
+            // one email drafted: it opens; several: pick which (each as the answer wrote it)
+            onClick={() => (emailDrafts.length > 1 ? setDraftPickOpen((v) => !v) : void openEmailDraft(emailDrafts.length === 1 ? 0 : undefined))}
+            disabled={emailBusy}
+            aria-haspopup={emailDrafts.length > 1 ? "menu" : undefined}
+            aria-expanded={emailDrafts.length > 1 ? draftPickOpen : undefined}
+            data-testid="email-draft-btn"
+            className={actionClass}
+          >
+            <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+            <span>{emailBusy ? "Drafting" : "Draft email"}</span>
+          </button>
+          {draftPickOpen && emailDrafts.length > 1 && (
+            <div role="menu" data-testid="email-draft-menu" className={inlineActions ? "absolute bottom-full left-0 z-50 mb-1.5 flex w-72 flex-col gap-0.5 rounded-xl border border-border bg-raised p-1 shadow-pop" : "ml-3 flex flex-col gap-0.5 border-l border-border pl-1"}>
+              {emailDrafts.map((d, i) => (
+                <button key={i} type="button" role="menuitem" onClick={() => void openEmailDraft(i)} className={MENU_ITEM_BTN}>
+                  <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                  <span className="min-w-0 truncate">{d.subject || "Email"}{d.to?.[0] ? ` (to ${d.to[0]})` : ""}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+      <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} className={actionClass} />
+      <ShareAnswerButton conversationId={answer.conversation_id} answer={answer} question={answerQuestion} className={actionClass} />
     </>
   );
 
   return (
-    <article className="min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
+    <article className="ask-answer min-w-0 max-w-full space-y-4 [overflow-wrap:anywhere]" aria-busy={busy} data-testid="simple-answer">
       {progress}
-      {hasStructured && answer ? (
-        <AskDisplaySwitcher
-          answer={answer}
-          title={answerQuestion || undefined}
-          view={activeView}
-          onViewChange={setActiveView}
-          briefContent={briefBody}
-          hideBriefExportActions
-          turnSteps={turnSteps}
-          priorEvidence={priorEvidence}
-        />
-      ) : (
-        briefBody
-      )}
-      {selfCheck ? (
-        <div className="text-[12.5px] leading-5 text-muted" data-testid="answer-checked" data-state={answer?.checked?.state ?? "checking"}>
-          <p>{selfCheck}</p>
-          {answer?.checked?.state === "corrected" && answer.checked.before ? (
-            <details className="mt-1">
-              <summary className="cursor-pointer hover:text-fg">The answer shown first</summary>
-              <p className="mt-1 whitespace-pre-wrap">{answer.checked.before}</p>
-            </details>
-          ) : null}
-        </div>
-      ) : null}
+      {briefBody}
       {answer && !answer.assistant_unavailable && (
         <footer className="ask-footer-bar flex flex-wrap items-center gap-1 border-t border-border/60 pt-2.5" data-testid="simple-answer-footer">
+          {!inlineActions && contextAction}
           {!answer.clarify && (
             <CopyMarkdownButton
               answer={answer}
               question={answerQuestion}
               label="Copy"
               copiedLabel="Copied"
-              className={UTIL_BTN}
+              className={cn(UTIL_BTN, ask && "md:[&>span]:sr-only")}
             />
           )}
-          {!answer.clarify && canExport && !viewing && (
-            <button
-              type="button"
-              onClick={() => void openEmailDraft()}
-              disabled={emailBusy}
-              data-testid="email-draft-btn"
-              className={UTIL_BTN}
-            >
-              <Mail className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>{emailBusy ? "Drafting" : "Draft email"}</span>
-            </button>
-          )}
-          {!answer.clarify && (
-            <SaveAnswerButton question={answerQuestion} conversationId={answer.conversation_id} />
-          )}
-          {!answer.clarify && (
-            <ShareAnswerButton
-              conversationId={answer.conversation_id}
-              answer={answer}
-              question={answerQuestion}
-              className={UTIL_BTN}
-            />
-          )}
+          {inlineActions && <>{secondaryActions}{contextAction}</>}
           {!answer.clarify && (
             <div ref={moreRef} className="relative inline-flex items-center">
               <button
                 ref={moreButtonRef}
                 type="button"
                 onClick={toggleMore}
-                aria-haspopup="menu"
                 aria-expanded={moreOpen}
                 data-testid="answer-more-actions"
-                className={`${UTIL_BTN}${moreOpen ? " border-border bg-surface-2 text-fg" : ""}`}
+                aria-haspopup={ask ? undefined : "menu"}
+                title={ask ? "More actions" : undefined}
+                className={`${UTIL_BTN}${ask ? " md:[&>span]:sr-only" : ""}${moreOpen ? " border-border bg-surface-2 text-fg" : ""}`}
               >
                 <Ellipsis className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
                 <span>More</span>
               </button>
               {moreOpen && (
                 <div
-                  role="menu"
+                  role={ask ? "group" : "menu"}
+                  aria-label={ask ? "More actions" : undefined}
                   data-testid="answer-more-menu"
                   data-placement={morePlacement}
                   className={cn(
@@ -2163,6 +1633,19 @@ export function SimpleAnswer({
                     morePlacement === "down" ? "top-full mt-1.5" : "bottom-full mb-1.5",
                   )}
                 >
+                  {!inlineActions && (
+                    <>
+                      {secondaryActions}
+                      <div className="my-1 border-t border-border/70" />
+                    </>
+                  )}
+                  {onAsk && followUps.map((q) => (
+                    <button key={q} type="button" onClick={() => { setMoreOpen(false); onAsk(q); }} className={MENU_ITEM_BTN} data-testid="simple-follow-up">
+                      <CornerDownRight className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span className="min-w-0 truncate">{q}</span>
+                    </button>
+                  ))}
+                  {onAsk && followUps.length > 0 && <div className="my-1 border-t border-border/70" />}
                   <CopyMarkdownButton
                     answer={answer}
                     question={answerQuestion}
@@ -2261,7 +1744,7 @@ export function SimpleAnswer({
                       <span>Weigh options (A–D)</span>
                     </button>
                   )}
-                  {(showNote || sqlSources.length > 0 || onDeeper) && (
+                  {(showNote || sqlSources.length > 0 || onDeeper || onAskAgain) && (
                     <div className="my-1 border-t border-border/70" />
                   )}
                   {showNote && (
@@ -2279,20 +1762,6 @@ export function SimpleAnswer({
                       <span>{noteOpen ? "Hide note" : "Add note"}</span>
                     </button>
                   )}
-                  {sqlSources.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSqlOpen((v) => !v);
-                        setMoreOpen(false);
-                      }}
-                      data-testid="footer-inspect-sql"
-                      className={MENU_ITEM_BTN}
-                    >
-                      <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-                      <span>{sqlOpen ? "Hide SQL" : "Inspect SQL"}</span>
-                    </button>
-                  )}
                   {onDeeper && (
                     <button
                       type="button"
@@ -2305,6 +1774,21 @@ export function SimpleAnswer({
                     >
                       <Brain className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
                       <span>Deep research</span>
+                    </button>
+                  )}
+                  {onAskAgain && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onAskAgain();
+                      }}
+                      data-testid="answer-ask-again"
+                      className={MENU_ITEM_BTN}
+                      title="Ask the same question again; this answer stays as it is"
+                    >
+                      <RotateCw className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                      <span>Ask again</span>
                     </button>
                   )}
                 </div>
@@ -2320,7 +1804,7 @@ export function SimpleAnswer({
           )}
           {emailNote && <span className="px-1.5 text-[12px] text-muted" data-testid="email-draft-done">{emailNote}</span>}
           {emailError && <span className="px-1.5 text-[12px] text-late" role="alert">{emailError}</span>}
-          <div className="ml-auto flex items-center gap-1">
+          <div className={ask ? "ask-answer-feedback ml-auto flex items-center gap-1 md:contents" : "ml-auto flex items-center gap-1"}>
             <Feedback answerId={answer.answer_id} />
           </div>
           {noteOpen && showNote && (
@@ -2330,7 +1814,6 @@ export function SimpleAnswer({
               onSaved={(k) => setNoteSavedKind(k)}
             />
           )}
-          {sqlOpen && sqlSources.length > 0 && <SqlInspectPanel sources={sqlSources} />}
           {emailDraft && (
             <ActionDialog
               card={{ id: emailDraft.card_id, subject: { label: emailDraft.subject } }}
@@ -2341,61 +1824,11 @@ export function SimpleAnswer({
           )}
         </footer>
       )}
-    </article>
-  );
-}
-
-function artifactTypeFromFilename(name: string): ArtifactBadgeType {
-  const lower = name.toLowerCase();
-  if (lower.endsWith(".xlsx") || lower.endsWith(".csv")) return "Sheet";
-  if (lower.endsWith(".pptx")) return "Slides";
-  return "Doc";
-}
-
-function AskDocumentSharePointButton({ name, downloadUrl }: { name: string; downloadUrl: string }) {
-  const [open, setOpen] = useState(false);
-  const [folders, setFolders] = useState<SharePointFolderInfo[]>([]);
-
-  const handleOpen = () => {
-    setOpen(true);
-    if (folders.length === 0) {
-      getSharePointFolders()
-        .then((res) => setFolders(res.folders ?? []))
-        .catch(() => setFolders([]));
-    }
-  };
-
-  const fileIdMatch = downloadUrl.match(/\/api\/instruct\/files\/(f_[0-9a-f]{24})/);
-  const artifact: GalleryArtifact = {
-    id: fileIdMatch?.[1] ?? downloadUrl,
-    title: name.replace(/\.(docx|xlsx|pptx|pdf|csv)$/i, ""),
-    type: artifactTypeFromFilename(name),
-    subtitle: "Generated in Ask",
-    subtitleParts: ["Generated in Ask"],
-    date: new Date().toISOString(),
-    href: downloadUrl,
-    openLabel: "Download",
-    sourceKind: "chat",
-  };
-
-  return (
-    <>
-      <button
-        type="button"
-        onClick={handleOpen}
-        data-testid="ask-doc-save-sharepoint"
-        className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-bg px-2 text-[11.5px] font-medium text-muted transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
-      >
-        <FolderUp className="size-3 shrink-0" strokeWidth={2} aria-hidden />
-        Save to SharePoint
-      </button>
-      {open && (
-        <SharePointUploadPopover
-          artifact={artifact}
-          folders={folders}
-          onClose={() => setOpen(false)}
-        />
+      {ownPanel?.context && (
+        <Sheet open onOpenChange={(v) => { if (!v) setOwnPanel(null); }} title={ownPanel.title} bodyClassName="p-0">
+          <AnswerContextPanel ctx={ownPanel.context} openKey={ownPanel.id} />
+        </Sheet>
       )}
-    </>
+    </article>
   );
 }

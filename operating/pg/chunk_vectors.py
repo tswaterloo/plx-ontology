@@ -13,6 +13,11 @@ kind, one HNSW per partition. ``search.vector_mode.mode`` says where vectors liv
   python3 -m operating.pg.chunk_vectors build [--kind K]...   each kind's partition: copied
       from search.chunks in content_sha ranges (one transaction each, under the WAL budget
       and the disk floor), its HNSW built once over the full table, then attached
+  python3 -m operating.pg.chunk_vectors attach-default KIND
+      --rehearsed-default-bytes BYTES --cutover-ms MS
+      narrow-only schema: attach one new kind from DEFAULT, preserving all models.
+      Supply the rehearsed DEFAULT size (pg_total_relation_size, including indexes)
+      and a maintenance statement timeout. Rehearse the same kind and vector width.
   python3 -m operating.pg.chunk_vectors switch narrow|chunks  (narrow only once every
       embedded kind has its partition attached)
   python3 -m operating.pg.chunk_vectors catch-up              vectors written to
@@ -23,6 +28,8 @@ A kind name is a ``[a-z][a-z0-9_]*`` literal (never anything else inlined into S
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import re
 import sys
@@ -36,6 +43,8 @@ PARENT = "search.chunk_vectors"
 RANGES = [f"{i:02x}" for i in range(256)]
 HNSW_WITH = "WITH (m = 16, ef_construction = 64)"
 MODE_SECONDS = 30.0
+LOAD_KEY = 0x504C58_564C  # PLXVL, shared while a load spans multiple transactions
+_load_mode: ContextVar[tuple[Any, str] | None] = ContextVar("vector_load_mode", default=None)
 _mode_cache: dict[str, tuple[float, str]] = {}
 _mode_lock = threading.Lock()
 
@@ -61,6 +70,9 @@ def read_mode(conn: Any) -> str:
 def mode(conn: Any) -> str:
     """``read_mode``, kept ``MODE_SECONDS`` per database (a switch reaches every process
     within that: a reader still on 'chunks' sees the vectors stored up to the switch)."""
+    pinned = _load_mode.get()
+    if pinned and pinned[0] is conn:
+        return pinned[1]
     key, now = _db(conn), time.monotonic()
     with _mode_lock:
         hit = _mode_cache.get(key)
@@ -72,6 +84,28 @@ def mode(conn: Any) -> str:
     return value
 
 
+@contextmanager
+def loading(conn: Any):
+    """Use one current layout for selection, writes and index recovery across commits.
+
+    A session lock lets each batch commit normally. A switch fails immediately while
+    a load is running. Other loaders can share the lock.
+    """
+    from psycopg.pq import TransactionStatus
+    conn.execute("SELECT pg_advisory_lock_shared(%s)", (LOAD_KEY,))
+    try:
+        token = _load_mode.set((conn, read_mode(conn)))
+        try:
+            yield
+        finally:
+            _load_mode.reset(token)
+    finally:
+        if not conn.closed:
+            if conn.info.transaction_status == TransactionStatus.INERROR:
+                conn.rollback()
+            conn.execute("SELECT pg_advisory_unlock_shared(%s)", (LOAD_KEY,))
+
+
 def clear_cache() -> None:
     with _mode_lock:
         _mode_cache.clear()
@@ -79,6 +113,37 @@ def clear_cache() -> None:
 
 def narrow(conn: Any) -> bool:
     return mode(conn) == "narrow"
+
+
+def writing_narrow(conn: Any) -> bool:
+    """Select the write target until the batch commits, bypassing the reader cache.
+
+    The main loader already owns a session lock across commits. Standalone
+    workers use their own connections and need only protect this transaction.
+    """
+    pinned = _load_mode.get()
+    if pinned and pinned[0] is conn:
+        return pinned[1] == "narrow"
+    if conn.autocommit:
+        raise ValueError("vector_write_requires_transaction")
+    conn.execute("SELECT pg_advisory_xact_lock_shared(%s)", (LOAD_KEY,))
+    return read_mode(conn) == "narrow"
+
+
+def column_dim(conn: Any, table: str | None = None, column: str = "embedding") -> int | None:
+    """Read the vector width where this connection reads and writes the vectors.
+
+    An explicit relation (for example, the entity name index) is independent of
+    vector_mode. A missing active column must not fall back to the inactive copy.
+    """
+    if table is None:
+        table = "chunk_vectors" if column == "embedding" and narrow(conn) else "chunks"
+    row = conn.execute(
+        "SELECT a.atttypmod FROM pg_attribute a "
+        "JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = 'search' AND c.relname = %s AND a.attname = %s AND NOT a.attisdropped",
+        (table, column)).fetchone()
+    return int(row[0]) if row and row[0] and row[0] > 0 else None
 
 
 def pending_predicate(conn: Any) -> str:
@@ -111,7 +176,7 @@ def store(conn: Any, model: str, dim: int, shas: Sequence[str], texts: Sequence[
 # --- building ---------------------------------------------------------------------------
 
 def _part(kind: str) -> str:
-    if not KIND.match(kind):
+    if not KIND.fullmatch(kind):
         raise ValueError(f"kind_invalid:{kind!r}")
     return f"chunk_vectors_k_{kind}"
 
@@ -130,9 +195,27 @@ def attached(conn: Any) -> dict[str, str]:
     return out
 
 
+class InlineVectorsUnavailable(ValueError):
+    """This operation needs the physical inline copy, regardless of active mode."""
+
+
+def has_inline_vectors(conn: Any) -> bool:
+    """An inline source requires both columns. Do not consult the reader's mode cache."""
+    return bool(conn.execute(
+        "SELECT count(*) = 2 FROM pg_attribute WHERE attrelid = to_regclass('search.chunks') "
+        "AND attnum > 0 AND NOT attisdropped AND attname IN ('embedding', 'embed_model')"
+    ).fetchone()[0])
+
+
+def _require_inline(conn: Any) -> None:
+    if not has_inline_vectors(conn):
+        raise InlineVectorsUnavailable("inline_chunk_vectors_unavailable")
+
+
 def embedded_kinds(conn: Any) -> list[str]:
     """Kinds with at least one chunk holding a vector in search.chunks (a skip scan)."""
     from operating.pg import dense
+    _require_inline(conn)
     return [k for k in dense.present_kinds(conn)
             if conn.execute("SELECT EXISTS (SELECT 1 FROM search.chunks WHERE kind = %s "
                             "AND embedding IS NOT NULL)", (k,)).fetchone()[0]]
@@ -206,6 +289,9 @@ def build_kind(dsn: str, kind: str, *, budget: Any = None, min_free: int | None 
     with psycopg.connect(dsn, autocommit=True) as conn:
         if kind in attached(conn):
             return {"kind": kind, "skipped": "attached"}
+        # Explicit --kind bypasses embedded_kinds. Refuse before creating any
+        # detached build artifacts if there is no inline source to copy.
+        _require_inline(conn)
         floor = wal_budget.min_free_bytes() if min_free is None else min_free
         from operating.pg import business_comms
         path = business_comms.disk_path(conn)
@@ -218,8 +304,12 @@ def build_kind(dsn: str, kind: str, *, budget: Any = None, min_free: int | None 
         conn.execute(f"DO $$ BEGIN ALTER TABLE {table} ADD CONSTRAINT {part}_kind CHECK "
                      f"(kind IS NOT NULL AND kind = '{kind}'); EXCEPTION WHEN "
                      f"duplicate_object THEN NULL; END $$")
-        conn.execute(f"CREATE UNIQUE INDEX IF NOT EXISTS {part}_pkey ON {table} "
-                     f"(kind, content_sha, embed_model)")
+        # the key as a constraint: ATTACH adopts only a child index that backs one, so a plain
+        # unique index stayed beside a second one ATTACH built (12-11: ~1.4 GB, both
+        # maintained on every vector insert)
+        conn.execute(f"DO $$ BEGIN ALTER TABLE {table} ADD CONSTRAINT {part}_pkey PRIMARY KEY "
+                     f"(kind, content_sha, embed_model); EXCEPTION WHEN invalid_table_definition "
+                     f"OR duplicate_table OR duplicate_object THEN NULL; END $$")
         rows = _fill(dsn, kind, table, budget, longest, workers)
         log({"kind": kind, "copied": rows, "seconds": round(time.monotonic() - started, 1)})
         budget.wait(max_seconds=longest)
@@ -230,21 +320,129 @@ def build_kind(dsn: str, kind: str, *, budget: Any = None, min_free: int | None 
         indexed = round(time.monotonic() - started, 1)
         budget.wait(max_seconds=longest)
         with conn.transaction():
-            # rows of this kind the writers put in the default partition meanwhile move in
-            # first (ATTACH refuses a default partition holding rows of the new bound)
             conn.execute("SET LOCAL lock_timeout = '10s'")
-            conn.execute(f"INSERT INTO {table} SELECT * FROM search.chunk_vectors_other "
-                         f"WHERE kind = '{kind}' ON CONFLICT DO NOTHING")
-            conn.execute(f"DELETE FROM search.chunk_vectors_other WHERE kind = '{kind}'")
-            conn.execute(f"ALTER TABLE {PARENT} ATTACH PARTITION {table} "
-                         f"FOR VALUES IN ('{kind}')")
-            for role in ("plx_api", "plx_eval"):
-                if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s",
-                                (role,)).fetchone():
-                    conn.execute(f"GRANT SELECT ON {table} TO {role}")
+            _attach(conn, kind)
         n = conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
     return {"kind": kind, "rows": int(n), "copied": rows, "index_built_at_s": indexed,
             "seconds": round(time.monotonic() - started, 1), **budget.report()}
+
+
+def _lock_default(conn: Any) -> bool:
+    """Fence the partition map and take ATTACH's final DEFAULT lock up front.
+
+    A reader that later writes must never deadlock with a lock upgrade. Yield
+    to existing readers immediately, before copying rows or creating indexes.
+    Recheck the name under lock: a detached table still has its old name.
+    """
+    conn.execute(f"LOCK TABLE ONLY {PARENT} IN SHARE UPDATE EXCLUSIVE MODE NOWAIT")
+    conn.execute("LOCK TABLE ONLY search.chunk_vectors_other IN ACCESS EXCLUSIVE MODE NOWAIT")
+    return bool(conn.execute(
+        "SELECT EXISTS (SELECT 1 FROM pg_partitioned_table p "
+        "WHERE p.partrelid = 'search.chunk_vectors'::regclass "
+        "AND p.partdefid = 'search.chunk_vectors_other'::regclass "
+        "AND NOT row_security_active(p.partdefid))").fetchone()[0])
+
+
+def _attach(conn: Any, kind: str) -> int:
+    """Inside the cutover transaction. Roll back if the default and build disagree."""
+    from psycopg.pq import TransactionStatus
+    if conn.info.transaction_status != TransactionStatus.INTRANS:
+        raise ValueError("vector_attach_requires_transaction")
+    table = f"search.{_part(kind)}"
+    # The narrow preflight already holds these locks through transaction end.
+    if not _lock_default(conn):
+        raise ValueError("vector_default_changed")
+    conn.execute(f"LOCK TABLE ONLY {table} IN ACCESS EXCLUSIVE MODE NOWAIT")
+    cols = "kind, content_sha, embed_model, embedding"
+    conn.execute(f"INSERT INTO {table} ({cols}) SELECT {cols} "
+                 "FROM search.chunk_vectors_other WHERE kind = %s ON CONFLICT DO NOTHING",
+                 (kind,))
+    # An interrupted inline build may already hold this key. Never throw away a
+    # different value. ATTACH rejects any remaining DEFAULT row of this kind.
+    moved = conn.execute(
+        f"DELETE FROM search.chunk_vectors_other d USING {table} t "
+        "WHERE d.kind = %s AND (d.kind, d.content_sha, d.embed_model) = "
+        "(t.kind, t.content_sha, t.embed_model) "
+        "AND halfvec_send(d.embedding) = halfvec_send(t.embedding)", (kind,)).rowcount
+    if conn.execute("SELECT EXISTS (SELECT 1 FROM search.chunk_vectors_other WHERE kind = %s)",
+                    (kind,)).fetchone()[0]:
+        raise ValueError("default_vector_conflict")
+    conn.execute(f"ALTER TABLE {PARENT} ATTACH PARTITION {table} FOR VALUES IN ('{kind}')")
+    for role in ("plx_api", "plx_eval"):
+        if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone():
+            conn.execute(f"GRANT SELECT ON {table} TO {role}")
+    return moved
+
+
+def attach_default(dsn: str, kind: str, *, budget: Any = None,
+                   rehearsed_default_bytes: int | None = None,
+                   cutover_ms: int | None = None) -> dict[str, Any]:
+    """Explicit only, for a new kind on a narrow-only schema. One cutover transaction.
+
+    The parent supplies its key and HNSW on ATTACH. Use the database's configured
+    placement, and never reuse or delete a table left by a different build.
+    """
+    import psycopg
+    from operating.pg import bulk, business_comms, kind_indexes, migrate, wal_budget
+    table = f"search.{_part(kind)}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        budget = budget or wal_budget.Budget.for_conn(
+            conn, job=f"chunk_vectors:{kind}", free_path=business_comms.disk_path(conn),
+            min_free=wal_budget.min_free_bytes())
+        budget.wait(max_seconds=wal_budget.max_wait_seconds())
+        with conn.transaction():
+            conn.execute("SET LOCAL lock_timeout = '10s'")
+            for key in (LOAD_KEY, migrate.LOCK_KEY, kind_indexes.BUILD_LOCK_KEY):
+                if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()[0]:
+                    return {"refused": "vector_maintenance_running"}
+            if read_mode(conn) != "narrow" or conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_attribute "
+                    "WHERE attrelid = 'search.chunks'::regclass AND NOT attisdropped "
+                    "AND attname IN ('embedding', 'embed_model')) OR EXISTS ("
+                    "SELECT 1 FROM pg_trigger WHERE tgrelid = 'search.chunks'::regclass "
+                    "AND tgname = 'reader_bits_sync' AND tgenabled <> 'D')").fetchone()[0]:
+                return {"refused": "narrow_only_schema_required"}
+            config = conn.execute("SELECT model, dim FROM search.embedding_config "
+                                  "WHERE singleton FOR SHARE").fetchone()
+            if (not config or not config[0] or config[1] != column_dim(conn, "chunk_vectors")
+                    or not bulk.vector_index_present(conn) or not conn.execute(
+                        "SELECT EXISTS (SELECT 1 FROM pg_partitioned_table p "
+                        "JOIN pg_index i ON i.indrelid = p.partrelid "
+                        "WHERE p.partrelid = 'search.chunk_vectors'::regclass "
+                        "AND p.partdefid = to_regclass('search.chunk_vectors_other') "
+                        "AND i.indisprimary AND i.indisvalid AND i.indisready "
+                        "AND NOT row_security_active(p.partdefid))").fetchone()[0]):
+                return {"refused": "narrow_layout_incomplete"}
+            if kind in attached(conn):
+                return {"kind": kind, "skipped": "attached"}
+            if conn.execute("SELECT to_regclass(%s)", (table,)).fetchone()[0] is not None:
+                return {"refused": "detached_vector_table_exists"}
+            # ATTACH validates the entire DEFAULT and builds the new HNSW.
+            # Refuse input larger than the operator rehearsed.
+            if (type(rehearsed_default_bytes) is not int or rehearsed_default_bytes <= 0
+                    or type(cutover_ms) is not int or cutover_ms <= 0):
+                return {"refused": "vector_rehearsal_required"}
+            # Never relax a shorter timeout imposed by the database.
+            conn.execute(
+                "SELECT set_config('statement_timeout', "
+                "least(nullif(setting::int, 0), %s)::text, true) "
+                "FROM pg_settings WHERE name = 'statement_timeout'", (cutover_ms,))
+            try:
+                with conn.transaction():
+                    if not _lock_default(conn):
+                        return {"refused": "vector_default_changed"}
+            except psycopg.errors.LockNotAvailable:
+                return {"refused": "vector_partition_busy"}
+            size = conn.execute(
+                "SELECT pg_total_relation_size('search.chunk_vectors_other')").fetchone()[0]
+            if size > rehearsed_default_bytes:
+                return {"refused": "default_exceeds_rehearsal", "default_bytes": size}
+            conn.execute(f"CREATE TABLE {table} (LIKE {PARENT} INCLUDING DEFAULTS "
+                         "INCLUDING CONSTRAINTS)")
+            moved = _attach(conn, kind)
+            if attached(conn).get(kind) != _part(kind) or not bulk.vector_index_present(conn):
+                raise ValueError("narrow_partition_not_verified")
+    return {"kind": kind, "moved": moved}
 
 
 def build(dsn: str, kinds: Sequence[str] | None = None, **kw: Any) -> list[dict[str, Any]]:
@@ -258,6 +456,7 @@ def build(dsn: str, kinds: Sequence[str] | None = None, **kw: Any) -> list[dict[
 
 def missing(conn: Any) -> dict[str, int]:
     """Per kind, the (hash, model) vectors search.chunks holds that this table does not."""
+    _require_inline(conn)  # An unavailable source is not a zero-missing result.
     rows = conn.execute(
         "SELECT c.kind, count(*) FROM (SELECT DISTINCT kind, content_sha, embed_model FROM "
         "search.chunks WHERE embedding IS NOT NULL AND embed_model IS NOT NULL) c "
@@ -273,13 +472,24 @@ def switch(dsn: str, to: str) -> dict[str, Any]:
     import psycopg
     if to not in ("chunks", "narrow"):
         raise ValueError(f"vector_mode_unknown:{to!r}")
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    from . import kind_indexes, migrate
+    with psycopg.connect(dsn) as conn:
+        # Coordinate both one-transaction maintenance and concurrent kind builds.
+        for key in (LOAD_KEY, migrate.LOCK_KEY, kind_indexes.BUILD_LOCK_KEY):
+            if not conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (key,)).fetchone()[0]:
+                return {"refused": "vector_maintenance_running"}
+        # Both directions are legacy operations. Never point writers back at
+        # missing columns, or infer coverage from an absent source.
+        if not has_inline_vectors(conn):
+            return {"refused": "inline_chunk_vectors_unavailable"}
         if to == "narrow":
             lacking = sorted(set(embedded_kinds(conn)) - set(attached(conn)))
             if lacking:
                 return {"refused": "kinds_not_built", "kinds": lacking}
-        conn.execute("UPDATE search.vector_mode SET mode = %s, changed_at = now() "
-                     "WHERE singleton", (to,))
+        changed = conn.execute("UPDATE search.vector_mode SET mode = %s, changed_at = now() "
+                               "WHERE singleton", (to,))
+        if changed.rowcount == 0:
+            return {"refused": "vector_mode_missing"}
     clear_cache()
     return {"mode": to}
 
@@ -291,6 +501,7 @@ def catch_up(dsn: str, *, budget: Any = None) -> dict[str, int]:
     from operating.pg import wal_budget
     out: dict[str, int] = {}
     with psycopg.connect(dsn, autocommit=True) as conn:
+        _require_inline(conn)
         budget = budget or wal_budget.Budget.for_conn(conn, job="chunk_vectors:catch_up")
         longest = wal_budget.max_wait_seconds()
         for kind in sorted(attached(conn)):
@@ -315,25 +526,36 @@ def status(dsn: str) -> dict[str, Any]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="chunk_vectors", description=__doc__.split("\n")[0])
-    ap.add_argument("command", choices=("status", "build", "switch", "catch-up", "missing"))
+    ap.add_argument("command", choices=("status", "build", "switch", "catch-up", "missing",
+                                        "attach-default"))
     ap.add_argument("to", nargs="?")
     ap.add_argument("--kind", action="append")
     ap.add_argument("--dsn")
+    ap.add_argument("--rehearsed-default-bytes", type=int)
+    ap.add_argument("--cutover-ms", type=int)
     args = ap.parse_args(argv)
     from operating.pg import config
     dsn = args.dsn or config.dsn()
-    if args.command == "status":
-        out: Any = status(dsn)
-    elif args.command == "build":
-        out = build(dsn, args.kind)
-    elif args.command == "switch":
-        out = switch(dsn, args.to or "")
-    elif args.command == "catch-up":
-        out = catch_up(dsn)
-    else:
-        import psycopg
-        with psycopg.connect(dsn, autocommit=True) as conn:
-            out = missing(conn)
+    try:
+        if args.command == "status":
+            out: Any = status(dsn)
+        elif args.command == "attach-default":
+            if not args.to or args.kind:
+                ap.error("attach-default requires a single positional kind")
+            out = attach_default(dsn, args.to, rehearsed_default_bytes=args.rehearsed_default_bytes,
+                                 cutover_ms=args.cutover_ms)
+        elif args.command == "build":
+            out = build(dsn, args.kind)
+        elif args.command == "switch":
+            out = switch(dsn, args.to or "")
+        elif args.command == "catch-up":
+            out = catch_up(dsn)
+        else:
+            import psycopg
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                out = missing(conn)
+    except InlineVectorsUnavailable as exc:
+        out = {"refused": str(exc)}
     print(json.dumps(out, default=str))
     return 1 if isinstance(out, dict) and out.get("refused") else 0
 

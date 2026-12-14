@@ -54,9 +54,8 @@ from pathlib import Path
 from typing import AbstractSet, Any, Mapping, Optional, Sequence
 
 from operating.ontology_tools_identity import ToolError
-from operating import insight_statements as ins
 from operating import read_ceiling
-from operating import result_profile, ontology_tools_sql_governed as sql_governed
+from operating import result_profile
 from operating.ontology_tools_sql_rows import (  # noqa: F401  (re-exported)
     MAX_BYTES, SHOWN_ROWS, CELL_PAGE, cell_text, _piece, RESULTS_KEPT, RESULTS_BYTES, CELL_PATTERN,
     _CODE, _cell, _Results, RESULTS, _actor_key, _shown, _narrowed, _profiled, fit_sql_rows)
@@ -67,10 +66,11 @@ from operating.pg.comms_identity import COPIES, copies_rel
 from operating.pg import rls
 from operating.pg import row_reads
 from operating.pg import sql_views
+from operating.pg import raw_sources
 from operating import ontology_tools_sql_narrow as narrowing
 from operating.ontology_tools_sql_check import (  # noqa: F401  (re-exported)
     FUNCTIONS, STATEMENT_WORDS, SYNTAX, _LOCKING, _WORD, _bad, _column_list,
-    _tokens, check)
+    _tokens, check, qualified_schemas)
 from operating import ontology_tools_sql_limits as sql_limits
 from operating import runaway
 from operating.runaway import RUNAWAY_MS
@@ -85,6 +85,29 @@ from operating.ontology_tools_sql_limits import (  # noqa: F401  (re-exported)
 
 _LOG = logging.getLogger("operating.ontology_tools_sql")
 TOOL_NAME = "plx.sql"
+# The Ask's own calls (owner 12-10: Ask reads the systems' own rows, never
+# a cleaned layer): set by the MCP server for the Ask agent's calls, its workspace's included
+# (``mcp_server_calls._call``). Under it a statement the model wrote reads the source systems'
+# copies (``raw_sources``: portal, filemaker, sage), the mail, Teams, meeting, file, SharePoint
+# list and Mission Control captures and the record links (the map), never a cleaned business
+# view or the records layer; describe lists those only. Pages, Insights and Genie read as before.
+SOURCES_ONLY: "contextvars.ContextVar[bool]" = contextvars.ContextVar("plx_sql_sources_only",
+                                                                    default=False)
+# the captures and the map a model statement may still name bare under ``SOURCES_ONLY``:
+# each system's capture as rows (mail, Teams, meetings, files, SharePoint lists, Mission
+# Control), never a view that joins, renames or reads meaning into the records
+CAPTURE_VIEWS = frozenset({"emails", "email_copies", "attachments", "teams_messages",
+                           "teams_message_files", "meetings", "meeting_copies",
+                           "meeting_transcripts", "mail_coverage", "sharepoint_files",
+                           "sharepoint_list_items", "mission_control_items", "record_links",
+                           "other_record_links"})
+NOT_OFFERED = ("{names}: not offered to the Ask: the cleaned business views and the records "
+               "layer are one reading of the systems; read the systems' own rows "
+               "(portal.*, filemaker.*, sage.*: {{\"describe\": \"sage\"}} lists a system)")
+# the raw sources catalog, re-read at most this often (a sync adds or changes relations)
+RAW_CATALOG_SECONDS = 60.0
+_RAW_CATALOG: list[Any] = [None, 0.0]
+_RAW_CATALOG_LOCK = threading.Lock()
 TOOL_NAMES = (TOOL_NAME,)
 # internal (never in the MCP catalog): plx.search / plx.open's mail and Teams path
 COMMS_SEARCH = "plx.sql_comms_search"
@@ -99,59 +122,11 @@ from operating.result_rows import HELD_ROWS, DiskRefused, RowStore  # noqa: E402
 # (``_comms_widened``)
 WIDEN_BELOW = 3
 
-_WIDENED_BOT_SENDERS = frozenset({
-    "no-reply@outlook.mail.microsoft",
-    "no-reply@teams.mail.microsoft",
-    "no-reply@microsoft.com",
-    "no-reply@sharepointonline.com",
-    "noreply@notify.microsoft.com",
-    "viva-noreply@microsoft.com",
-    "m365-noreply@microsoft.com",
-    "notifications@github.com",
-    "noreply@github.com",
-    "calendar-notification@google.com",
-    "messages-noreply@linkedin.com",
-    "jobalerts-noreply@linkedin.com",
-    "notifications-noreply@linkedin.com",
-})
-_WIDENED_BOT_SENDER_RE = re.compile(
-    r"^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|notifications?|alerts?|digest|"
-    r"newsletter|mailer[-_.]daemon|postmaster|bounce[s]?|auto[-_.]?confirm)@"
-    r"(?:.*\.)?(?:mail\.microsoft|microsoft\.com|sharepointonline\.com|"
-    r"github\.com|linkedin\.com|google\.com|slack\.com|atlassian\.net|"
-    r"zendesk\.com|hubspot\.com|mailchimp\.com|sendgrid\.net|constantcontact\.com)$",
-    re.I,
-)
-
-
-def _is_widened_bot_noise(
-    row: Sequence[Any],
-    *,
-    words: Sequence[str] = (),
-    who: Any = None,
-) -> bool:
-    """True when an email row returned by a widened fallback pass is automated digest/bot
-    noise (e.g. ``no-reply@outlook.mail.microsoft``, ``notifications@github.com``) that was
-    not explicitly requested by participant or query word."""
-    if not row or row[0] != "emails":
-        return False
-    sender = str(row[3] or "").strip().lower()
-    if not sender:
-        return False
-    # Never drop when caller explicitly filtered by this sender/domain or named it in query
-    if who is not None:
-        if getattr(who, "kind", None) == "address" and str(who.value or "").lower() == sender:
-            return False
-        if getattr(who, "kind", None) == "domain":
-            dom = str(who.value or "").lower()
-            sdom = str(row[5] or "").strip().lower() if len(row) > 5 else ""
-            if dom and (sdom == dom or sender.endswith("@" + dom)):
-                return False
-    if any(len(w) >= 3 and w.lower() in sender for w in words):
-        return False
-    if sender in _WIDENED_BOT_SENDERS or _WIDENED_BOT_SENDER_RE.match(sender):
-        return True
-    return False
+# Bulk and automated mail is never left out of a widened search (owner 12-08: 573,596 of
+# 3,303,202 mails, supplier notices, carrier updates and system alerts among them, were
+# dropped): each such row is kept and says it is bulk (the stored ``is_bulk`` fact,
+# ``ontology_tools_sql_served.bulk_email_handles``), and the model decides.
+BULK_MATCH = "bulk mail"
 
 
 # any other first page with query words also shows up to this many rows close in meaning
@@ -333,17 +308,23 @@ def data_as_of(pg: Any) -> dict[str, Any]:
     return out
 
 
-def measure_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    """``{"measure": "<id>", ...}``'s statement and catalogue entry, as the tool makes them
-    (``operating.measures.statement``): the one place a measure call's arguments become its
-    SELECT, so a kept answer names the statement its figures came from. ``ToolError`` for
-    arguments the entry does not take."""
-    from operating import measures
-    return measures.statement(args["measure"], args.get("by"), args.get("days"),
-                              args.get("compare", False), args.get("period"),
-                              args.get("against"), args.get("filter"),
-                              args.get("unusual", False), parameters=args.get("parameters"),
-                              why=args.get("why", False))
+def _source_times(pg: Any, allowed: Mapping[str, str]) -> list[dict[str, Any]]:
+    """Capture and sync stamps of the named, readable copies in this read's snapshot.
+
+    The permission catalog can be cached for a minute. Read only the authorized
+    identifiers again under scoped_read's lineage role, after the role check.
+    The store's private identifiers never go in the result.
+    """
+    if not allowed or _ceiling() is not None:
+        return []
+    rows = pg.execute(
+        f"SELECT relation, pg_schema, pg_name, source_refreshed_at, synced_at "
+        f"FROM {raw_sources.STORE}.relations WHERE relation = ANY(%s) "
+        "ORDER BY pg_schema, pg_name", (list(allowed),))
+    return [{"relation": allowed[key], "captured_at": captured,
+             "copied_at": copied.isoformat() if copied is not None else None}
+            for key, schema, name, captured, copied in rows
+            if allowed.get(key) == f"{schema}.{name}"]
 
 
 OVER_TABLE = "result"
@@ -366,6 +347,12 @@ def over_statement(result: Any, sql: Any, actor: Any) -> str:
                         "query the records with a statement of your own")
     if not isinstance(sql, str) or not sql.strip():
         raise ToolError("invalid_sql", "sql is one SELECT statement as text")
+    return over_text(base, sql)
+
+
+def over_text(base: str, sql: str) -> str:
+    """``sql`` over the result ``base`` made: ``base`` as the CTE ``result`` in front of it
+    (``over_statement``; a tile's statements read again, ``operator_api.tile_refresh``)."""
     base = base.strip().rstrip(";").rstrip()
     text = sql.strip()
     head = re.match(r"(?is)^with\s+(recursive\s+)?", text)
@@ -419,8 +406,13 @@ def reach() -> Reach:
 
 
 class SqlTool:
-    def __init__(self, base: Any) -> None:
+    def __init__(self, base: Any, raw_state_dir: Any = None,
+                 raw_state_dirs: Sequence[str] = ()) -> None:
         self.base = base
+        # the state the source systems' copies are marked under (``raw_sources``): the case
+        # runtime's, as plx.source reads it (``register``)
+        self.raw_state_dir = raw_state_dir
+        self.raw_state_dirs = tuple(raw_state_dirs)
         self._schemas: frozenset[str] | None = None
         self._served_all = False   # every comms identity view served (``_as_served``)
 
@@ -429,6 +421,8 @@ class SqlTool:
             return {"error": {"code": "unknown_tool", "message": f"{name} is not plx.sql"}}
         try:
             return self._call(dict(arguments or {}), actor)
+        except raw_sources.SyncError as exc:
+            return {"error": {"code": "not_ready", "message": str(exc)[:600]}}
         except ToolError as exc:
             error = {"code": exc.code, "message": exc.message[:600]}
             if exc.hint:
@@ -440,7 +434,9 @@ class SqlTool:
                 error["gap"] = gap_list.said(*exc.gap, gap_list.record(*exc.gap))
             return {"error": error}
 
-    def _call(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
+    def _call(self, args: dict[str, Any], actor: Any, internal: bool = False) -> dict[str, Any]:
+        """One call; ``internal``: a statement this module made itself (``names``), never
+        one the model wrote (``SOURCES_ONLY`` does not narrow it)."""
         unknown = sorted(set(args) - set(INPUT_SCHEMA["properties"]))
         if "names" in args:
             if len(args) != 1:
@@ -471,7 +467,7 @@ class SqlTool:
                             among[entity[1]] = got
                     return self._call(
                         {"sql": name_finder.statement(args["names"], entities=entities, among=among)},
-                        actor,
+                        actor, internal=True,
                     )
 
                 optional_views = getattr(name_finder, "OPTIONAL_VIEWS", frozenset())
@@ -524,32 +520,29 @@ class SqlTool:
                 found["sharepoint_lists"] = sp_lists
                 found = _fit_sharepoint_lists(found)
             return found
-        modes = [k for k in ("sql", "describe", "measure", "page", "chain", "record") if k in args]
-        loose = [k for k in ("by", "days", "compare", "period", "against", "filter",
-                             "unusual", "forecast", "parameters", "why") if k in args]
+        modes = [k for k in ("sql", "describe", "page", "chain", "record") if k in args]
         chained = [k for k in ("hops", "party", "type") if k in args]
-        if unknown or len(modes) != 1 or (loose and modes != ["measure"]) \
+        if unknown or len(modes) != 1 \
                 or ("over" in args and modes != ["sql"]) \
+                or ("about" in args and (modes != ["sql"] or not isinstance(args["about"], str)
+                                         or not args["about"].strip())) \
                 or (chained and modes not in (["chain"], ["record"])) \
                 or ("hops" in args and modes != ["chain"]) \
                 or (("offset" in args or "column" in args or "from" in args)
                     and modes != ["page"]) or ("from" in args and "column" not in args):
             raise ToolError("invalid_request", "send {\"sql\": \"SELECT ...\"} (with "
                             "\"over\": \"sql://<result>\" to query an earlier result as the "
-                            "table result), "
-                            "{\"describe\": true | \"<view>\"}, {\"names\": \"<words>\"} or {\"measure\": true | "
-                            "\"<id>\"} or {\"page\": \"sql://<result>\", \"offset\": N} "
+                            "table result, and \"about\": \"<how it gets its figures, in plain "
+                            "words>\"), "
+                            "{\"describe\": true | \"<view>\"}, {\"names\": \"<words>\"} "
+                            "or {\"page\": \"sql://<result>\", \"offset\": N} "
                             "(with \"column\": C, \"from\": K for the rest of one long cell) or "
                             "{\"chain\": \"<record handle or number>\", \"hops\": N} or "
-                            "{\"record\": \"<record handle or number>\"} (by, "
-                            "days, period, against, compare, filter, unusual and forecast go "
-                            "with measure only; hops, party and type with chain only; offset "
-                            "with page only)")
+                            "{\"record\": \"<record handle or number>\"} (hops, party and "
+                            "type go with chain only; offset with page only)")
         if "page" in args:
             return self._page(str(args["page"]), args.get("offset", 0), actor,
                               args.get("column"), args.get("from", 0))
-        if "measure" in args:
-            return self._measure(args, actor)
         if "record" in args:
             if _ceiling() is not None:
                 raise ToolError("not_ready", "a record's card is not read as of a past moment: "
@@ -571,24 +564,169 @@ class SqlTool:
         conn, scope = self._reader(actor)
         said = args["sql"] if "over" not in args else over_statement(args["over"], args["sql"],
                                                                      actor)
-        out = self._query(conn, scope, self._statement(conn, said), actor, said=said)
+        if SOURCES_ONLY.get() and not internal:
+            self._offered(said)
+        out = self._query(conn, scope, self._statement(conn, said, wide=self._owner(actor)),
+                          actor, said=said)
         if "over" in args:
-            out["over"] = {"result": args["over"], "read_again": True,
+            # ``statement``: the whole statement read (the earlier one as the CTE ``result``),
+            # so the answer keeps a statement that reads alone: its source opens and a kept
+            # turn is re-checked with it (12-09: the follow-up kept only "... FROM result",
+            # which no reader can read again, and every such turn was withheld on reopen)
+            out["over"] = {"result": args["over"], "read_again": True, "statement": said,
                            "note": "`result` is that earlier statement, read again now"}
         return out
 
-    def _statement(self, conn: Any, sql: Any) -> str:
+    def _statement(self, conn: Any, sql: Any, wide: bool = False) -> str:
         """``sql`` as it will run: checked (fail closed) and, under a replay's ceiling,
-        bounded to that moment; the one gate of every statement this tool reads."""
+        bounded to that moment; the one gate of every statement this tool reads. ``wide``:
+        THE owner's statement, which may also name every business schema
+        (``sql_views.FULL_SCHEMAS``, read as ``FULL_ROLE``: ``_read``); any other reader
+        naming one is told why it is not theirs."""
         moment = _ceiling()
         guarded = sql_views.guarded_schema()
-        sql = check(sql, schemas=self._schema_names(conn),
-                    allowed_schema="" if moment is not None else (guarded, *reach().schemas))
+        try:
+            sql = check(sql, schemas=self._schema_names(conn),
+                        allowed_schema="" if moment is not None else (
+                            guarded, *reach().schemas, *raw_sources.VIEW_SCHEMAS,
+                            *(sql_views.FULL_SCHEMAS if wide else ())))
+        except ToolError as exc:
+            named = qualified_schemas(sql, sql_views.FULL_SCHEMAS) \
+                if exc.code == "invalid_sql" and not wide and isinstance(sql, str) else ()
+            if not named:
+                raise
+            # the check refused a business schema: said why it is not this reader's
+            raise _bad(f"{', '.join(sorted(named))}: the business schemas themselves are "
+                       "read by the owner only (they hold the partners' items, which the "
+                       "people rule keeps the owner's); this reader's door reads every "
+                       "record and link it may read through records, record_links and the "
+                       "views", "read records / record_links or a view by its bare name"
+                       ) from None
         if moment is not None and narrowing.calls_mentions(sql):
             # the whole-text match reads today's text: never inside an answer as of then
             raise ToolError("not_ready", "mentions is not read as of a past moment",
                             "filter on the view's own columns")
         return self._as_served(conn, sql, moment, guarded)
+
+    @staticmethod
+    def _offered(sql: Any) -> None:
+        """Under ``SOURCES_ONLY``: refuse a statement naming a cleaned business view or the
+        records layer (bare or in the guarded schema), said with where the rows are."""
+        known = set(bv.VIEWS) | set(GENERIC) | set(COMMS_DERIVED) | set(_SNAPSHOT_VIEWS) \
+            | set(sql_views.RAW)
+        named = [v for v in _referenced_views(sql, known) if v not in CAPTURE_VIEWS] \
+            if isinstance(sql, str) else []
+        if named:
+            raise ToolError("not_offered", NOT_OFFERED.format(names=", ".join(named)),
+                            "plx.sql {\"describe\": true} lists what is offered")
+
+    def _raw_catalog(self, conn: Any, fresh: bool = False) -> dict[str, dict[str, Any]]:
+        """The source systems' copies (``raw_sources.catalog``), kept for
+        ``RAW_CATALOG_SECONDS``; read as the store's own role (no reader holds the catalog).
+        Unreadable: ``raw_sources.SyncError`` (said as not_ready, never an empty catalog)."""
+        now = time.monotonic()
+        with _RAW_CATALOG_LOCK:
+            if not fresh and _RAW_CATALOG[0] is not None \
+                    and now - _RAW_CATALOG[1] < RAW_CATALOG_SECONDS:
+                return _RAW_CATALOG[0]
+        with _lent(conn) as pg:
+            try:
+                got = raw_sources.catalog(pg)
+            finally:
+                if not pg.closed and pg.info.transaction_status != 0:
+                    pg.rollback()
+        with _RAW_CATALOG_LOCK:
+            _RAW_CATALOG[:] = [got, now]
+        return got
+
+    def raw_door(self, relations: Sequence[str], actor: Any) -> dict[str, dict[str, Any]]:
+        """The raw door of ``actor`` over each of ``relations`` (catalog names,
+        ``schema.relation``) as ``plx.sql`` reads it (``_raw_settings``, the one definition):
+        ``{relation: {"settings", "masked"}}`` for a relation the reader may read,
+        ``{relation: {"refused": why}}`` for one it may not (never an empty read). For this
+        repository's own fixed statements (``quote_api``), which set the settings themselves."""
+        conn = self._reader(actor)[0]
+        out: dict[str, dict[str, Any]] = {}
+        for rel in relations:
+            schema, _, name = rel.partition(".")
+            sql = f'SELECT 1 FROM {schema}."{name}"'
+            try:
+                settings, masked, _allowed = self._raw_settings(conn, sql, actor)
+            except ToolError as exc:
+                out[rel] = {"refused": exc.message}
+                continue
+            if not settings:   # not in the catalog: nothing is read (said, never empty)
+                out[rel] = {"refused": f"{rel} is not a copy this host holds"}
+                continue
+            out[rel] = {"settings": settings,
+                        "masked": self._raw_hidden(conn, rel, settings, masked.get(rel, []))}
+        return out
+
+    def _raw_hidden(self, conn: Any, rel: str, settings: Mapping[str, str],
+                    masked: Sequence[str]) -> list[str]:
+        """The ``masked`` columns of copy ``rel`` this reader's held markings really hide: the
+        same markings call that wrote the copy's hide sets (``raw_sources.Marks.hide``) for
+        the reader's variant (``raw_store.variant``: the held markings of the copy's own
+        universe), never every column the relation masks for someone. A whole reader: none."""
+        if not masked or settings.get("plx.raw_whole") == "on":
+            return []
+        entry = self._raw_catalog(conn)[rel]
+        marks = raw_sources.marks_of(entry["relation"], entry["columns"], self.raw_state_dirs)
+        held = set(json.loads(settings.get("plx.raw_held") or "[]"))
+        got = marks.hide({c: None for c in masked}) or {}
+        _row_hidden, cols = got.get(",".join(sorted(held & set(marks.universe))), (False, ()))
+        return sorted(cols)
+
+    def _raw_door(self, actor: Any, catalog: Mapping[str, Mapping[str, Any]]) -> Any:
+        """``actor``'s door over the source systems' rows: ``source_rows.door_for`` (the one
+        definition plx.source reads by), the Portal family decided over the copies' relations.
+        The people rule is the views' own (``raw_sources.view_ddl``), so the door here only
+        decides relations and markings."""
+        from operating import source_rows
+        from operating.ontology_tools_sql_rows import _actor_key
+        policy = getattr(self.base, "policy", None)
+        if policy is None:
+            raise ToolError("not_ready", "this host holds no read policy for the source systems")
+        # decided once per catalog read and reader (a chain reads several source tables per
+        # walk; deciding the door walks every relation, ~3.5 ms each time): the entry holds
+        # the catalog and policy themselves, so a new catalog (``RAW_CATALOG_SECONDS``) or a
+        # new policy decides again
+        cache = self.__dict__.setdefault("_raw_doors", {})
+        key = _actor_key(actor)
+        got = cache.get(key)
+        if got is not None and got[0] is catalog and got[1] is policy:
+            return got[2]
+        door = source_rows.door_for(policy, actor, self.raw_state_dir or "",
+                                    self.raw_state_dirs, excluded=lambda: frozenset(),
+                                    relations=[e["relation"] for e in catalog.values()])
+        cache[key] = (catalog, policy, door)
+        return door
+
+    def _raw_settings(self, conn: Any, sql: str, actor: Any
+                      ) -> tuple[dict[str, str], dict[str, list[str]], dict[str, str]]:
+        """The reader settings, columns withheld on some rows, and permitted
+        source identifiers mapped to their SQL names. A relation this reader may
+        not read is refused by name, with why (never an empty result)."""
+        catalog = self._raw_catalog(conn)
+        unknown: list[str] = []
+        named = raw_sources.named(sql, catalog, unknown)
+        if unknown:
+            # a copy made since the catalog was read would read no row without its setting:
+            # read the catalog again rather than answer from a stale one
+            catalog = self._raw_catalog(conn, fresh=True)
+            named = raw_sources.named(sql, catalog)
+        if not named:
+            return {}, {}, {}
+        wanted = {n: catalog[n] for n in named}
+        door = self._raw_door(actor, catalog)
+        settings, refused = raw_sources.reader_settings(door, wanted, self.raw_state_dirs)
+        if refused:
+            raise ToolError("not_readable", "; ".join(f"{n}: {why}" for n, why in
+                                                       sorted(refused.items())),
+                            "read the systems' other relations, or say what is not readable")
+        masked = {} if (door.owner or door.full) else {
+            n: list(e["masked"]) for n, e in wanted.items() if e["masked"]}
+        return settings, masked, {e["relation"]: n for n, e in wanted.items()}
 
     def _as_served(self, conn: Any, sql: str, moment: Any, guarded: str) -> str:
         """``ontology_tools_sql_served.as_served`` (the schema's comms layout; a ceiling)."""
@@ -677,88 +815,6 @@ class SqlTool:
                 "cell": env, "chars": len(text), "from": start,
                 "next": end if end < len(text) else None}
 
-    def _measure(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
-        """``{"measure": ...}`` (``operating.measures``): true lists the catalogue's
-        definitions (no data read); an id runs that entry's own statement exactly as a
-        ``{"sql": ...}`` call would (same check, ceiling and door) and returns its
-        definition beside the rows."""
-        from operating import measures
-
-        if args["measure"] is True:
-            return measures.listing(full=self._full(actor), compact=True)
-        if "forecast" in args:
-            other = sorted(k for k in ("days", "compare", "period", "against", "unusual")
-                           if k in args)
-            if other:
-                raise ToolError("invalid_request", "a forecast reads its own history (the "
-                                "last full periods): no " + ", ".join(other) + " with it")
-            made, entry = measures.forecast_statement(args["measure"], args["forecast"],
-                                                      args.get("by"), args.get("filter"))
-        else:
-            made, entry = measure_statement(args)
-        if entry.get("scope") == "full" and not self._full(actor):
-            # Insights lists such a report only for the readers who see everyone
-            raise ToolError("not_readable", f"{entry['id']} is for readers who see everyone")
-        conn, scope = self._reader(actor)
-        moment = _ceiling()
-        guarded = sql_views.guarded_schema()
-        sql = self._as_served(conn, check(made, schemas=self._schema_names(conn), allowed_schema=""
-                                          if moment is not None else guarded), moment, guarded)
-        missing: set[str] = set()
-        while True:
-            try:
-                out = self._query(conn, scope, sql, actor, said=made)
-                break
-            except ToolError as exc:
-                # the scan of every measure: a view not served here (not built, being
-                # rebuilt) leaves its measures out, named, never the whole scan
-                gone = re.search(r'relation "([a-z_]+)" does not exist|^([a-z_]+) is not built '
-                                 'yet', exc.message or "")
-                name = next((g for g in gone.groups() if g), None) if gone else None
-                if entry["id"] != measures.SCAN or exc.code not in ("unknown_view", "not_ready") \
-                        or name is None or name in missing or len(missing) >= 5:
-                    raise
-                missing.add(name)
-                made, entry = measures.statement(measures.SCAN, None, args.get("days"),
-                                                 unusual=True, without=frozenset(missing))
-                sql = self._as_served(conn, check(made, schemas=self._schema_names(conn),
-                                                  allowed_schema="" if moment is not None
-                                                  else guarded), moment, guarded)
-        if "error" not in out:
-            if "forecast" in entry:
-                return self._forecasted(out, entry)
-            out["measure"] = entry
-            if entry.get("default_filters"):
-                out["default_filters"] = entry["default_filters"]
-            from operating.measure_exclusions import excluded, exclusion_note
-            out["excluded"] = excluded(self, args, actor, conn, scope, guarded, moment)
-            excl_note = exclusion_note(out["excluded"], grouped=bool(args.get("by")))
-            if excl_note:
-                out["note"] = f"{out['note']}; {excl_note}" if out.get("note") else excl_note
-            fitted = fit_sql_rows(out, _fits_response)
-            if fitted is not None:
-                out = fitted
-        return out
-
-    def _forecasted(self, out: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
-        """A forecast's history result with its forecast rows (``measures.forecasted``)
-        under the same result id: a chart of it draws the history and the forecast; the
-        statement kept with it reads the history only."""
-        from operating import measures
-        rid = out["result"].split("//", 1)[1]
-        kept = RESULTS.get(rid)
-        if kept is None or out.get("truncated"):
-            raise ToolError("invalid_request", "the history is longer than one result: "
-                            "forecast by month, or filter to fewer parts")
-        cols, rows, cite = measures.forecasted(kept["columns"], list(kept["rows"]), entry)
-        RESULTS.put(rid, {**kept, "columns": cols, "rows": rows})
-        out["columns"] = cols
-        out["rows"] = [{"cite": f"{out['result']}#row={n}", "cells": [_cell(v)[0] for v in r]}
-                       for n, r in enumerate(rows)]
-        out["row_count"] = len(rows)
-        out["measure"] = {**entry, "forecast": cite}
-        return out
-
     # ------------------------------------------------------------------ reader
 
     def _reader(self, actor: Any) -> tuple[Any, Any]:
@@ -821,7 +877,7 @@ class SqlTool:
     def _scoped(self, conn: Any, door: "Door | None", work: Any, *, role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
                 full: "bool | int" = False, seconds: Optional[float] = None,
-                raw: bool = False) -> Any:
+                raw: bool = False, wide: bool = False) -> Any:
         """``scoped_read`` on ONE connection of plx.sql's own pool for the whole call (the
         door decided, the query, its lineage). ``role`` False: this module's own fixed
         statements (``comms_search``), which read the text index beside the guarded views
@@ -837,7 +893,7 @@ class SqlTool:
                     if runaway.on_primary()[0]:
                         limit_s = runaway.cap_ms(limit_s * 1000) / 1000
                     return scoped_read(pg, door, work, limit_s, as_role=role, extra=extra,
-                                       after=after, raw=raw)
+                                       after=after, raw=raw, wide=wide)
             except Busy:
                 # a view swap or a door re-decide ends within seconds: ask again, as a lock
                 # wait would
@@ -905,6 +961,14 @@ class SqlTool:
                 continue
         return cs.Party("record", sorted(handles))
 
+    @staticmethod
+    def _participant_views(views: list[str], teams_members: bool) -> list[str]:
+        """Only the views which search_sql and meaning_sql query for a participant."""
+        supported = [v for v in views if v == "emails" or (v == "teams_messages" and teams_members)]
+        if views and not supported:
+            raise ToolError("invalid_input", "No selected source supports a participant search here.")
+        return supported
+
     def _comms_search(self, args: dict[str, Any], actor: Any, guarded: str
                       ) -> dict[str, Any]:
         """One ranked top-k read of mail, Teams and SharePoint files the
@@ -962,6 +1026,8 @@ class SqlTool:
                      and (files or v not in cs.SEARCH_ONLY)]
             who = self._resolve_party(pg, args["participant"], biz) if args.get("participant") else None
             tm = "teams_messages" in views and tm
+            if who is not None:
+                views = self._participant_views(views, tm)
             direct, walk = cs.reads_plan(pg, q, views, side, biz=biz,
                                          whole=rls.dates_views(pg, biz),
                                          words_rows=rls.words_rows(pg, biz))
@@ -1207,31 +1273,37 @@ class SqlTool:
                         _leg_wait(LEG_RESERVE_SECONDS + after_widening))
                     with phase("comms.attachments_wait"):
                         attached = attaching.result(timeout=attach_timeout)
-                except Exception:  # noqa: BLE001 - late or failed: the word page answers alone
+                except Exception as exc:  # noqa: BLE001 - keep the word page
                     attaching.cancel()
                     attached = []
-                    attach_depth["unread"] = True
+                    # A running worker still owns its depth dict. Discard its late writes.
+                    attach_depth = {"unread": True, "timed_out": isinstance(exc, cf.TimeoutError)}
             seen = {h["citation"] for h in documents}
             fresh = [r for r in attached if r[1] not in seen]
             attached = fresh[:max(0, min(ATTACH_EXTRA, HITS_MAX - len(documents)))]
             # more follows what is shown (the pass held more, or this page had no room for
             # all it found): its own cursor continues after the last one shown
-            if attach_depth.get("more") or len(fresh) > len(attached):
+            # Only timeouts get a retry. An explicit attachment page fails closed if
+            # it too cannot finish, so it never hands back the same starting cursor.
+            if (attach_depth.get("timed_out") or (not attach_depth.get("unread")
+                    and (attach_depth.get("more") or len(fresh) > len(attached)))):
                 attach_next = cs.attach_cursor(attached[-1] if attached else None)
-            for hit in cs.hits(attached, words=words, party_=who):
-                hit["match"] = "every word, in an attachment's text"
-                documents.append(hit)
+            documents.extend(cs.attachment_hits(attached, words=words, party_=who,
+                                                depth=attach_depth))
             if attached:
                 searched["widened"] = "; ".join(filter(None, (
-                    searched.get("widened"), f"also the newest {len(attached)} mails whose "
-                    "attachment's text holds every word, each with its match"
+                    searched.get("widened"), f"also the newest {len(attached)} emails where "
+                    "every word matched indexed attachment text"
                     + ("; the rest of those mails continue by the cursor in "
                        "completeness.continue (sources graph_mail)" if attach_next else ""))))
+        else:
+            attach_depth = {}  # ignore a speculative pass outside the served views
         depth = cs.depth_said(args.get("query") if words else None, attach_depth,
                               later=cur is not None,
                               attachments="graph_mail" in wanted and "emails" in views,
                               more=more,
-                              exact_complete=bool(not more and (attach_next or meaning_next)),
+                              exact_complete=bool(not more and not attach_depth.get("unread")
+                                                  and (attach_next or meaning_next)),
                               exact_returned=len(rows))
         if depth:
             searched["depth"] = depth
@@ -1256,12 +1328,21 @@ class SqlTool:
         if more:
             # a run of refused files longer than a cursor skips: stopped, said, no cursor
             out["completeness"]["reason"] = "page_cap" if nxt else "withheld_run"
-            if counted:
+            if counted and not attach_depth.get("unread"):
                 # how many matched in all (A1a), when one statement can count them
                 total = self._comms_count(conn, settings, guarded, actor, views, q, since,
                                           until, who=who)
                 if total is not None:
                     out["completeness"]["total"] = total
+        if attach_depth.get("unread"):
+            late = attach_depth.get("timed_out")
+            reason = "attachment_timeout" if late else "attachment_unread"
+            out["gaps"].append({"state": "unknown", "reason": reason, "subject": "graph_mail",
+                                "detail": "Attachment text search timed out." if late else
+                                          "Attachment text search was incomplete."})
+            done = out["completeness"]
+            done["complete"] = False
+            done.setdefault("reason", reason)
         return self._unread_gaps(out, unread)
 
     # what a search did not read, said as gaps (``ontology_tools_sql_limits``)
@@ -1294,9 +1375,7 @@ class SqlTool:
                                     limit, set(), 0, depth, after=after)
         if depth.get("unread"):
             raise ToolError("not_ready", "attachments' text was not searched this time")
-        documents = cs.hits(rows, words=words, party_=who)
-        for hit in documents:
-            hit["match"] = "every word, in an attachment's text"
+        documents = cs.attachment_hits(rows, words=words, party_=who, depth=depth)
         more = bool(depth.get("more")) and bool(rows)
         searched = cs.searched(["emails"], args, words)
         return {"documents": documents, "searched": searched, "gaps": [],
@@ -1334,8 +1413,13 @@ class SqlTool:
             raise ToolError("not_ready", "the meaning ranking is not available now")
 
         def views_of(pg: Any, *_: Any) -> list[str]:
-            return [v for v in cs.present(pg, guarded) if cs.VIEWS[v][2] in wanted
-                    and (files or v not in cs.SEARCH_ONLY)]
+            if who is None:
+                served = cs.present(pg, guarded)
+            else:
+                served, _, tm = cs.served(pg, guarded, words=False)
+            views = [v for v in served if cs.VIEWS[v][2] in wanted
+                     and (files or v not in cs.SEARCH_ONLY)]
+            return views if who is None else self._participant_views(views, tm)
         views = self._comms_scoped(conn, settings, views_of, actor)
         rest: dict[str, Any] = {}
         unread: list[tuple[str, str, bool]] = []
@@ -1390,6 +1474,7 @@ class SqlTool:
         ``comms_search.attach_cursor``). The read failing or late: none (the word search
         answers alone). ``depth`` (when given) is told how deep the pass looked
         (``comms_search.depth_said``)."""
+        from operating.call_phases import phase
         from operating.pg import comms_search as cs
         depth = {} if depth is None else depth
         if room <= 0:
@@ -1403,7 +1488,9 @@ class SqlTool:
             # its full budget)
             if after is None:
                 pg.execute(f"SET LOCAL statement_timeout = '{runaway.cap_ms(ATTACH_FIRST_MS)}ms'")
-            common = cs.walk_rows(pg, q, cs.ATTACH_COMMON_CHUNKS) > 1
+            with phase("attach.probe"):
+                common = cs.attach_walks(pg, q)
+                dates = cs.attachment_dates(pg, guarded) if common else None
             depth["common"] = common
             want = 2 * room + len(seen) + spare
             kind = who.kind if who else None
@@ -1411,7 +1498,8 @@ class SqlTool:
                     "until": until, "walk": cs.ATTACH_BATCH}
             mails = None
             if not common:
-                mails = [r[0] for r in pg.execute(cs.attachment_mails_sql(), {"q": q})]
+                with phase("attach.mails"):
+                    mails = [r[0] for r in pg.execute(cs.attachment_mails_sql(), {"q": q})]
                 depth["mails"] = len(mails)
                 if not mails:
                     return []
@@ -1427,85 +1515,161 @@ class SqlTool:
             cursor = after
             shown: list[Any] = []
 
-            def fetch(cursor: Any) -> list[Any]:
-                """Up to ``want`` mails holding the words, older than ``cursor``."""
-                one = {**base, "k": want, **(
-                    {"c_at": cursor[0], "c_h": cursor[1]} if cursor else {})}
-                if mails is not None:
-                    return pg.execute(cs.attachment_sql(
-                        guarded=guarded, party_kind=kind, since=since is not None,
-                        until=until is not None, common=False, after=cursor is not None),
-                        {**one, "mails": mails}).fetchall()
-                # the reader's mails newest first, one batch at a time, until ``want`` mails
-                # hold the words or every mail in the dates was read, bounded by a wall-clock
-                # cap so an optional attachment pass on a common word never blocks a search
-                # for minutes
-                found: list[Any] = []
-                deadline = time.monotonic() + (ATTACH_FIRST_MS / 1000 if after is None
-                                               else ATTACH_PAGE_SECONDS)
-                while len(found) < want:
+            def attachment_access(rows: list[Any]) -> tuple[set, set]:
+                att_ids = [r[-1] for r in rows]
+                with phase("attach.blocked"):
+                    blocked = {r[0] for r in pg.execute(cs.attachment_blocked_sql(), {
+                        "ids": att_ids})}
+                # Enforce guarded.attachments parity (ver <= covered_ver, rec_marks,
+                # ai_ok, excluded, unit) for every attachment present in biz.attachments
+                # (fail closed if biz.attachments exists without guarded.attachments): an
+                # attachment row the reader's guarded view does not show by its handle is
+                # blocked. The view is asked for those handles only (12-08: a NOT EXISTS
+                # over the whole guarded view read every attachment through the door,
+                # 28-98 s of a 0.5 s pass)
+                verified = set()
+                if has_att_table:
+                    with phase("attach.parity"):
+                        present = pg.execute(
+                            f"SELECT ba.object_ids[1], ba.handle FROM {bv.SCHEMA}.attachments "
+                            "ba WHERE ba.object_ids[1] = ANY(%(ids)s::text[])",
+                            {"ids": att_ids}).fetchall()
+                        visible = {h for (h,) in pg.execute(
+                            f"SELECT ga.handle FROM {guarded}.attachments ga "
+                            "WHERE ga.handle = ANY(%(hs)s::text[])",
+                            {"hs": [h for _o, h in present]})} if has_att_view and present \
+                            else set()
+                    blocked |= {o for o, h in present if h not in visible}
+                    # The guarded view projects the handle, unique in biz.attachments.
+                    # Keep object and version together, never two independent allowlists.
+                    verified = {(o, h) for o, h in present if h in visible}
+                return blocked, verified
+
+            def kept(rows: list[Any]) -> list[Any]:
+                """``rows`` less those already seen, listed by a word page or whose
+                attachment the reader is kept from (``attachment_blocked_sql``, the guarded
+                attachments view), in their order."""
+                rows = [r for r in rows if r[1] not in seen]
+                if not rows:
+                    return []
+                with phase("attach.listed"):
+                    listed = {r[0] for r in pg.execute(cs.listed_sql(bv.SCHEMA), {
+                        "handles": [r[1] for r in rows], "q": q})}
+                rows = [r for r in rows if r[1] not in listed]
+                if not rows:
+                    return []
+                blocked, verified = attachment_access(rows)
+                remaining = room - len(shown)
+                # A readable object with a different version cannot substantiate
+                # the indexed text. Prefer a matching verified sibling even when
+                # the first file's object itself was visible.
+                visible_ids = {oid for oid, _ in verified}
+                stale = {(r[-1], r[-2]) for r in rows if r[-1] in visible_ids
+                         and (r[-1], r[-2]) not in verified}
+                retry = []
+                available = 0
+                for row in rows:
+                    if row[-1] in blocked or (row[-1], row[-2]) in stale:
+                        retry.append(row[1])
+                    # A stale match retains its parent as a navigation lead.
+                    if row[-1] not in blocked:
+                        available += 1
+                        if available > remaining:
+                            break
+                replacements: dict[str, Any] = {}
+                if retry and has_att_view:
+                    # Both search paths initially pick one chunk per mail. A denied
+                    # first file says nothing about the remaining files on that copy.
+                    with phase("attach.siblings"):
+                        candidates = pg.execute(cs.attachment_siblings_sql(guarded=guarded),
+                                                {"q": q, "sibling_mails": retry}).fetchall()
+                    if candidates:
+                        denied, readable = attachment_access(candidates)
+                        for candidate in candidates:
+                            version, oid = candidate[-2:]
+                            if (oid not in blocked and oid not in denied
+                                    and (oid, version) in readable):
+                                replacements.setdefault(candidate[1], candidate)
+                                verified.add((oid, version))
+                # Substitute in place. Only the original mail advances the cursor.
+                allowed = [replacements.get(r[1], r) for r in rows
+                           if r[-1] not in blocked or r[1] in replacements]
+                # Keep proof only for candidates this pass can return. A missing table
+                # or older indexed version grants no file citation.
+                for r in allowed[:remaining]:
+                    if (len(r) == 12 and isinstance(r[10], str) and isinstance(r[11], str)
+                            and (r[11], r[10]) in verified):
+                        depth.setdefault("verified_attachments", set()).add((r[11], r[10]))
+                    elif (r[-1], r[-2]) in stale:
+                        depth.setdefault("stale_attachments", set()).add((r[-1], r[-2]))
+                return allowed
+
+            if common:
+                # A full SQL result can stop in the middle of a mail batch. Resume
+                # from its last hit. Otherwise every mail through the floor was read.
+                budget = ATTACH_FIRST_MS / 1000 if after is None else ATTACH_PAGE_SECONDS
+                deadline = time.monotonic() + budget
+                remaining = want
+                batches = 0
+                while len(shown) <= room:
                     if time.monotonic() > deadline:
-                        depth["unread"] = True
+                        depth.update(unread=True, timed_out=True)
                         break
-                    end = pg.execute(cs.attachment_floor_sql(
-                        guarded=guarded, party_kind=kind, since=since is not None,
-                        until=until is not None, after=cursor is not None), one).fetchone()
-                    if end is None:
+                    one = {**base, "k": remaining, **(
+                        {"c_at": cursor[0], "c_h": cursor[1]} if cursor else {})}
+                    with phase("attach.walk"):
+                        with phase("attach.floor"):
+                            end = pg.execute(cs.attachment_floor_sql(
+                                guarded=guarded, party_kind=kind, since=since is not None,
+                                until=until is not None, after=cursor is not None,
+                                dates=dates), one).fetchone()
+                        if end is None:
+                            break
+                        with phase("attach.batch"):
+                            raw = pg.execute(cs.attachment_sql(
+                                guarded=guarded, party_kind=kind, since=since is not None,
+                                until=until is not None, common=True, after=cursor is not None,
+                                floor=True), {**one, "f_at": end[0], "f_h": end[1]}).fetchall()
+                    # Only visible, unlisted mail counts toward the page and its
+                    # lookahead. Check before walking older mail or scanning the index.
+                    shown.extend(kept(raw))
+                    if len(shown) > room:
                         break
-                    one.update({"f_at": end[0], "f_h": end[1], "k": want - len(found)})
-                    found += pg.execute(cs.attachment_sql(
-                        guarded=guarded, party_kind=kind, since=since is not None,
-                        until=until is not None, common=True, after=cursor is not None,
-                        floor=True), one).fetchall()
+                    remaining -= len(raw)
+                    if remaining == 0:
+                        cursor = (raw[-1][4], raw[-1][1])
+                        remaining = want
+                        batches = 0
+                        deadline = time.monotonic() + budget
+                        continue
                     if end[2] < cs.ATTACH_BATCH:
                         break
                     cursor = (end[0], end[1])
-                    one.update({"c_at": cursor[0], "c_h": cursor[1], "k": want})
-                return found
-            while len(shown) <= room:
-                raw = fetch(cursor)
-                rows = [r for r in raw if r[1] not in seen]
-                if rows:
-                    att_ids = [r[-1] for r in rows]
-                    listed = {r[0] for r in pg.execute(cs.listed_sql(bv.SCHEMA), {
-                        "handles": [r[1] for r in rows], "q": q})}
-                    blocked = {r[0] for r in pg.execute(cs.attachment_blocked_sql(), {
-                        "ids": att_ids})}
-                    # Enforce guarded.attachments parity (ver <= covered_ver, rec_marks,
-                    # ai_ok, excluded, unit) for every attachment present in biz.attachments
-                    # (fail closed if biz.attachments exists without guarded.attachments).
-                    if has_att_table:
-                        if not has_att_view:
-                            blocked |= {
-                                r[0] for r in pg.execute(
-                                    f"SELECT ba.object_ids[1] FROM {bv.SCHEMA}.attachments ba "
-                                    f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[])",
-                                    {"ids": att_ids},
-                                )
-                            }
-                        else:
-                            blocked |= {
-                                r[0] for r in pg.execute(
-                                    f"SELECT ba.object_ids[1] FROM {bv.SCHEMA}.attachments ba "
-                                    f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[]) "
-                                    f"AND NOT EXISTS ("
-                                    f"  SELECT 1 FROM {guarded}.attachments ga "
-                                    f"  WHERE ga.handle = ba.handle"
-                                    f")",
-                                    {"ids": att_ids},
-                                )
-                            }
-                    shown += [r for r in rows if r[1] not in listed and r[-1] not in blocked]
-                if len(raw) < want:
-                    break
-                cursor = (raw[-1][4], raw[-1][1])
+                    batches += 1
+                    if batches >= cs.ATTACH_WALK_BATCHES:
+                        with phase("attach.mails"):
+                            mails = [r[0] for r in pg.execute(cs.attachment_mails_sql(), {"q": q})]
+                        depth["mails"] = len(mails)
+                        break
+
+            if mails:
+                # Rare words and the unvisited tail of a sparse walk share the
+                # same guarded lookup. Read the index match once, newest first.
+                one = {**base, "k": len(mails) + 1, "mails": mails,
+                       **({"c_at": cursor[0], "c_h": cursor[1]} if cursor else {})}
+                with phase("attach.rows"):
+                    found = pg.execute(cs.attachment_sql(
+                        guarded=guarded, party_kind=kind, since=since is not None,
+                        until=until is not None, common=False, after=cursor is not None),
+                        one).fetchall()
+                shown.extend(kept(found))
             if len(shown) > room:
                 depth["more"] = True
             return shown[:room]
         try:
             rows = self._comms_scoped(conn, settings, work, actor)
-        except ToolError:
-            depth["unread"] = True
+        except ToolError as exc:
+            depth.update(unread=True, timed_out=exc.code in ("timeout", "query_timeout"))
             return []
         depth["read"] = True
         return rows
@@ -1525,7 +1689,10 @@ class SqlTool:
         rows = pg.execute(
             f"SELECT ba.object_ids[1], be.object_ids[1] "
             f"FROM {biz}.attachments ba "
-            f"JOIN {guarded}.attachments ga ON ga.handle = ba.handle "
+            # Keep the guarded lookup correlated to each candidate handle. OFFSET 0
+            # prevents PostgreSQL flattening it into a scan of the entire guarded view.
+            f"JOIN LATERAL (SELECT handle FROM {guarded}.attachments "
+            f"WHERE handle = ba.handle OFFSET 0) ga ON TRUE "
             f"JOIN {biz}.emails be ON be.handle = split_part(ga.handle, '#attachment=', 1) "
             f"WHERE ba.object_ids[1] = ANY(%(ids)s::text[])",
             {"ids": att_ids},
@@ -1776,8 +1943,8 @@ class SqlTool:
                     "party": who.value if who else None, "since": since,
                     "until": until}).fetchall() if sql else []
             bulk: set[str] = set()
-            if pg is not None and "emails" in views and some:
-                bulk = _bulk_email_handles(pg, guarded, some)
+            if pg is not None and "emails" in views and (some or near):
+                bulk = _bulk_email_handles(pg, guarded, [*some, *near])
             return some, near, listed, bulk
         rank = {i: n for n, i in enumerate(ids, start=1)}
 
@@ -1829,17 +1996,13 @@ class SqlTool:
                     pass
             found: dict[str, dict[str, Any]] = {}
             for at, row in enumerate(some):
-                if row[1] not in listed and not (row[0] == "emails" and row[1] in bulk) \
-                        and not _is_widened_bot_noise(row, words=words, who=who):
+                if row[1] not in listed:
                     found.setdefault(row[1], {"row": row, "order": at, "held": max(
                         1, cs.words_held(row, words), min(n, held_by.get(row[1], 0)))})
             for row in near:
                 # a row the word search matches is on this page or a later one: never here
-                # too (a full page's extra came back on the next page). Automated bot digests
-                # are dropped unless explicitly asked for, while semantic-ranked human/vendor
-                # emails stay intact across m1: continuation pages (A16).
-                if row[-1] not in rank or row[-2] \
-                        or _is_widened_bot_noise(row, words=words, who=who):
+                # too (a full page's extra came back on the next page)
+                if row[-1] not in rank or row[-2]:
                     continue
                 got = found.setdefault(row[1], {"row": row, "order": len(some),
                                                 "held": cs.words_held(row, words)})
@@ -1869,7 +2032,9 @@ class SqlTool:
                 kept.append(row)
                 how.append((", ".join(
                     ([f"{min(f['held'], n)} of {n} words"] if f["held"] else [])
-                    + (["close in meaning"] if "meaning" in f else [])), f.get("meaning")))
+                    + (["close in meaning"] if "meaning" in f else [])
+                    + ([BULK_MATCH] if row[0] == "emails" and row[1] in bulk else [])),
+                    f.get("meaning")))
             exhausted = any_q is None or len(some) < k or fixed
             if more_at is not None and rest is not None:
                 rest["pos"] = more_at
@@ -2850,12 +3015,44 @@ class SqlTool:
             from operating.pg import business_comms as bc
             extra = {**extra, bc.FILES_SETTING: bc.FILES_FULL}   # a full reader: the door alone
         sp_sql_gated = bool(sp_touched and not sp_full)
+        # the source systems' copies the statement names: their door settings beside the
+        # views' (``raw_sources``); a relation this reader may not read is refused by name
+        raw_set, raw_masked, allowed_sources = self._raw_settings(conn, sql, actor) \
+            if raw_sources.named_any(sql) else ({}, {}, {})
+        if raw_set:
+            extra = {**(extra or {}), **raw_set}
+        # the Ask's read of one source table's rows with their _key: the files linked to the
+        # rows it returns are counted through the reader's door (``_linked_rows``), so the
+        # comms views' settings are set for it too (only then: megabytes for staff)
+        docs_rel = None
+        # the Ask's statements only: an internal read of the repository's own (``raw``: the
+        # chain's hop reads name _key) counts no files
+        if linked_documents_on() and not raw and len(set(allowed_sources.values())) == 1 \
+                and "_key" in sql.lower():
+            only = next(iter(allowed_sources.values()))
+            docs_rel = only if only in raw_sources.linked_tables() else None
+        docs_sp = False
+        if docs_rel is not None:
+            extra = {**self._comms_settings(scope, actor), **(extra or {})}
+            docs_sp = self._files_reader(actor)
+            if docs_sp:
+                from operating.pg import business_comms as bc
+                extra = {**extra, bc.FILES_SETTING: bc.FILES_FULL}
+        # every source table it reads whose rows files name: what the map says of them (no
+        # count), and for the one table a read's _key rows are of, the count of those rows
+        docs_said = {n: line for n in sorted(set(allowed_sources.values()))
+                     if linked_documents_on()
+                     and (line := raw_sources.linked_documents_line(n, keyed=False))}
+        found_docs: dict[str, Any] = {}
         # Every referenced view (curated, comms, generic, comms-derived, and snapshots) is
         # recorded in ``views`` so answer cache watermarks, scope lines, and column meanings
         # cover all of them accurately.
         views = sorted(referenced)
         full = self._full(actor)
         door = Door(reader_grant(scope, full=full))
+        # THE owner's statement naming a business schema itself reads as the full reader's
+        # role (migration 0121); every other statement as the AI's reader, unchanged
+        wide = self._owner(actor) and bool(qualified_schemas(sql, sql_views.FULL_SCHEMAS))
 
         def work(pg: Any) -> Any:
             refused = [v for v in views if v in door.decided["refused"]]
@@ -2887,11 +3084,18 @@ class SqlTool:
                 cols, rows, stopped, profile = _fetch(pg, run, said=sql)
             with phase("sql.visible"):
                 seen = _visible(pg, views, cols, rows)
+            if docs_rel is not None:
+                with phase("sql.linked_documents"):
+                    found_docs["rows"] = _linked_rows(pg, docs_rel, cols, rows, docs_sp)
             return (cols, rows, stopped, None, seen, profile, data_as_of(pg))
 
         def lineage(pg: Any, got: Any) -> Any:
             # the build stamps are no view the statement's role reads (``sql_views.RAW``)
             with phase("sql.lineage"):
+                if allowed_sources:
+                    stamps = _source_times(pg, allowed_sources)
+                    if stamps:
+                        got[6]["source_times"] = stamps
                 return _sources(pg, got[4]), _built(pg, views)
 
         from operating.call_phases import phase
@@ -2901,7 +3105,7 @@ class SqlTool:
             try:
                 (cols, rows, stopped, _b, _seen, profile, read_at), (sources, built) = \
                     self._scoped(conn, door, work, extra=extra, after=lineage, full=True,
-                                 seconds=read_timeout_s, raw=raw)
+                                 seconds=read_timeout_s, raw=raw, wide=wide)
                 break
             except _NoSlot:
                 # the slot wait holds no pooled connection: the try's transaction ended
@@ -2913,7 +3117,9 @@ class SqlTool:
                     if door.decided["withheld"].get(v)}
         return {"cols": cols, "rows": rows, "stopped": stopped, "built": built,
                 "profile": profile, "sources": sources, "read_at": read_at, "views": views,
-                "withheld": withheld, "sp_sql_gated": sp_sql_gated}
+                "withheld": withheld, "sp_sql_gated": sp_sql_gated, "raw_masked": raw_masked,
+                "linked_documents": ({**docs_said, docs_rel: found_docs["rows"]}
+                                     if found_docs.get("rows") else docs_said) or None}
 
     def _query(self, conn: Any, scope: Any, sql: str, actor: Any,
                said: Optional[str] = None) -> dict[str, Any]:
@@ -2935,12 +3141,14 @@ class SqlTool:
         rid = hashlib.sha256(json.dumps([_actor_key(actor), sql, built, time.time()],
                                         default=str).encode()).hexdigest()[:20]
         result = f"sql://{rid}"
+        moment = _ceiling()
         shown, cut, cut_cells = _shown(result, cols, rows, 0, profile)
         truncated = truncated or cut
         # the host holds every row of the result under its id: the
         # rest of a result is read by paging it ({"page": result, "offset": n}), and the
         # answer's references resolve against it
-        if withheld:
+        raw_masked = got.get("raw_masked") or {}
+        if withheld or raw_masked:
             # a cell the reader may not read is NULL in every row: its nulls count it too
             # (held with the result, so every page of it says so)
             profile = {**profile, "nulls_include_withheld": True}
@@ -2965,12 +3173,15 @@ class SqlTool:
             "truncated": truncated, "views": views,
             # under a replay's ceiling the data are as of the replayed moment, never the
             # tables' build time (it would tell the model the real date)
-            "as_of": (_ceiling().isoformat() if _ceiling() is not None else
+            "as_of": (moment.isoformat() if moment is not None else
                       _cell(built)[0] if built is not None else None),
             "seconds": round(time.monotonic() - started, 2),
-            "partial": bool(withheld), "withheld": withheld,
-            # where the rows were read and as of when (the standby's replay time)
-            "data_as_of": read_at, **sql_governed.part(self, sql, views, actor)}
+            "partial": bool(withheld or raw_masked), "withheld": withheld,
+            # the source systems' columns some of whose cells this reader may not read
+            # (they read NULL on those rows: decided per row by the reader's markings)
+            **({"source_withheld": raw_masked} if raw_masked else {}),
+            # A historical replay must not reveal the live server or copy clocks.
+            **({"data_as_of": read_at} if moment is None else {})}
         told = self._meanings(views, cols, actor)
         if told:
             out["meanings"] = told
@@ -2986,6 +3197,12 @@ class SqlTool:
             out["note"] = SHAREPOINT_SQL_GATED_NOTE
         if sources:
             out["sources"] = len(sources)
+        # the files linked to the rows this read returned, counted through the reader's door
+        # (``_linked_rows``; the Ask's sessions only): live 12-13 the late-orders Ask counted
+        # rows with no requested date and stopped, the dates being printed on the orders'
+        # PDFs linked to those rows
+        if got.get("linked_documents"):
+            out["linked_documents"] = got["linked_documents"]
         if truncated:
             # how much was not seen: the model reads on before resting on the unseen rows
             # (a newest-first mail read cut at its 28th of 176 rows hid the later reply,
@@ -3046,24 +3263,165 @@ class SqlTool:
         also holds the classes only a full reader holds (``access_classes.FULL_KEY``)."""
         return full_record_reader(self.base, actor)
 
+    def _owner(self, actor: Any) -> bool:
+        """Whether this host's reader is THE owner (``ReadPolicy.owner``: the one policy
+        holding ``access_classes.OWNER_KEY``, the reader the people rule withholds nothing
+        from), whose statements may name the business schemas themselves
+        (``sql_views.FULL_SCHEMAS``). Anything undecidable: False (fail closed)."""
+        return getattr(getattr(self.base, "policy", None), "owner", False) is True
+
+    def _describe_schema(self, what: str, actor: Any) -> dict[str, Any]:
+        """``{"describe": "<schema>"}`` or ``"<schema>.<relation>"`` for THE owner: every
+        relation of that business schema (``sql_views.FULL_SCHEMAS``) with its columns and
+        their types and the planner's row estimate, as Postgres's catalog holds them now.
+        Any other reader is told why it is not theirs."""
+        if not self._owner(actor):
+            raise ToolError("not_readable", f"{what[:64]}: the business schemas themselves "
+                            "are read by the owner only", "plx.sql {\"describe\": true} "
+                            "lists this reader's views")
+        schema, _, relation = what.lower().partition(".")
+        conn, _scope = self._reader(actor)
+        with _lent(conn) as pg:
+            rows = pg.execute(
+                "SELECT c.relname, c.relkind, c.reltuples::bigint, a.attname, "
+                "format_type(a.atttypid, a.atttypmod) FROM pg_class c JOIN pg_namespace n ON "
+                "n.oid = c.relnamespace JOIN pg_attribute a ON a.attrelid = c.oid AND "
+                "a.attnum > 0 AND NOT a.attisdropped WHERE n.nspname = %s AND c.relkind IN "
+                "('r', 'p', 'v', 'm', 'f') AND NOT c.relispartition AND (%s = '' OR "
+                "c.relname = %s) ORDER BY c.relname, a.attnum",
+                (schema, relation, relation)).fetchall()
+        out: dict[str, dict[str, Any]] = {}
+        kinds = {"r": "table", "p": "table", "v": "view", "m": "materialized view",
+                 "f": "foreign table"}
+        for name, kind, estimate, column, typ in rows:
+            entry = out.setdefault(f"{schema}.{name}", {
+                "kind": kinds.get(kind, kind), "rows_estimate": max(int(estimate), 0)
+                if kind in ("r", "p", "m") else None, "columns": {}})
+            entry["columns"][column] = typ
+        if not out:
+            raise ToolError("unknown_view", f"no relation {what[:64]!r}",
+                            f"plx.sql {{\"describe\": \"{schema}\"}} lists that schema")
+        return {"relations": out, "count": len(out),
+                "note": "read with a schema-qualified name (schema.relation); the guarded "
+                        "views keep their bare names"}
+
     def _described_only(self, what: Any) -> dict[str, Any]:
         """``describe`` under a read ceiling: the views' meanings, never a sample row or
         commonest value (they are today's)."""
-        if isinstance(what, str) and what.startswith(ins.INSIGHT):
-            return ins.described(what)
         doc = {"rules": RULES, "views": _dictionary()}
         if what is True:
             return {"rules": RULES, "views": {
                 name: f"{entry['about']} Columns: {', '.join(entry['columns'])}"
-                for name, entry in doc["views"].items()}, **ins.listed()}
+                for name, entry in doc["views"].items()}}
         if isinstance(what, str) and what in doc["views"]:
             return {**doc, "views": {what: doc["views"][what]}}
         raise ToolError("unknown_view", f"no view {str(what)[:64]!r}",
                         "plx.sql {\"describe\": true} lists the views").uncovered("view", str(what))
 
-    def _describe(self, what: Any, actor: Any) -> dict[str, Any]:
-        if isinstance(what, str) and what.startswith(ins.INSIGHT):
-            return ins.described(what)
+    def _describe_sources(self, what: Any, actor: Any) -> dict[str, Any]:
+        """``describe`` for the Ask (``SOURCES_ONLY``): ``true``: each source system (what it
+        is, its relations and rows) and the captures beside them; ``"<schema>"``: a system's
+        relations with their columns; ``"<schema>.<relation>"``: one relation's columns,
+        rows, capture time and what this reader may read of it, with three of its rows read
+        as the reader; a capture view as before. A cleaned view or the records layer is not
+        offered (said)."""
+        conn, _scope = self._reader(actor)
+        catalog = self._raw_catalog(conn)
+        if what is True:
+            systems: dict[str, Any] = {}
+            for entry in catalog.values():
+                got = systems.setdefault(entry["schema"], {
+                    "about": raw_sources.ABOUT.get(entry["schema"], ""), "relations": 0,
+                    "rows": 0})
+                got["relations"] += 1
+                got["rows"] += entry["rows"]
+            doc = _dictionary()
+            for name in systems:
+                systems[name]["main_tables"] = raw_sources.map_lines(name, documents=True)
+            return {"systems": systems, "rows_note": raw_sources.ROWS_NOTE,
+                    "captures": {name: f"{doc[name]['about']} Columns: "
+                                       f"{', '.join(doc[name]['columns'])}"
+                                 for name in sorted(CAPTURE_VIEWS) if name in doc},
+                    "more": "plx.sql {\"describe\": \"<system>\"}: its relations and "
+                            "columns; {\"describe\": \"<system>.<relation>\"}: one relation "
+                            "with three of its rows"}
+        if isinstance(what, str) and what.lower() in raw_sources.VIEW_SCHEMAS:
+            # every relation with its rows and column count (all columns of a system at once
+            # are ~250 KB for Sage: its relations' columns are read by name or prefix)
+            schema = what.lower()
+            return {"system": schema, "about": raw_sources.ABOUT.get(schema, ""),
+                    "rows_note": raw_sources.ROWS_NOTE,
+                    "main_tables": raw_sources.map_lines(schema, documents=True),
+                    "relations": {name: f"{e['rows']} rows, {len(e['columns'])} columns"
+                                  for name, e in sorted(catalog.items())
+                                  if e["schema"] == schema},
+                    "more": f"plx.sql {{\"describe\": \"{schema}.<relation>\"}}: its columns "
+                            f"and three rows; {{\"describe\": \"{schema}.<prefix>\"}}: the "
+                            "columns of every relation whose name starts so"}
+        # Capture groups can have mixed-case identifiers. Prefer the catalog spelling
+        # and build the sample statement only from catalog identifiers.
+        name = what if isinstance(what, str) and what in catalog else (
+            what.lower() if isinstance(what, str) else None)
+        if name in catalog:
+            entry = catalog[name]
+            table = f"{entry['schema']}.{raw_sources.q(entry['name'])}"
+            sample = self._call({"sql": f"SELECT * FROM {table} LIMIT 3"}, actor)
+            guide = [] if "error" in sample else raw_sources.map_lines(
+                entry["schema"], names={name}, documents=True)
+            # never ``rows`` / ``columns`` at the top: those name a statement's result
+            # (the answer's tables are read from every result holding them)
+            return {"relation": name, "about": raw_sources.ABOUT.get(entry["schema"], ""),
+                    **({"main_tables": guide} if guide else {}),
+                    "source": entry["relation"], "relation_rows": entry["rows"],
+                    "captured_at": entry["captured_at"], "relation_columns": entry["columns"],
+                    "rows_note": raw_sources.ROWS_NOTE,
+                    "sample_rows": sample.get("rows") if "error" not in sample else None,
+                    **({"sample_columns": sample.get("columns")} if "error" not in sample
+                       else {}),
+                    **({"sample_error": sample["error"]} if "error" in sample else {}),
+                    **({"source_withheld": sample["source_withheld"]}
+                       if sample.get("source_withheld") else {})}
+        if isinstance(what, str) and "." in what and \
+                what.split(".", 1)[0].lower() in raw_sources.VIEW_SCHEMAS:
+            prefix = what.lower()
+            found = {name: {"rows": e["rows"], "captured_at": e["captured_at"],
+                            "columns": e["columns"]}
+                     for name, e in sorted(catalog.items()) if name.lower().startswith(prefix)}
+            if not found:
+                raise ToolError("unknown_view", f"no relation of {what.split('.', 1)[0]} is "
+                                f"named {what[:64]!r} or starts so",
+                                f"plx.sql {{\"describe\": \"{what.split('.', 1)[0]}\"}} "
+                                "lists that system")
+            # A prefix does not sample rows. Check the same reader permissions before
+            # including a guide, without changing the existing catalog listing.
+            schema = prefix.partition(".")[0]
+            mapped = {n: catalog[n] for n, _, _ in raw_sources.table_map().get(schema, [])
+                      if n in found}
+            guide = []
+            if mapped:
+                _, refused = raw_sources.reader_settings(
+                    self._raw_door(actor, catalog), mapped, self.raw_state_dirs)
+                guide = raw_sources.map_lines(schema, names=mapped.keys() - refused.keys(),
+                                               documents=True)
+            return {"relations": found, "rows_note": raw_sources.ROWS_NOTE,
+                    **({"main_tables": guide} if guide else {})}
+        if isinstance(what, str) and what in CAPTURE_VIEWS:
+            # the capture as before, without the views' rules (their recipes are no part
+            # of what the Ask is told)
+            got = self._describe(what, actor, sources_only=False)
+            got.pop("rules", None)
+            return got
+        raise ToolError("not_offered", NOT_OFFERED.format(names=str(what)[:64]),
+                        "plx.sql {\"describe\": true} lists what is offered")
+
+    def _describe(self, what: Any, actor: Any, sources_only: Optional[bool] = None
+                  ) -> dict[str, Any]:
+        if SOURCES_ONLY.get() if sources_only is None else sources_only:
+            return self._describe_sources(what, actor)
+        if isinstance(what, str) and (what.lower() in raw_sources.VIEW_SCHEMAS
+                                      or what.split(".", 1)[0].lower()
+                                      in raw_sources.VIEW_SCHEMAS):
+            return self._describe_sources(what, actor)
         doc = {"rules": RULES, "views": _dictionary()}
         if what is True:
             # the list fits one result (each string is sent wrapped as untrusted text):
@@ -3074,11 +3432,13 @@ class SqlTool:
                 for name, entry in doc["views"].items()},
                 "more": "plx.sql {\"describe\": \"<view>\"}: a view's column meanings, "
                         "sample rows and commonest values; {\"describe\": \"dictionary\"}: "
-                        "every record type's date, amount, party keys and links with counts", **ins.listed()}
+                        "every record type's date, amount, party keys and links with counts"}
         if what == "dictionary":
             conn, scope = self._reader(actor)
             from operating import ontology_tools_dict
             return ontology_tools_dict.all_types(self, conn, scope, actor)
+        if isinstance(what, str) and what.split(".", 1)[0].lower() in sql_views.FULL_SCHEMAS:
+            return self._describe_schema(what, actor)
         if isinstance(what, str) and (what in COMMS_DERIVED or what in SNAPSHOT_TABLES
                                       or (what in GENERIC and what not in sql_views.RAW)):
             # a contracted view over the generic tables (other_records) is described too
@@ -3912,10 +4272,58 @@ def _door_audience(door: "Door | None", extra: Mapping[str, str] | None) -> tupl
     return tuple(k for k in keys if isinstance(k, str))
 
 
+# the Ask's own session host (``operator_api.simple_ask.host_for`` sets it): plx.sql there
+# counts the files linked to the source rows a read returns (``_linked_rows``); Assist's
+# hosts never set it, so what Assist reads is unchanged
+LINKED_DOCUMENTS_ENV = "PLX_SQL_LINKED_DOCUMENTS"
+
+
+def linked_documents_on(environ: Mapping[str, str] | None = None) -> bool:
+    return (os.environ if environ is None else environ).get(LINKED_DOCUMENTS_ENV) == "on"
+
+
+def _linked_rows(pg: Any, relation: str, cols: Sequence[str], rows: Sequence[Sequence[Any]],
+                 sharepoint: bool) -> dict[str, Any] | None:
+    """The files linked to the rows a read of ``relation`` returned (their ``_key``), read
+    in the read's own transaction as the reader (the comms views' door: only files the
+    reader may read are counted; SharePoint only for a reader of every file, else said):
+    how many of the rows have files and PDFs, and how a row's are read. The keys go in
+    written out, so the record_keys GIN index serves them. None when no row has a key or the
+    count cannot be read (a savepoint: the read itself stands; logged)."""
+    import psycopg
+    from psycopg import sql as pgsql
+    if "_key" not in cols:
+        return None
+    at = list(cols).index("_key")
+    keys = sorted({k for r in rows if (k := raw_sources.source_key(relation, r[at]))})
+    if not keys:
+        return None
+    where = pgsql.SQL("record_keys(records) && {}::text[]").format(pgsql.Literal(keys))
+    files = ["attachments"] + (["sharepoint_files"] if sharepoint else [])
+    parts = pgsql.SQL(" UNION ALL ").join(
+        pgsql.SQL("SELECT unnest(record_keys(records)) AS k, lower(name) LIKE '%.pdf' AS pdf "
+                  "FROM {} WHERE {}").format(pgsql.Identifier(f), where) for f in files)
+    statement = pgsql.SQL(
+        "SELECT count(DISTINCT k), count(DISTINCT k) FILTER (WHERE pdf) FROM ({}) x "
+        "WHERE k = ANY({}::text[])").format(parts, pgsql.Literal(keys))
+    try:
+        with pg.transaction():
+            with_files, with_pdf = pg.execute(statement).fetchone()
+    except psycopg.Error as exc:
+        import logging
+        logging.getLogger(__name__).warning("linked documents not counted for %s: %s",
+                                            relation, type(exc).__name__)
+        return None
+    return {"rows_with_key": len(keys), "rows_with_files": int(with_files),
+            "rows_with_pdf": int(with_pdf), "counted_in": files,
+            **({} if sharepoint else {"not_counted": "sharepoint_files (read it to see)"}),
+            "a_rows_files": f"record_keys(records) && ARRAY[source_key('{relation}', _key)]"}
+
+
 def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
                 person: bool = False, as_role: bool = True,
                 extra: Mapping[str, str] | None = None, after: Any = None,
-                lock_ms: int = 2000, raw: bool = False) -> Any:
+                lock_ms: int = 2000, raw: bool = False, wide: bool = False) -> Any:
     """Run ``work(pg)`` on the idle connection ``pg`` (the caller holds it alone) in one
     REPEATABLE READ, READ ONLY transaction (one snapshot): ``door``'s door decided first
     (``_decide``: its stamp and the people exclusion read in this snapshot), its settings,
@@ -3932,6 +4340,10 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     ``raw``: this repository's own fixed statement that reads a raw relation
     (``sql_views.RAW``), as the side's internal role; never a statement a model or a person
     wrote or saved (those read as the reader role, which cannot read a raw relation).
+    ``wide``: THE owner's statement naming a business schema itself, as ``sql_views.
+    FULL_ROLE`` (SELECT-only on those schemas, a member of the AI's reader role: the guarded
+    views still read through the door); a database without the role (migration 0121 not
+    applied) refuses it, said.
 
     ``as_role`` False (``SqlTool.comms_search``/``comms_open`` only: this module's fixed
     statements, never a caller's SQL) runs as the store's own role, which reads the text
@@ -3947,6 +4359,7 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
     from operating.pg import rls
     role = sql_views.PAGE_ROLE if person else sql_views.ROLE
     role = sql_views.INTERNAL_OF[role] if raw else role
+    role = sql_views.FULL_ROLE if wide and not person and not raw else role
     where = sql_views.page_schema() if person else sql_views.guarded_schema()
     # comms keys (switch not off, a column taking part): this reader's own pack on this
     # connection, opened only by this transaction's settings (``comms.attach_door``); the
@@ -3972,12 +4385,14 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
             reader_on = not as_role and rls.active(pg)
             units_on = reader_on and rls.comms_enforced(bv.SCHEMA)
             reader = rls.READER_ROLE if reader_on and not units_on else None
+            # cursor_tuple_fraction: a read's cursor (``_fetch``) is planned for every row it
+            # reads, not a cursor's default first tenth (3 of 317 Ask reads: 3-4 s, not 35 ms)
             local = [*names, "search_path", "statement_timeout", "lock_timeout", "TimeZone",
-                     *(["role"] if as_role or reader else [])]
+                     "cursor_tuple_fraction", *(["role"] if as_role or reader else [])]
             # plx_ops: the text[] @> / && a guarded view's filter may run before its guard
             # (migration 0051; an absent schema is passed over, the filters then slower)
             values = [*(settings[n] for n in names), where + ", plx_ops, pg_catalog",
-                      str(int(seconds * 1000)), str(int(lock_ms)), bv.BUSINESS_TZ,
+                      str(int(seconds * 1000)), str(int(lock_ms)), bv.BUSINESS_TZ, "1",
                       *([role] if as_role else [reader] if reader else [])]
             got = pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in local)
                              + (f", (SELECT max(unit) FROM {bv.SCHEMA}.comms_units)"
@@ -4009,10 +4424,21 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
             return got, after(pg, got)
     except psycopg.errors.QueryCanceled:
         raise cut_short(seconds) from None
-    except psycopg.errors.InsufficientPrivilege:
+    except psycopg.errors.InsufficientPrivilege as exc:
+        if role == sql_views.FULL_ROLE:
+            raise ToolError("not_readable", _first_line(exc), "the full reader's role reads "
+                            "the business schemas (sql_views.FULL_SCHEMAS) only") from None
         raise ToolError("not_readable", "the statement reads something outside "
                         "the business views", "plx.sql {\"describe\": true} "
                         "lists what is readable") from None
+    except psycopg.errors.InvalidParameterValue as exc:
+        if role == sql_views.FULL_ROLE and _NO_ROLE.search(str(exc)):
+            raise ToolError("not_ready", "the business schemas are not readable on this "
+                            f"database yet: {_first_line(exc)} (migration "
+                            "0121_ask_full_reader is not applied here)",
+                            "read the views and records meanwhile") from None
+        raise ToolError("query_failed", f"the store refused the query "
+                        f"({type(exc).__name__}: {_first_line(exc)})") from None
     except psycopg.errors.UndefinedTable as exc:
         leaf = (_MISSING_RELATION.findall(_first_line(exc)) or [""])[0].rsplit(".", 1)[-1]
         if leaf.lower() in COMMS_DERIVED_ABOUT:   # made by the first reading run: typed
@@ -4052,6 +4478,8 @@ def scoped_read(pg: Any, door: Door | None, work: Any, seconds: float, *,
             pg.isolation_level, pg.read_only = kept
 
 
+# setting a role the database does not hold (a migration not applied there)
+_NO_ROLE = re.compile(r'role "[^"]+" does not exist')
 # what a statement meets when a table it planned on was dropped by a swap since
 _SWAPPED = re.compile(r"could not open relation with OID|cache lookup failed for relation")
 
@@ -4403,7 +4831,9 @@ def _referenced_views(sql: str, known: AbstractSet[str]) -> list[str]:
             if nxt == ("punct", ".") and nxt2[0] in ("word", "qident"):
                 rel = nxt2[1].lower()
                 after_rel = tokens[idx + 3] if idx + 3 < n else ("", "")
-                if after_rel != ("punct", "(") and rel in known:
+                # a source system's own relation (``portal.batches``) is no view of that name
+                if after_rel != ("punct", "(") and rel in known \
+                        and tok.lower() not in raw_sources.VIEW_SCHEMAS:
                     found.add(rel)
                 frame["expect_rel"] = False
                 idx += 3
@@ -4428,8 +4858,13 @@ from operating.ontology_tools_sql_catalog import (  # noqa: F401  (re-exported)
 _SNAPSHOT_VIEWS = tuple(dict.fromkeys((*SNAPSHOT_TABLES, "daily_changes")))
 
 
-def register(table: dict[str, dict[str, Any]], base: Any) -> SqlTool:
-    tool = SqlTool(base)
+def register(table: dict[str, dict[str, Any]], base: Any, runtime: Any = None) -> SqlTool:
+    """plx.sql on a host tool table; ``runtime``: the case runtime whose state the source
+    systems' copies are marked under (``raw_sources``; as ``source_rows.register``)."""
+    from ontology import raw_markings
+    state_dir = getattr(runtime, "state_dir", None)
+    tool = SqlTool(base, state_dir if isinstance(state_dir, (str, Path)) else None,
+                   raw_markings.state_dirs_of(runtime))
     if TOOL_NAME in table:
         raise ValueError(f"tool already registered: {TOOL_NAME}")
     table[TOOL_NAME] = dict(TOOL, handler=lambda arguments, actor: tool.call(

@@ -74,13 +74,14 @@ class OldMailTests(unittest.TestCase):
         dsn = self.store()
         oldmail.plan(dsn, unit_size=2)
         _plan, objects = self.units(dsn)
-        for unit, want in ((0, {"Email:nov", "Attachment:A3"}),
+        for unit, want in ((0, {"Email:nov", "Attachment:A3", "Email:ex", "Attachment:A2"}),
                            (1, {"Email:jun", "Attachment:A1"})):
             counts = Counts()
             got = list(produce(self.path.parent, PG_PROJECTION, exclusion(), counts,
                                list(oldmail.KINDS), None, objects=frozenset(objects[unit]),
                                dsn=dsn))
-            # the excluded sender's message and attachment stay withheld (unit 0)
+            # the excluded sender's message and attachment are chunked: who sent it decides
+            # nothing (business rule 2026-11-21)
             self.assertEqual({c.object_id for c in got}, want, dict(counts.skipped))
 
     def run_quiet(self, *args, **kw):

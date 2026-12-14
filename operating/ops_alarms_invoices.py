@@ -28,21 +28,25 @@ from .ops_health import Check, _check, _parse
 from .prose_style import some_of
 
 NAME = "invoice_lines_reconcile"
-LABEL = "Invoice lines match their invoices"
+LABEL = "Invoice subtotals and line totals"
 HELD_KEY = "invoice_lines"
 NAMED = 5   # invoice numbers named in the banner line; the count and gap cover all
 
 # per invoice: its subtotal, and its lines' count, revenue sum, unpriced lines and currencies
 SQL = """
 WITH l AS (SELECT invoice_handle, count(*) AS n, count(revenue) AS priced,
-                  sum(revenue) AS revenue, count(DISTINCT revenue_currency) AS currencies,
-                  min(revenue_currency) AS currency
+                  CASE WHEN count(revenue) = count(*) AND count(revenue_currency) = count(*)
+                            AND count(DISTINCT revenue_currency) = 1
+                       THEN sum(revenue) END AS revenue,
+                  count(DISTINCT revenue_currency) AS currencies,
+                  CASE WHEN count(revenue_currency) = count(*) THEN min(revenue_currency) END AS currency
            FROM biz.sales_invoice_lines GROUP BY invoice_handle)
 SELECT (SELECT count(*) FROM biz.sales_invoices) AS invoices,
        s.handle, s.invoice_number, {pilot:s} AS pilot, s.subtotal, s.subtotal_currency,
        coalesce(l.n, 0) AS n, l.priced, l.revenue, l.currencies, l.currency
 FROM biz.sales_invoices s LEFT JOIN l ON l.invoice_handle = s.handle
-WHERE l.n IS NULL OR l.priced < l.n OR l.currencies > 1
+WHERE s.subtotal IS NULL OR s.subtotal_currency IS NULL
+   OR l.n IS NULL OR l.priced < l.n OR l.currencies > 1
    OR l.currency IS DISTINCT FROM s.subtotal_currency
    OR l.revenue IS DISTINCT FROM s.subtotal
 UNION ALL
@@ -66,13 +70,17 @@ def read(dsn: Optional[str]) -> tuple[int, list[dict[str, Any]]]:
 
 
 def _why(row: dict[str, Any]) -> str:
+    if not row["currency"]:
+        return "unknown invoice currency"
     if not row["lines"]:
         return "no lines"
     if (row["priced"] or 0) < row["lines"]:
         return "a line of unknown revenue"
-    if (row["currencies"] or 0) > 1 or row["lines_currency"] != row["currency"]:
+    if not row["lines_currency"]:
+        return "unknown line currency"
+    if row["currencies"] != 1 or row["lines_currency"] != row["currency"]:
         return "lines in another currency"
-    return "lines short" if (row["revenue"] or 0) < (row["subtotal"] or 0) else "lines over"
+    return "line total below subtotal" if (row["revenue"] or 0) < (row["subtotal"] or 0) else "line total above subtotal"
 
 
 def invoice_line_checks(dsn: Optional[str], now: datetime, t: dict[str, float],
@@ -109,35 +117,53 @@ def invoice_line_checks(dsn: Optional[str], now: datetime, t: dict[str, float],
         else:
             young += 1
     gap: dict[str, Decimal] = {}
+    measured = 0
     for row in old:
-        cur = row["currency"] or "?"
-        gap[cur] = gap.get(cur, Decimal(0)) + Decimal(row["subtotal"] or 0) - Decimal(
-            row["revenue"] or 0)
+        cur = row["currency"]
+        # An empty set has a zero sum. A partial or cross-currency sum is not a gap.
+        if not cur or (row["lines"] and (
+                row["priced"] != row["lines"] or row["currencies"] != 1
+                or row["lines_currency"] != cur or row["revenue"] is None)):
+            continue
+        amount = Decimal(row["revenue"]) if row["lines"] else Decimal(0)
+        gap[cur] = gap.get(cur, Decimal(0)) + Decimal(row["subtotal"]) - amount
+        measured += 1
     kinds: dict[str, int] = {}
     for row in old:
-        kinds[_why(row)] = kinds.get(_why(row), 0) + 1
+        reason = _why(row)
+        kinds[reason] = kinds.get(reason, 0) + 1
+    def examples(invoices: list[dict[str, Any]]) -> str:
+        return some_of([f"{r['invoice_number']}{' (BC)' if r['pilot'] else ''}"
+                        for r in invoices], NAMED)
+
     parts = []
-    span = (f" for over {grace_h * 60:.0f} min" if held is not None
-            else " (no alarm state: no grace applied)")
     if old:
-        parts.append(f"{len(old)} of {total} invoices disagree with their lines{span} ("
-                     + ", ".join(f"{n} {k}" for k, n in sorted(kinds.items())) + "); "
-                     + ", ".join(f"{c} {v:,.2f}" for c, v in sorted(gap.items()))
-                     + " not in the lines: "
-                     + some_of([f"{r['invoice_number']}{' (BC)' if r['pilot'] else ''}"
-                                for r in old], NAMED))
-    elif young:
-        parts.append(f"none of {total} invoices disagrees with its lines{span}")
-    else:
-        parts.append(f"all {total - len(unknown)} invoices' lines sum to their subtotal"
-                     if unknown else f"all {total} invoices' lines sum to their subtotal")
+        duration = f" for over {grace_h * 60:.0f} minutes" if held is not None else ""
+        reasons = ", ".join(f"{k} ({n})" for k, n in sorted(kinds.items()))
+        parts.append(f"Unresolved discrepancies{duration} on {len(old)} of {total} invoices. Reasons include {reasons}")
+        amounts = ", ".join(f"{c} {v:,.2f}" for c, v in sorted(gap.items()))
+        if measured == 0:
+            parts.append("No reliable difference can be calculated")
+        elif measured < len(old):
+            parts.append(f"Subtotal minus line total for {measured} of {len(old)} affected invoices ({amounts})")
+        else:
+            parts.append(f"Subtotal minus line total by currency ({amounts})")
+        parts.append("Examples include " + examples(old))
+        if held is None:
+            parts.append("The check ran without a grace period because alarm history was unavailable")
+    elif len(unknown) == total:
+        parts.append("No invoice has a subtotal to compare")
+    elif not young:
+        parts.append(f"Line totals matched the subtotals on {total - len(unknown)} of {total} invoices")
     if unknown:
-        parts.append(f"{len(unknown)} of unknown subtotal, not compared: "
-                     + some_of([f"{r['invoice_number']}{' (BC)' if r['pilot'] else ''}"
-                                for r in unknown], NAMED))
+        parts.append(f"Skipped {len(unknown)} without a subtotal, including " + examples(unknown))
     if young:
-        parts.append(f"{young} disagreeing for under {grace_h * 60:.0f} min (lines and "
-                     "invoice can be served a delta cycle apart; alarmed after that)")
-    check = _check(NAME, len(old), 0, bool(old), "invoices", "; ".join(parts))
+        parts.append(f"Still within the {grace_h * 60:.0f}-minute grace period ({young}). "
+                     "Invoice headers and lines can arrive separately")
+    detail = ". ".join(parts)
+    if len(unknown) == total:
+        check = _check(NAME, None, 0, None, "invoices", detail)
+    else:
+        check = _check(NAME, len(old), 0, bool(old), "invoices", detail)
     check["level"] = "high"
     return [check]

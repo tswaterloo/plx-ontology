@@ -165,7 +165,6 @@ export function AnswerBasis({ answer, question, measures, advanced }: { answer: 
   const basis = answerBasis(answer, measures);
   if (basis.kind === "none") return null;
   const views = [...new Set(basis.custom.flatMap((t) => (t.work?.views ?? []).map(plainView)))];
-  const sqls = [...(answer.cited ?? [])].filter((t) => t.query).map((t) => ({ about: t.measure?.name ?? t.about, sql: t.query as string }));
   return (
     <div className="space-y-2 rounded-lg border border-border/80 bg-surface/50 px-3 py-2.5 text-[12.5px] leading-5" data-testid="answer-basis">
       <div className="flex flex-wrap items-center gap-2">
@@ -198,16 +197,6 @@ export function AnswerBasis({ answer, question, measures, advanced }: { answer: 
             </li>
           )}
         </ul>
-        {advanced && sqls.length > 0 && (
-          <div className="mt-2 space-y-1.5" data-testid="answer-sql">
-            {sqls.map((s, i) => (
-              <div key={i}>
-                <p className="text-[11.5px] font-medium text-muted">{s.about}</p>
-                <pre className="overflow-x-auto rounded-md bg-surface-2 p-2 text-[11.5px] leading-4 whitespace-pre-wrap">{s.sql}</pre>
-              </div>
-            ))}
-          </div>
-        )}
       </details>
     </div>
   );

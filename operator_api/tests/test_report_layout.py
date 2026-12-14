@@ -233,7 +233,7 @@ class DesignedPage(unittest.TestCase):
             root, out = self.fill(self.PAGE, n)
             self.assertEqual(out.problems, [])
             doc = rp.document(root)
-            self.assertIn("Open: USD 2,011.875", doc)         # the stored digits, as answers print
+            self.assertIn("Open: USD 2,011.88", doc)   # | money: its currency's cent (owner 12-08: never the raw fraction)
             self.assertEqual(len(out.tables[0]["rows"]), n)    # every row, none lost
             self.assertEqual(doc.count("<tr"), n + 1)
             self.assertIn("Supplier invoices:", doc)
@@ -537,7 +537,7 @@ class ParsedNotPassedThrough(unittest.TestCase):
         root, out = fill("<head><title>Open {{%s#row=0.open_usd|money}}</title></head>"
                          "<p title='Open {{%s#row=0.open_usd|money}}'>x</p>" % (B, B), typed=typed)
         self.assertEqual(out.problems, [])
-        self.assertIn("<title>Open 2,011.875</title>", rpage.document(root))
+        self.assertIn("<title>Open 2,011.88</title>", rpage.document(root))   # | money: to the cent
 
 
 class PrinterReadsNothingOutside(unittest.TestCase):
@@ -911,16 +911,20 @@ class MoneyHasItsCents(unittest.TestCase):
         events[0]["result"] = _json.dumps(got)
         _, out = fairmont_fill("<p>" + cell % "subtotal|money" + "</p>", events)
         self.assertIn("needs the amount's currency", " ".join(out.problems))
-        root, out = fairmont_fill("<div data-plx-currency='CAD'><p>" + cell % "subtotal|money"
-                                  + "</p><p data-plx-ref='%s#row=0.gst|money'></p></div>" % F,
-                                  events)
+        part = ("<div data-plx-currency='CAD'><p>" + cell % "subtotal|money"
+                + "</p><p data-plx-ref='%s#row=0.gst|money'></p></div>" % F)
+        # owner 12-08: a customer document never takes an amount's currency from the
+        # writer's say, only from the amount's own record; an internal report may
+        _, out = fairmont_fill(part, events)
+        self.assertIn("the record it reads states no currency", " ".join(out.problems))
+        root, out = fairmont_fill(part, events, internal=True)
         self.assertEqual(out.problems, [])
         doc = rpage.document(root)
         self.assertIn("399.60", doc)
         self.assertIn(">19.98<", doc)
         self.assertNotIn("data-plx-currency", doc)
         _, out = fairmont_fill("<div data-plx-currency='EUR'><p>" + cell % "subtotal|money"
-                               + "</p></div>", events)
+                               + "</p></div>", events, internal=True)
         self.assertIn("data-plx-currency='EUR'", " ".join(out.problems))
         # a customer document says what every untyped figure is, even with no currency
         _, out = fairmont_fill("<p>" + cell % "subtotal" + "</p>", events)
@@ -932,6 +936,33 @@ class MoneyHasItsCents(unittest.TestCase):
         with self.assertRaises(ask_refs.RefError):
             ask_refs.read_ref("%s#row=0.subtotal|cash" % F,
                               ask_refs.results(fairmont_events()), TODAY)
+
+    def test_a_customer_document_is_in_its_records_currency_said_on_it(self):
+        """Owner 12-08: no amount on a customer document without its currency, taken from
+        the amount's own record: a USD customer's quote says USD; amounts whose records
+        are in different currencies, or a page that never says its currency, are refused."""
+        import json as _json
+        from operator_api import report_page as rpage
+        events = fairmont_events()
+        got = _json.loads(events[0]["result"])
+        got["rows"][0]["cells"][-1] = "USD"
+        events[0]["result"] = _json.dumps(got)
+        cell = "{{%s#row=0.%%s}}" % F
+        page = ("<p>Subtotal " + cell % "subtotal|money" + "</p><p>Total "
+                + cell % "total_order|money" + " " + cell % "currency" + "</p>")
+        root, out = fairmont_fill(page, events)
+        self.assertEqual(out.problems, [])
+        self.assertIn("Total 419.58 USD", rpage.document(root))
+        _, out = fairmont_fill(page.replace(" " + cell % "currency", ""), events)
+        self.assertIn("never says USD", " ".join(out.problems))
+        # a second read in CAD on the same document: refused, never printed bare
+        other = _json.loads(fairmont_events()[0]["result"])
+        other["result"] = T
+        other["rows"][0]["cite"] = f"{T}#row=0"
+        both = events + [{"type": "tool_call", "name": "plx.sql", "arguments": {"sql": "S"},
+                          "result": _json.dumps(other)}]
+        _, out = fairmont_fill(page + "<p>{{%s#row=0.total_order|money}}</p>" % T, both)
+        self.assertIn("different currencies (CAD, USD", " ".join(out.problems))
 
     def test_a_table_of_amounts_says_its_types(self):
         from operator_api import report_page as rpage
@@ -972,6 +1003,198 @@ class TopN(unittest.TestCase):
         self.assertIn("10", dict(check("Top 10 customers by orders")))
         check = rpage.typed_check(fairmont_events(limit_rows=(10, 10)), TODAY)
         self.assertIn("12", dict(check("Top 12 customers by orders")))
+
+
+LOGO = (b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 10"><defs><clipPath id="c">'
+        b'<rect width="40" height="10"/></clipPath></defs><g clip-path="url(#c)">'
+        b'<path d="M0 0H40V10H0Z" fill="#2a7"/></g></svg>')
+
+
+class Prefs:
+    """A person's memory as ``doc_layout`` uses it (``memory.Memory.remember``/``items``):
+    an item of the same subject supersedes the one before; ``fail`` makes reads raise."""
+
+    def __init__(self, fail=False):
+        self.kept, self.fail = [], fail
+
+    def remember(self, reader, *, kind, text, source, subject, citations=()):
+        reader = getattr(reader, "key", reader)
+        self.kept = [i for i in self.kept if (i["reader"], i["subject"]) != (reader, subject)]
+        self.kept.append({"reader": reader, "id": len(self.kept) + 1, "kind": kind,
+                          "text": text, "subject": subject, "citations": list(citations)})
+        return self.kept[-1]["id"]
+
+    def items(self, reader, *, kinds, limit):
+        if self.fail:
+            raise RuntimeError("memory down")
+        reader = getattr(reader, "key", reader)
+        return [i for i in self.kept if i["reader"] == reader and i["kind"] in kinds]
+
+
+class LayoutFrom(unittest.TestCase):
+    """The company's logo in its letterhead (``company_logo``), any document as a page's
+    layout, read for its layout and never its values (``doc_layout``), and the person's
+    choice remembered."""
+
+    REF = ["Quotation", "Sold To:", "Northwind Spa", "EG200 x 10 at CAD 71.96",
+           "Thank you for your business"]
+
+    def setUp(self):
+        import base64, hashlib, json, tempfile
+        from pathlib import Path
+        from operating import doc_style as ds
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.doc = ds.plain_docx([ds.Unit(f"p{i}", t, "") for i, t in enumerate(self.REF)])
+        uids = [u.uid for u in ds.read(self.doc).units]
+        roles = ["fixed", "fixed", "variable", "slot", "fixed"]
+        (self.state / "doc-style").mkdir()
+        (self.state / "doc-style" / "templates.json").write_text(json.dumps({"templates": [{
+            "id": "t1", "author": "ana@example.com", "kind": "quote", "format": "docx",
+            "members": [{"source": f"m{i}"} for i in range(3)],
+            "exemplar": {"digest": hashlib.sha256(self.doc).hexdigest(), "sent": "2026-11-01"},
+            "units": [{"uid": uid, "role": role, "row": -1, "col": -1}
+                      | ({"text": self.REF[i]} if role == "fixed" else {})
+                      for i, (uid, role) in enumerate(zip(uids, roles))]}]}))
+        files = {("ana", "ref"): {"name": "Quote Northwind.docx",
+                                  "content_b64": base64.b64encode(self.doc).decode()}}
+        state = self.state
+
+        class Guard:
+            unavailable = False
+
+            def decides(self, address):
+                return True
+
+            def is_excluded(self, address):
+                return address.startswith("sam@")
+
+        from operator_api.assistant_tools import AssistantToolsMixin
+
+        class Host(AssistantToolsMixin):
+            state_dir = state
+            memory = Prefs()
+            withheld = None
+
+            def _instruct_guard(self):
+                return Guard()
+
+            def _pw_file(self, reader, file_id):
+                return files.get((reader, file_id))
+
+            def _pw_withheld(self, text, guard):
+                return self.withheld if self.withheld and "Northwind" in text else None
+        self.host = Host()
+
+    def call(self, reader, **args):
+        from operator_api import ask_refs
+        return self.host._document_call(reader, {"name": "Quote", "kind": "pdf", "content": "",
+                                                 "purpose": "quote", ask_refs.SESSION_RESULTS:
+                                                 args.pop("seen", []), **args})
+
+    def test_the_logo_is_the_companys_own_printed_by_the_host_and_kept_only_when_safe(self):
+        from operator_api import company_logo as cl, report_page as rp
+        meta = cl.install(self.state, LOGO, {"handle": "sharepoint://d/i@v", "path":
+                                             "/Brand Guidelines/letterhead.docx",
+                                             "member": "word/media/image6.svg"})
+        logo = cl.load(self.state)
+        self.assertEqual((logo["sha256"], logo["source"]["path"]),
+                         (meta["sha256"], "/Brand Guidelines/letterhead.docx"))
+        root, out = fill('<div data-plx-letterhead></div><p>Quote</p>',
+                         letterhead=["Acme Soap", "1 Main St"], logo=logo)
+        doc = rp.document(root)
+        self.assertEqual(out.problems, [])
+        self.assertIn('<img class="plx-lh-logo" alt="Acme Soap" src="data:image/svg+xml;'
+                      'base64,', doc)
+        self.assertLess(doc.index("plx-lh-logo"), doc.index("1 Main St"))
+        _, alone = fill('<div data-plx-letterhead></div>', logo=logo)   # a logo, no lines
+        self.assertEqual(alone.problems, [])
+        _, own = fill('<div data-plx-letterhead></div><img src="data:image/png;base64,AA">',
+                      logo=logo)                        # the model never writes an image
+        self.assertTrue(any("<img>" in p for p in own.problems), own.problems)
+        from operating import report_pdf
+        if report_pdf._weasy() is not None:   # printed under the page's own policy
+            from operator_api import report_files
+            import pypdf
+            pdf = report_files.make_page("pdf", rp.kept(root, out, None, sources(), "Quote"))
+            drawn = pypdf.PdfReader(io.BytesIO(pdf)).pages[0].get_contents().get_data()
+            self.assertIn(b"0.133333 0.666667 0.466667 rg", drawn)   # the logo's own green
+        for bad in (b'<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>',
+                    b'<svg xmlns="http://www.w3.org/2000/svg" onload="x()"/>',
+                    b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999'
+                    b'/xlink"><image l:href="https://evil.example/x.png"/></svg>',
+                    b'<!DOCTYPE svg [<!ENTITY e "x">]><svg xmlns="http://www.w3.org/2000/svg"/>',
+                    b'<svg xmlns="http://www.w3.org/2000/svg"><foreignObject/></svg>',
+                    b'GIF89a', b''):
+            with self.assertRaises(cl.LogoRefused, msg=bad):
+                cl.install(self.state, bad, {})
+        self.assertEqual(cl.load(self.state)["sha256"], meta["sha256"])   # the kept one stays
+        (self.state / "doc-style" / meta["file"]).write_bytes(LOGO + b" ")   # damaged
+        with self.assertLogs("operator_api.company_logo", "WARNING"):
+            self.assertIsNone(cl.load(self.state))
+
+    def test_a_document_gives_its_layout_never_its_values_to_its_own_reader_only(self):
+        import json
+        from operator_api import doc_layout
+        got = self.call("ana", layout_from="file:ref")
+        self.assertEqual(got["format"], "docx")
+        self.assertIn("learned layout this document was sent in", got["roles"])
+        self.assertEqual(got["rows"], ["row 0: Quotation", "row 1: Sold To:", "row 2: [value]",
+                                       "row 3: [value]", "row 4: Thank you for your business"])
+        said = json.dumps(got)
+        for value in ("Northwind", "71.96", "EG200"):
+            self.assertNotIn(value, said)
+        self.assertNotIn("_guarded", got)
+        self.assertEqual(self.call("ben", layout_from="file:ref")["error"]["code"], "not_found")
+        # a person the document names withholds nothing any more (owner 2026-11-21/23: the
+        # mention rule left doc_layout with 3a2ede6c85); its own reader still gets the layout
+        self.host.withheld = "names a person whose data stays out"
+        self.assertNotIn("error", self.call("ana", layout_from="file:ref"))
+        self.host.withheld = None
+        # the page: another customer's value typed on it is refused by name; bound to this
+        # answer's records, or held by them, it is theirs
+        page = "<h1>Quotation</h1><p>Sold To:</p><p>Northwind Spa</p><p>Thanks</p>"
+        made = self.call("ana", layout_from="file:ref", page=page)
+        self.assertIn("'northwind spa' is the reference document's own value", made["refused"])
+        rid = "sql://" + "c" * 20
+        seen = [{"type": "tool_call", "name": "plx.sql", "result": json.dumps(
+            {"result": rid, "columns": ["customer"], "views": ["customers"],
+             "rows": [{"cite": f"{rid}#row=0", "cells": ["Northwind Spa"]}],
+             "profile": {"rows": 1, "exact": True}})}]
+        self.assertEqual(doc_layout.copied(page, ["Northwind Spa"], seen), [])
+        self.assertTrue(doc_layout.copied("<svg><text>Northwind Spa</text></svg>",
+                                          ["Northwind Spa"], []))
+        self.assertEqual(doc_layout.copied("<p>{{%s#row=0.customer}}</p>" % rid,
+                                           ["Northwind Spa"], []), [])
+        # a layout learned from an excluded person's documents is never used; a document
+        # matching no learned layout hides each unit holding a value
+        path = self.state / "doc-style" / "templates.json"
+        path.write_text(path.read_text().replace("ana@example.com", "sam@example.com"))
+        other = self.call("ana", layout_from="file:ref")
+        self.assertIn("no learned layout", other["roles"])
+        self.assertIn("row 3: [value]", other["rows"])
+        self.assertNotIn("71.96", json.dumps(other))
+
+    def test_the_persons_choice_is_remembered_per_customer_and_read_back(self):
+        from operator_api import doc_layout
+        mem = self.host.memory
+        doc_layout.remember(mem, "ana", purpose="quote", customer="", handle="house",
+                            name="house")
+        doc_layout.remember(mem, "ana", purpose="quote", customer="Northwind Spa",
+                            handle="file:old", name="old.docx")
+        doc_layout.remember(mem, "ana", purpose="quote", customer="northwind  spa",
+                            handle="file:ref", name="Quote Northwind.docx")   # supersedes
+        got = self.call("ana", layout_from="house", customer="Northwind Spa")
+        self.assertEqual([(r["for"], r["layout_from"]) for r in got["remembered"]],
+                         [("northwind spa", "file:ref"), ("any customer", "house")])
+        self.assertEqual(self.call("ben", layout_from="house")["remembered"], "none kept")
+        self.host.memory = Prefs(fail=True)
+        self.assertIn("can't be read", self.call("ana", layout_from="house")["remembered"])
+        self.assertIsNone(doc_layout.remember(None, "ana", purpose="quote", customer="",
+                                              handle="house", name="house"))
+        self.assertIn("customer needs customer",
+                      self.call("ana", layout_from="house", remember="customer")["refused"])
 
 
 if __name__ == "__main__":

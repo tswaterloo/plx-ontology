@@ -69,42 +69,19 @@ ETA_ANSWERS = {"confirmed": "yes", "no_confirmation": "no", "no_confirmation_fou
 _DAY = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 # Where a due date comes from, as a card says it (``po_status`` ``Need.basis``).
 _BASIS_SAID = {"requested": "the requested-by date on the order",
-               "vendor_eta": "the supplier's confirmed date; no requested-by date is on record",
-               "supplier_lead_time": "expected from the supplier's lead time (the order date "
-                                     "plus the lead time its item record states); no "
-                                     "requested-by date is on record",
-               "lead_time": "the order date plus its lead time; no requested-by date is on "
-                            "record"}
+               "vendor_eta": "the supplier's confirmed date; no requested-by date is on record"}
 
 
-_ALERT_REQUESTED_RE = re.compile(
-    r"\bpast\s+its\s+requested\s+date\s+of\s+([A-Z][a-z]{2}\s+\d{1,2},\s+\d{4})\b"
-)
-
-
-def _summary_due(summary: str) -> tuple[str, str] | None:
-    """The due date and its basis a late or unconfirmed finding's own summary states, as
-    the engine words it (``proactive_engine._late_summary``, ``_unconfirmed_summary``) or
-    as live SQL ``po_late`` alerts state it (``past its requested date of Mon DD, YYYY``);
-    None when it states none."""
-    from datetime import date as _date, datetime as _dt
-    from .proactive_engine_purchasing import _late_summary, _unconfirmed_summary
-    marker = _date(1, 1, 1)
-    for basis in _BASIS_SAID:
-        for words in (_late_summary, _unconfirmed_summary):
-            head, _, tail = words(basis, marker).partition(marker.isoformat())
-            found = re.match(re.escape(head) + r"(\d{4}-\d{2}-\d{2})" + re.escape(tail),
-                             summary)
-            if found:
-                return found.group(1), basis
-    sql_match = _ALERT_REQUESTED_RE.search(summary or "")
-    if sql_match:
-        try:
-            day = _dt.strptime(sql_match.group(1), "%b %d, %Y").date().isoformat()
-            return day, "requested"
-        except ValueError:
-            pass
-    return None
+def _finding_due(member: Mapping[str, Any]) -> tuple[str, str, str | None] | None:
+    """(due date, basis, citation) a late or unconfirmed purchase-order finding was judged on,
+    from the fact the engine carries (``proactive_engine_purchasing._due_event`` through the
+    briefing's ``facts.due_date``); None when it carries none. Never read from the summary's
+    words: they say the day without its year."""
+    due = _get(member.get("facts"), "due_date")
+    if not isinstance(due, Mapping) or not isinstance(due.get("value"), str):
+        return None
+    citation = due.get("citation") if isinstance(due.get("citation"), str) else None
+    return due["value"], str(due.get("basis") or "requested"), citation
 
 
 _REQUIRED = re.compile(r"required date (\d{4}-\d{2}-\d{2})")
@@ -214,9 +191,7 @@ def _qty(entry: Any) -> str:
 
 
 # How a draft states the due date by its basis (``po_status`` ``Need.basis``).
-_DUE_SAID = {"requested": "was needed by {}", "vendor_eta": "was due by {}, your confirmed date",
-             "lead_time": "was due by {} (its lead time)",
-             "supplier_lead_time": "was expected by {} (your lead time for these items)"}
+_DUE_SAID = {"requested": "was needed by {}", "vendor_eta": "was due by {}, your confirmed date"}
 
 
 def vendor_draft(*, po_number: str, supplier: str | None, need_date: str | None,
@@ -507,10 +482,9 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
     live_alert = any(m.get("evidence") == "live" for m in own)
     alert_due: tuple[str, str, str | None] | None = None
     for m in own:
-        found_due = _summary_due(str(m.get("summary") or ""))
+        found_due = _finding_due(m)
         if found_due:
-            h_due = next((h for h in m.get("citations") or () if isinstance(h, str)), None)
-            alert_due = (found_due[0], found_due[1], h_due)
+            alert_due = found_due
             break
     trail_days = (po["days_late"]
                   if po is not None and isinstance(po.get("days_late"), int)
@@ -659,14 +633,12 @@ def compose(members: Sequence[Mapping[str, Any]], *, label: str,
             need_date, need_basis = facts["due_date"][0], facts["due_basis"]
             cite("need_date", need_date, facts["due_date"][1])
         else:
-            # the finding's own summary states the due date it was judged on (cited)
+            # the due date the finding was judged on, carried as its own cited fact
             for m in own:
-                found = _summary_due(str(m.get("summary") or ""))
-                handle = next((h for h in m.get("citations") or () if isinstance(h, str)),
-                              None)
-                if found and handle:
-                    need_date, need_basis = found
-                    cite("need_date", need_date, handle)
+                found = _finding_due(m)
+                if found and found[2]:
+                    need_date, need_basis = found[0], found[1]
+                    cite("need_date", need_date, found[2])
                     break
         message = last_vendor_message(po)
         contact = None

@@ -556,56 +556,19 @@ def _xml_escape(text: str) -> str:
     return escape(_XML_ILLEGAL.sub("", text))
 
 
-_MONEY_HEADER_TOKENS = frozenset({
-    "amount", "total", "balance", "owing", "spend", "cost", "revenue",
-    "subtotal", "tax", "freight", "credit", "debit", "value", "net",
-    "gross", "payment", "price", "sales", "ar", "ap",
-})
-_NON_MONEY_HEADER_TOKENS = frozenset({
-    "id", "no", "num", "number", "code", "ref", "date", "due",
-    "currency", "curr", "ccy", "pct", "percent", "margin", "rate",
-    "days", "day", "age", "qty", "quantity", "count", "status", "type",
-    "year", "month", "sku", "lot", "po", "so", "inv", "invoice",
-    "order", "units", "weight", "score",
-})
-_NON_SUMMABLE_TOKENS = frozenset({
-    "unit", "price", "avg", "average", "mean", "median", "min", "max", "rate",
-})
 _SHORT_CODE_HEADERS = frozenset({
     "currency", "curr", "ccy", "paid", "uom", "unit", "status", "type", "flag",
 })
-_CURRENCY_HEADERS = frozenset({"currency", "curr", "ccy"})
-_TOTAL_ROW_LABELS = frozenset({"total", "subtotal", "grand total", "sum", "net total", "net balance"})
 
 
 def _header_tokens(label: str) -> set[str]:
     return set(re.findall(r"[a-z]+", label.lower()))
 
 
-def _is_money_header(label: str) -> bool:
-    if "%" in label:
-        return False
-    toks = _header_tokens(label)
-    if not toks or not (toks & _MONEY_HEADER_TOKENS):
-        return False
-    if toks & _NON_MONEY_HEADER_TOKENS:
-        return False
-    return True
-
-
-def _is_summable_money_header(label: str) -> bool:
-    if not _is_money_header(label):
-        return False
-    return not (_header_tokens(label) & _NON_SUMMABLE_TOKENS)
-
-
 def _is_short_code_header(label: str) -> bool:
+    """Display only (a narrow column for a short code): never what a column means."""
     toks = _header_tokens(label)
     return bool(toks and toks <= (_SHORT_CODE_HEADERS | {"in", "status"}))
-
-
-def _is_currency_header(label: str) -> bool:
-    return bool(_header_tokens(label) & _CURRENCY_HEADERS)
 
 
 def column(n: int) -> str:
@@ -619,11 +582,10 @@ def column(n: int) -> str:
 
 
 def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
-               literal: bool = False, allow_formulas: bool = False,
-               auto_totals: bool = False) -> str:
+               literal: bool = False, allow_formulas: bool = False) -> str:
     """A worksheet of ``rows`` (each a list of cell texts) with typed cells, a styled and
-    frozen header row, zebra striping, sensible column widths from table cells only, and
-    optional live ``=SUM(...)`` totals when currency is uniform (module doc, **Excel**).
+    frozen header row, zebra striping and sensible column widths from table cells only
+    (module doc, **Excel**). No row is added: a total is the writer's own row.
     ``literal`` keeps cell text verbatim without Markdown inline parsing.
     When ``allow_formulas`` is True (and ``literal`` is False), leading ``=...`` expressions
     are emitted as real ``<f>...</f>`` Excel formula cells."""
@@ -663,7 +625,6 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
     header_labels = [text_of(c).strip() for c in rows[header_at]] if header_at is not None else []
     decimals: dict[int, int] = {}
     col_kinds: dict[int, set[str]] = {}
-    col_money_sym: set[int] = set()
     col_nonempty: dict[int, int] = {}
     for r_idx, row in enumerate(rows):
         in_body = header_at is not None and first_data <= r_idx <= last_data
@@ -678,8 +639,6 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
             kind, _v, fmt = cell_value(stripped)
             col_nonempty[c] = col_nonempty.get(c, 0) + 1
             col_kinds.setdefault(c, set()).add(fmt if fmt in ("pct", "money") else kind)
-            if fmt == "money":
-                col_money_sym.add(c)
             if kind == "n" and fmt.startswith("dec") and r_idx != header_at:
                 decimals[c] = max(decimals.get(c, 0), int(fmt[3:]), 2)
 
@@ -694,8 +653,6 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
                 date_cols.add(c)
             elif kinds_c <= {"n", "money"}:
                 all_numeric_cols.add(c)
-                if c < len(header_labels) and _is_money_header(header_labels[c]) and c not in col_money_sym:
-                    decimals[c] = max(decimals.get(c, 0), 2)
 
     # First pass: compute sensible table-only column widths (never polluted by title/subtitle prose)
     raw_widths: dict[int, int] = {}
@@ -746,33 +703,6 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
             if w > 38:
                 wrap_cols.add(c)
         col_widths[c] = cw
-
-    # Determine whether to append a live =SUM(...) Totals row
-    summable_cols: list[int] = []
-    if auto_totals and not literal and header_at is not None and (last_data - first_data + 1) >= 2:
-        last_first_cell = text_of(rows[last_data][0]).strip().lower() if rows[last_data] else ""
-        already_totalled = any(lbl in last_first_cell for lbl in _TOTAL_ROW_LABELS)
-        mixed_currency = False
-        if not already_totalled:
-            for c, h_label in enumerate(header_labels):
-                if _is_currency_header(h_label):
-                    cur_vals: set[str] = set()
-                    missing_cur = False
-                    for ri in range(first_data, last_data + 1):
-                        if not any(text_of(cell).strip() for cell in rows[ri]):
-                            continue
-                        val_c = text_of(rows[ri][c]).strip().upper() if c < len(rows[ri]) else ""
-                        if not val_c:
-                            missing_cur = True
-                            break
-                        cur_vals.add(val_c)
-                    if missing_cur or len(cur_vals) > 1:
-                        mixed_currency = True
-                        break
-        if not already_totalled and not mixed_currency:
-            for c, h_label in enumerate(header_labels):
-                if c in all_numeric_cols and _is_summable_money_header(h_label):
-                    summable_cols.append(c)
 
     # Render rows
     xml_rows = []
@@ -848,51 +778,6 @@ def xlsx_sheet(rows: Sequence[Sequence[str]], max_cols: Optional[int] = None, *,
         ht = f' ht="{min(120.0, 19.5 + (max_lines - 1) * 14.0):.1f}" customHeight="1"' \
             if max_lines > 1 else ""
         xml_rows.append(f'<row r="{r}"{ht}>' + "".join(xml) + "</row>")
-
-        # Append live =SUM(...) Totals row right after last_data
-        if summable_cols and r_idx == last_data:
-            total_r = r + 1
-            label_col = next((i for i in range(table_width) if i not in summable_cols), 0)
-            first_excel = first_data + 1
-            last_excel = last_data + 1
-            t_xml = []
-            for c in range(table_width):
-                tref = f"{column(c)}{total_r}"
-                if c in summable_cols:
-                    col_letter = column(c)
-                    if c in col_money_sym:
-                        t_style = XLSX_FORMATS["total money"]
-                    elif decimals.get(c, 0) == 0:
-                        t_style = XLSX_FORMATS["total int"]
-                    else:
-                        t_style = XLSX_FORMATS["total dec2"]
-                    t_xml.append(
-                        f'<c r="{tref}" s="{t_style}"><f>SUM({col_letter}{first_excel}:'
-                        f'{col_letter}{last_excel})</f></c>'
-                    )
-                    col_widths[c] = max(col_widths.get(c, 11), 13)
-                elif c == label_col:
-                    t_xml.append(
-                        f'<c r="{tref}" s="{XLSX_FORMATS["total"]}" t="inlineStr">'
-                        '<is><t xml:space="preserve">Total</t></is></c>'
-                    )
-                else:
-                    t_xml.append(
-                        f'<c r="{tref}" s="{XLSX_FORMATS["total"]}" t="inlineStr"><is><t></t></is></c>'
-                    )
-            xml_rows.append(f'<row r="{total_r}" ht="22.0" customHeight="1">' + "".join(t_xml) + "</row>")
-
-    # Re-index trailing rows below the inserted Total row (anchored strictly to XML tags)
-    if summable_cols and last_data + 1 < len(rows):
-        shifted = []
-        for idx_xml, row_xml in enumerate(xml_rows):
-            if idx_xml > last_data + 1:
-                old_r = idx_xml
-                new_r = idx_xml + 1
-                row_xml = re.sub(rf'<row r="{old_r}"', f'<row r="{new_r}"', row_xml, count=1)
-                row_xml = re.sub(rf'<c r="([A-Z]+){old_r}"', rf'<c r="\g<1>{new_r}"', row_xml)
-            shifted.append(row_xml)
-        xml_rows = shifted
 
     cols = "".join(f'<col min="{c + 1}" max="{c + 1}" width="{cw}" customWidth="1"/>'
                    for c, cw in sorted(col_widths.items()))

@@ -310,6 +310,90 @@ class WarmSessionTests(unittest.TestCase):
                                       budget_seconds=20, max_steps=5,
                                       extra_args=["--stub-log", str(self.log)], **kw)
 
+    def test_unused_prestart_closes_without_refill_but_used_session_refills(self):
+        for prestart, use in ((True, False), (True, True), (False, True)):
+            with self.subTest(prestart=prestart, use=use):
+                host = _Host(self.work, "answer")
+                host.spare_identity = lambda: ["stub"]
+                agent = self.agent()
+                with mock.patch.object(runner.SPARES, "take", return_value=None), \
+                        mock.patch.object(agent, "_start_spare") as refill:
+                    session = agent.open_session(host, prestart=prestart)
+                    try:
+                        if use:
+                            self.assertEqual(session.turn("First turn").final_text, "answer 1")
+                        gate = session.state["gate"]
+                        process = session.state["process"]
+                    finally:
+                        session.close()
+                    session.close()
+                    self.assertFalse(gate._thread.is_alive())
+                    self.assertIsNotNone(gate._child.poll())
+                    self.assertIsNotNone(process.child.poll())
+                    if use:
+                        refill.assert_called_once_with(host)
+                    else:
+                        refill.assert_not_called()
+
+    def test_config_write_failure_finishes_gate_and_releases_taken_spare(self):
+        host = _Host(self.work, "answer")
+        host.spare_identity = lambda: ["stub"]
+        agent = self.agent()
+        spare = mock.Mock()
+        write = Path.write_text
+
+        def fail_config(path, *args, **kwargs):
+            if path.name == "mcp.json":
+                raise OSError("config write failed")
+            return write(path, *args, **kwargs)
+
+        with mock.patch.object(runner.SPARES, "take", return_value=spare), \
+                mock.patch("operating.session_breaker.Breaker") as breaker, \
+                mock.patch.object(runner, "HostGate") as make_gate, \
+                mock.patch.object(agent, "_start_spare") as refill, \
+                mock.patch.object(Path, "write_text", fail_config):
+            make_gate.return_value.client.return_value = {}
+            with self.assertRaisesRegex(OSError, "config write failed"):
+                agent.open_session(host, prestart=True)
+            self.assertIs(make_gate.call_args.kwargs["child"], spare.child)
+            make_gate.return_value.finish.assert_called_once_with(None)
+            breaker.return_value.close.assert_called_once_with()
+            spare.release.assert_called_once_with()
+            spare.stop.assert_not_called()
+            refill.assert_not_called()
+
+    def test_session_directory_failure_leaves_no_waiting_gate_or_host(self):
+        host = _Host(self.work, "answer")
+        agent = self.agent()
+        from contextlib import nullcontext
+        gates = []
+        real_gate, mkdir = runner.HostGate, Path.mkdir
+
+        def capture(*args, **kwargs):
+            gates.append(real_gate(*args, **kwargs))
+            return gates[-1]
+
+        def fail_directory(path, *args, **kwargs):
+            if path.name == "session":
+                raise OSError("session directory failed")
+            return mkdir(path, *args, **kwargs)
+
+        try:
+            with mock.patch.object(runner.tempfile, "TemporaryDirectory",
+                                   return_value=nullcontext(str(self.work))), \
+                    mock.patch.object(runner, "HostGate", side_effect=capture), \
+                    mock.patch.object(Path, "mkdir", fail_directory):
+                with self.assertRaisesRegex(OSError, "session directory failed"):
+                    agent.open_session(host)
+            gate, = gates
+            self.assertFalse(gate._thread.is_alive())
+            self.assertIsNotNone(gate._child.poll())
+            self.assertEqual(self.entries(), [])
+        finally:
+            for gate in gates:
+                if gate._thread.is_alive():
+                    gate.finish(None)
+
     def test_a_second_turn_reuses_the_process_and_has_its_whole_budget_again(self):
         host = _Host(self.work, "answer")
         session = self.agent().open_session(host)

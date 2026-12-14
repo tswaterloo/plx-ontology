@@ -233,6 +233,18 @@ def _resolved_rows(rows: Sequence[Any], v: Any, name: str, reader: Any, write: A
     return out
 
 
+def count_copies(out: dict[str, Counter], row: Any) -> None:
+    """One built row's ``value_copies`` into the view's plain counts per property: ``rows``
+    listing two or more copies' statements of it, ``differ`` those whose copies state more
+    than one value (``business_views.row_copies``). Counts only, no value, no class."""
+    differ = set(getattr(row, "copies_differ", ()))
+    for column in getattr(row, "copies_listed", ()):
+        got = out.setdefault(column, Counter())
+        got["rows"] += 1
+        if column in differ:
+            got["differ"] += 1
+
+
 def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                digest: str | None = None) -> dict[str, Any]:
     """Build ``<schema>.<name>`` and swap it in, its classes, counts and lineage with it, in
@@ -301,7 +313,9 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
             write.execute(f"DROP TABLE IF EXISTS {S}.{lin}")
             write.execute(f"CREATE UNLOGGED TABLE {S}.{lin} (LIKE {S}.lineage)")
         chunk: list[Any] = []
+        copies: dict[str, Counter] = {}
         for row in v.build(reader, as_of):
+            count_copies(copies, row)
             chunk.append(row)
             if len(chunk) >= CHUNK:
                 put(chunk)
@@ -341,7 +355,9 @@ def build_view(name: str, reader: Any, write: Any, *, as_of: dt.date,
                                                  "owner_only_rows":
                                                      notes["owner_only_rows"],
                                                  "people_excluded_cells":
-                                                     notes["people_excluded_cells"]})))
+                                                     notes["people_excluded_cells"],
+                                                 "copies": {c: dict(n) for c, n in
+                                                            sorted(copies.items())}})))
 
             if same_shape(write, S, name, nxt):
                 # the served table stays; only its changed rows move, in this transaction
@@ -558,10 +574,19 @@ def build_many(dsn: str, names: Sequence[str] | None = None, *, schema: Any = No
         seen = feed_head(write)   # before the reads: a change during the build rebuilds
         seen_po_events = _po_events_newest(write) if (PO_EVENTS_VIEWS & set(todo)) else None
         when = as_of or bv.today()
+        from operating.pg import business_views_parallel as parallel
         for i, n in enumerate(todo):
+            parallel.reset_peak()   # this view's own peak (memos it shares included)
             try:   # one view failing (old table kept) never stops the views after it
                 out.append(bv.build_view(n, reader, write, as_of=when, digest=digest))
-                stamp_note: dict[str, Any] = {"feed": seen}
+                stamp_note: dict[str, Any] = {"feed": seen,
+                                              parallel.PEAK_NOTE: parallel.peak_mb()}
+                # where its Rel* records' cells came from: "raw", else why they were read
+                # from value_cells (``raw_cells``)
+                rel = {t: reader.raw.said(t) for t in bv.VIEWS[n].reads
+                       if t in reader.raw.why}
+                if rel:
+                    stamp_note["rel_reads"] = rel
                 if n in PO_EVENTS_VIEWS and seen_po_events is not None:
                     stamp_note["po_events"] = seen_po_events.isoformat()
                 write.execute(f"UPDATE {bv.SCHEMA}.state SET notes = notes || %s::jsonb "

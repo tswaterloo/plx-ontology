@@ -889,7 +889,15 @@ class CorePageMixin:
         """The record's core page (``core_page``) on the read worker, ahead of the page's
         other reads; one served under a full-read grant is labelled and journalled."""
         from .backend import PAGE_TIMEOUT_SECONDS
-        page = self.reads.run(reader, lambda view: core_page(self, view, object_type,
-                                                             object_id),
-                              timeout=PAGE_TIMEOUT_SECONDS, priority=CORE_PRIORITY)
+        from .errors import RecordAmbiguous
+        try:
+            page = self.reads.run(reader, lambda view: core_page(self, view, object_type,
+                                                                 object_id),
+                                  timeout=PAGE_TIMEOUT_SECONDS, priority=CORE_PRIORITY)
+        except RecordAmbiguous as many:
+            # a number several records hold: the records to choose from, as the page's own
+            # read answers it (``object_page``), never not found (the app's first read is
+            # this one: /customer/LIFE09 said "couldn't find that", 12-10)
+            from . import page_sql
+            page = page_sql.choices_page(self, reader, object_type, object_id, many.ids)
         return self._labelled(reader, page, "/api/object")

@@ -102,20 +102,25 @@ class AskDatesRegressionTest(unittest.TestCase):
 
 class SqlCatalogAndRetrievalTest(unittest.TestCase):
     def test_catalog_documents_verified_sparsity_and_cross_system_pitfalls(self):
-        prompt = sa.system_prompt()
-        for needle in (
-            "is_bulk",
-            "teams_messages.created_at",
-            "party_handles",
-            "sales_invoice_lines",
-            "UTC",
-        ):
+        with mock.patch.object(sqlt, "served_views", return_value=None):
+            prompt = sa.system_prompt()
+        for needle in ("is_bulk", "teams_messages.created_at", "UTC"):
             self.assertIn(needle, prompt)
+        # Party links and invoice lines remain in the internal business
+        # catalogue. Ask gets the underlying source rows and capture columns.
+        self.assertNotIn("- sales_invoice_lines:", prompt)
+        self.assertIn("portal.app_purchase_order_line", prompt)
         # 12-04 (owner): a partial answer says what is missing too, one block per piece
         self.assertIn("one ```gap block per missing piece", ab.PROMPT_LINE)
 
         d = sql_cat._dictionary()
-        self.assertIn("0.5%", d["purchase_orders"]["columns"]["requested_date"])
+        for view in ("customers", "suppliers"):
+            self.assertIn("party_handles", d[view]["columns"])
+        # stated dates only since 0264096a9b (no worked-out date); its fill is the measured
+        # column health, never a percentage written into the doc
+        requested = d["purchase_orders"]["columns"]["requested_date"]
+        self.assertIn("never worked out", requested)
+        self.assertIn("lead with the undated count", requested)
         self.assertIn("43%", d["purchase_orders"]["columns"]["purchaser"])
         self.assertIn("bc,portal", d["purchase_orders"]["columns"]["source_systems"])
         self.assertIn("no payment-terms column", d["suppliers"]["about"])

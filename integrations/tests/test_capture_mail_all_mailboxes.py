@@ -158,19 +158,21 @@ class AllMailboxesCase(unittest.TestCase):
 
 
 class ExclusionTests(AllMailboxesCase):
-    def test_excluded_person_never_reaches_a_request_url_and_the_log_proves_it(self):
+    def test_an_excluded_persons_mailbox_is_captured_like_any_other(self):
+        # owner 2026-12-13 ("don't keep any mail out"): the mail capture's guard excludes
+        # no one; the people set keeps their own mailbox the owner's after capture
         graph = DirectoryGraph()
         code, report = self.main(graph)
         self.assertEqual(code, 0, report)
         self.assertTrue(report["ok"])
         self.assertEqual(report["evidence_label"], "injected-transport")
-        # The fake saw every request: none named the excluded id or either address.
-        self.assertEqual([u for _m, u, _h in graph.calls if excluded_in(u)], [])
+        self.assertTrue([u for _m, u, _h in graph.calls
+                         if excluded_in(u) and "/messages" in u])
         self.assertEqual(report["request_log"], {
             "requests_logged": report["requests_sent"], "complete": True,
-            "excluded_requested": 0})
+            "excluded_requested": 0})   # the capture's guard refuses no URL
         self.assertEqual(report["requests_sent"], len(graph.calls))   # token POST too
-        self.assertEqual(report["directory"]["mailboxes_excluded"], 1)
+        self.assertEqual(report["directory"]["mailboxes_excluded"], 0)
         # Counts only: no id or address of anyone in the report.
         text = json.dumps(report).lower()
         for user in graph.users.values():
@@ -246,12 +248,12 @@ class DenyListTests(AllMailboxesCase):
         named = {unquote(u).lower().split("/users/")[1].split("/")[0].split("?")[0]
                  for _m, u, _h in graph.calls if "/users/" in u}
         self.assertEqual(named & set(graph.denied), set())
-        self.assertEqual(named, {oid(1), oid(2), oid(3), *graph.near})
+        self.assertEqual(named, {oid(1), oid(2), oid(3), EXCLUDED, *graph.near})
         self.assertEqual(report["directory"], {
             "status": "complete", "mailboxes_listed": 3 + 1 + 7 + 1,
-            "mailboxes_excluded": 1, "mailboxes_denied": 7, "mailboxes_enumerated": 4,
+            "mailboxes_excluded": 0, "mailboxes_denied": 7, "mailboxes_enumerated": 5,
             "folders_per_mailbox": 2})
-        self.assertEqual(report["summary"]["mailboxes"], 4)
+        self.assertEqual(report["summary"]["mailboxes"], 5)
 
     def test_the_shipped_scope_denies_by_token_and_department(self):
         deny = mds.DirectoryScope.from_file(mds.DEFAULT_SCOPE).deny
@@ -301,7 +303,7 @@ class MarkingAndResumeTests(AllMailboxesCase):
         graph = DirectoryGraph(members=3, messages=2)
         report = self.run_cli(graph)
         rows = report["summary"]["messages_current"]
-        self.assertEqual(rows, 4 * 2 + 1)
+        self.assertEqual(rows, 5 * 2 + 1)   # the excluded person's mailbox too
         self.assertEqual(report["owner_marking"], {"with": rows, "without": 0})
         self.assertEqual(report["leak_check"], {
             "withheld_actor_mailboxes": 0, "withheld_actor_rows": 0,
@@ -358,10 +360,11 @@ class MarkingAndResumeTests(AllMailboxesCase):
         initial = [u for _m, u, _h in graph.calls if "/messages/delta" in u
                    and "$filter" in parse_qs(urlsplit(u).query)]
         rounds = [unquote(urlsplit(u).path).split("/")[3:6:2] for u in initial]
-        self.assertEqual(len(rounds), 3 * 2, rounds)       # one first round per folder
-        self.assertEqual(len({tuple(r) for r in rounds}), 3 * 2, rounds)
-        self.assertEqual(later["summary"]["messages_current"], 3 * 7 + 1)
-        self.assertEqual(later["summary"]["versions"], 3 * 7 + 1)
+        # one first round per folder, the excluded person's mailbox included
+        self.assertEqual(len(rounds), 4 * 2, rounds)
+        self.assertEqual(len({tuple(r) for r in rounds}), 4 * 2, rounds)
+        self.assertEqual(later["summary"]["messages_current"], 4 * 7 + 1)
+        self.assertEqual(later["summary"]["versions"], 4 * 7 + 1)
         self.assertEqual({f["resumed_from"] for m in later["runs"][-1]["mailboxes"]
                           for f in m["folders"]}, {"delta_url"})
         self.assertEqual(lv.completeness(SPEC, later), {"complete": True})
@@ -481,7 +484,7 @@ class CardinalityTests(AllMailboxesCase):
             with self.subTest(members=members), tempfile.TemporaryDirectory() as tmp:
                 graph = DirectoryGraph(members=members)
                 report = self.run_cli(graph, state=Path(tmp) / "state")
-                kept = members + len(graph.near)
+                kept = members + len(graph.near) + 1   # the excluded person's too
                 self.assertTrue(report["ok"], report)
                 self.assertEqual(report["directory"]["mailboxes_enumerated"], kept)
                 self.assertEqual(report["summary"]["mailboxes"], kept)

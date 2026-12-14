@@ -29,6 +29,17 @@ class SelfCheckFreshness(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         return done.stdout.strip()
 
+    def test_alarm_count_uses_the_full_report_with_separate_private_histories(self):
+        source = SCRIPT.read_text().split("alarms=$(/usr/bin/python3 -I -c '", 1)[1].split("')", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "state.json").write_text('{"incidents": {}}')
+            (home / "status.json").write_text('{"open": [{}, {}], "paused": [{}]}')
+            source = source.replace("/data/plx-state/ops-alarms", tmp)
+            result = subprocess.run([sys.executable, "-I", "-"], input=source, text=True,
+                                    capture_output=True, timeout=60, check=True)
+            self.assertEqual(result.stdout.strip(), "3")
+
     def test_fresh_store_reads_its_age_and_an_unreadable_one_is_an_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             bc = Path(tmp) / "bc.sqlite"

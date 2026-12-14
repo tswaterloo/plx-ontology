@@ -9,12 +9,13 @@ import { ChartView, chartKey, chartNotes, useChartTheme, type ChartPointSelectio
 import { FILES, chartToTable, saveChartCsv, saveFile, savePng, toTsv } from "@/components/charts/export";
 import { EmailDraftButton } from "@/components/email-draft-button";
 import { INK, full } from "@/components/charts/scale";
-import { QueryToggle, ShowWork } from "@/components/query-work";
+import { ShowWork } from "@/components/query-work";
 import { proposeMeasureCandidate, readStatement, saveInsight } from "@/lib/api";
 import { plainError } from "@/lib/errors";
 import { formatDate } from "@/lib/format";
 import { useAuth } from "@/components/auth";
 import { pinChartSpec, type AskChart, type ChartSpec } from "@/components/ask-answer-helpers";
+import { useLater } from "@/lib/use-later";
 
 export { pinChartSpec, type AskChart };
 
@@ -34,6 +35,7 @@ export function ChartSaves({
   includeEmail?: boolean;
   question?: string;
 }) {
+  const later = useLater();
   const theme = useChartTheme();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState("");
@@ -128,7 +130,7 @@ export function ChartSaves({
                 const { columns, rows } = chartToTable(chart);
                 await navigator.clipboard.writeText(toTsv(columns, rows));
                 setCopied(true);
-                window.setTimeout(() => setCopied(false), 1800);
+                later(() => setCopied(false), 1800);
               })}
             >
               Copy data
@@ -320,12 +322,6 @@ function ChartWork({ chart }: { chart: AskChart }) {
     <details onToggle={(e) => { if ((e.currentTarget as HTMLDetailsElement).open) void open(); }}>
       <summary className="cursor-pointer underline-offset-2 hover:underline">How this was worked out</summary>
       {chart.measure?.period && <p className="mt-1">Period: {chart.measure.period}</p>}
-      {(chart.assumptions ?? []).length > 0 && (
-        <div className="mt-1" data-testid="chart-assumptions">
-          <p className="font-medium">Assumptions</p>
-          <ul className="list-disc pl-5">{(chart.assumptions ?? []).map((a, i) => <li key={i}>{a}</li>)}</ul>
-        </div>
-      )}
       {busy && <p className="mt-1">Reading the statement</p>}
       {problem && <p className="mt-1" role="alert">{problem}</p>}
       {first?.work && (
@@ -341,7 +337,7 @@ function ChartWork({ chart }: { chart: AskChart }) {
           </table>
         </div>
       )}
-      <QueryToggle sql={now?.sql ?? chart.sql ?? ""} testId="chart-query" />
+      {/* the statement itself is never shown to people (owner 12-09: no SQL anywhere a person sees) */}
     </details>
   );
 }
@@ -370,7 +366,7 @@ function HowComputed({ chart }: { chart: AskChart }) {
 }
 
 /** Format a chart table cell preserving 2-decimal trailing zeros for currency and decimal amounts (e.g. 522,285.50). */
-function formatChartTableNumber(cell: number, currency?: string | null): string {
+export function formatChartTableNumber(cell: number, currency?: string | null): string {
   if (!Number.isFinite(cell)) return full(cell, currency);
   const clean = Object.is(cell, -0) ? 0 : cell;
   if (!Number.isInteger(clean) && Math.abs(clean) >= 1) {

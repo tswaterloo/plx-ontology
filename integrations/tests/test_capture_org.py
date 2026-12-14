@@ -51,6 +51,7 @@ class FakeDirectory:
         self.users[X_ID] = user(X_ID, "xena")
         self.managers: dict[str, str] = {}
         self.fail_manager: set[str] = set()
+        self.fail_once: set[str] = set()       # one 503, then answered
         self.calls: list[tuple[str, str]] = []
         self.page_cap = 1000
 
@@ -79,6 +80,9 @@ class FakeDirectory:
         found = re.fullmatch(r"/v1\.0/users/([^/]+)/manager", path)
         if found:
             ref = found[1].lower()
+            if ref in self.fail_once:
+                self.fail_once.discard(ref)
+                return 503, {}, b'{"error": {"code": "serviceUnavailable"}}'
             if ref in self.fail_manager:
                 return 503, {}, b'{"error": {"code": "serviceUnavailable"}}'
             boss = self.managers.get(ref)
@@ -156,6 +160,10 @@ class OrgCaptureTest(unittest.TestCase):
         self.assertEqual(report["status"], "incomplete")
         self.assertIn("managers_unread", report["reasons"])
         self.assertEqual(self.rows()[a]["manager_state"], "unread")
+        # the cause is kept, on the row and in the report (12-08: a failed unit, no cause)
+        self.assertEqual(self.rows()[a]["manager_read_error"], "http_503")
+        self.assertEqual(report["managers_unread_by"], {"http_503": 1})
+        self.assertNotIn("manager_read_error", self.rows()[b])
         self.assertIn(c, self.rows())
         graph.fail_manager = set()
         self.assertEqual(self.capture(graph)["status"], "complete")
@@ -195,6 +203,25 @@ class OrgCaptureTest(unittest.TestCase):
         text = out.getvalue().lower()
         for leak in ("example-plx.com", "user1", oid(1), "planner", "s3cr3t"):
             self.assertNotIn(leak, text)
+
+    def test_cli_retries_a_transient_manager_failure(self) -> None:
+        # 12-08 5:21 AM ET: one 503 among 166 manager reads failed the daily unit
+        graph = FakeDirectory(3)
+        graph.managers = {oid(1): oid(2)}
+        graph.fail_once = {oid(1)}
+        aud = self.state / "aud.json"
+        aud.write_text(json.dumps({"schema": "plx-live-source-audience/v1", "tenant": "plx",
+                                   "audiences": {"mail:directory": [co.CAPTURE_PRINCIPAL]}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = co.main(["--state-dir", str(self.state / "s"), "--live-audience", str(aud)],
+                           environ=ENV, sender=graph)
+        report = json.loads(out.getvalue())
+        self.assertEqual((code, report["status"]), (0, "complete"), report)
+        self.assertEqual(report["counts"]["managers_listed"], 1)
+        self.assertEqual(report["managers_unread_by"], {})
+        rows = co.current_rows(self.state / "s" / co.STORE_DIR / co.DB_FILE)
+        self.assertEqual(rows[oid(1)]["manager_object_id"], oid(2))
 
     def test_current_rows_reads_current_directory_rows_only(self) -> None:
         import sqlite3

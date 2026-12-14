@@ -817,6 +817,138 @@ class AbsenceTests(SyncTestCase):
             with self.subTest(bad=bad), self.assertRaises(MirrorError):
                 mirror.sync(OPS, relations=names, full_below_rows=bad)
 
+    def test_rotation_confirms_every_relation_oldest_first_and_counts_deletions(self):
+        # 12-08 audit: 36 large Portal relations had no deletion check since Oct 28-30
+        # (incremental refreshes never see a delete). The rotation key-scans each in turn,
+        # the longest unconfirmed first; closes run in key ranges of SCAN_FINISH_KEYS.
+        import integrations.source_mirror_absence as sm
+        for n in (1, 10, 60):
+            with self.subTest(n=n), patch.object(sm, "SCAN_FINISH_KEYS", 7):
+                self.path.unlink(missing_ok=True)
+                self.fake = ScriptedFake()
+                generated_relation(self.fake, "public.big", n)
+                generated_relation(self.fake, "public.small", 3, start=1000)
+                mirror = self.mirror()
+                mirror.sync(OPS, relations=["public.small"])
+                self.clock.advance(5)
+                mirror.sync(OPS, relations=["public.big"])   # confirmed later than small
+                gone = {row["id"] for row in self.fake.tables["public.big"]
+                        if row["id"] % 3 == 0 or row["id"] == n - 1}
+                self.fake.tables["public.big"] = [
+                    r for r in self.fake.tables["public.big"] if r["id"] not in gone]
+                self.fake.tables["public.small"].pop(0)
+                self.clock.advance(60)
+                report = mirror.absence_rotation(OPS, budget_seconds=600)
+                self.assertEqual([s["relation"] for s in report["scans"]],
+                                 ["public.small", "public.big"])
+                self.assertEqual(report["keys_missing"], len(gone) + 1)
+                self.assertEqual({s["relation"]: s["keys_missing"] for s in report["scans"]},
+                                 {"public.small": 1, "public.big": len(gone)})
+                self.assertEqual(report["scans_complete"], 2)
+                left = self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600))
+                self.assertEqual(set(left), set(range(n)) - gone)   # none lost, none kept
+                state = dict(self.db().execute(
+                    "SELECT relation, row_count || '/' || absent_count FROM relation_state"))
+                self.assertEqual(state["public.big"], f"{n - len(gone)}/{len(gone)}")
+                confirmed = mirror.presence_confirmed()
+                self.assertEqual(confirmed["public.big"]["basis"], "key_scan")
+                self.assertEqual(report["oldest_confirmed_at"],
+                                 min(c["at"] for c in confirmed.values()))
+                self.assertEqual(
+                    self.db().execute("SELECT COUNT(*) FROM absence_seen").fetchone()[0], 0)
+                mirror.close()
+
+    def test_a_close_stopped_by_the_budget_resumes_and_counts_each_key_once(self):
+        import integrations.source_mirror_absence as sm
+        generated_relation(self.fake, "public.big", 30)
+        mirror = self.mirror()
+        mirror.sync(OPS, relations=["public.big"])
+        gone = {0, 7, 14, 29}
+        self.fake.tables["public.big"] = [r for r in self.fake.tables["public.big"]
+                                          if r["id"] not in gone]
+        self.clock.advance(5)
+        real_past, calls = mirror._past, []
+
+        def past_after_two_ranges(deadline):
+            calls.append(deadline)
+            return len(calls) > 2 and deadline is not None
+
+        with patch.object(sm, "SCAN_FINISH_KEYS", 10), \
+                patch.object(mirror, "_past", side_effect=lambda d: (
+                    past_after_two_ranges(d) if d is not None else real_past(d))), \
+                patch.object(mirror, "_read_page", wraps=mirror._read_page):
+            with self.assertRaises(MirrorError) as caught:
+                mirror._scan_absence("public.big", "plx", deadline=1e18)
+        self.assertEqual(caught.exception.code, "sync_budget_exhausted")
+        row = self.db().execute("SELECT state, finish_json FROM absence_scan").fetchone()
+        self.assertEqual(row[0], "in_progress")
+        self.assertFalse(json.loads(row[1])["complete"])
+        with patch.object(sm, "SCAN_FINISH_KEYS", 10):
+            scan = mirror.scan_absence(OPS, "public.big")
+        self.assertEqual((scan["state"], scan["keys_missing"]), ("complete", len(gone)))
+        self.assertEqual(set(self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600))),
+                         set(range(30)) - gone)
+
+    def test_a_close_keeps_counts_a_sync_writes_between_ranges_and_survives_a_new_revision(self):
+        import integrations.source_mirror_absence as sm
+        generated_relation(self.fake, "public.big", 30)
+        mirror = self.mirror()
+        mirror.sync(OPS, relations=["public.big"])
+        gone = {3, 17, 25}
+        self.fake.tables["public.big"] = [r for r in self.fake.tables["public.big"]
+                                          if r["id"] not in gone]
+        self.clock.advance(5)
+        calls = []
+        with patch.object(sm, "SCAN_FINISH_KEYS", 10), \
+                patch.object(mirror, "_past", side_effect=lambda d: (
+                    calls.append(d) or len(calls) > 2) if d is not None else False):
+            with self.assertRaises(MirrorError):
+                mirror._scan_absence("public.big", "plx", deadline=1e18)
+        # between ranges a sync writes the counts (one more row read) and the catalog moves
+        self.db().execute("UPDATE relation_state SET row_count = row_count + 1 "
+                          "WHERE relation = 'public.big'").connection.commit()
+        self.fake.catalog["public.big"]["columns"].append("note")
+        with patch.object(sm, "SCAN_FINISH_KEYS", 10):
+            scan = mirror.scan_absence(OPS, "public.big")
+        self.assertEqual((scan["state"], scan["keys_missing"], scan["resumed"]),
+                         ("complete", len(gone), 1))
+        state = self.db().execute("SELECT row_count, absent_count FROM relation_state "
+                                  "WHERE relation = 'public.big'").fetchone()
+        self.assertEqual(tuple(state), (30 - len(gone) + 1, len(gone)))
+        self.assertEqual(set(self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600))),
+                         set(range(30)) - gone)
+
+    def test_sync_without_a_budget_gives_the_rotation_its_seconds_after_the_refreshes(self):
+        generated_relation(self.fake, "public.big", 5)
+        mono = [0.0]
+        mirror = self.mirror(monotonic=lambda: mono[0])
+        mirror.sync(OPS, relations=["public.big"])
+        self.fake.tables["public.big"].pop()
+        self.clock.advance(60)
+        real = mirror._sync_one
+
+        def slow(*a, **k):   # refreshes that outlast the rotation's seconds
+            mono[0] += 500
+            return real(*a, **k)
+        with patch.object(mirror, "_sync_one", side_effect=slow):
+            report = mirror.sync(OPS, relations=["public.big"], absence_rotation_seconds=300)
+        self.assertEqual(report["absence_rotation"]["keys_missing"], 1)
+
+    def test_sync_reserves_the_rotation_share_of_its_budget(self):
+        generated_relation(self.fake, "public.big", 5)
+        mirror = self.mirror()
+        mirror.sync(OPS, relations=["public.big"])
+        self.fake.tables["public.big"].pop()
+        self.clock.advance(60)
+        with self.assertRaises(MirrorError) as caught:
+            mirror.sync(OPS, relations=["public.big"], budget_seconds=100,
+                        absence_rotation_seconds=100)
+        self.assertEqual(caught.exception.code, "invalid_budget")
+        report = mirror.sync(OPS, relations=["public.big"], budget_seconds=600,
+                             absence_rotation_seconds=300)
+        self.assertEqual(report["absence_rotation"]["keys_missing"], 1)
+        self.assertIsNone(mirror.sync(OPS, relations=["public.big"])["absence_rotation"])
+
     def test_interrupted_scan_resumes_and_marks_nothing_until_complete(self):
         generated_relation(self.fake, "public.big", 9)
         mirror = self.mirror(page_size=3)

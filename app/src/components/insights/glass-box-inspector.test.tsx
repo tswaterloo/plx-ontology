@@ -20,7 +20,6 @@ vi.mock("@/lib/api", () => ({
   saveMemory: vi.fn(),
   forgetMemory: vi.fn(),
   sendNoteFeedback: (...a: unknown[]) => sendNoteFeedbackMock(...a),
-  streamWhy: vi.fn(),
   getMeasureCandidates: vi.fn().mockResolvedValue({ candidates: [], counts: { pending: 0, approved: 0, dismissed: 0 }, total: 0, can_review: true }),
   getObserved: vi.fn().mockResolvedValue({ available: true, days: [], failures: [] }),
   getGaps: vi.fn().mockResolvedValue({ on: true, gaps: [] }),
@@ -199,10 +198,7 @@ describe("Insights Glass-Box Inspector pure helpers", () => {
 });
 
 describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", () => {
-  it("renders formula, dual currency badge, source tables, copyable SQL and underlying rows; no Refresh or second ask inside it", async () => {
-    const writeText = vi.fn().mockResolvedValue(undefined);
-    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
-
+  it("renders formula, dual currency badge, source tables and underlying rows, never the statement (owner 12-09); no Refresh or second ask inside it", async () => {
     render(<GlassBoxInspector advanced item={revenueTile} data={revenueResultFx} headlineValue={180000} />);
 
     expect(screen.getByTestId("glass-box-formula-measure_rev_gb")).toHaveTextContent(
@@ -212,16 +208,14 @@ describe("GlassBoxInspector, DualCurrencyBadge & EmptyChartNotice components", (
     expect(screen.getByTestId("glass-box-currency-measure_rev_gb")).toHaveTextContent("USD");
     expect(screen.getByTestId("glass-box-currency-measure_rev_gb")).toHaveTextContent("CAD");
     expect(screen.getByTestId("glass-box-lineage-measure_rev_gb")).toHaveTextContent("biz.bc_sales_invoices");
-    expect(screen.getByTestId("glass-box-sql-measure_rev_gb")).toHaveTextContent("SELECT month, customer, revenue");
+    expect(screen.queryByTestId("glass-box-sql-measure_rev_gb")).toBeNull();
+    expect(document.body).not.toHaveTextContent("SELECT month, customer");
     expect(screen.getByTestId("glass-box-records-measure_rev_gb")).toHaveTextContent("Northstar Retail");
 
     // the card's Ask about this and the menu's Refresh are the only ones (owner 12-02: no duplicates)
     expect(screen.queryByTestId("glass-box-drill-ask-measure_rev_gb")).toBeNull();
     expect(screen.queryByRole("button", { name: "Refresh" })).toBeNull();
-
-    fireEvent.click(screen.getByTestId("glass-box-copy-sql-measure_rev_gb"));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith(revenueResultFx.sql));
-    expect(screen.getByTestId("glass-box-copy-sql-measure_rev_gb")).toHaveTextContent("Copied");
+    expect(screen.queryByTestId("glass-box-copy-sql-measure_rev_gb")).toBeNull();
   });
 
   it("a reader who is not the owner or a Team reader gets the formula, window, currency and records, never SQL or table names", () => {

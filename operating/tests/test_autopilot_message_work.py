@@ -1,15 +1,18 @@
 """The work a message leaves its reader (``operating.autopilot_message_work``, registry
-``message_work``): only the triage model's reading makes the item, in its own words; on the
-replay fixture's mail. Evidence: isolated-fixture."""
+``message_work``): the model pass's reading makes the item, in its own words (its ``why``);
+a SCRIPTED pass (``ReadingModel``) on the replay fixture's mail. Evidence: isolated-fixture."""
 from __future__ import annotations
 
 import unittest
 
+from datetime import timedelta
+
 from operating import autopilot as ap
-from operating.autopilot_queue import matches
+from operating import autopilot_replay as rp
+from operating import proactive_engine as pe
 from operating.tests import test_autopilot_replay as trp
-from operating.tests.test_autopilot_replay import OURS, REP, SENT, mail
-from operating.tests.test_autopilot_triage import StubTriage as _Stub
+from operating.tests.autopilot_rules_model import ReadingModel as _Stub
+from operating.tests.test_autopilot_replay import DAY, OURS, people
 
 WORK = "process the BOL for today's pickup"
 
@@ -41,7 +44,7 @@ class MessageWork(trp.WaitingOnYou):
                 model = _Stub(kinds)
                 out = self.mail_run(model)
                 want = (n + 3) // 4
-                self.assertEqual(len([m for b in model.sent for m in b]), n)
+                self.assertEqual(sorted(model.asked), sorted(texts[i % 4] for i in range(n)))
                 self.assertEqual(out["prepared_by_autopilot"].get("message_work", 0), want)
                 self.assertEqual(out["prepared_by_autopilot"].get("reply_prep", 0),
                                  (n + 2) // 4)
@@ -57,92 +60,30 @@ class MessageWork(trp.WaitingOnYou):
                     self.assertIn(WORK.split()[1], item["title"].lower())
                     self.assertEqual(prepared["links"][0]["label"], "Open the message")
 
-    def test_no_reading_no_item_and_a_cold_or_copied_reader_gets_none(self):
-        """The item stands on the model's reading alone: with no model (or a failed call)
-        the same mail makes no to-do. Read FYI with work, it still needs a sender the reader
-        knows (a cold sender's 'work' is a pitch) and the reader in To (only copied: the work
-        is the addressee's)."""
-        from operating.tests.test_autopilot_replay import OTHER
-        for case in ("no_model", "failed", "cold", "copied", "known"):
+    def test_no_model_no_item(self):
+        """The item stands on the model's reading alone: with no model the same mail makes
+        no to-do (nothing else decides); read FYI with work named, it does."""
+        for case in ("no_model", "known"):
             with self.subTest(case=case):
                 self.setUp()
-                if case != "cold":
-                    self.correspondent()
-                if case == "copied":
-                    self.sent(mail(self.w, SENT, sender=REP, to=(OTHER,), cc=(OURS,),
-                                   body=self.BOL, subject="BOL", mailbox=ap_box(),
-                                   conversation="copied", n=78_000, hour=10), 10)
-                else:
-                    self.thread(0, ask=self.BOL, earlier=False)
+                self.correspondent()
+                self.thread(0, ask=self.BOL, earlier=False)
                 self.store()
-                if case == "no_model":
-                    out = self.replay()
-                else:
-                    model = _Stub({self.BOL: ("fyi", WORK)})
-                    if case == "failed":
-                        model.fail = "none"
-                        model.__class__ = _Failing
-                    out = self.mail_run(model)
+                out = self.mail_run(None if case == "no_model" else
+                                    _Stub({self.BOL: ("fyi", WORK)}))
                 self.assertEqual(out["prepared_by_autopilot"].get("message_work", 0),
                                  1 if case == "known" else 0, case)
 
-    def test_cardinality_a_message_another_autopilot_prepared_gets_no_second_item(self):
-        """A supplier's date for one PO is the supplier ETA item's: read FYI with work too,
-        it gets no to-do beside it (the registry's ``fallback``). N=1/10/60."""
-        ship = "PO P-{} will ship on Nov 20."
-        for n in (1, 10, 60):
-            with self.subTest(n=n):
-                self.setUp()
-                for i in range(n):
-                    self.supplier_mail(i, ship.format(900 + i), po=self.po(i))
-                self.store()
-                model = _Stub({ship.format(900 + i): ("fyi", "update the PO's expected date")
-                               for i in range(n)})
-                out = self.mail_run(model)
-                made = out["prepared_by_autopilot"]
-                self.assertEqual(made.get("supplier_eta"), n)
-                self.assertEqual(made.get("message_work", 0), 0)
-
-    def test_the_registry_reads_the_work_only_from_a_reading(self):
-        """``triage_work_in`` needs the model's reading of that kind with work named;
-        ``triage_work_none`` (the job autopilot) passes every other message, unread ones
-        too, so the same message never starts two job sessions."""
-        reg = {a["id"]: a for a in ap.load_registry()["autopilots"]}
-        mw, jm = reg["message_work"]["when"], reg["job_message"]["when"]
-        base = {"object_type": "Email", "to_me": True, "addressed_other": False,
-                "side": "supplier"}
-        for reading, mw_want in ((None, False), (("fyi", WORK), True), (("fyi", ""), False),
-                                 (("fyi", "  "), False), (("reply", WORK), False),
-                                 (("automated", WORK), False), (("notice", WORK), False)):
-            with self.subTest(reading=reading):
-                event = dict(base)
-                if reading:
-                    event["triage"], event["triage_work"] = reading
-                self.assertEqual(matches({"triage_work_in": mw["triage_work_in"]}, event),
-                                 mw_want)
-                self.assertEqual(matches({"triage_work_none": jm["triage_work_none"]}, event),
-                                 not mw_want)
-        with self.assertRaises(ap.RegistryInvalid):
-            ap._check_when({"triage_work_in": ["fyi", "maybe"]}, "x")
-        with self.assertRaises(ap.RegistryInvalid):
-            ap._check_when({"triage_work_none": []}, "x")
-
-    def test_an_excluded_sender_is_never_read_and_gets_no_to_do(self):
-        """People first: a mail from someone the exclusion does not clear never reaches the
-        model, so no reading and no to-do (the screen runs before any call), while the same
-        mail from a cleared sender in the same run does."""
-        from operating.tests.test_autopilot_replay import BOSS, OURS_OID
-        self.correspondent()
-        self.thread(0, ask=self.BOL, earlier=False)
-        self.sent(mail(self.w, SENT, sender=BOSS, to=(OURS,), body=self.BOL + " (boss)",
-                       subject="BOL", mailbox=OURS_OID, conversation="barred", n=77_000,
-                       hour=10), 10)
-        self.store()
-        model = _Stub({self.BOL: ("fyi", WORK), self.BOL + " (boss)": ("fyi", WORK)})
-        out = self.mail_run(model)
-        self.assertEqual(out["prepared_by_autopilot"].get("message_work", 0), 1)
-        read = [m["text"] for b in model.sent for m in b]
-        self.assertEqual(read, [self.BOL])
+    def mail_run(self, model):
+        st = pe._Store(self.dir / "s.sqlite", threads=1)
+        try:
+            return rp.replay(st, people(), role=f"person:{OURS}", out=self.dir / "out",
+                             since=DAY, until=DAY + timedelta(days=1), roles={},
+                             config=rp.load_config(), environ={},
+                             end=DAY + timedelta(days=10), probe=lambda: 64.0,
+                             proposer=model)
+        finally:
+            st.close()
 
 
 class Switch(unittest.TestCase):
@@ -167,17 +108,6 @@ for _name in dir(trp.WaitingOnYou):
     if _name.startswith("test") and _name not in MessageWork.__dict__:
         setattr(MessageWork, _name, None)
 del _name
-
-
-class _Failing(_Stub):
-    def __call__(self, batch):
-        self.sent.append([dict(m) for m in batch])
-        return [None] * len(batch)
-
-
-def ap_box() -> str:
-    from operating.tests.test_autopilot_replay import OURS_OID
-    return OURS_OID
 
 
 if __name__ == "__main__":

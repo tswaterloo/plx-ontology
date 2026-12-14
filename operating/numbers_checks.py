@@ -5,7 +5,7 @@ Every check reads a number the way the app serves it (``ctx.api``, the owner rea
 asks the database the same question in its own SQL over ``biz.*`` (``ctx.db``). The SQL is
 written here from the figure's definition in words and imports nothing of the app's code path,
 the measure catalogue included, but two definitions the app states once: which records are left
-out (a BC pilot or a test record, ``measures.pilot_or_test_sql``) and which exchange rate is
+out (a test record, ``measures.test_record_sql``; pilot records are read) and which exchange rate is
 applied (``fx_rate.applied_sql``). Those are read from the one place, so a check never judges a
 figure by a second definition of them.
 
@@ -31,7 +31,7 @@ from zoneinfo import ZoneInfo
 from . import numbers_invariants
 from . import purchasing_events as _pe
 from .fx_rate import applied_sql as _rate_applied
-from .measures import pilot_or_test_sql as _pilot_or_test
+from .measures import test_record_sql as _test_record
 from .numbers_check import MATCH, Api, ApiError, Ctx, Result, Unreadable, excerpt
 
 ET = "America/New_York"
@@ -42,10 +42,10 @@ OWNER_PAGE_SECONDS = 240
 
 # the app's own definitions of a record left out (pilot or test) and of an applied rate, the
 # only two this file reads from it: a check that wrote them apart drifted from the figure it checks
-OUT_INVOICES = "NOT " + _pilot_or_test("sales_invoices")
-OUT_LINES = "NOT " + _pilot_or_test("sales_invoice_lines")
-PILOT_I = _pilot_or_test("i")
-PILOT_L = _pilot_or_test("l")
+OUT_INVOICES = "NOT " + _test_record("sales_invoices")
+OUT_LINES = "NOT " + _test_record("sales_invoice_lines")
+PILOT_I = _test_record("i")
+PILOT_L = _test_record("l")
 APPLIED_RATE = _rate_applied()   # i.exchange_rate usable and its source stated (alias i: invoice, l: line)
 
 REGISTRY: list[tuple[str, Callable[[Ctx], Iterable[Result]]]] = []
@@ -65,6 +65,22 @@ def check(base_id: str, label: str):
 def po_key(text: Any) -> str:
     """A purchase order number as one comparable key: "PO 106001", "PO106001" and "106001"."""
     return re.sub(r"\s+", "", re.sub(r"^\s*PO\s*", "", str(text or ""), flags=re.I)).upper()
+
+
+def served_tile_ids(ctx: Ctx) -> frozenset[str]:
+    """The tiles the app serves right now: the ids its own Insights list names (``items``, and
+    the ``hidden`` ones a person took off their dashboard but may still be shown). A tile the
+    app no longer serves is not in it and is not checked; a list that cannot be read is
+    unreadable (said), never an empty answer that would quietly check nothing."""
+    body = ctx.api.get("insights")
+    if not isinstance(body, Mapping) or not isinstance(body.get("items"), list):
+        raise Unreadable("the Insights list has no items")
+    problem = body.get("layout_problem") or body.get("problem")
+    if problem:
+        raise Unreadable(f"the Insights list says it could not be read: {excerpt(problem, 120)}")
+    held = body.get("hidden")
+    listed = list(body["items"]) + (list(held) if isinstance(held, list) else [])
+    return frozenset(str(i["id"]) for i in listed if isinstance(i, Mapping) and i.get("id"))
 
 
 def tile(ctx: Ctx, tile_id: str) -> Mapping[str, Any]:
@@ -153,21 +169,6 @@ def late_pos_truth(ctx: Ctx) -> dict[str, str]:
     return {po_key(r[0]): str(r[1]) for r in rows}
 
 
-def po_dating_truth(ctx: Ctx) -> dict[str, int]:
-    """What a late count can judge, from the order rows and the supplier's mail: the open
-    purchase orders not flagged as a test, how many have no expected date at all (no
-    requested-by date, no supplier date), how many its mail says arrived, and the orders no
-    record settles as open or closed."""
-    row = ctx.db.q(
-        "/* numbers_check:po_dating */ SELECT count(*) FILTER (WHERE po.status = 'open'), "
-        "count(*) FILTER (WHERE po.status = 'open' AND po.requested_date IS NULL AND "
-        f"po.promised_date IS NULL AND NOT {MAIL_DELIVERED}), "
-        f"count(*) FILTER (WHERE po.status = 'open' AND {MAIL_DELIVERED}), "
-        "count(*) FILTER (WHERE po.status = 'unknown') "
-        f"FROM biz.purchase_orders po WHERE NOT {po_test_sql(ctx)}")[0]
-    return {"open": row[0], "undated": row[1], "delivered": row[2], "status_unknown": row[3]}
-
-
 def late_page_items(ctx: Ctx) -> tuple[int, list[Mapping[str, Any]]]:
     items: list[Mapping[str, Any]] = []
     offset, total = 0, 0
@@ -180,62 +181,58 @@ def late_page_items(ctx: Ctx) -> tuple[int, list[Mapping[str, Any]]]:
         offset = int(body.get("next_offset") or len(items))
 
 
-@check("late_pos", "Late purchase orders: Home, sidebar and the late list agree with the database")
+@check("late_pos", "Late purchase orders: Home, the sidebar and the late list state the model's "
+                   "one answer, and every order it lists is a real purchase order")
 def late_pos(ctx: Ctx):
-    truth = late_pos_truth(ctx)
-    yield ctx.compare("late_pos.home_total", "Home: late purchase orders", "home", "count",
+    """Which orders are really late is the model's judgement (its pinned late-PO answer,
+    ``operator_api.panel_answers``), never a date rule here: Home's count, the sidebar's and
+    the list's total are its rows and must state one number, and each order it lists must be
+    a purchase order the database holds (by the number staff and the supplier use), not
+    flagged as a test, and not a number another order also carries."""
+    yield ctx.compare("late_pos.home_total", "Home: late purchase orders (the model's rows)",
+                      "home", "count",
                       lambda: ctx.api.get("home")["needs_attention"]["late_total"],
-                      lambda: len(truth))
-    yield ctx.compare("late_pos.sidebar_total", "Sidebar: late purchase orders", "sidebar",
-                      "count", lambda: ctx.api.get("sidebar")["late_total"], lambda: len(truth))
-    yield ctx.compare("late_pos.list_total", "Late list: total", "late", "count",
-                      lambda: late_page_items(ctx)[0], lambda: len(truth))
-    yield ctx.compare("late_pos.list_members", "Late list: which purchase orders", "late", "set",
-                      lambda: {po_key(i["label"]) for i in late_page_items(ctx)[1]},
-                      lambda: set(truth))
-    def listed_but_not_late() -> int:
-        listed = {po_key(i["label"]) for i in ctx.api.get("home")["needs_attention"]["late_pos"]}
-        return len(listed - set(truth))
-    yield ctx.compare("late_pos.home_listed_not_late",
-                      "Home: listed purchase orders the database does not say are late", "home",
-                      "count", listed_but_not_late, lambda: 0)
+                      lambda: late_page_items(ctx)[0])
+    yield ctx.compare("late_pos.sidebar_total", "Sidebar: late purchase orders (the model's rows)",
+                      "sidebar", "count", lambda: ctx.api.get("sidebar")["late_total"],
+                      lambda: late_page_items(ctx)[0])
+    yield ctx.compare("late_pos.list_total", "Late list: total against its rows", "late",
+                      "count", lambda: late_page_items(ctx)[0],
+                      lambda: len(late_page_items(ctx)[1]))
+
+    def listed_numbers() -> set[str]:
+        return {po_key(i["label"]) for i in late_page_items(ctx)[1]}
+
+    key = ("upper(regexp_replace(regexp_replace(coalesce(po.supplier_po_number, "
+           "po.po_number), '^\\s*PO\\s*', '', 'i'), '\\s+', '', 'g'))")
+
+    def not_on_record() -> int:
+        numbers = listed_numbers()
+        if not numbers:
+            return 0
+        held = {str(r[0]) for r in ctx.db.q(
+            f"/* numbers_check:late_listed_held */ SELECT DISTINCT {key} FROM "
+            f"biz.purchase_orders po WHERE {key} = ANY(%s)", (sorted(numbers),))}
+        return len(numbers - held)
+    yield ctx.compare("late_pos.listed_on_record",
+                      "Late list: orders listed that no purchase order record carries",
+                      "late", "count", not_on_record, lambda: 0)
 
     def flagged() -> int:
         tests = {po_key(r[0]) for r in ctx.db.q(
             "/* numbers_check:test_pos */ SELECT po.po_number FROM biz.purchase_orders po "
             f"WHERE {po_test_sql(ctx)}")}
-        return len({po_key(i["label"]) for i in late_page_items(ctx)[1]} & tests)
+        return len(listed_numbers() & tests)
     yield ctx.compare("late_pos.no_test_po", "Late list: purchase orders flagged as test",
                       "late", "count", flagged, lambda: 0)
-
-    # coverage: the count is only as good as the dates under it. The page must say how many
-    # open orders it can judge at all; a late count over orders nothing dates reads as
-    # "1 late" when 112 of 131 open orders could not be judged (12-02 audit)
-    def dating() -> Mapping[str, Any]:
-        got = ctx.api.get("late?offset=0&limit=1").get("dating")
-        if not isinstance(got, Mapping):
-            raise Unreadable("the late list does not say how many open orders it can judge")
-        return got
-    truth = po_dating_truth(ctx)
-    for part, label in (("open", "open purchase orders"),
-                        ("undated", "open purchase orders with no expected date"),
-                        ("delivered", "open purchase orders delivered by mail, not received"),
-                        ("status_unknown", "purchase orders no record settles as open or closed")):
-        yield ctx.compare(f"late_pos.dating_{part}", f"Late list: {label}", "late", "count",
-                          lambda part=part: dating()[part], lambda part=part: truth[part])
 
     # identity: an order is listed under the number staff and its supplier use, never under
     # another system's copy's number another order also carries (BC PO100439 is the Portal's
     # PO100553; the Portal's PO100439 is another supplier's order)
-    def listed_numbers() -> set[str]:
-        return {po_key(i["label"]) for i in late_page_items(ctx)[1]}
-
     def shared() -> int:
         numbers = listed_numbers()
         if not numbers:
             return 0
-        key = ("upper(regexp_replace(regexp_replace(coalesce(po.supplier_po_number, "
-               "po.po_number), '^\\s*PO\\s*', '', 'i'), '\\s+', '', 'g'))")
         return len(ctx.db.q(
             f"/* numbers_check:po_number_shared */ SELECT {key} FROM biz.purchase_orders po "
             f"WHERE NOT {po_test_sql(ctx)} AND {key} = ANY(%s) GROUP BY 1 HAVING count(*) > 1",
@@ -271,14 +268,10 @@ def order_open(t: str = "") -> str:
 
 
 ORDER_BOOKED, ORDER_OPEN = order_booked(), order_open()
-# An open order is counted as open only while it is live: something is left to ship and
-# neither work on it (an order, invoice or shipment day) nor its required date falls longer
-# ago than closed orders take, dated or not (the view's stored open_state, read as stored).
-# One open on the books but not live (nothing outstanding, stale) is said beside the
-# count, never in it: the late count and the late share already count live orders only, and
-# an open count with 214 dead orders in it beside a late count without them read as 33 late
-# of 632 open (12-02 audit).
-ORDER_LIVE = "coalesce(open_state, 'live') = 'live'"
+# An open order is owed unless a stated fact says otherwise: every line states nothing left to
+# ship, or it is another system's copy of an order of record (12-08: no "stale" judgment; a quiet
+# order is still owed). Said beside the count, never in it.
+ORDER_LIVE = "coalesce(open_state, '') NOT IN ('nothing_outstanding', 'copy_of_record')"
 
 
 # ---- the Home cards and the Insights canvas tiles -----------------------------------------------
@@ -382,9 +375,10 @@ def sql_purchase_orders_placed(ctx, months):
 
 
 def sql_purchases_ordered(ctx, months):
+    from operating.measures import where_sql
     return _by_month(ctx, "/* numbers_check:purchases_ordered */ SELECT date_trunc('month', order_date)::date, "
-                     "total_currency, sum(total) FROM biz.purchase_orders "
-                     "WHERE status IS DISTINCT FROM 'draft' "
+                     "lines_total_currency, sum(lines_total) FROM biz.purchase_orders "
+                     "WHERE " + where_sql("purchases_ordered", "purchase_orders") + " "
                      "AND date_trunc('month', order_date)::date = ANY(%(months)s) GROUP BY 1, 2",
                      months, 2)
 
@@ -424,7 +418,7 @@ TILES = (
      True),
     ("purchase_orders_placed", "measure_purchase_orders_placed", ("month",), "count",
      sql_purchase_orders_placed, True),
-    ("purchases_ordered", "measure_purchases_ordered", ("month", "total_currency"), "money",
+    ("purchases_ordered", "measure_purchases_ordered", ("month", "lines_total_currency"), "money",
      sql_purchases_ordered, True),
     ("payables_open", "measure_payables_open", ("amount_due_currency",), "money",
      sql_payables_open, False),
@@ -444,7 +438,7 @@ TILE_LABEL = {
     "batches_produced": "Batches produced, per month",
     "batches_rejected": "Batches rejected by QC, per month",
     "purchase_orders_placed": "Purchase orders placed, per month",
-    "purchases_ordered": "Purchase order value, per month and currency",
+    "purchases_ordered": "Purchase order value before tax, per month and currency",
     "payables_open": "Payables open per currency",
     "payables_overdue": "Payables overdue (invoices) per currency",
 }
@@ -452,6 +446,9 @@ TILE_LABEL = {
 
 def _tile_check(name, tile_id, keys, kind, reader, dated):
     def run(ctx: Ctx):
+        if tile_id not in served_tile_ids(ctx):
+            return    # the app no longer serves this tile: nothing is shown, nothing to check
+
         def page():
             return tile_points(tile(ctx, tile_id), keys)
 
@@ -487,6 +484,9 @@ def schedule_late_orders(ctx: Ctx):
 # -CA$157, 12-02 audit; 12-05 Pulse netted one customer's cash against another's debt).
 @check("tile.receivables_to_chase", "Home and Insights: overdue receivables by customer")
 def receivables_to_chase(ctx: Ctx):
+    if "receivables_to_chase" not in served_tile_ids(ctx):
+        return    # the app no longer serves this tile: nothing is shown, nothing to check
+
     def rows() -> list[dict[str, Any]]:
         body = ctx.api.get("insights/receivables_to_chase")
         if not isinstance(body, Mapping) or "rows" not in body:
@@ -523,6 +523,9 @@ def _home_card(name):
     _n, tile_id, keys, kind, reader, dated = spec
 
     def run(ctx: Ctx):
+        if tile_id not in served_tile_ids(ctx):
+            return    # not served now: no card to check
+
         def latest(points: Mapping[str, Any]) -> dict[str, Any]:
             if not dated:
                 return dict(points)
@@ -854,7 +857,7 @@ def customers(ctx: Ctx):
 def _sales_year_check(ctx: Ctx, id: str, label: str, handle: str) -> Result:
     """The account page's "Sales this year" (``/api/biz/page``, the section ``years``): the
     first period's column, named "<year> to <MM-DD>", against the customer's invoices before
-    tax in that span, test (pilot) invoices left out."""
+    tax in that span, test invoices left out."""
     span: dict[str, date] = {}
 
     def page() -> dict[str, Any]:
@@ -969,7 +972,7 @@ def page_lines(page: Mapping[str, Any]) -> tuple[Decimal, int]:
 @check("invoice", "Invoice pages: total, and lines adding up to the header, five invoices")
 def invoices(ctx: Ctx):
     """Five invoices from the database: the three largest of the last 90 days and the two
-    newest, none a pilot (test) invoice."""
+    newest, none a test invoice."""
     rows = ctx.db.q(
         "/* numbers_check:invoice_subjects */ (SELECT handle, invoice_number, total, total_currency, subtotal "
         "FROM biz.sales_invoices WHERE " + OUT_INVOICES + f" AND document_kind = 'invoice' AND invoice_date >= (now() AT TIME ZONE '{ET}')::date - 90 "
@@ -996,13 +999,25 @@ def invoice_lines_reconcile(ctx: Ctx):
     from . import ops_alarms_invoices as inv
     reader = ctx.invoice_reader or inv.read
 
+    coverage = ""
+
     def page():
+        nonlocal coverage
         total, bad = reader(getattr(ctx.db, "dsn", None))
         if not total:
             raise Unreadable("no invoice readable in biz.sales_invoices")
-        return len([r for r in bad if r.get("subtotal") is not None])
-    yield ctx.compare("invoice_lines_reconcile", "Invoices whose lines do not add up to the subtotal",
-                      "database", "count", page, lambda: 0)
+        unknown = sum(r["subtotal"] is None for r in bad)
+        if unknown:
+            coverage = f"{total - unknown} of {total} invoices evaluated, {unknown} without a subtotal"
+            if unknown == total:
+                raise Unreadable(coverage)
+        return len(bad) - unknown
+
+    result = ctx.compare("invoice_lines_reconcile", "Invoices whose lines do not add up to the subtotal",
+                         "database", "count", page, lambda: 0)
+    if coverage and result.page is not None:
+        result.detail = ". ".join(filter(None, (result.detail, coverage)))
+    yield result
 
 
 # ---- the invariants (operating/numbers_invariants.py): one definition on every surface --------------

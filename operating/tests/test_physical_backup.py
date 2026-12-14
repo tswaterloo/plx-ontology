@@ -294,6 +294,63 @@ def write_tar_base(d: Path, start: str, tamper: bool = False) -> None:
                                                     capture_output=True, check=True).stdout)
 
 
+class RestoreRetryTest(unittest.TestCase):
+    """A verified base whose restore test never ran (12-08: no room on sb4ec) is restored by
+    the next cycle even when no new base is due, instead of waiting a week for one."""
+
+    def run_cycle(self, base: dict, disk: dict, result: dict | None = None):
+        from unittest import mock
+        with tempfile.TemporaryDirectory(prefix="plx-physretry-test-") as d:
+            env = pb.Env({"PLX_PHYSBACKUP_STATE": d})
+            restored, marked = [], []
+            inv = {"bases": [base], "wal": {}}
+            with mock.patch.object(env, "inventory", lambda: inv), \
+                    mock.patch.object(env, "db_bytes", lambda: 100), \
+                    mock.patch.object(env, "remote", lambda host, args: marked.append(args)), \
+                    mock.patch.object(pb, "plan", lambda inv, now, p: {
+                        "due": False, "newest_usable": base["name"], "newest_usable_at": None,
+                        "kinds": {base["name"]: "usable"}}), \
+                    mock.patch.object(pb, "guard", lambda *a, **k: {"inventory": {}}), \
+                    mock.patch.object(pb, "backup_disk", lambda inv: disk), \
+                    mock.patch.object(pb, "restore_test", lambda env, name: restored.append(
+                        name) or (result or {"restorable": True, "seconds": 5, "exit": 0})):
+                code = pb.cycle(env, pb.Policy())
+                status = json.loads((Path(d) / "status.json").read_text())
+        return code, restored, marked, status
+
+    def test_untested_base_is_restored_when_no_base_is_due(self):
+        base = {"name": "base-20261208T0435Z", "done": True, "verified": "x", "bytes": 10}
+        code, restored, marked, status = self.run_cycle(base, {"used": 0, "avail": 10_000})
+        self.assertEqual((code, restored), (0, ["base-20261208T0435Z"]))
+        self.assertTrue(marked and marked[0][-1].startswith("restore_ok "))
+        self.assertEqual(status["restore"]["result"], "ok")
+
+    def test_a_tested_base_is_not_restored_again(self):
+        base = {"name": "base-20261208T0435Z", "done": True, "verified": "x", "bytes": 10,
+                "restore_ok": "restore_ok 2026-12-08T09:00:00Z"}
+        code, restored, _, status = self.run_cycle(base, {"used": 0, "avail": 10_000})
+        self.assertEqual((code, restored, status["cycle"]["result"]), (0, [], "not_due"))
+
+    def test_a_failed_restore_names_where_its_server_log_was_kept(self):
+        base = {"name": "base-20261208T0435Z", "done": True, "verified": "x", "bytes": 10}
+        failed = {"restorable": False, "problems": ["not_promoted"], "exit": 1,
+                  "log": "sb4ec:~/plx-backup/restore-test-failed.pg.log"}
+        code, restored, marked, status = self.run_cycle(base, {"used": 0, "avail": 10_000},
+                                                        failed)
+        self.assertEqual(code, 1)
+        self.assertEqual(status["restore"]["result"], "failed")
+        self.assertEqual(status["restore"]["problems"], ["not_promoted"])
+        self.assertEqual(status["restore"]["log"], failed["log"])
+        self.assertTrue(marked and "not_promoted" in marked[0][-1])
+
+    def test_still_no_room_fails_and_says_so(self):
+        base = {"name": "base-20261208T0435Z", "done": True, "verified": "x", "bytes": 10}
+        code, restored, _, status = self.run_cycle(base, {"used": 900, "avail": 150})
+        self.assertEqual((code, restored), (1, []))
+        self.assertEqual(status["restore"]["result"], "no_room")
+        self.assertIn("no_room", status["cycle"]["detail"])
+
+
 @unittest.skipUnless(shutil.which("zstd"), "zstd not installed")
 class LifecycleTest(unittest.TestCase):
     """Verify, guard and prune on a backup root in a temporary HOME."""
@@ -457,12 +514,15 @@ class LifecycleTest(unittest.TestCase):
         (self.root / "base-20261201T1700Z.log").write_text(
             f"done\nstart_wal {old[2]}\nverified 2026-12-01T18:00:00Z\n")
         self.env.state.mkdir(parents=True)
+        # the root is a temporary folder, so "the backup disk" is the test host's own: no
+        # disk bound here (12-10: the test failed on s7d3d, 94% used, and passed on the box)
+        policy = pb.Policy(keep=1, limit_pct=100.0)
         with open(self.env.state / "cycle.lock", "w") as lk:
             fcntl.flock(lk, fcntl.LOCK_EX)
-            rc = pb.guard_command(self.env, pb.Policy(keep=1))
+            rc = pb.guard_command(self.env, policy)
             self.assertTrue(ob.is_dir())   # nothing removed while the cycle runs
         self.assertEqual(rc, 0)
-        pb.guard_command(self.env, pb.Policy(keep=1))
+        pb.guard_command(self.env, policy)
         self.assertFalse(ob.exists())
 
 

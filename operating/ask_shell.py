@@ -15,6 +15,17 @@ SESSION'S PERSON. The sandbox (``argv``):
 - ``/work`` and ``/tmp`` are tmpfs of their own, capped (``WORK_ENV``, ``TMP_ENV``): nothing the
   sandbox writes reaches the host's disk, and a command's output is kept in ``/work/.plx/out``
   up to ``OUT_ENV`` a stream (past it counted, not kept, and said);
+- seeing what it made (``plx-look``, ``plx-show``): the fonts (``/etc/fonts``) and
+  LibreOffice's own configuration (``/etc/libreoffice``), read-only, so it and poppler draw
+  text; the pictures a command asks to
+  show come back with its answer and reach the model as images (``_pictures``,
+  ``operating.page_images``: a large one in parts);
+- giving what it made (``plx-give``): the one way a file leaves the sandbox. The runner lists
+  the files a command gave; the host reads each one out in pieces into a 0700 folder of its own
+  directory (``Workspace._give``), hands them to the session's app through its channel
+  (``local_channel.GIVE_TOOL``: ``operator_api.file_build.give``, the keeping plx.build_file
+  uses, for the session's person only) and removes them; the command's result says what was
+  kept (``kept``, which the answer lists to download) or why not (``not_kept``);
 - an empty environment (``--clearenv``: no secret, ticket, DSN or key reaches it), uid
   ``nobody``, every capability dropped, its own user/mount/PID/IPC/network namespaces (the only
   types the API unit allows, ``deploy/ask-shell``), no file descriptor of the host;
@@ -34,8 +45,10 @@ can be read or changed from it. ``psql``/``plx-sql`` and python's ``plx.sql`` se
 statement to the broker, which runs it through ``plx.sql`` itself as the person (the same
 checks, door, finance markings, standby route and runaway ceiling: ``dispatch`` is the
 session host's own tool call) and streams back every row of the result plx.sql kept;
-``plx-search`` and ``plx-read`` are ``plx.search`` and ``plx.open`` the same way. Permissions
-are therefore exactly plx.sql's, by construction.
+``plx-search`` and ``plx-read`` are ``plx.search`` and ``plx.open`` the same way, and
+``plx-source`` / ``plx.source`` the captured source rows themselves (``operating.source_rows``:
+every captured table and column, through the person's door for raw rows). Permissions are
+therefore exactly those tools', by construction.
 
 Host side, a session keeps only a small directory (``DIR_ENV``: socket, passwd, filter, its
 owner's pid); one left by a killed host is removed by the next workspace made there
@@ -98,8 +111,16 @@ SHOWN_CHARS = 120_000
 ROWS_PER_REPLY = 2000
 # one request line from the sandbox (a statement, search words, a handle): host memory
 REQUEST_BYTES = 8 << 20
-# the broker's own tools: exactly the Ask's read tools, nothing else (fail closed)
-BROKERED = ("plx.sql", "plx.search", "plx.open")
+# the broker's own tools: exactly the Ask's read tools, nothing else (fail closed): the
+# session host's reads, its live source reads (``source_live``) and the session's own app
+# tools the workspace may call (``local_channel.SHELL_TOOLS``: the data notebook, answered by
+# the session's gate as the model's own call is)
+BROKERED = ("plx.sql", "plx.search", "plx.open", "plx.source", "plx.live", "plx.notes")
+# the session's reads a notebook call carries (set by the broker only; the sandbox's own is
+# dropped): the plx.sql results this workspace produced, as tool-call events
+READS_KEY = "@reads"
+# a result's images: sent to the model as image content beside its text, never in the text
+IMAGES_KEY = "_image_blocks"
 
 DESCRIPTION = (
     "A bash shell in this question's own workspace: python3 with the installed analysis "
@@ -109,10 +130,28 @@ DESCRIPTION = (
     "in python, `import plx; plx.sql(\"<SELECT>\")` returns every row (a pandas DataFrame "
     "when pandas is installed; money as Decimal), and `plx.search(...)`, `plx.open(...)` are "
     "plx.search and plx.open; `plx-search \"<words>\"` and `plx-read <handle>` from the "
-    "shell. Files written under /work stay for the rest of this question. No internet. "
+    "shell. What each source system holds, as captured (every table and column each connector "
+    "read, with capture times, beside the cleaned views): `plx-source --list`, `plx-source "
+    "<relation> [--where JSON] [--csv|--json]`, `plx-source --load <file.db> <relation>...` "
+    "(into a SQLite file for any SQL), and in python `plx.sources()` and "
+    "`plx.source(\"<relation>\", where=[[column, op, value]])` (every row; a column this person "
+    "may not see is left out and named in @withheld). When a capture lags, the source itself, "
+    "read now through the same door (no key reaches this workspace): `plx-live portal "
+    "<relation> [--where JSON]`, `plx-live mail|sharepoint|bc [--args JSON]`, `plx-live read "
+    "<handle>` and `plx.live(...)`. For the owner, psql/plx.sql also read every business schema "
+    "itself by its qualified name (ontology, search, assist, biz, insights, memory, templates, "
+    "plx_meta; `\\d <schema>` lists one). The data notebook: `plx-notes read [words]`, "
+    "`plx-notes add \"<fact>\" sql://<id>...`, `plx-notes check <id> true|false sql://<id>...` "
+    "and `plx.notes(...)`, the same rules as plx.notes. Files written under /work stay for the rest of this question. No internet. "
     "Output that does not fit the reply is kept under /work/.plx/out (read it with "
-    "head/sed/grep). Each command is a new shell (cd and variables do not carry over; files "
-    "do). Protection of the machine only: /work holds {work}, /tmp {tmp}, one command's "
+    "head/sed/grep). Files you make here reach the person only when you give them: `plx-give "
+    "<file>...` keeps each file for them as it is (the result lists what was kept, or why "
+    "not) and the app shows it under your answer to download. Each command is a new shell (cd and variables do not carry over; files "
+    "do). To see a file as the person would (a workbook, document, deck, PDF, page or chart "
+    "you made, or theirs): `plx-look <file> [--pages 1,3-5] [--parts 1-4] [--dpi N]` "
+    "renders it (a spreadsheet: each sheet whole, as on screen) and shows you its pages as "
+    "images (an HTML page: plx.build_file runs and shows it); `plx-show <picture>... [--parts ..]` shows any picture in /work. "
+    "Protection of the machine only: /work holds {work}, /tmp {tmp}, one command's "
     "output is kept up to {out} a stream, one process may use {memory} of memory, at most "
     "{processes} processes.")
 
@@ -284,6 +323,9 @@ def argv(inner: list[str], plx_dir: Path, etc_dir: Path, seccomp_fd: int) -> lis
            "--ro-bind-try", "/etc/ld.so.cache", "/etc/ld.so.cache",
            "--ro-bind-try", "/etc/localtime", "/etc/localtime",
            "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
+           # fonts for drawing pages (plx-look): configuration only, no secret
+           "--ro-bind-try", "/etc/fonts", "/etc/fonts",
+           "--ro-bind-try", "/etc/libreoffice", "/etc/libreoffice",
            "--ro-bind", str(CLIENT_DIR), "/opt/plx",
            "--ro-bind", str(plx_dir), "/plx",
            "--chdir", "/work"]
@@ -303,6 +345,40 @@ def argv(inner: list[str], plx_dir: Path, etc_dir: Path, seccomp_fd: int) -> lis
     return out + ["--", "/usr/bin/prlimit", f"--nproc={limit_proc}:{limit_proc}",
                   f"--as={limit_as}:{limit_as}", f"--fsize={limit_file}:{limit_file}",
                   "--", *inner]
+
+
+def _pictures(shown: list[Any]) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """What the runner sent of the pictures a command asked to show: what to say of each
+    and the image blocks the model is shown (``page_images``: a large one in parts)."""
+    from operating import page_images
+    said, blocks = [], []
+    for item in shown:
+        if not isinstance(item, Mapping):
+            continue
+        one: dict[str, Any] = {"picture": item.get("path")}
+        if item.get("why") or not isinstance(item.get("data"), str):
+            one["not_shown"] = item.get("why") or "nothing was sent"
+            said.append(one)
+            continue
+        try:
+            data = base64.b64decode(item["data"], validate=True)
+        except ValueError:
+            one["not_shown"] = "unreadable"
+            said.append(one)
+            continue
+        asked = [int(p) for p in item.get("parts") or [] if isinstance(p, int)]
+        got = page_images.parts(data, asked or list(range(1, page_images.LOOK + 1)))
+        blocks += got.blocks
+        one["images"] = len(got.blocks)
+        if got.count > 1:
+            one["parts"] = got.count
+            one["rows_by_columns"] = list(got.grid)
+            one["shown_parts"] = [p for p in (asked or range(1, page_images.LOOK + 1))
+                                  if p <= got.count]
+        if got.why:
+            one["not_shown"] = got.why
+        said.append(one)
+    return said, blocks
 
 
 RUNNER = ["/usr/bin/python3", "-I", "-S", "/opt/plx/lib/plx_runner.py"]
@@ -459,6 +535,9 @@ class Broker:
         self._mine: set[str] = set()
         self._lock = threading.Lock()
         self.calls: list[dict[str, Any]] = []   # what the sandbox read (said with each command)
+        # the plx.sql results this workspace produced, as the session's tool-call events (a
+        # notebook note's evidence names them, ``operator_api.notebook``)
+        self.reads: list[dict[str, Any]] = []
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(self.path))
         os.chmod(self.path, 0o600)
@@ -527,7 +606,11 @@ class Broker:
         return {"ok": False, "error": "unknown_op"}
 
     def _call(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        from operating import local_channel
         from operating import ontology_tools_sql as sqlt
+        args = {k: v for k, v in args.items() if k != READS_KEY}
+        if name in local_channel.SHELL_TOOLS:
+            args[READS_KEY] = list(self.reads)
         try:
             built = self.dispatch(name, dict(args))
         except Exception as exc:  # noqa: BLE001 - the refusal goes back to the command, said
@@ -537,7 +620,7 @@ class Broker:
         route, why = sqlt.last_route()
         if not isinstance(built, dict):
             return {"ok": False, "error": "tool_result_unreadable"}
-        if "error" in built and name == "plx.sql":
+        if "error" in built and name in ("plx.sql", "plx.source", "plx.live"):
             self.calls.append({"tool": name, "error": built.get("error")})
             return {"ok": False, "error": "refused", "detail": built["error"]}
         if name != "plx.sql" or not isinstance(built.get("result"), str):
@@ -563,6 +646,11 @@ class Broker:
                "meta": meta}
         self.calls.append({"tool": name, "result": built["result"], "rows": len(rows),
                            "read_from": route, "withheld": bool(out["withheld"])})
+        self.reads.append({"type": "tool_call", "name": name, "is_error": False,
+                           "arguments": {k: v for k, v in args.items() if k != READS_KEY},
+                           "result": {k: built[k] for k in ("result", "columns", "profile",
+                                                            "views", "withheld", "partial",
+                                                            "measure") if k in built}})
         return out
 
     def _kept(self, rid: str) -> Optional[Mapping[str, Any]]:
@@ -601,7 +689,8 @@ class Workspace:
     def __init__(self, dispatch: Callable[[str, dict[str, Any]], Any], *,
                  base: Optional[Path] = None,
                  results: Optional[Callable[[str], Optional[Mapping[str, Any]]]] = None,
-                 session_seconds: Optional[float] = None) -> None:
+                 session_seconds: Optional[float] = None,
+                 give: Optional[Callable[[list[dict[str, Any]]], Any]] = None) -> None:
         base = Path(base or os.environ.get(DIR_ENV) or tempfile.gettempdir())
         base.mkdir(parents=True, exist_ok=True)
         sweep(base)
@@ -614,6 +703,10 @@ class Workspace:
             from operating import runaway
             session_seconds = runaway.session_seconds()
         self.session_seconds = float(session_seconds)
+        # the files a command gave the person (``plx-give``), read out of the sandbox into a
+        # private folder of this workspace and handed to the session's app to keep for the
+        # person (``_give``); None: this host has no app session to give them to (said)
+        self.give = give
         self._n = 0
         self._child: Optional[subprocess.Popen] = None
         self._buf = bytearray()
@@ -715,12 +808,101 @@ class Workspace:
                 result[f"{stream}_kept"] = {"file": got["file"], "bytes": got["bytes"],
                                             "kept_bytes": kept, "shown_bytes": shown,
                                             "note": note}
+        if reply.get("show"):
+            result["shown"], images = _pictures(reply["show"])
+            if images:
+                result[IMAGES_KEY] = images
+        if reply.get("give"):
+            result.update(self._give(reply["give"], started + self.session_seconds))
         reads = self.broker.calls[reads_before:]
         if reads:
             result["reads"] = reads
         if notes:
             result["notes"] = notes
         return result
+
+    def _give(self, asked: list[Any], deadline: float) -> dict[str, Any]:
+        """The files the command gave (``plx-give``): each read out of the sandbox whole, in
+        pieces (the runner's ``read``), into a 0700 folder of this workspace's own host
+        directory, handed to ``give`` (the session's app keeps each for the person, the same
+        keeping as plx.build_file) and removed. ``kept``: what the person got (each with its
+        download link, shown under the answer); ``not_kept``: every file that was not, and
+        why, for the model to say."""
+        refused = [f"{a.get('path') or 'a file'}: {a['why']}" for a in asked
+                   if isinstance(a, Mapping) and a.get("why")]
+        wanted = [a for a in asked if isinstance(a, Mapping) and not a.get("why")
+                  and isinstance(a.get("path"), str) and isinstance(a.get("name"), str)]
+        kept: list[Any] = []
+        if wanted and self.give is None:
+            refused += [f"{a['path']}: this workspace has no app session to give files to"
+                        for a in wanted]
+            wanted = []
+        folder = Path(tempfile.mkdtemp(prefix="give-", dir=self.root))
+        os.chmod(folder, 0o700)
+        try:
+            files = []
+            for n, item in enumerate(wanted):
+                target = folder / str(n)
+                why = self._read_out(item["path"], target, deadline)
+                if why:
+                    refused.append(f"{item['path']}: {why}")
+                    continue
+                files.append({"name": item["name"], "path": str(target),
+                              "size": target.stat().st_size})
+            if files:
+                try:
+                    got = self.give(files)
+                except Exception as exc:  # noqa: BLE001 - said to the model, never silent
+                    _LOG.warning(json.dumps({"ask_shell_give_failed": type(exc).__name__}))
+                    got = {"kept": [], "not_kept": "the app did not keep them "
+                           f"({type(exc).__name__})"}
+                if not isinstance(got, Mapping):
+                    got = {"kept": [], "not_kept": "the app's answer was unreadable"}
+                if got.get("ok") is False:   # the session's channel said why (not reached)
+                    got = {"kept": [], "not_kept": str(got.get("message") or got.get("error")
+                                                       or "the app did not answer")}
+                kept = [k for k in got.get("kept") or () if isinstance(k, Mapping)]
+                if got.get("not_kept"):
+                    refused.append(str(got["not_kept"]))
+        finally:
+            shutil.rmtree(folder, ignore_errors=True)
+        out: dict[str, Any] = {"kept": kept}
+        if refused:
+            _LOG.warning(json.dumps({"ask_shell_not_given": len(refused)}))
+            out["not_kept"] = ("Not given to the person (nothing of these reached them; say "
+                               "so, never that they have it): " + "; ".join(refused))
+        elif kept:
+            out["note"] = ("Kept for them only: the app shows each file under your answer: "
+                           "say what it holds, never its link.")
+        return out
+
+    def _read_out(self, path: str, target: Path, deadline: float) -> str:
+        """``path`` of the sandbox copied whole to ``target`` (0600), piece by piece; why
+        not ("" when copied)."""
+        offset = 0
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            while True:
+                if self._child is None:
+                    return "the workspace's sandbox ended"
+                try:
+                    self._child.stdin.write(json.dumps({"read": path, "offset": offset})
+                                            .encode() + b"\n")
+                    self._child.stdin.flush()
+                    piece, stopped = self._reply(deadline)
+                except (BrokenPipeError, OSError) as exc:
+                    piece, stopped = None, (f"the workspace's sandbox ended "
+                                            f"({type(exc).__name__})")
+                if piece is None:
+                    self._stop()   # the next command starts a new workspace (said there)
+                    return stopped or "the workspace's sandbox ended"
+                if piece.get("why") or "data" not in piece:
+                    return str(piece.get("why") or "the runner sent no data")
+                data = base64.b64decode(piece["data"])
+                fh.write(data)
+                offset += len(data)
+                if piece.get("eof"):
+                    return ""
 
     def _reply(self, deadline: float) -> tuple[Optional[dict[str, Any]], Optional[str]]:
         """The runner's answer line, or (None, why) at the session's runaway ceiling or when

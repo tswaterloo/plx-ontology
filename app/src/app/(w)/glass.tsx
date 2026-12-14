@@ -1001,12 +1001,14 @@ export function SlideSeg<T extends string>({
   label: string;
   small?: boolean;
 }) {
-  const segRef = useRef<HTMLDivElement | null>(null);
+  // the control's own element, followed as it changes: the library can swap the node it
+  // renders after the first layout, and the width must go on the node that is shown
+  const [segNode, setSegNode] = useState<HTMLDivElement | null>(null);
   const maxChars = options.reduce((m, [, text]) => Math.max(m, text.length), 0);
   const idealWidthPx = Math.max(small ? 72 : 88, Math.ceil(maxChars * (small ? 7.2 : 8.2) + (small ? 22 : 28)));
 
   useLayoutEffect(() => {
-    const el = segRef.current;
+    const el = segNode;
     if (!el) return;
     const syncWidth = () => {
       const parent = el.parentElement?.parentElement ?? el.parentElement;
@@ -1022,8 +1024,12 @@ export function SlideSeg<T extends string>({
     if (typeof ResizeObserver === "undefined" || !el.parentElement) return;
     const ro = new ResizeObserver(syncWidth);
     ro.observe(el.parentElement);
+    // the width is read from the grandparent: follow it too, or a first measure taken while
+    // the page is still laying out (a fast load) is never corrected
+    const measured = el.parentElement.parentElement;
+    if (measured) ro.observe(measured);
     return () => ro.disconnect();
-  }, [idealWidthPx, options.length]);
+  }, [segNode, idealWidthPx, options.length]);
 
   const items = useMemo(
     () => options.map(([v, l]) => ({ value: v, label: l })),
@@ -1032,7 +1038,7 @@ export function SlideSeg<T extends string>({
 
   return (
     <SegmentedControl
-      ref={segRef}
+      ref={setSegNode}
       aria-label={label}
       size={small ? "sm" : "md"}
       value={value}

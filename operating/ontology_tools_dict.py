@@ -8,7 +8,11 @@ guarded ``records`` / ``record_links`` views (no keyword lists, no shape guessin
 this module's fixed statements as the internal role (``scoped_read(..., raw=True)``): the
 raw relations are no view a model's statement reads (``sql_views.RAW``), so a type's
 ``tables`` names only the curated, communications or other_records views holding it (none:
-plx.search and plx.open reach its records)."""
+plx.search and plx.open reach its records). A ``Rel*`` type read from its source table's own
+rows (``operating.rel_rows``: its mirror rows in ``records`` go) counts that table's rows as
+the source copy holds them (``raw_sources`` catalog: rows the source no longer holds
+included, said in the scope line) and lists its declared links found on read, without a
+count (none is kept)."""
 from __future__ import annotations
 
 import json
@@ -151,7 +155,9 @@ def type_keys(entry: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _link_sort_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
-    return (-int(item["count"]), str(item["direction"]), str(item["link_type"] or ""),
+    count = item["count"]
+    return (-(int(count) if count is not None else -1), str(item["direction"]),
+            str(item["link_type"] or ""),
             str(item["other_type"] or ""), str(item["tier"] or ""))
 
 
@@ -162,6 +168,9 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
     from operating import ontology_tools_sql as sql_mod
     started = time.monotonic()
     door = sql_mod.Door(sql_mod.reader_grant(scope, full=tool._full(actor)))
+    from operating import rel_rows
+    cat = rel_rows.catalog()
+    raw_types = cat.rel_types()
 
     def work(pg: Any) -> tuple[list[dict[str, Any]], dict[str, int],
                                dict[str, list[dict[str, Any]]], dict[str, Any]]:
@@ -177,14 +186,15 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
         entries = [dict(zip(cols, r)) for r in cur.fetchall()]
         counts: dict[str, int] = {}
         if pg.execute("SELECT to_regclass('records')").fetchone()[0] is not None:
-            for t, n in pg.execute("SELECT type, count(*) FROM records GROUP BY 1").fetchall():
+            for t, n in pg.execute("SELECT type, count(*) FROM records WHERE type <> ALL(%s) "
+                                   "GROUP BY 1", (sorted(raw_types),)).fetchall():
                 counts[str(t)] = int(n)
         links_by: dict[str, list[dict[str, Any]]] = {}
         if pg.execute("SELECT to_regclass('record_links')").fetchone()[0] is not None:
             lrows = pg.execute(
                 "SELECT from_type, link_type, to_type, tier, count(*) AS n "
-                "FROM record_links GROUP BY 1, 2, 3, 4"
-            ).fetchall()
+                "FROM record_links WHERE link_type <> ALL(%s) GROUP BY 1, 2, 3, 4",
+                (sorted(cat.link_types),)).fetchall()
             for ft, lt, tt, tier, n in lrows:
                 cnt = int(n)
                 links_by.setdefault(str(ft), []).append(
@@ -193,8 +203,13 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
                 links_by.setdefault(str(tt), []).append(
                     {"direction": "in", "link_type": lt, "other_type": ft,
                      "tier": tier, "count": cnt})
-            for items in links_by.values():
-                items.sort(key=_link_sort_key)
+        for r in cat.rules:   # declared, found on read (``rel_rows``): no count is kept
+            for t, d, other in ((r.frm.type, "out", r.to.type), (r.to.type, "in", r.frm.type)):
+                links_by.setdefault(t, []).append(
+                    {"direction": d, "link_type": r.link_type, "other_type": other,
+                     "tier": r.tier, "count": None})
+        for items in links_by.values():
+            items.sort(key=_link_sort_key)
         read_at = sql_mod.data_as_of(pg)
         return entries, counts, links_by, read_at
 
@@ -210,6 +225,10 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
         except sql_mod._NoSlot:
             time.sleep(sql_mod.FULL_COSTLY_POLL_SECONDS)
 
+    # a Rel* type's records: its source table's rows as the copy holds them, for a reader the
+    # table is open to (the door plx.sql reads it by); any other reader counts none
+    raw_rows, unread = _raw_rows(tool, conn, actor, cat)
+    counts.update(raw_rows)
     rows: list[list[Any]] = []
     for entry in entries:
         info = type_keys(entry)
@@ -243,5 +262,31 @@ def all_types(tool: Any, conn: Any, scope: Any, actor: Any) -> dict[str, Any]:
     out = tool._present("describe dictionary", got, actor, started)
     out["scope"] = (f"dictionary: {len(rows)} record types with date_key, amount_key, "
                     f"party_key and links_with_counts as this reader may read them; "
+                    f"{len(raw_types)} Rel* types are read from their source tables' rows "
+                    "(records = the rows their source copy holds, rows the source no longer "
+                    "holds included; their declared links are found on read, count null"
+                    + (f"; the source copies cannot be read ({unread}): counted 0" if unread
+                       else "") + "); "
                     f"{len(out.get('rows') or ())} of {len(rows)} rows shown")
     return out
+
+
+def _raw_rows(tool: Any, conn: Any, actor: Any, cat: Any
+              ) -> tuple[dict[str, int], str | None]:
+    """({Rel* type read from the raw rows: its source copy's row count}, 0 for a table this
+    reader's door does not open (``raw_sources.reader_settings``); why none could be read)."""
+    from operating.pg import raw_sources
+    try:
+        known = tool._raw_catalog(conn)
+    except raw_sources.SyncError as exc:
+        # a fallback, said: every Rel* type counts 0 and the scope line says why
+        _LOG.warning("dictionary: the source copies' catalog cannot be read: %s", exc)
+        return {}, str(exc)
+    views = {b.type: b.view for b in cat.bindings.values() if b.rel}
+    wanted = {v: known[v] for v in views.values() if v in known}
+    refused: dict[str, str] = {}
+    if wanted:
+        _settings, refused = raw_sources.reader_settings(
+            tool._raw_door(actor, known), wanted, tool.raw_state_dirs)
+    return {t: (int(known[v]["rows"]) if v in known and v not in refused else 0)
+            for t, v in views.items()}, None

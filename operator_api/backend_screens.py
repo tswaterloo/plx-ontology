@@ -11,7 +11,6 @@ import secrets
 import threading
 import time
 import datetime as dt
-from datetime import date
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
@@ -26,7 +25,6 @@ from types import SimpleNamespace
 from .briefs import BriefsMixin
 from .team_view import TeamViewMixin
 from .auth import Reader
-from .test_records import hidden_words
 from .serving import (
     _iso_now, access_label, HOST_READ_SCHEMES, LATE_LIST_LIMIT, object_url, READ_TIMEOUT_SECONDS,
     SAME_NAME_ROWS, WARM_LATE_PAGES
@@ -35,8 +33,7 @@ from .serving import (
 # the slow sections of a late purchase order's page read ahead after its trail, in page order
 LATE_SECTIONS_AHEAD = ("late", "people", "landed_cost")
 WARM_OPEN_PAGES = 12   # open orders beyond the late ones whose slow sections are read ahead
-from .answers import (LATE_RULE, aged_to_today, attention_items, late_rule_behind, normalize,
-                      without_tests)
+from .answers import normalize
 from .suggest import projection_suggest, sublabel_tell
 from .briefing_view import alert_playbook_of
 from .page_parts import source_payload, source_records, source_view
@@ -137,17 +134,6 @@ class _Unread(errors.UserFacing):
         self.page = page
 
 
-def weekly_key(week: Optional[date], today: Optional[date] = None) -> str:
-    """The Monday of the week a weekly review is of, as its kept copy is keyed: the page asks
-    for last week's Monday by date and the warm-up for "last week" (no date), one review. A day
-    inside a week is that week's. (Keyed apart they were never one copy: every visit read the
-    review cold, 46 s p50 over 6 h.)"""
-    from datetime import timedelta
-    from operating import briefs as br
-    today = today or date.today()
-    return (br.week_of(week) if week else br.week_of(today) - timedelta(days=7)).isoformat()
-
-
 class ScreensMixin:
     """Screens, briefing, record pages and feedback."""
 
@@ -214,19 +200,6 @@ class ScreensMixin:
                 as_of=_iso_now(), total=0, sent=0, writes=0, reading=True))
 
     def team_view(self, reader: Reader) -> m.TeamView:
-        # Team dashboard pairs /api/team with /api/insights/planner_open: start warming
-        # planner_open at urgent priority right away so it does not cold-miss with 425.
-        if callable(getattr(self, "_insight_keeper", None)):
-            try:
-                from .insights import BUILTIN_REF
-                keeper = self._insight_keeper()
-                try:
-                    keeper.ahead(reader, [BUILTIN_REF + "planner_open"], urgent=True)
-                except TypeError:
-                    keeper.ahead(reader, [BUILTIN_REF + "planner_open"])
-            except Exception as exc:  # noqa: BLE001 - warming is best-effort, logged
-                import logging
-                logging.getLogger("operator_api.warm").debug("planner_open warm skipped: %s", type(exc).__name__)
         # who it names is part of the access state (``_screen_access``), the activity
         # snapshot and the gap inbox's open rows its inputs
         return self._serving(reader, ("team",), lambda: TeamViewMixin.team_view(
@@ -308,47 +281,10 @@ class ScreensMixin:
                              self._screen_inputs(
                                  extra=lambda: _follow_up_stamp(self.state_dir)))
 
-    def weekly_review(self, reader: Reader, week: Optional[date], *,
-                      ahead: bool = False) -> m.Brief:
-        from .briefs import LATE_ROWS, WEEKLY_FILE, late_from_home
-        from . import weekly_cache
-        got = self._serving(reader, ("weekly", weekly_key(week)),
-                            lambda: BriefsMixin.weekly_review(self, reader, week, ahead=ahead),
-                            self._screen_inputs(files=(
-                                self.data_dir / WEEKLY_FILE if self.data_dir else None,)),
-                            reading=lambda: BriefsMixin.weekly_reading(self, reader, week))
-        if not getattr(got, "reading", False):
-            weekly_cache.clear_began(self, reader.key, week)
-            if callable(getattr(self, "late_list", None)):
-                # Always reconcile the "Late purchase orders (open now)" section against the
-                # reader's live late list even when `_serving` returned a cached weekly review
-                # from an earlier day so `days late` matches Home, /late, /records, and /po/*.
-                return late_from_home(got, lambda: self.late_list(reader, limit=LATE_ROWS))
-        return got
-
-    def _warm_home_list_tiles(self, reader: Reader) -> None:
-        """Home pairs /api/home/needs with /api/insights/receivables_to_chase and
-        /api/insights/customers_waiting: warm them at urgent priority right away so Home
-        does not cold-miss with 425 console errors."""
-        if not callable(getattr(self, "_insight_keeper", None)):
-            return
-        try:
-            from .insights import BUILTIN_REF
-            keeper = self._insight_keeper()
-            refs = [BUILTIN_REF + "receivables_to_chase", BUILTIN_REF + "customers_waiting"]
-            try:
-                keeper.ahead(reader, refs, urgent=True)
-            except TypeError:
-                keeper.ahead(reader, refs)
-        except Exception as exc:  # noqa: BLE001 - warming is best-effort, logged
-            import logging
-            logging.getLogger("operator_api.warm").debug("home list tiles warm skipped: %s", type(exc).__name__)
-
     def home_needs(self, reader: Reader, feedback_store: Any = None) -> m.HomeNeeds:
         """Home's unified Needs-you payload (``operator_api.home_needs``), kept per reader as a
         main screen: served immediately from the last-good cache and refreshed in the background
         when the hour, alerts, Assist cycle, autopilot state, feedback store, or gap list moves."""
-        self._warm_home_list_tiles(reader)
         from operating import gap_list
         from . import home_needs
         feedback_store = feedback_store or getattr(self, "feedback_store", None)
@@ -391,43 +327,69 @@ class ScreensMixin:
             return unread.page
 
     def home(self, reader: Reader) -> m.Home:
-        from . import page_sql
         # read ahead for the reader on every Home visit off the request thread so /api/home
         # never stalls synchronously on warm-up or Ask session prep
         self._dispatch_sidebar_warm(reader)
-        self._warm_home_list_tiles(reader)
-        if page_sql.alerts_on():
-            return self._home_alerts(reader)
-        if page_sql.on("purchase_order"):
-            return self._home_door(reader)
         return self._home_served(reader)
 
-    def _home_door(self, reader: Reader) -> m.Home:
-        """Home's late purchase orders through the read door (``page_sql``, switch
-        ``PLX_PAGES_DOOR``): the count and the longest late of them, read as the reader
-        in one transaction. At-risk items wait for the alerts table (none listed here).
-        A failed read says unavailable, never "no late POs"."""
+    def _home_served(self, reader: Reader) -> m.Home:
+        """Home with no read ahead started (the warm-up's own read): its late purchase orders
+        are the model's pinned answer (``_with_panel_late``, read on every visit: asking
+        again moves it at once), its at-risk lines the reader's own model alerts under
+        ``PLX_ALERTS_SQL`` (``_home_alerts``), none otherwise. No rule decides what is late."""
         from . import page_sql
+        if page_sql.alerts_on():
+            return self._with_panel_late(reader, self._home_alerts(reader))
         with self._lock:
             recent = list(self._recent.get(reader.key, []))
+        return self._with_panel_late(reader, m.Home(
+            greeting_name=reader.display_name.split(" ")[0], examples=list(HOME_EXAMPLES),
+            needs_attention=m.NeedsAttention(status="read"), recent_questions=recent,
+            freshness=self.freshness()))
+
+    def _with_panel_late(self, reader: Reader, home: m.Home) -> m.Home:
+        """``home`` with its late purchase orders from the model's pinned late-PO answer
+        (``panel_answers``): the count is the rows it listed, the first ``LATE_LIST_LIMIT``
+        of them listed (``panel_answers.late_list``, the late view's own rows). Not asked:
+        ``not_configured`` and no count, never "none late"; not readable or not a list:
+        ``unavailable``. A failed read is logged and said, never an empty list."""
+        from . import panel_answers
+        if home.reading:
+            return home   # its first read goes on: nothing of the reader's yet (``reading``)
+        na = home.needs_attention
         try:
-            total, late, as_of = page_sql.late_pos(self, reader, limit=LATE_LIST_LIMIT)
-            attention = m.NeedsAttention(status="read", late_pos=late, late_total=total,
-                                         as_of=as_of)
-        except page_sql.PageDoorUnavailable:
-            attention = m.NeedsAttention(status="unavailable")
-        return m.Home(greeting_name=reader.display_name.split(" ")[0],
-                      examples=list(HOME_EXAMPLES), needs_attention=attention,
-                      recent_questions=recent, freshness=self.freshness())
+            got = panel_answers.late_count(self, reader)
+            listed = panel_answers.late_list(self, reader, offset=0, limit=LATE_LIST_LIMIT) \
+                if got.status == "read" else None
+        except Exception:  # noqa: BLE001 - said as unavailable on the card, logged
+            logging.getLogger("operator_api.home").exception("home late answer unread")
+            got, listed = None, None
+        if got is None or got.status != "read" or listed is None:
+            status = "not_configured" if got is not None and got.status == "not_asked" \
+                else "unavailable"
+            # the at-risk lines (the model's alerts) stand on their own read; a failed one
+            # stays said (unavailable), never hidden behind the late answer's state
+            if na.status != "read":
+                status = na.status
+            elif na.at_risk:
+                status = "read"
+            return home.model_copy(update={"needs_attention": na.model_copy(update={
+                "status": status, "late_pos": [], "late_total": None,
+                "stale_total": None, "refreshing": bool(got and got.asking),
+                "checked_on": None, "test_records_hidden": None})})
+        return home.model_copy(update={"needs_attention": na.model_copy(update={
+            "status": "read", "late_pos": list(listed.items), "late_total": got.total,
+            "stale_total": None, "as_of": got.as_of or na.as_of, "refreshing": got.asking,
+            "checked_on": got.asked_at if got.asking else None,
+            "test_records_hidden": None})})
 
     def _home_alerts(self, reader: Reader) -> m.Home:
-        """Home from the SQL alerts (``page_sql``, switch ``PLX_ALERTS_SQL``): the po_late
-        alerts as the late POs (count and the longest late), the other on-by-default
-        My work types as at risk, all read as the reader through the door. A failed read
-        says unavailable, never "nothing needs attention".
-        Kept per reader as a screen is (``_serving``, as the sidebar: served at once after
-        a restart while the reader's access and the screen's inputs are the same, read again
-        behind it): the door's Home read took 2.3 s on every visit, Home's and Ask's."""
+        """Home's at-risk lines from the reader's own model alerts (``page_sql.judged_alerts``,
+        switch ``PLX_ALERTS_SQL``), read as the reader through the door. A failed read says
+        unavailable, never "nothing needs attention". Kept per reader as a screen is
+        (``_serving``: served at once after a restart while the reader's access and the
+        screen's inputs are the same, read again behind it). The late purchase orders are
+        not read here (``_with_panel_late``)."""
         from . import page_sql
         from .errors import UserFacing
         with self._lock:
@@ -438,8 +400,7 @@ class ScreensMixin:
                                 self._screen_inputs(alerts=True),
                                 reading=lambda: self._home_reading(reader))
         except (page_sql.PageDoorUnavailable, UserFacing, TimeoutError):
-            # unreadable, or the late POs' check not current (``alerts_stale``), and nothing
-            # kept: never "none late" from old or missing numbers
+            # unreadable and nothing kept: never "none at risk" from missing numbers
             got = m.Home(greeting_name=reader.display_name.split(" ")[0],
                          examples=list(HOME_EXAMPLES),
                          needs_attention=m.NeedsAttention(status="unavailable"),
@@ -447,29 +408,19 @@ class ScreensMixin:
         # a kept page that is being served stale keeps the data stamp it was read with:
         # never old numbers under a fresh "as of"
         return got.model_copy(update={"recent_questions": recent,
-                                      "freshness": got.freshness if got.stale_since
+                                      "freshness": got.freshness
+                                      if got.stale_since or got.reading
                                       else self.freshness()})
 
     def _home_alerts_read(self, reader: Reader) -> m.Home:
         """``_home_alerts``' read through the door (raises when unreadable: never kept)."""
         from . import page_sql
-        total, late, as_of, risk, stale, risk_total, stale_total = page_sql.alert_home(
-            self, reader, limit=LATE_LIST_LIMIT)
-        # a home type whose check is not current: left out, said (refreshing, since)
-        attention = m.NeedsAttention(status="read", late_pos=late, at_risk=risk,
-                                     late_total=total, stale_total=stale_total, as_of=as_of, refreshing=bool(stale),
-                                     at_risk_total=risk_total, checked_on=page_sql._oldest(stale))
+        risk, risk_total, as_of = page_sql.alert_home(self, reader, limit=LATE_LIST_LIMIT)
+        attention = m.NeedsAttention(status="read", at_risk=risk, at_risk_total=risk_total,
+                                     as_of=as_of)
         return m.Home(greeting_name=reader.display_name.split(" ")[0],
                       examples=list(HOME_EXAMPLES), needs_attention=attention,
                       recent_questions=[], freshness=self.freshness())
-
-    def _home_served(self, reader: Reader) -> m.Home:
-        """Home through ``_serving`` with no read ahead started (the warm-up's own read)."""
-        from . import page_sql
-        if page_sql.alerts_on():
-            return self._home_alerts(reader)   # the screen ``home`` serves under the alerts
-        return self._serving(reader, ("home",), lambda: self._home(reader),
-                             reading=lambda: self._home_reading(reader))
 
     def _home_reading(self, reader: Reader) -> m.Home:
         """Home while its first read goes on: the reader's own name, the examples and
@@ -480,38 +431,6 @@ class ScreensMixin:
                       examples=list(HOME_EXAMPLES),
                       needs_attention=m.NeedsAttention(status="unavailable"),
                       recent_questions=recent, freshness=m.Freshness(), reading=True)
-
-    def _home(self, reader: Reader) -> m.Home:
-        inbox, labels, suppliers = without_tests(*self.reads.run(
-            reader, self._attention_cached, timeout=READ_TIMEOUT_SECONDS),
-            named=self.test_named())
-        inbox = aged_to_today(inbox, self.today() if self.today else None)
-        late, risk = attention_items(inbox, labels, suppliers=suppliers)
-        status = inbox.get("status")
-        with self._lock:
-            recent = list(self._recent.get(reader.key, []))
-        # Home's late line rests on the late-PO rule alone: re-running when that rule's
-        # findings are of older data or code, as of that rule's own last run (another
-        # rule re-running, or one no longer run, never holds it: 11-17 Home said
-        # "Rechecking" for days, dated by a removed rule's last run)
-        late_behind, _unknown = late_rule_behind(inbox)
-        ran = (inbox.get("detector_run_at") or {}).get(LATE_RULE) \
-            if isinstance(inbox.get("detector_run_at"), Mapping) else None
-        checked = ran if isinstance(ran, str) else inbox.get("checked_on")
-        return m.Home(
-            greeting_name=reader.display_name.split(" ")[0],
-            examples=list(HOME_EXAMPLES),
-            needs_attention=m.NeedsAttention(
-                status="read" if status == "read" else "not_configured"
-                if status in ("not_configured", "not_scheduled") else "unavailable",
-                late_pos=late, at_risk=risk, hidden=None,   # the inbox counts no hidden gap
-                late_total=max(len(late), int(inbox.get("late_total") or 0))
-                if status == "read" else None,
-                test_records_hidden=hidden_words(int(inbox.get("tests_hidden") or 0)),
-                as_of=inbox.get("run_at") if isinstance(inbox.get("run_at"), str) else None,
-                refreshing=late_behind,
-                checked_on=checked if late_behind and isinstance(checked, str) else None),
-            recent_questions=recent, freshness=self.freshness(inbox))
 
     def data_health(self, reader: Reader, check: Optional[str] = None) -> m.DataHealth:
         """Admin, Data health (``operator_api.data_health``). No ``check``: every check's
@@ -572,6 +491,10 @@ class ScreensMixin:
 
     def late_list(self, reader: Reader, *, offset: int = 0, limit: int = 25,
                   stale: bool = False) -> m.LateList:
+        """The purchase orders past a date a system stated, with their facts (dates, value,
+        lines, sources), through the read door (``late_page``): what the model's late-PO rows
+        are matched to for their facts (``panel_answers._record_facts``). Facts only, never a
+        verdict; without the door, not read (said)."""
         from concurrent.futures import ThreadPoolExecutor
         import contextvars
         from . import page_sql
@@ -587,7 +510,6 @@ class ScreensMixin:
             # transaction (``late_page``); a failed read is an error, never an empty list and never
             # the other engine's differently counted one (12-06: a card said 43, its list 9)
             from .late_page import late_page
-            alerts = page_sql.alerts_on()
             # Canonicalize small first-page reads (e.g. Home's limit=8) onto the shared (0, 25)
             # cached screen so Home, LateView, and warm-up hit one cache entry instead of cold-querying.
             cache_limit = 25 if offset == 0 and limit <= 25 else limit
@@ -595,7 +517,7 @@ class ScreensMixin:
             def read_door() -> m.LateList:
                 try:
                     if stale:
-                        got = late_page(self, reader, alerts=alerts, offset=offset, limit=cache_limit, stale=True)
+                        got = late_page(self, reader, offset=offset, limit=cache_limit, stale=True)
                         dating = None
                     else:
                         # Prime shared po_closing params once before the parallel reads.
@@ -606,7 +528,7 @@ class ScreensMixin:
                             pass
                         with ThreadPoolExecutor(max_workers=2) as pool:
                             f_main = pool.submit(contextvars.copy_context().run, late_page, self, reader,
-                                                 alerts=alerts, offset=offset, limit=cache_limit)
+                                                 offset=offset, limit=cache_limit)
                             # what the count can judge, on the first page (Home reads it)
                             f_dating = pool.submit(contextvars.copy_context().run, page_sql.po_dating,
                                                    self, reader) if offset == 0 else None
@@ -643,11 +565,9 @@ class ScreensMixin:
                 after = offset + len(sliced)
                 return got.model_copy(update={"items": sliced, "more": after < got.total, "next_offset": after})
             return got
-        if stale:   # the old engine has no 'no sign of life' read: none, said as an empty group
-            return m.LateList(total=0, offset=offset, next_offset=offset)
-        return self._serving(reader, ("late", offset, limit), lambda: self._late_list(
-            reader, offset=offset, limit=limit), reading=lambda: m.LateList(
-                total=0, offset=offset, next_offset=offset, reading=True))
+        # no read door: the orders' facts are not read (said), never the old engine's findings
+        from .briefs import alerts_not_read
+        raise alerts_not_read()
 
     def sidebar(self, reader: Reader) -> m.Sidebar:
         """The sidebar's numbers on every page (``m.Sidebar``): the late POs' count and the
@@ -718,43 +638,29 @@ class ScreensMixin:
         threading.Thread(target=_bg, name="sidebar-warm", daemon=True).start()
 
     def _sidebar_served(self, reader: Reader) -> m.Sidebar:
-        """``sidebar`` with no read ahead started (the warm-up's own read)."""
-        from . import page_sql
+        """``sidebar`` with no read ahead started (the warm-up's own read): the late count and
+        the suppliers with the most are the model's pinned late-PO answer
+        (``panel_answers.late_count``: Home's card and the late view state the same rows), read
+        on every look (asking again moves it at once). Not asked or not readable: no count
+        (null), never 0."""
+        from . import panel_answers
         with self._lock:
             recent = list(self._recent.get(reader.key, []))
-        if not (page_sql.alerts_on() or page_sql.on("purchase_order")):
-            home = self._home_served(reader)
-            na = home.needs_attention
-            if na.status != "read" or home.reading:
-                return m.Sidebar(recent_questions=recent, freshness=home.freshness,
-                                 reading=home.reading, stale_since=home.stale_since)
-            counts: dict[str, int] = {}
-            for po in na.late_pos:
-                if po.supplier:
-                    counts[po.supplier] = counts.get(po.supplier, 0) + 1
-            ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-            total = na.late_total if na.late_total is not None else len(na.late_pos)
-            return m.Sidebar(
-                late_total=total, late_suppliers=[
-                    m.SupplierLate(supplier=k, late=v) for k, v in ranked[:SIDEBAR_SUPPLIERS]],
-                supplier_total=len(ranked), partial=total > len(na.late_pos),
-                recent_questions=recent, freshness=home.freshness,
-                stale_since=home.stale_since)
         try:
-            got = self._serving(reader, ("sidebar",), lambda: self._sidebar_door(reader),
-                                self._screen_inputs(alerts=True),
-                                reading=lambda: m.Sidebar(reading=True))
-        except (page_sql.PageDoorUnavailable, errors.UserFacing, TimeoutError):
-            # not read now and nothing kept: no count, never "none late"
-            got = m.Sidebar()
-        # a kept page that is being served stale keeps the data stamp it was read with:
-        # never old numbers under a fresh "as of"
+            got = panel_answers.late_count(self, reader)
+        except Exception:  # noqa: BLE001 - no count said (null), logged
+            logging.getLogger("operator_api.sidebar").exception("sidebar late answer unread")
+            got = None
         home_decisions, assist_ready = self._cached_sidebar_counts(reader)
-        return got.model_copy(update={"recent_questions": recent,
-                                      "freshness": got.freshness if got.stale_since
-                                      else self.freshness(),
-                                      "home_decisions": home_decisions,
-                                      "assist_ready": assist_ready})
+        if got is None or got.status != "read":
+            return m.Sidebar(recent_questions=recent, freshness=self.freshness(),
+                             home_decisions=home_decisions, assist_ready=assist_ready)
+        return m.Sidebar(
+            late_total=got.total, late_suppliers=[
+                m.SupplierLate(supplier=k, late=v) for k, v in got.suppliers[:SIDEBAR_SUPPLIERS]],
+            supplier_total=len(got.suppliers), partial=False, recent_questions=recent,
+            freshness=self.freshness(), home_decisions=home_decisions,
+            assist_ready=assist_ready)
 
     def _cached_sidebar_counts(self, reader: Reader) -> tuple[Optional[int], Optional[int]]:
         """Non-blocking badge counts read strictly from already-warm in-memory caches (<1ms)."""
@@ -766,8 +672,8 @@ class ScreensMixin:
                 held_needs = held_fn((reader.key, reader.mode, ("home_needs",)))
                 if held_needs and hasattr(held_needs[1], "items"):
                     # one rule with the app (app/src/app/_core/data.ts isDecision): a reply or a
-                    # task someone waits on you for; pricing alerts and quality holds are their own
-                    # Home sections (12-01 walk: Home 77, sidebar 8)
+                    # task someone waits on you for (needs_you: the model's event needs); record
+                    # alerts and the owner's notices are their own Home sections
                     home_decisions = sum(
                         1 for it in held_needs[1].items
                         if it.kind in ("reply", "task")
@@ -851,8 +757,7 @@ class ScreensMixin:
         from . import page_sql
         if not (page_sql.alerts_on() or page_sql.on("purchase_order")):
             return 0
-        pos = page_sql.alert_late_pos if page_sql.alerts_on() else page_sql.late_pos
-        _total, late, _as_of = pos(self, reader, offset=0, limit=WARM_LATE_PAGES)
+        _total, late, _as_of = page_sql.late_pos(self, reader, offset=0, limit=WARM_LATE_PAGES)
         # then the other open orders (late first, then newest): the sections only, so the
         # first open of any recent order is kept too
         try:
@@ -881,46 +786,6 @@ class ScreensMixin:
                     break
             # (the order's page itself is one door read on open: ``served.biz_page``)
         return read
-
-    def _sidebar_door(self, reader: Reader) -> m.Sidebar:
-        """The sidebar's late POs through the read door (one transaction)."""
-        from . import page_sql
-        total, top, suppliers = page_sql.late_suppliers(self, reader, limit=SIDEBAR_SUPPLIERS)
-        return m.Sidebar(late_total=total, supplier_total=suppliers, late_suppliers=[
-            m.SupplierLate(supplier=name, late=n) for name, n in top])
-
-    def _late_list(self, reader: Reader, *, offset: int = 0, limit: int = 25) -> m.LateList:
-        """Every late purchase order the reader may see, a page at a time, in Home's order
-        (longest late first): Home and the late-list answer show the first
-        ``LATE_LIST_LIMIT``; "show all" pages through the rest."""
-        def job(view: Any) -> tuple[list[m.LatePo], int, Optional[str]]:
-            held = self._late_held(view)
-            inbox, ordered, labels, suppliers = held
-            if not isinstance(inbox, Mapping) or inbox.get("status") != "read":
-                # no late-order findings read for this reader: never "No late POs" (the UX
-                # walk of 11-13 showed that while the alert run had not run on the server)
-                from .briefs import alerts_not_read
-                raise alerts_not_read()
-            window = ordered[offset:offset + limit]
-            with view._request():
-                handles = sorted({h for g in window for h in g.get("citations") or ()
-                                  if isinstance(h, str)})
-                decided = view.access.decide(handles) if handles else {}
-            shown = [g for g in window
-                     if all(decided.get(h) is None for h in g.get("citations") or ()
-                            if isinstance(h, str))]
-            items, _ = attention_items({"gaps": shown}, labels, limit=limit,
-                                       suppliers=suppliers)
-            run_at = inbox.get("run_at") if isinstance(inbox.get("run_at"), str) else None
-            consumed = offset + len(window)
-            return items, len(ordered), run_at, consumed, consumed < len(ordered)
-
-        items, total, run_at, after, more = self.reads.run(reader, job,
-                                                           timeout=READ_TIMEOUT_SECONDS)
-        # the data cut-off every screen states (``freshness``), not the inbox run's time
-        return m.LateList(total=total, offset=offset, items=items, more=more,
-                          next_offset=after,
-                          as_of=self.freshness().as_of or run_at)
 
     # ---- briefing ------------------------------------------------------------------------
 
@@ -1007,105 +872,14 @@ class ScreensMixin:
         (the item's page has it)."""
         from . import page_sql
         if page_sql.alerts_on():
-            from operating.pg.alerts import RULES as PG_ALERT_RULES
-            if event_type in PG_ALERT_RULES:
-                return self._serving(reader, ("briefing_items", event_type, offset, limit),
-                                     lambda: page_sql.alert_briefing_items(
-                                         self, reader, event_type, offset=offset, limit=limit),
-                                     self._screen_inputs(alerts=True))
+            # the model's judgement (``model_alert``); every rule type is retired (12-09)
             return self._serving(reader, ("briefing_items", event_type, offset, limit),
-                                 lambda: self._gap_inbox_briefing_items(
-                                     reader, event_type, offset=offset, limit=limit),
+                                 lambda: page_sql.alert_briefing_items(
+                                     self, reader, event_type, offset=offset, limit=limit),
                                  self._screen_inputs(alerts=True))
         return self.reads.run(reader, lambda view: self._briefing_items_cached(
             view, event_type, offset=offset, limit=limit, since_visit=since_visit),
             timeout=READ_TIMEOUT_SECONDS)
-
-    def _gap_inbox_briefing_items(
-        self, reader: Reader, event_type: str, *, offset: int = 0, limit: int = 25,
-    ) -> m.BriefingItems:
-        """Serve open items for promoted alert types that run in the proactive gap inbox
-        rather than ``biz.alerts`` (e.g. ``overdue_receivable``, ``production_late``,
-        ``stock_out_risk``, ``shipped_not_invoiced``, ``duplicate_supplier_payment``,
-        ``mc_task_stuck``, ``mc_approval_pending``), enforcing the reader's routing,
-        enabled alert set, and permission-trimmed ``gap_inbox`` door."""
-        from operating import alert_kinds, briefing as bf
-        from . import page_sql
-        from .briefs import alerts_not_read
-        from .page_core import clean_alert_label, clean_enum, clean_text
-        from .serving import object_url, open_url, record_words, system_of
-
-        spec = bf.EVENT_TYPES.get(event_type)
-        if not spec or alert_kinds.entry(event_type) is None:
-            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
-        try:
-            scope = page_sql.reader_scope(self, reader)
-        except page_sql.PageDoorUnavailable:
-            raise alerts_not_read() from None
-        if not alert_kinds.shown(event_type, scope.enabled) or not page_sql.routed(event_type, scope.routing):
-            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
-        kinds = list(spec.get("kinds") or ())
-        if not kinds:
-            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
-        read_limit = max(200, offset + limit)
-        found = self.reads.run(
-            reader,
-            lambda view: view.gap_inbox(kinds=kinds, limit=read_limit),
-            timeout=READ_TIMEOUT_SECONDS,
-        )
-        if not isinstance(found, Mapping) or found.get("status") != "read":
-            return m.BriefingItems(event_type=event_type, total=0, offset=offset)
-        raw_gaps = [g for g in (found.get("gaps") or ()) if isinstance(g, Mapping)]
-        total = len(raw_gaps)
-        page_gaps = raw_gaps[offset:offset + limit]
-        label = clean_alert_label(event_type, spec.get("label"))
-        action_text = clean_text(bf.NEXT_ACTIONS.get(event_type) or "Review this alert.")
-        is_home = alert_kinds.home(event_type)
-        items: list[m.BriefingItem] = []
-        for idx, g in enumerate(page_gaps):
-            oid = str(g.get("object_id") or "")
-            otype = str(g.get("object_type") or (oid.split(":", 1)[0] if ":" in oid else "Object"))
-            summary = clean_text(str(g.get("summary") or ""))
-            subj = clean_enum(otype, "object_type") or otype
-            if oid and ":" in oid:
-                tail = oid.rsplit(":", 1)[-1]
-                if tail and len(tail) <= 32:
-                    subj = f"{subj} {tail}"
-            cites = [str(c) for c in (g.get("citations") or ()) if isinstance(c, str) and c]
-            first_seen = g.get("first_seen") if isinstance(g.get("first_seen"), str) else None
-            is_new = bool(scope.visit and first_seen and first_seen > scope.visit)
-            items.append(m.BriefingItem(
-                rank=offset + idx + 1,
-                id=str(g.get("id") or f"{event_type}:{offset + idx}"),
-                event_type=event_type,
-                label=label,
-                home=is_home,
-                object_id=oid,
-                object_type=otype,
-                subject_label=subj,
-                summary=summary,
-                open_url=object_url(otype, oid) if oid else "",
-                sources=[
-                    m.Source(
-                        system=system_of(h),
-                        handle=h,
-                        label=record_words(h),
-                        open_url=open_url(h),
-                    )
-                    for h in cites[:4]
-                ],
-                next_action=m.NextAction(text=action_text, rule=event_type),
-                first_seen=first_seen,
-                new_since_visit=is_new,
-                new_this_generation=False,
-            ))
-        return m.BriefingItems(
-            event_type=event_type,
-            total=total,
-            offset=offset,
-            items=items,
-            more=offset + len(items) < total,
-        )
 
     def briefing_unjudged(self, reader: Reader, check: str, reason: Optional[str], *,
                           offset: int = 0, limit: int = 50) -> m.BriefingUnjudged:
@@ -1144,8 +918,28 @@ class ScreensMixin:
         """One alert's playbook (``operating.alert_playbooks``) built from the alert as this
         reader's inbox shows it, every value read by this reader's own tool calls."""
         env = self._actions_env()
-        return self.reads.run(reader, lambda view: alert_playbook_of(view, alert_id, env),
-                              timeout=READ_TIMEOUT_SECONDS)
+        built = self.reads.run(reader, lambda view: alert_playbook_of(view, alert_id, env),
+                               timeout=READ_TIMEOUT_SECONDS)
+        return self._playbook_words(reader, built)
+
+    def _playbook_words(self, reader: Reader, built: Optional[dict[str, Any]]
+                        ) -> Optional[dict[str, Any]]:
+        """The playbook's email and the owner's note written by the drafting model from its cited
+        facts (``operating.alert_playbooks.write_texts``), outside the read worker, the words
+        kept per facts so the card's preview and confirm carry the same text."""
+        if built is None:
+            return None
+        from operating import alert_playbooks as ap
+        from operating import autopilot_drafter as ad
+        env_of = getattr(self, "_ap_env", None)
+        env = env_of() if callable(env_of) else {}
+        writer = getattr(self, "autopilot_writer", None) or ad.from_environ(env)
+        exclusion = getattr(self, "_apa_exclusion", None)
+        people = exclusion(env) if callable(exclusion) else None
+        base = getattr(self, "state_dir", None)
+        cache = ap.WordsCache(Path(base) / "playbook-words") if base else None
+        return ap.write_texts(built, writer, people,
+                              reader=str(getattr(reader, "display_name", "") or ""), cache=cache)
 
     def finding_card(self, reader: Reader, ref: str) -> Optional[dict[str, Any]]:
         """A data-health finding as a card for the action desk (assign only), built from
@@ -1315,16 +1109,19 @@ class ScreensMixin:
             return self.source(reader, self._row_record(handle), text_offset)
         sv = self._source_view(reader, handle, text_offset)
         h = sv.handle or handle
+        from .source_links import READER_CHECKED
         if (
-            h.startswith(("graph-mail://", "teams-chat://", "teams-channel://"))
+            h.startswith(READER_CHECKED)
             or not (sv.external_url and sv.external_url.startswith(("https://", "http://")))
         ):
             from .card_evidence import link_reader
             from .source_links import (_mail_mailbox, copy_note, describe_source_link,
                                        mailbox_copies, resolve_external_link)
 
-            # Mail links through the reader's own copy only; Teams links for conversation members
-            # only; any source without a verified external original URL plainly says it opens a copy.
+            # A link only where its system opens it for this reader (``source_links.LinkReader``:
+            # mail and calendar through their own copy, Teams for conversation members,
+            # SharePoint for whom its permissions name, Business Central for account holders);
+            # any source without such a link plainly says it opens here.
             who = link_reader(self, reader)
             state = getattr(self, "state_dir", None)
             fields = sv.fields
@@ -1502,16 +1299,53 @@ class ScreensMixin:
             return None
         if found is None:
             return None
+        row = {k: v for k, v in found.items() if k != "handle" and v not in (None, "", [])}
+        if row.get("attendees"):
+            # a list never reaches the page's fields (``record_fields``): every attendee, in words
+            row["attendees"] = ", ".join(str(a) for a in row["attendees"])
+        # the invitation's text as the capture holds it (Outlook's preview of the body), read
+        # only now the door has admitted the event; an unread store is said, never blank
+        from .source_viewer import meeting_notes
+        try:
+            notes = meeting_notes(getattr(self, "state_dir", None),
+                                  str(found.get("handle") or handle))
+        except Exception:  # noqa: BLE001 - said on the page, logged here
+            logging.getLogger(__name__).warning("meeting notes unread", exc_info=True)
+            row["notes_unread"] = "The invitation's text couldn't be read just now."
+        else:
+            if notes:
+                row["notes"] = notes
         payload: dict[str, Any] = {
             "citation": found.get("handle") or handle,
             "source": "calendar-event",
             "title": found.get("subject") or "Calendar event",
-            "row": {
-                k: v for k, v in found.items()
-                if k != "handle" and v not in (None, "", [])
-            },
+            "row": row,
         }
         return source_payload(handle, payload, text_offset)
+
+    @classmethod
+    def teams_where(cls, handle: str) -> tuple[str, dict[str, str]]:
+        """SQL matching the Teams message ``handle`` names in a ``teams_messages`` view (its
+        exact, canonical, versionless and raw forms; ``_teams_handle_variants``), and its
+        parameters (``h`` and ``ch`` are the exact and canonical handles)."""
+        canon_handle, canon_base, raw_base = cls._teams_handle_variants(handle)
+        params: dict[str, str] = {
+            "h": handle,
+            "ch": canon_handle,
+            "cb": canon_base,
+            "cb_at": canon_base + "@",
+            "cb_hi": canon_base + "A",
+        }
+        where = (
+            "handle = %(h)s OR handle = %(ch)s OR handle = %(cb)s "
+            "OR (handle >= %(cb_at)s AND handle < %(cb_hi)s)"
+        )
+        if raw_base != canon_base:
+            params["rb"] = raw_base
+            params["rb_at"] = raw_base + "@"
+            params["rb_hi"] = raw_base + "A"
+            where += " OR handle = %(rb)s OR (handle >= %(rb_at)s AND handle < %(rb_hi)s)"
+        return where, params
 
     @staticmethod
     def _teams_handle_variants(handle: str) -> tuple[str, str, str]:
@@ -1561,23 +1395,7 @@ class ScreensMixin:
         from operating.page_reads import pool_for
         from operating.pg import business_views as bv, sql_views
         person_schema = sql_views.person_schema(bv.SCHEMA)
-        canon_handle, canon_base, raw_base = self._teams_handle_variants(handle)
-        params: dict[str, str] = {
-            "h": handle,
-            "ch": canon_handle,
-            "cb": canon_base,
-            "cb_at": canon_base + "@",
-            "cb_hi": canon_base + "A",
-        }
-        where = (
-            "handle = %(h)s OR handle = %(ch)s OR handle = %(cb)s "
-            "OR (handle >= %(cb_at)s AND handle < %(cb_hi)s)"
-        )
-        if raw_base != canon_base:
-            params["rb"] = raw_base
-            params["rb_at"] = raw_base + "@"
-            params["rb_hi"] = raw_base + "A"
-            where += " OR handle = %(rb)s OR (handle >= %(rb_at)s AND handle < %(rb_hi)s)"
+        where, params = self.teams_where(handle)
 
         def _read_row(conn: Any) -> Optional[dict[str, Any]]:
             row = conn.execute(
@@ -1646,7 +1464,7 @@ class ScreensMixin:
             if v not in (None, "", []):
                 row_fields[k] = v
         if found.get("members"):
-            row_fields["members"] = ", ".join(str(x) for x in found["members"][:12])
+            row_fields["members"] = ", ".join(str(x) for x in found["members"])
         payload: dict[str, Any] = {
             "citation": found.get("handle") or handle,
             "source": "teams-chat" if handle.startswith("teams-chat://") else "teams-channel",

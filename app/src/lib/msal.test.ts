@@ -57,6 +57,25 @@ describe("Microsoft sign-in account choice", () => {
     expect(pca.loginRedirect.mock.calls[2][0]).toMatchObject({ prompt: "select_account" });
   });
 
+  it("keeps the sign-in for new tabs, and signing out clears it from both stores", async () => {
+    const { createStandardPublicClientApplication } = await import("@azure/msal-browser");
+    const { clearEntraActiveAccount } = await import("./msal");
+    clearEntraActiveAccount();
+    vi.mocked(createStandardPublicClientApplication).mockClear();
+    vi.resetModules();
+    const fresh = await import("./msal");
+    await fresh.startEntra(cfg);
+    const made = vi.mocked(createStandardPublicClientApplication).mock.calls[0][0] as { cache: { cacheLocation: string } };
+    expect(made.cache.cacheLocation).toBe("localStorage");
+    window.localStorage.setItem("msal.account.keys", "x");
+    window.sessionStorage.setItem("msal.interaction.status", "x");
+    window.localStorage.setItem("plx.other", "kept");
+    fresh.clearEntraActiveAccount();
+    expect(window.localStorage.getItem("msal.account.keys")).toBeNull();
+    expect(window.sessionStorage.getItem("msal.interaction.status")).toBeNull();
+    expect(window.localStorage.getItem("plx.other")).toBe("kept");
+  });
+
   it("ignores a stored hint that is not an address", () => {
     window.localStorage.setItem("plx.entra.login_hint", "junk");
     expect(knownLoginHint()).toBeNull();

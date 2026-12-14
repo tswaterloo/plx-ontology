@@ -16,6 +16,8 @@ class Conn:
         self.rows = rows
 
     def execute(self, sql, params=()):
+        if sql == "SELECT to_regclass('search.vector_mode') IS NOT NULL":
+            return mock.Mock(fetchone=lambda: (False,))
         assert "FROM search.chunks GROUP BY kind" in sql
         return mock.Mock(fetchall=lambda: self.rows)
 

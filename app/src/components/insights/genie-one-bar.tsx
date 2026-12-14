@@ -4,7 +4,8 @@ import { ArrowUpRight, Search } from "@/lib/icons";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
 import type { AskRunExtra } from "@/lib/thread";
-import { DEEP_QUESTIONS, SAMPLE_GROUPS, firstGroup, type SampleGroup, type SampleGroupHint } from "@/components/insights/sample-questions";
+import { getAskChats } from "@/lib/api";
+import type { AskChats } from "@/lib/types";
 
 export type GenieMode = "flash" | "chat" | "agent";
 
@@ -105,11 +106,6 @@ export interface GenieOneBarProps {
   mode: GenieMode;
   onModeChange: (mode: GenieMode) => void;
   onSubmitPrompt: (prompt: string, mode: GenieMode) => void;
-  /** The reader's work roles and owner flag (Me): which team's sample questions show first. */
-  roles?: readonly string[];
-  owner?: boolean;
-  /** Optional permission/catalog hint for inferring the active viewer's department (e.g. View-As). */
-  hint?: SampleGroupHint;
   /** Text put in the box from elsewhere on the page (a card's "Ask about this"): the box takes
    * it, scrolls into view and is focused so the person finishes the question. */
   seed?: { id: number; text: string } | null;
@@ -124,7 +120,27 @@ export const DEEP_HELP =
  * questions people ask. Each answer shows a chart, the table behind it and how it was worked out.
  * The Ask API's modes stay as they are; this box sends the plain ask, or Deep when switched on.
  */
-export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, hint, seed }: GenieOneBarProps) {
+/** The person's own recent questions, newest first, each once: the latest question of each of
+ * their Ask conversations, whole as they asked it. Owner 12-09: no fixed list of questions per
+ * department; the chips are what this person asked. */
+export function recentChips(chats: AskChats | null | undefined): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  const own = [...(chats?.chats ?? [])].sort((a, b) => (b.last_at ?? "").localeCompare(a.last_at ?? ""));
+  for (const c of own) {
+    const q = (c.question ?? "").trim();
+    const k = q.toLowerCase();
+    if (!q || seen.has(k)) continue;
+    seen.add(k);
+    out.push(q);
+  }
+  return out;
+}
+
+/** How many recent questions show before "Show all" (display only: Show all lists every one). */
+export const RECENT_SHOWN = 6;
+
+export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, seed }: GenieOneBarProps) {
   const [draft, setDraft] = useState("");
   const input = useRef<HTMLInputElement>(null);
   useEffect(() => {
@@ -136,9 +152,16 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, 
     el.focus({ preventScroll: true });
     el.setSelectionRange?.(seed.text.length, seed.text.length);
   }, [seed]);
-  const [group, setGroup] = useState<SampleGroup>(() => firstGroup(roles, owner, hint));
-  const hintSig = `${hint?.homeBasis ?? ""}|${(hint?.itemIds ?? []).slice(0, 6).join(",")}|${hint?.withheldIds ? [...hint.withheldIds].sort().join(",") : ""}`;
-  useEffect(() => setGroup(firstGroup(roles, owner, hint)), [roles, owner, hintSig]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [recent, setRecent] = useState<string[] | null>(null);
+  const [recentFailed, setRecentFailed] = useState(false);
+  const [allRecent, setAllRecent] = useState(false);
+  useEffect(() => {
+    const ctl = new AbortController();
+    Promise.resolve()
+      .then(() => getAskChats(undefined, ctl.signal))
+      .then((c) => { if (c.available === false) setRecentFailed(true); else setRecent(recentChips(c)); }, () => { if (!ctl.signal.aborted) setRecentFailed(true); });
+    return () => ctl.abort();
+  }, []);
   const deep = mode === "agent";
 
   const submit = (text?: string) => {
@@ -220,41 +243,23 @@ export function GenieOneBar({ mode, onModeChange, onSubmitPrompt, roles, owner, 
       )}
 
       <div className="mt-2 space-y-2 border-t border-border/50 pt-2" data-testid="insights-samples">
-        {deep ? (
-          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Deep questions" data-testid="genie-one-chips">
-            {DEEP_QUESTIONS.map((q) => (
+        {recent && recent.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Your recent questions" data-testid="genie-one-chips">
+            <span className="mr-1 text-[11.5px] font-medium text-faint">Your recent questions:</span>
+            {(allRecent ? recent : recent.slice(0, RECENT_SHOWN)).map((q) => (
               <SampleButton key={q} text={q} onAsk={submit} />
             ))}
+            {recent.length > RECENT_SHOWN && (
+              <button type="button" onClick={() => setAllRecent((v) => !v)} data-testid="genie-one-chips-all" className="h-6 rounded-md px-2 text-[11.5px] font-medium text-muted hover:bg-hover hover:text-fg cursor-pointer">
+                {allRecent ? "Fewer" : `Show all ${recent.length}`}
+              </button>
+            )}
           </div>
-        ) : (
-          <>
-            <div role="tablist" aria-label="Sample questions by team" className="flex flex-wrap items-center gap-1">
-              <span className="mr-1 text-[11.5px] font-medium text-faint">Questions people ask:</span>
-              {SAMPLE_GROUPS.map((g) => (
-                <button
-                  key={g.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={g.id === group.id}
-                  onClick={() => setGroup(g)}
-                  title={`Questions the ${g.label.toLowerCase()} team asks`}
-                  data-testid={`samples-${g.id}`}
-                  className={cn(
-                    "inline-flex h-6 items-center rounded-md px-2 text-[11.5px] font-medium transition-colors cursor-pointer",
-                    g.id === group.id ? "bg-surface-2 text-fg" : "text-muted hover:bg-hover hover:text-fg",
-                  )}
-                >
-                  {g.label}
-                </button>
-              ))}
-            </div>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label={`${group.label} questions`} data-testid="genie-one-chips">
-              {group.questions.map((q) => (
-                <SampleButton key={q} text={q} onAsk={submit} />
-              ))}
-            </div>
-          </>
-        )}
+        ) : recent ? (
+          <p className="text-[11.5px] text-faint" data-testid="genie-one-chips-none">The questions you ask show here, to ask again.</p>
+        ) : recentFailed ? (
+          <p className="text-[11.5px] text-faint" data-testid="genie-one-chips-unread">Your recent questions could not be read just now.</p>
+        ) : null}
       </div>
     </section>
   );
@@ -265,10 +270,10 @@ function SampleButton({ text, onAsk }: { text: string; onAsk: (q: string) => voi
     <button
       type="button"
       onClick={() => onAsk(text)}
-      title="Ask this question"
-      className="inline-flex min-h-7 items-center rounded-md border border-border/80 bg-bg px-2.5 py-1 text-left text-[12.5px] text-fg/85 transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
+      title={text}
+      className="inline-flex min-h-7 max-w-[340px] items-center rounded-md border border-border/80 bg-bg px-2.5 py-1 text-left text-[12.5px] text-fg/85 transition-colors hover:border-border-strong hover:bg-hover hover:text-fg cursor-pointer"
     >
-      {text}
+      <span className="truncate">{text}</span>
     </button>
   );
 }

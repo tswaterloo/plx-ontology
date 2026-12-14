@@ -132,7 +132,7 @@ def defined(kind: str, name: str) -> bool:
     """Whether a ``kind`` of ``name`` exists now (a gap that was closed after it was asked)."""
     if kind == "measure":
         from operating import measures
-        return name in measures.measures() or name in measures.reports()
+        return name in measures.measures()
     from operating.ontology_tools_sql import _dictionary
     return name in _dictionary()
 

@@ -54,7 +54,7 @@ def product_clusters(rd: Reader, recs: Mapping[str, Rec]) -> list[Thing]:
     # minted it (app_product id fm-bulk-{FM id}: identifier kind fm_bulk_product_id) is that
     # FileMaker bulk product's copy (batch records and AO lines name it, not the ETL copy):
     # one product. The key is the source's own id, never a staged value, so a staging
-    # (never-authority) copy joins by it; it stays last among the copies (_member_sort_key).
+    # (never-authority) copy joins by it, listed after the others (``listing_key``).
     fm_bulk: dict[str, list[str]] = defaultdict(list)
     for oid, rec in recs.items():
         if rec.binding in FM_BULK_ID_BINDINGS:
@@ -82,7 +82,7 @@ def product_clusters(rd: Reader, recs: Mapping[str, Rec]) -> list[Thing]:
             out.append(things[idx[0]])
             continue
         members = sorted((r for i in idx for r in things[i].members),
-                         key=_bv._member_sort_key)
+                         key=_bv.listing_key)
         out.append(Thing(members, set().union(*(things[i].link_marks for i in idx)) | marks[root],
                          set().union(*(things[i].merged_by for i in idx)) | rules[root]))
     out.sort(key=lambda t: t.rep.object_id)

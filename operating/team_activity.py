@@ -19,12 +19,14 @@ well under a second. Per person (an Entra object id, the key; never shown):
   Teams chat), counts only.
 
 People first, fail closed (``integrations.people_exclusion``): with the guard unavailable
-nothing is built (``status`` ``blocked``). A mail that names an excluded colleague, or is sent from an
-address at one of our own domains the directory cannot decide, is read for nobody; one that
+nothing is built (``status`` ``blocked``). Who merely took part in a mail or chat is never a reason to skip it (owner
+rule 2026-11-21): an excluded colleague's own mailbox is not read and they get no row, but a mail
+or chat they are named on counts for the others. A mail sent from an
+address at one of our own domains the directory cannot decide is read for nobody; one that
 merely has such an undecidable recipient counts for its readable sender and recipients and
 names that address in no one's counts (``withheld.mail_names``, never served); an
-excluded person's mailbox is not read; a Teams chat with an excluded or undecidable member
-counts for nobody; the excluded appear nowhere, in no ``with`` list. The API re-checks the
+excluded person's mailbox is not read; a Teams chat counts for its readable members; the
+excluded have no row and are in no ``with`` list. The API re-checks the
 exclusion when it serves the file and applies who may see whom (``operator_api.team_view``).
 
 No content leaves here: counts, days, hours, names and object ids. Read-only: every store
@@ -311,12 +313,11 @@ def fold(*, mail: Iterable[tuple], teams: Iterable[tuple], cal_names: Mapping[st
         return at.astimezone(TZ)
 
     def staff(address: str) -> tuple[Optional[str], str]:
-        """(colleague's object id or None, "ok" | "excluded" | "undecidable"): an excluded
-        colleague, or an address at our own domains that is no listed person or group (the
-        directory cannot decide it)."""
+        """(colleague's object id or None, "ok" | "undecidable"): an address at our own
+        domains that is no listed person or group is one the directory cannot decide."""
         oid = directory.addresses.get(address)
         if oid is not None:
-            return oid, "excluded" if excluded(oid) else "ok"
+            return oid, "ok"
         domain = address.rsplit("@", 1)[-1]
         if own and domain in own and address not in groups:
             return None, "undecidable"
@@ -332,16 +333,14 @@ def fold(*, mail: Iterable[tuple], teams: Iterable[tuple], cal_names: Mapping[st
             withheld["mail_mailbox"] += 1
             continue
         # One definition of "mail sent": every message a readable colleague sent counts for
-        # them. A message that names an excluded colleague (as sender or recipient), or whose
-        # SENDER is an address the directory cannot decide, is read for nobody (nothing
-        # about it, not even a count, can show who is excluded). A recipient that is only
+        # them. A message whose SENDER is an address the directory cannot decide is read for
+        # nobody. A recipient that is only
         # undecidable is left out of the people it names (no received count for them, in no
         # ``with`` list) and the message counted in ``withheld["mail_names"]``.
         people: dict[str, str] = {}
         left_out = False
         verdicts = {a: staff(a) for a in {sender, *to, *cc} - {None}}
-        if any(v[1] == "excluded" or (v[1] == "undecidable" and a == sender)
-               for a, v in verdicts.items()):
+        if any(v[1] == "undecidable" and a == sender for a, v in verdicts.items()):
             withheld["mail"] += 1
             continue
         for a, (oid, status) in verdicts.items():
@@ -401,14 +400,7 @@ def fold(*, mail: Iterable[tuple], teams: Iterable[tuple], cal_names: Mapping[st
     names: dict[str, Counter] = defaultdict(Counter)
     places: dict[str, Counter] = defaultdict(Counter)
     rows = list(teams)
-    blocked: set[str] = set()
-    for oid, _at, place, name in rows:
-        if excluded(oid):
-            blocked.add(place)
     for oid, at_text, place, name in rows:
-        if place in blocked:
-            withheld["teams"] += 1
-            continue
         if oid not in directory.oids:
             continue                          # a guest or a departed account: no colleague
         at = local(datetime.fromisoformat(at_text))

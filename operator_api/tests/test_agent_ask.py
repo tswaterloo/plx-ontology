@@ -104,9 +104,11 @@ class AgentPath(unittest.TestCase):
         proactive_engine.after_build(store)
         cls.ops = Served(cls.state, OPS, cls.tmp / "ops-app")
         cls.outsider = Served(cls.state, ["staff:outsider"], cls.tmp / "outsider-app")
-        home = cls.ops.client.get("/api/home").json()
-        cls.late = home["needs_attention"]["late_pos"]
-        cls.handle = cls.late[0]["sources"][0]["handle"]
+        # a purchase order's source the ops reader may read (the briefing's: Home's late list
+        # is the model's pinned answer since 12-09, none asked here)
+        items = cls.ops.client.get("/api/briefing").json()["items"]
+        cls.handle = next(i["sources"][0]["handle"] for i in items
+                          if i.get("object_type") == "PurchaseOrder" and i.get("sources"))
 
     @classmethod
     def tearDownClass(cls):
@@ -254,6 +256,36 @@ class AgentPath(unittest.TestCase):
                                       params={"handle": "original://nr-0123456789ab#page=1"})
         self.assertEqual((got.status_code, got.json()["error"]["code"]), (500, "internal"))
         self.assertNotIn("host_session_ended", got.text)
+
+    def test_captured_source_api_keeps_file_text_and_rechecks_each_page(self):
+        from operating.ontology_tools_evidence import _envelope
+        handle = "sharepoint://b%21DRIVE/01ITEM@%22%7BE%7D%2C1%22"
+        first = "α" * 810
+        offsets = []
+
+        def call(name, arguments):
+            self.assertEqual((name, arguments["citation"]), ("plx.read", handle))
+            offset = arguments.get("text_offset", 0)
+            offsets.append(offset)
+            if offset:
+                return {"status": "refused", "error": {"code": "original_not_visible"}}
+            return {"status": "resolved", "citation": handle,
+                    "content": _envelope(first, handle, "row.content_text", cut=True)}
+
+        backend = self.ops.app.state.backend
+        with mock.patch.object(backend, "agent_ask", aa.AgentAsk(
+                seconds=30, host_for=lambda session: SimpleNamespace(call=call),
+                agent_for=lambda on_line: self.fail("no session"))):
+            start = self.ops.client.get("/api/source", params={"handle": handle})
+            self.assertEqual(start.status_code, 200)
+            self.assertEqual(start.json()["text"], first)
+            offset = start.json()["next_offset"]
+            self.assertEqual(offset, len(first))
+            denied = self.ops.client.get("/api/source", params={"handle": handle,
+                                                                "text_offset": offset})
+            self.assertEqual(denied.status_code, 404)
+            self.assertNotIn(first, denied.text)
+        self.assertEqual(offsets, [0, len(first)])
 
     def test_a_captured_original_opens_only_through_the_readers_host(self):
         backend = self.ops.app.state.backend
@@ -417,6 +449,58 @@ class Streaming(unittest.TestCase):
 
 
 class SourcePage(unittest.TestCase):
+    def test_captured_file_windows_reassemble_without_clipping_or_repeating(self):
+        from operating.ontology_tools_evidence import _envelope
+        for handle in (MailAttachmentSource.HANDLE, "sharepoint://drive/item@v1"):
+            chunks = ["α" * 720 + "😀", "☃" * 603, "last"]
+            offset = 0
+            shown = []
+            for i, part in enumerate(chunks):
+                end = offset + len(part)
+                following = end if i < len(chunks) - 1 else None
+                got = {"status": "resolved", "citation": handle,
+                       "content": _envelope(part, handle, "row.content_text", cut=True)}
+                if i:
+                    got["text_window"] = {"offset": offset, "chars": len(part),
+                                          "total_chars": sum(map(len, chunks)),
+                                          "next_offset": following}
+                else:
+                    got["fields"] = {"row.name": "scan.pdf", "row.note": got["content"]}
+                for payload in (got, aa.plain_tree(got)):
+                    view = be.source_payload(handle, payload, offset)
+                    self.assertEqual((view.text_offset, view.next_offset), (offset, following))
+                    self.assertEqual(view.text, part)
+                    if not i:
+                        self.assertEqual(view.fields["row.note"], part[:500])
+                shown.append(view.text)
+                offset = end
+            self.assertEqual("".join(shown), "".join(chunks))
+
+    def test_capture_slice_requires_same_visible_file_and_valid_window(self):
+        from operating.ontology_tools_evidence import _envelope
+        handle = MailAttachmentSource.HANDLE
+        body = "a" * 650
+        envelope = _envelope(body, handle, "row.content_text")
+        got = {"status": "resolved", "content": envelope}
+        self.assertEqual(be.source_payload(handle, got, 0).text, body)
+        self.assertIsNone(be.source_payload(handle, got, 0).next_offset)
+        for other in (dict(got, status="changed_since"),
+                      dict(got, content=_envelope(body, handle, "row.name")),
+                      dict(got, content=_envelope(body, "sharepoint://d/i@v", "row.content_text")),
+                      dict(got, text_window={"offset": 0, "chars": 650, "next_offset": 0})):
+            view = be.source_payload(handle, other, 0)
+            self.assertEqual((view.text, view.next_offset), (body[:500], None))
+        hidden = dict(envelope, untrusted_text="", withheld="not_po_like", truncated=True)
+        view = be.source_payload(handle, dict(got, content=hidden), 0)
+        self.assertEqual((view.text, view.next_offset), ("", None))
+
+    def test_original_text_cursor_without_page_number_and_nested_precedence(self):
+        handle = "original://nr-0123456789ab"
+        got = {"text": "hello", "next_text_offset": 5}
+        self.assertEqual(be.source_payload(handle, got, 0).next_offset, 5)
+        got["page"] = {"next_text_offset": None}
+        self.assertIsNone(be.source_payload(handle, got, 0).next_offset)
+
     def test_a_nested_field_tying_the_record_to_the_number_asked_is_shown(self):
         # A Portal PO migrated from FileMaker: its own number is not the one asked about;
         # the FileMaker number it carries sits in a nested field the page used to drop.
@@ -496,6 +580,19 @@ class ReplyProseTests(unittest.TestCase):
 
 
 class AuthDetectionAndWarmProcessTests(unittest.TestCase):
+    def test_no_tool_prose_is_not_a_provider_diagnostic_on_explicit_success(self):
+        clean = {"subtype": "success", "is_error": False}
+        for text, failure in (("The prompt is too long.", "context_full"),
+                              ("The service reported a rate limit.", "usage_limit"),
+                              ("The request was unauthorized.", "sign_in")):
+            with self.subTest(text=text):
+                self.assertIsNone(aa.session_failure(text, clean, [], None))
+                self.assertIsNone(aa.session_failure(text, dict(clean, exit_code=0), [], None))
+                for usage in ({}, {"subtype": "success"}, dict(clean, is_error=True),
+                              dict(clean, exit_code=1)):
+                    self.assertEqual(aa.session_failure(text, usage, [], None), failure)
+        self.assertEqual(aa.session_failure("  ", clean, [], None), "error")
+
     def test_auth_text_and_session_failure_match_oauth_401_variants(self):
         for msg in (
             "OAuth access token has expired",

@@ -7,24 +7,17 @@
 // thread come from the server (``operator_api/ask_backs``); nothing here decides what a source
 // holds.
 
-import Link from "next/link";
-import { Fragment, useEffect, useRef, useState } from "react";
-import { clockET, formatDate, formatDateTime, safeHref } from "@/lib/format";
-import { getSource } from "@/lib/api";
-import { plainError } from "@/lib/errors";
-import { citeToken } from "@/lib/citations";
-import { cn } from "@/lib/cn";
+import { clockET, formatDate, safeHref } from "@/lib/format";
+import { outsideCodeFences } from "@/lib/markdown";
+import { citeToken, FIGURE_CLOSE, FIGURE_OPEN } from "@/lib/citations";
 import { listed } from "@/lib/plain-working";
 import type { Answer, EvidenceItem } from "@/lib/types";
-import { cleanEvidenceTitle, groupLabelFor } from "./evidence-list";
+import { deduplicateEvidence, groupLabelFor } from "./evidence-list";
 import { colLabel } from "./answer-format";
 
 type Cited = NonNullable<Answer["cited"]>[number];
-type Back = NonNullable<EvidenceItem["backs"]>[number];
 export type Source = EvidenceItem & { messages?: number; records?: EvidenceItem[] };
 
-/** Sources first shown; "Show all N sources" lists every one. */
-export const SOURCES_FIRST = 10;
 /** About how long the "why" line runs, cut at a word boundary. */
 const WHY_CHARS = 90;
 
@@ -37,7 +30,6 @@ function cut(s: string, n: number): string {
 }
 
 type Fact = NonNullable<EvidenceItem["facts"]>[number];
-const factKey = (f: Fact) => `${f.label}|${f.column}|${f.value}|${f.phrase ?? ""}`;
 
 /** One fact as people read it: its column's own label (or, for a grouped result's row, the
  * row's name) and the value as the answer writes it. */
@@ -82,7 +74,7 @@ export function whyLines(sources: Source[]): string[] {
     }
     const back = (s.backs ?? [])[0];
     // a query result is said by its own figures; when none can be said plainly, its rows do
-    if (back && s.handle.startsWith("sql://")) return "Read for the answer; open its rows to see what it holds.";
+    if (back && s.can_open !== false && s.handle.startsWith("sql://")) return "Read for the answer; open its rows to see what it holds.";
     if (back) {
       const plain = back.text.replace(/\*\*|__|`/g, "").replace(/\s+/g, " ").trim();
       return cut(plain, WHY_CHARS);
@@ -112,14 +104,14 @@ export function mailCopy(note: string | null | undefined): string | null {
 }
 
 /** Where the source was read, in one grey line: system · table · step · when. */
-export function custody(item: Source, cited: Cited[], stepOf: ReadonlyMap<number, number>, viewNames: (t: Cited) => string): string {
+export function custody(item: Source, cited: Cited[], stepOf: ReadonlyMap<number, number>, viewNames: (t: Cited) => string, label = groupLabelFor): string {
   const reads = (item.read_in ?? []).map((k) => ({ t: cited[k], step: stepOf.get(k) })).filter((r) => !!r.t);
   const steps = [...new Set(reads.map((r) => r.step).filter((s): s is number => !!s))].sort((a, b) => a - b);
   const parts: string[] = [];
   const copy = mailCopy(item.no_link);
   if (copy) return copy;
   // a query result: the system its rows were read from (the item's), never "calculation"
-  const system = item.handle.startsWith("sql://") ? (item.system === "Query" ? "" : item.system) : groupLabelFor(item);
+  const system = item.handle.startsWith("sql://") ? (item.system === "Query" ? "" : item.system) : label(item);
   if (system) parts.push(system);
   const first = reads.find((r) => r.step === steps[0]) ?? reads[0];
   const table = first ? viewNames(first.t) : "";
@@ -142,27 +134,78 @@ export function ordinal(n: number): string {
   return `${n}${suffix}`;
 }
 
-/** One entry per email thread (the server's ``thread``), and one per set of records that
- * read the same (same system, title and sentences backed: the receipts of one lot), each
- * record keeping its own link; then the sources that back most of the answer first. */
+type Back = NonNullable<EvidenceItem["backs"]>[number];
+
+function factKey(f: Fact): string {
+  return JSON.stringify([f.column, f.label, f.value, f.phrase ?? ""]);
+}
+
+/** Duplicate captures of one handle and messages in one thread may contribute
+ * different cells or figures. The same display text can have different anchors. */
+function mergeEvidenceDetails(a: EvidenceItem, b: EvidenceItem) {
+  const backs = new Map<string, Back>();
+  for (const back of [...(a.backs ?? []), ...(b.backs ?? [])]) {
+    const key = JSON.stringify([back.text, back.sentence]);
+    const previous = backs.get(key);
+    backs.set(key, previous
+      ? { ...previous, figures: [...new Set([...(previous.figures ?? []), ...(back.figures ?? [])])] }
+      : back);
+  }
+  const facts = new Map<string, Fact>();
+  for (const fact of [...(a.facts ?? []), ...(b.facts ?? [])]) {
+    const key = factKey(fact);
+    if (!facts.has(key) || fact.figure) facts.set(key, fact);
+  }
+  return {
+    backs: [...backs.values()],
+    facts: [...facts.values()],
+    read_in: [...new Set([...(a.read_in ?? []), ...(b.read_in ?? [])])],
+  };
+}
+
+/** Keep exact identity local to the answer's numbered citations. Card evidence
+ * has its own display rules for combining repeated captures. */
+function exactEvidence(items: EvidenceItem[]): EvidenceItem[] {
+  const sources = new Map<string, EvidenceItem>();
+  for (const item of items) {
+    const key = item.handle ? JSON.stringify(["handle", item.handle])
+      : item.external_url ? JSON.stringify(["url", item.system, item.external_url])
+      : JSON.stringify(["unidentified", sources.size]);
+    const previous = sources.get(key);
+    if (!previous) {
+      sources.set(key, item);
+      continue;
+    }
+    // Reuse the existing choice of links, title and metadata only after identity matches.
+    const [merged] = deduplicateEvidence([previous, item]);
+    sources.set(key, { ...merged, ...mergeEvidenceDetails(previous, item) });
+  }
+  return [...sources.values()];
+}
+
+/** Only identical contributions with their own record links can share a number.
+ * A calculation needs its exact result handle. Email threads are grouped by the server ID. */
+function sourceGroup(item: EvidenceItem): string | null {
+  if (item.thread) return JSON.stringify(["thread", item.system, item.thread]);
+  if (item.handle.startsWith("sql://") || !item.backs?.length || !safeHref(item.open_url)) return null;
+  return JSON.stringify(["record", item.system, item.kind, item.title, item.who, item.when, item.opened,
+    item.excerpt, item.no_link, item.why, item.external_label, item.opens_copy, item.copy_label,
+    item.read_in, item.backs, item.facts]);
+}
+
 export function orderSources(items: EvidenceItem[]): Source[] {
   const out: Source[] = [];
   const byKey = new Map<string, Source>();
-  for (const it of items) {
-    const same = `${it.system}|${cleanEvidenceTitle(it)}|${(it.backs ?? []).map((b) => b.text).join("\u0001")}`;
-    const key = it.thread ? `thread:${it.system}:${it.thread}` : `same:${same}`;
-    const had = byKey.get(key);
+  for (const it of exactEvidence(items)) {
+    const key = sourceGroup(it);
+    const had = key === null ? undefined : byKey.get(key);
     if (!had) {
       const fresh: Source = { ...it, messages: 1, records: [it] };
       out.push(fresh);
-      byKey.set(key, fresh);
+      if (key !== null) byKey.set(key, fresh);
       continue;
     }
-    const texts = new Set((had.backs ?? []).map((b) => b.text));
-    had.backs = [...(had.backs ?? []), ...(it.backs ?? []).filter((b) => !texts.has(b.text))];
-    had.read_in = [...new Set([...(had.read_in ?? []), ...(it.read_in ?? [])])];
-    const factKeys = new Set((had.facts ?? []).map(factKey));
-    had.facts = [...(had.facts ?? []), ...(it.facts ?? []).filter((f) => !factKeys.has(factKey(f)))];
+    if (it.thread) Object.assign(had, mergeEvidenceDetails(had, it));
     had.messages = (had.messages ?? 1) + 1;
     had.records = [...(had.records ?? []), it];
   }
@@ -174,50 +217,123 @@ export function orderSources(items: EvidenceItem[]): Source[] {
  * table row: after its first cell, so the table stays a table). A sentence the text no longer
  * holds as written gets no number. */
 export function citationMarks(text: string, sources: Source[]): string {
+  return answerMarks(text, sources, false);
+}
+
+export type FigureLinks = Map<string, number[][]>;
+
+/** Resolve within one rendered answer. An omitted mark or a changed label
+ * makes occurrence order ambiguous, so keep all of the figure's sources. */
+export function clickedSources(links: FigureLinks, figure: string, button?: HTMLButtonElement) {
+  const groups = links.get(figure);
+  const body = button?.closest("[data-answer-complete]");
+  if (!groups || groups.length < 2 || !body || !button) return;
+  const marks = Array.from(body.querySelectorAll("button.ans-fig")).filter((b) => b.textContent === figure);
+  if (marks.length !== groups.length) return;
+  return groups[marks.indexOf(button)];
+}
+
+/** Match a server anchor as written, without accepting a partial word,
+ * a numeric suffix or the front of a decimal amount. */
+function sentencePositions(prose: string, sentence: string) {
+  const found: number[] = [];
+  if (!sentence) return found;
+  for (let at = prose.indexOf(sentence); at >= 0; at = prose.indexOf(sentence, at + sentence.length)) {
+    const before = prose[at - 1] ?? "";
+    const after = prose.slice(at + sentence.length, at + sentence.length + 2);
+    if (/^\w/.test(sentence) && /\w/.test(before)) continue;
+    if (/\w$/.test(sentence) && /^\w/.test(after)) continue;
+    if (/^\d/.test(sentence) && /[.,+−-]/.test(before)) continue;
+    if (/\d$/.test(sentence) && /^[.,]\d/.test(after)) continue;
+    if (/\d[.,]$/.test(sentence) && /^\d/.test(after)) continue;
+    found.push(at);
+  }
+  return found;
+}
+
+/** ``citationMarks`` and, with ``figures``, each figure a source holds (``backs[].figures``, as
+ * the server matched them) marked where its backed sentence says it, so the figure opens where
+ * it came from; ``figures`` leaves out what the answer already links (its record numbers).
+ * Only prose: a table row's figures open from the row's source number. */
+export function answerMarks(text: string, sources: Source[], figures: false | ((f: string) => boolean) = false,
+                            links?: FigureLinks): string {
   const at = new Map<number, Set<number>>();
+  const wraps: { start: number; end: number; f: string; group: Set<number> }[] = [];
+  const unplaced = new Set<string>();
+  const prose = outsideCodeFences(text);
+  // Wrapping any part of a Markdown link would split the link before parsing.
+  const literals = [...prose.matchAll(/\[[^\]\n]*\]\([^\s)]*\)|`[^`\r\n]+`|(?:\w[\w+.-]*:\/\/)\S+/g)]
+    .map((m) => ({ start: m.index, end: m.index + m[0].length }));
+  const protectedSpan = (start: number, end: number) =>
+    literals.some((literal) => start < literal.end && end > literal.start);
+  const positions = new Map<string, number[]>();
   sources.forEach((s, i) => {
     for (const b of s.backs ?? []) {
       const sentence = (b.sentence ?? "").trim();
-      if (!sentence) continue;
-      const start = text.indexOf(sentence);
-      if (start < 0) continue;
+      const copies = positions.get(sentence) ?? sentencePositions(prose, sentence);
+      positions.set(sentence, copies);
+      const start = copies[0];
+      // Older answers may have partial or repeated sentence anchors. Keep all
+      // evidence choices if any source of the figure cannot be placed uniquely.
+      if (copies.length !== 1 || sentence.startsWith("|")) {
+        for (const f of b.figures ?? []) unplaced.add(f);
+      }
+      if (start === undefined) continue;
       let pos = start + sentence.length;
       if (sentence.startsWith("|")) {
         const second = sentence.indexOf("|", 1);
         if (second < 0) continue;
         pos = start + second;
         while (pos > start && text[pos - 1] === " ") pos -= 1;
+      } else if (figures) {
+        for (const f of b.figures ?? []) {
+          if (!figures(f)) continue;
+          const rx = new RegExp(`(?<![\\w.,+\u27ea−-])${f.replace(/[.*+?^${}()|[\]\\$]/g, "\\$&")}(?![\\d\u27eb]|[.,]\\d)`, "g");
+          const hits = [...sentence.matchAll(rx)];
+          if (!hits.length) { unplaced.add(f); continue; }
+          // Each exact occurrence is clickable. When the same sentence occurs
+          // twice its back has no position, so both keep the full chooser.
+          for (const pos of copies) {
+            for (const m of hits) {
+              const from = pos + m.index;
+              const end = from + f.length;
+              if (protectedSpan(from, end)) { unplaced.add(f); continue; }
+              const previous = wraps.find((o) => o.start < end && from < o.end);
+              if (!previous) wraps.push({ start: from, end, f, group: new Set([i + 1]) });
+              else if (previous.start === from && previous.f === f) previous.group.add(i + 1);
+              else unplaced.add(f);
+            }
+          }
+        }
       }
+      if (protectedSpan(pos, pos)) continue;
       if (!at.has(pos)) at.set(pos, new Set());
       at.get(pos)!.add(i + 1);
     }
   });
-  if (at.size === 0) return text;
+  if (at.size === 0 && wraps.length === 0) return text;
+  // each place's inserts in order: a figure closes, the numbers follow, the next figure opens
+  const ins = new Map<number, { close: string; cite: string; open: string }>();
+  const slot = (p: number) => ins.get(p) ?? (ins.set(p, { close: "", cite: "", open: "" }), ins.get(p)!);
+  for (const w of wraps) { slot(w.start).open += FIGURE_OPEN; slot(w.end).close += FIGURE_CLOSE; }
+  if (links && !text.includes(FIGURE_OPEN)) {
+    // Sources are ranked independently of where each figure occurs.
+    for (const w of wraps.sort((a, b) => a.start - b.start)) {
+      if (unplaced.has(w.f)) continue;
+      const groups = links.get(w.f) ?? [];
+      groups.push([...w.group]);
+      links.set(w.f, groups);
+    }
+  }
+  for (const [p, ns] of at) slot(p).cite = citeToken([...ns].sort((a, b) => a - b));
   let out = "";
   let last = 0;
-  for (const pos of [...at.keys()].sort((a, b) => a - b)) {
-    out += text.slice(last, pos) + citeToken([...at.get(pos)!].sort((a, b) => a - b));
-    last = pos;
+  for (const p of [...ins.keys()].sort((a, b) => a - b)) {
+    const x = ins.get(p)!;
+    out += text.slice(last, p) + x.close + x.cite + x.open;
+    last = p;
   }
   return out + text.slice(last);
-}
-
-/** The app's own readable view of a source (record page, mail view, a query's rows). */
-function Opens({ item, className, children }: { item: EvidenceItem; className: string; children: React.ReactNode }) {
-  const inApp = safeHref(item.open_url);
-  if (!inApp) return <span className={className}>{children}</span>;
-  return <Link href={inApp} className={className} data-testid="answer-source-open">{children}</Link>;
-}
-
-/** "Portal ↗": the record in its own system, when it has a page there (the server's
- * ``external_url``, from the link its own capture holds); else what it is, why there is no
- * link on hover and in the panel's text (``noLinkReason``). */
-function InSystem({ item, label }: { item: EvidenceItem; label: string }) {
-  const ext = safeHref(item.external_url);
-  const cls = "ml-1.5 text-[13px] font-normal text-faint";
-  return ext ? (
-    <a href={ext} target="_blank" rel="noreferrer" className={cn(cls, "hover:underline")} data-testid="answer-source-system">{label} {"\u2197"}</a>
-  ) : <span className={cls} title={item.no_link ?? undefined} data-testid="answer-source-system">{label}</span>;
 }
 
 /** Why a source has no link to its own system, as the server says it (Sage 300 has no web
@@ -242,169 +358,4 @@ export function leftOutLine(left: LeftOut | null | undefined): string | null {
   const kinds = listed(left.kinds.map((k) => LEFT_OUT_WORDS[k] ?? k));
   const one = left.count === 1;
   return `${left.count} machine ${one ? "file was" : "files were"} read and ${one ? "isn't" : "aren't"} listed (${kinds} ${one ? "file" : "files"})`;
-}
-
-/** A source's trail, opened under it: what its system and Workbench hold on record (the
- * server's ``custody``, read when opened, through the reader's door), then when the answer
- * read it and, for a calculated figure, what it was worked out from. */
-function Trail({ item, cited, stepOf, steps }: { item: Source; cited: Cited[]; stepOf: ReadonlyMap<number, number>; steps: string[] }) {
-  const [lines, setLines] = useState<string[] | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  const sql = item.handle.startsWith("sql://");
-  useEffect(() => {
-    if (sql) { setLines([]); return; }
-    const ctl = new AbortController();
-    getSource(item.handle, 0, ctl.signal).then((v) => setLines(v.custody ?? [])).catch((e) => {
-      if (!ctl.signal.aborted) setErr(plainError(e));
-    });
-    return () => ctl.abort();
-  }, [item.handle, sql]);
-  const read = (item.read_in ?? []).map((k) => ({ t: cited[k], n: stepOf.get(k) })).filter((r) => r.t);
-  const ours: string[] = [];
-  for (const r of read) {
-    if (!r.n) continue;
-    ours.push(`Read for this answer${r.t.as_of ? ` on ${formatDateTime(r.t.as_of)}` : ""} (step ${r.n})`);
-  }
-  if (sql) for (const r of read) if (r.n) ours.push(`Worked out by step ${r.n}: ${steps[r.n - 1]?.replace(/\.$/, "") ?? ""}`);
-  return (
-    <ol className="mt-1.5 space-y-1 border-l-2 border-border pl-3 text-[13.5px] leading-5 text-muted" data-testid="answer-source-trail">
-      {lines === null && !err && <li className="text-faint">Reading its history</li>}
-      {err && <li>Its history could not be read: {err}</li>}
-      {(lines ?? []).map((l, i) => <li key={`s${i}`}>{l}</li>)}
-      {[...new Set(ours)].map((l, i) => <li key={`a${i}`}>{l}</li>)}
-    </ol>
-  );
-}
-
-/** A title for a query result: what it read, as its step says it, short; else its tables. */
-function resultTitle(item: Source, cited: Cited[], stepOf: ReadonlyMap<number, number>, steps: string[], viewNames: (t: Cited) => string): string {
-  const k = (item.read_in ?? [])[0];
-  const t = k !== undefined ? cited[k] : undefined;
-  const n = k !== undefined ? stepOf.get(k) : undefined;
-  const said = n ? steps[n - 1] : "";
-  const words = said.replace(/^(?:Read|Looked across|Looked for)\s+/, "").replace(/\s*\([^()]*\)\.?$/, "").replace(/\.$/, "");
-  const name = words && words.length <= 60 ? words : t ? viewNames(t) : cleanEvidenceTitle(item);
-  return name.charAt(0).toUpperCase() + name.slice(1);
-}
-
-export function AnswerSources({ sources, cited, stepOf, steps, viewNames, scope, leftOut }: {
-  sources: Source[];
-  leftOut?: Answer["sources_left_out"];
-  cited: Cited[];
-  stepOf: ReadonlyMap<number, number>;
-  steps: string[];
-  viewNames: (t: Cited) => string;
-  scope: string;
-}) {
-  const [all, setAll] = useState(false);
-  const [lit, setLit] = useState<number | null>(null);
-  const [open, setOpen] = useState<Record<number, boolean>>({});
-  const box = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    // a marker in the answer was clicked: show that source
-    const on = (e: Event) => {
-      const d = (e as CustomEvent<{ scope: string; n: number }>).detail;
-      if (!d || d.scope !== scope) return;
-      if (d.n > SOURCES_FIRST) setAll(true);
-      setLit(d.n);
-      requestAnimationFrame(() => box.current?.querySelector(`[data-n="${d.n}"]`)?.scrollIntoView({ block: "center", behavior: "smooth" }));
-    };
-    window.addEventListener("workbench:show-source", on);
-    return () => window.removeEventListener("workbench:show-source", on);
-  }, [scope]);
-  const machine = leftOutLine(leftOut);
-  if (sources.length === 0 && !machine) return null;
-  const whys = whyLines(sources);
-  const shown = all ? sources : sources.slice(0, SOURCES_FIRST);
-  return (
-    <div ref={box} data-testid="answer-sources">
-      <p className="text-meta font-semibold uppercase tracking-[0.02em] text-faint">Sources</p>
-      <ol className="mt-1.5">
-        {shown.map((item, i) => {
-          const n = i + 1;
-          const sql = item.handle.startsWith("sql://");
-          const k = (item.read_in ?? [])[0];
-          const rows = sql && k !== undefined ? cited[k]?.records : undefined;
-          const title = sql ? resultTitle(item, cited, stepOf, steps, viewNames) : cleanEvidenceTitle(item);
-          const kind = sql ? (rows !== undefined ? `${rows.toLocaleString("en-US")} ${rows === 1 ? "row" : "rows"}` : "rows") : groupLabelFor(item);
-          const others = !item.thread ? (item.records ?? []).slice(1) : [];
-          return (
-            <li key={`${item.handle}-${i}`} data-n={n}
-              className={cn("grid grid-cols-[28px_1fr] gap-x-2.5 border-b border-border py-3.5 last:border-0", lit === n && "bg-accent-soft/60")}
-              data-testid="answer-source">
-              <span className="mt-px flex h-[22px] items-center justify-center rounded-[5px] bg-accent-soft text-[12px] font-semibold text-accent">{n}</span>
-              <div className="min-w-0">
-                <Opens item={item} className="text-[15.5px] font-semibold leading-snug text-fg hover:underline">{title}</Opens>
-                <InSystem item={item} label={kind} />
-                {(item.messages ?? 1) > 1 && (
-                  <span className="ml-1.5 text-[13px] text-faint">
-                    {item.thread ? `${item.messages} messages in the thread` : <>
-                      {/* the records read alike (same title, same sentences): each opens as the 2nd, 3rd… */}
-                      {`${others.length} more ${others.length === 1 ? "record reads" : "records read"} the same: `}
-                      {others.map((r, j) => (
-                        <Fragment key={j}>{j > 0 && " \u00b7 "}<Opens item={r} className="hover:underline">{ordinal(j + 2)}</Opens></Fragment>
-                      ))}
-                    </>}
-                  </span>
-                )}
-                <p className="mt-1 text-[15px] leading-[1.55] text-muted" data-testid="answer-source-why">
-                  {whys[i]}
-                </p>
-                {noLinkReason(item) && (
-                  <p className="mt-1 text-[13px] text-faint" data-testid="answer-source-no-link">{noLinkReason(item)}</p>
-                )}
-                <p className="mt-1 text-[13px] text-faint" data-testid="answer-source-custody">
-                  {custody(item, cited, stepOf, viewNames)}
-                  {" \u00b7 "}
-                  <button type="button" onClick={() => setOpen((o) => ({ ...o, [n]: !o[n] }))} aria-expanded={!!open[n]}
-                    className="cursor-pointer text-faint underline-offset-2 hover:text-fg hover:underline" data-testid="answer-source-trail-toggle">
-                    {open[n] ? "Hide trail" : "Trail"}
-                  </button>
-                </p>
-                {open[n] && <Trail item={item} cited={cited} stepOf={stepOf} steps={steps} />}
-              </div>
-            </li>
-          );
-        })}
-      </ol>
-      {!all && sources.length > SOURCES_FIRST && (
-        <button type="button" onClick={() => setAll(true)}
-          className="mt-3 cursor-pointer rounded-lg border border-border px-3.5 py-2 text-[14px] text-accent hover:bg-accent-soft"
-          data-testid="answer-sources-all">
-          Show all {sources.length} sources
-        </button>
-      )}
-      {machine && <p className="mt-3 text-[13px] text-faint" data-testid="answer-sources-left-out">{machine}</p>}
-    </div>
-  );
-}
-
-type Tone = "ok" | "warn" | "bad" | "none";
-
-/** The one status line at the top of the panel, only when something is wrong (amber, red) or
- * unchecked (grey); none when all checks out, the numbered sources being the proof. */
-export function statusOf(chk: Answer["check"] | null | undefined, inspect: Answer["inspect"] | null | undefined, checkLine: (c: NonNullable<Answer["check"]>) => string): { tone: Tone; lead: string; rest: string } {
-  const notFound = inspect?.not_found ?? [];
-  const body = (p: string) => p.replace(/^(?:Checked|Check found a problem|Not checked):\s*/, "").replace(/\.$/, "");
-  if (inspect?.status === "disagrees") return { tone: "bad", lead: "", rest: `The check found a conflict: ${body(inspect.plain)}.` };
-  if (notFound.length > 0) {
-    return { tone: "warn", lead: "", rest: `${notFound.length} ${notFound.length === 1 ? "number isn't" : "numbers aren't"} in any record read: ${notFound.join(", ")}` };
-  }
-  if (chk && (chk.status === "flagged" || chk.status === "disagrees")) {
-    return { tone: chk.status === "disagrees" ? "bad" : "warn", lead: "", rest: checkLine(chk) };
-  }
-  if (inspect && Array.isArray(inspect.not_found) && inspect.status !== "not_checked") return { tone: "ok", lead: "", rest: "" };
-  if (chk && (chk.status === "checked" || chk.status === "repaired")) return { tone: "ok", lead: "", rest: "" };
-  return { tone: "none", lead: "", rest: "Numbers not checked" };
-}
-
-export function StatusLine({ tone, lead, rest }: { tone: Tone; lead: string; rest: string }) {
-  if (tone === "ok" || (!lead && !rest)) return null;
-  const dot = { ok: "bg-ok", warn: "bg-risk", bad: "bg-late", none: "bg-faint" }[tone];
-  return (
-    <p className={cn("flex items-baseline gap-2.5 border-b border-border pb-4 text-[15px]", { warn: "text-risk", bad: "text-late", ok: "text-muted", none: "text-muted" }[tone])} data-testid="answer-status" data-tone={tone}>
-      <span className={cn("size-2 shrink-0 -translate-y-px rounded-full", dot)} aria-hidden />
-      <span>{lead && <span className="font-semibold text-fg">{lead}</span>}{lead && rest ? " " : ""}{rest}</span>
-    </p>
-  );
 }

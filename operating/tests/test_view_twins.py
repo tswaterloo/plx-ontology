@@ -12,7 +12,7 @@ shared trusted-view reader (``operating.pg.view_reads``):
 * ``stands_for_sql`` and ``unlinked_primary_clause`` work on Postgres (including ``schema=""``
   and hiding a primary twin even when the secondary row is withheld), and reject invalid
   identifiers.
-* ``view_reads`` primitives (``from_view``, ``open_col``, ``disagree``, ``stands_for_keys``)
+* ``view_reads`` primitives (``from_view``, ``open_col``, ``differing``, ``stands_for_keys``)
   enforce the one contract across all stated-figure readers.
 
 SYNTHETIC rows only; evidence label: isolated-fixture."""
@@ -101,9 +101,10 @@ class ViewTwinsContract(unittest.TestCase):
         self.assertEqual(vr.money_text("0.000"), "0")
         self.assertEqual(vr.cites_map('{"a": ["c1"]}'), {"a": ["c1"]})
         self.assertEqual(vr.cites_map("not-json"), {})
-        self.assertTrue(vr.disagree([{"x": "1"}, {"x": "2"}], ("x",)))
-        self.assertFalse(vr.disagree([{"x": "1"}, {"x": None}], ("x",), ignore_none=True))
-        self.assertTrue(vr.disagree([{"x": "1"}, {"x": None}], ("x",), ignore_none=False))
+        self.assertEqual(vr.differing([{"x": "1"}, {"x": "2"}], ("x",)), ["x"])
+        self.assertEqual(vr.differing([{"x": "1"}, {"x": None}], ("x",), ignore_none=True), [])
+        self.assertEqual(vr.differing([{"x": "1"}, {"x": None}], ("x",), ignore_none=False),
+                         ["x"])
         # whitespace normalization and invalid-argument rejection
         sql = vr.from_view("stock", "on_hand", join="JOIN biz.products p ON p.handle = b.handle",
                            extra="AND b.on_hand > 0")
@@ -126,27 +127,26 @@ class ViewTwinsContract(unittest.TestCase):
             "profile": {"rows": 1, "exact": True, "columns": {}},
             "sources": [], "read_at": None, "withheld": {},
         }
-        with mock.patch("operating.ontology_tools_sql.sql_governed.part", return_value={}):
-            direct = host._present(
-                "SELECT 1", {**base_got, "views": ["sales_invoices", "receivable_documents"]},
-                None, 0.0)
-            self.assertIn("twin_views", direct)
-            self.assertEqual(direct["twin_views"][0]["secondary"], "receivable_documents")
-            self.assertEqual(guard.untyped_strings(direct, contract=CONTRACT_TYPING), [])
-            wrapped = _firewall(direct, "plx.sql")
-            self.assertEqual(wrapped["twin_views"][0]["secondary"], "receivable_documents")
-            self.assertEqual(wrapped["twin_views"][0]["primary"], "sales_invoices")
+        direct = host._present(
+            "SELECT 1", {**base_got, "views": ["sales_invoices", "receivable_documents"]},
+            None, 0.0)
+        self.assertIn("twin_views", direct)
+        self.assertEqual(direct["twin_views"][0]["secondary"], "receivable_documents")
+        self.assertEqual(guard.untyped_strings(direct, contract=CONTRACT_TYPING), [])
+        wrapped = _firewall(direct, "plx.sql")
+        self.assertEqual(wrapped["twin_views"][0]["secondary"], "receivable_documents")
+        self.assertEqual(wrapped["twin_views"][0]["primary"], "sales_invoices")
 
-            trans = host._present(
-                "SELECT 1", {**base_got, "views": ["sales_invoices", "customer_balances"]},
-                None, 0.0)
-            self.assertIn("twin_views", trans)
-            self.assertEqual(guard.untyped_strings(trans, contract=CONTRACT_TYPING), [])
+        trans = host._present(
+            "SELECT 1", {**base_got, "views": ["sales_invoices", "customer_balances"]},
+            None, 0.0)
+        self.assertIn("twin_views", trans)
+        self.assertEqual(guard.untyped_strings(trans, contract=CONTRACT_TYPING), [])
 
-            alone = host._present(
-                "SELECT 1", {**base_got, "views": ["sales_invoices", "purchase_orders"]},
-                None, 0.0)
-            self.assertNotIn("twin_views", alone)
+        alone = host._present(
+            "SELECT 1", {**base_got, "views": ["sales_invoices", "purchase_orders"]},
+            None, 0.0)
+        self.assertNotIn("twin_views", alone)
 
 
 class ViewTwinsPostgres(unittest.TestCase):

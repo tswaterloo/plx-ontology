@@ -430,10 +430,6 @@ export function formatPortedContextForAsk(payload: AskPortPayload): string {
       );
     }
   }
-  if (payload.sql) {
-    lines.push("SQL query:");
-    lines.push(payload.sql);
-  }
   if (payload.summaryMarkdown) {
     lines.push("Context summary:");
     const headerLen = lines.join("\n").length;
@@ -1064,17 +1060,7 @@ export function answerToMarkdown(
   if (heading) {
     blocks.push(`## ${heading}`);
   }
-  // an items block's place in the text (``[[items]]``): its groups written there as lists
-  let mark = 0;
-  const direct = answer.direct_answer
-    ?.replace(/^[ \t]*\[\[items\]\][ \t]*$/gm, () => {
-      const at = mark++;
-      return (answer.work_items ?? [])
-        .filter((g) => g.at === at)
-        .map((g) => [`**${g.title}**`, ...(g.items ?? []).map((i) => `- ${[i.who, i.when].filter(Boolean).join(", ")}${i.who || i.when ? ": " : ""}${i.text}`)].join("\n"))
-        .join("\n\n");
-    })
-    .trim();
+  const direct = answer.direct_answer?.trim();
   if (direct) {
     blocks.push(direct);
   } else {
@@ -1084,6 +1070,12 @@ export function answerToMarkdown(
     if (facts.length > 0) {
       blocks.push(facts.map((t) => `- ${t}`).join("\n"));
     }
+  }
+
+  // the emails the answer drafted travel in their own field (never in its text): copied with it
+  for (const mail of answer.email_drafts ?? []) {
+    const head = [`**To:** ${(mail.to ?? []).join(", ")}`, ...((mail.cc ?? []).length ? [`**Cc:** ${(mail.cc ?? []).join(", ")}`] : []), `**Subject:** ${mail.subject}`];
+    blocks.push([...head, "", ...mail.body.split(/\r?\n/)].map((l) => (l.trim() ? `> ${l}` : ">")).join("\n"));
   }
 
   for (const chart of answer.charts ?? []) {

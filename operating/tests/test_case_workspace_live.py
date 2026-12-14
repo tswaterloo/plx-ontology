@@ -2151,5 +2151,17 @@ class DisagreeingValueLiveTest(unittest.TestCase):
         self.assertEqual(len(currency["sides"][0]["citations"]), 2)
 
 
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror, which a test state lacks
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
+
+
 if __name__ == "__main__":
     unittest.main()

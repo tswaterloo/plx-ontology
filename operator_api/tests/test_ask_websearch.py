@@ -25,7 +25,13 @@ class AskWebSearch(unittest.TestCase):
         argv = _argv(sa.agent_for(self.asker, web_search=True))
         self.assertEqual(_opt(argv, "--tools"), "WebSearch")
         self.assertIn("WebSearch", _opt(argv, "--allowedTools").split(","))
-        self.assertNotIn("WebFetch", " ".join(argv).replace(sa.system_prompt(web=True), ""))
+        # WebFetch is never offered or allowed; the egress guard's hook may name it in its
+        # matcher (it screens any web tool that would run: a guard, not a grant)
+        self.assertNotIn("WebFetch", _opt(argv, "--tools"))
+        self.assertNotIn("WebFetch", _opt(argv, "--allowedTools"))
+        rest = " ".join(argv).replace(sa.system_prompt(web=True), "")
+        rest = rest.replace(_opt(argv, "--settings"), "") if "--settings" in argv else rest
+        self.assertNotIn("WebFetch", rest)
         self.assertIn(sa.WEB_LINE, argv[argv.index("--system-prompt") + 1])
 
     def test_tile_background_run_has_no_web(self) -> None:

@@ -16,6 +16,46 @@ class AttachmentsView(unittest.TestCase):
     def ddl(self, ai):
         return bc.view_ddl(bv.VIEWS["attachments"], "biz", "biz_sql", ai=ai)
 
+    def test_catalog_describes_the_exact_parent_copy_and_nullable_dates(self):
+        from operating import ontology_tools_sql_catalog as cat
+
+        docs = cat._dictionary()
+        attachment = docs["attachments"]
+        copy = docs["email_copies"]["columns"]
+        self.assertIn("email_copies.handle = split_part(attachments.handle, '#attachment=', 1)",
+                      attachment["about"])
+        self.assertIn("pm.handle = split_part(t.handle, '#attachment=', 1)", self.ddl(True))
+        self.assertEqual(bc.ATTACHMENT.when, "seen_at")
+        self.assertTrue(bc.ATTACHMENT.select.startswith("NULL::timestamptz,"))
+        seen = attachment["columns"]["seen_at"]
+        self.assertIn("always NULL", seen)
+        for col in ("received_at", "received_date"):
+            self.assertIn(col, copy)
+            self.assertIn("email_copies." + col, seen)
+        self.assertIn("Graph message ID", attachment["columns"]["message_ref"])
+        self.assertIn("Internet Message-ID", copy["message_id"])
+
+    def test_catalog_distinguishes_inherited_links_and_filename_matches_from_file_content(self):
+        from operating import ontology_tools_sql_catalog as cat
+        from operating.pg import business_views_links, sql_narrow
+
+        attachment = cat._dictionary()["attachments"]
+        derived, joins = {}, []
+        business_views_links.apply_attachments_compose(derived, joins, "fixture")
+        cols = attachment["columns"]
+        for column in ("records", "customers", "suppliers"):
+            self.assertIn("pm." + column, derived[column])
+            self.assertIn("inherited from its parent email", cols[column])
+        self.assertIn("link alone does not establish", cols["records"])
+
+        self.assertEqual(bc.ATTACHMENT.header, "name")
+        search = sql_narrow._mentions_ddl("visible", "fixture")
+        self.assertIn("FROM fixture.attachments b WHERE b.words @@ _q", search)
+        self.assertIn("b.handle = fd.version_handle", search)
+        self.assertIn("filename alone", attachment["about"])
+        self.assertIn("indexed text chunk of that file version", attachment["about"])
+        self.assertIn("omit content from the original file", attachment["about"])
+
     def test_the_view_is_registered_with_its_columns_documented(self):
         v = bv.VIEWS["attachments"]
         names = [c.name for c in v.cols]

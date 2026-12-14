@@ -1,5 +1,6 @@
-"""Meeting autopilot at its boundaries: the transcript admission (people exclusion fail
-closed, unknown formats refused, hr marking), the follow-up's precision on the synthetic
+"""Meeting autopilot at its boundaries: the transcript admission (fail closed only without a
+usable people guard: an excluded or undecided person or an unlisted speaker withholds
+nothing since 2026-12-14; unknown formats refused, hr marking), the follow-up's precision on the synthetic
 meetings, who sees a follow-up through every view, that nothing is sent or written, the
 evidence that closes an item, nudges, the prep-brief carry-over, the Ask skill and the
 N=1/10/60 cardinality. Evidence label: isolated-fixture."""
@@ -52,26 +53,31 @@ class Base(unittest.TestCase):
 
 
 class AdmissionTest(Base):
-    def test_people_exclusion_fails_closed(self) -> None:
+    def test_admission_fails_closed_only_without_a_usable_guard(self) -> None:
         name = "ops-2026-11-02.granola.md"
-        cases = {
-            "excluded_person": ev.Guard(excluded={SAM}),
-            "people_exclusion_unavailable": type("G", (), {"unavailable": "absent"})(),
-            "undecided_person": ev.Guard(domain="elsewhere.example"),
-        }
-        for code, guard in cases.items():
-            with self.subTest(code):
-                self.assertEqual(self.ingest(name, guard=guard),
-                                 {"status": "withheld", "reason": code})
-        self.assertEqual(self.store.all(), [])
-        # None as the guard, and a speaker nobody invited, withhold too
-        self.assertEqual(self.store.ingest(_raw(name), None, self.world)["reason"],
-                         "people_exclusion_unavailable")
-        guest = _md("g", [("Dana Price", "Hello."), ("Unknown Guest", "I'll send it.")])
-        self.assertEqual(self.store.ingest(guest, ev.Guard(), self.world)["reason"],
-                         "unknown_speaker")
+        # No guard, one whose exclusion list did not load, or an object that is no guard:
+        # nothing admitted, nothing read for it.
+        for guard in (None, type("G", (), {"unavailable": "absent"})(), object()):
+            with self.subTest(guard=type(guard).__name__):
+                self.assertEqual(self.store.ingest(_raw(name), guard, self.world,
+                                                   source="granola"),
+                                 {"status": "withheld", "reason": "people_exclusion_unavailable"})
         self.assertEqual(self.store.all(), [])
         self.assertFalse(any(t == "plx.find" for t, _ in self.world.calls))
+        # Owner 2026-12-13: an attendee on the exclusion list, one the guard cannot decide
+        # and a speaker nobody invited withhold nothing (until 2026-12-14 each withheld it).
+        for code, guard in (("excluded_person", ev.Guard(excluded={SAM})),
+                            ("undecided_person", ev.Guard(domain="elsewhere.example"))):
+            with self.subTest(code), tempfile.TemporaryDirectory() as tmp:
+                store = mf.FollowUps(tmp, guard)
+                self.assertEqual(store.ingest(_raw(name), guard, ev.World(),
+                                              source="granola")["status"], "kept")
+                self.assertEqual(len(store.all()), 1)
+        guest = _md("g", [("Dana Price", "Hello."), ("Unknown Guest", "I'll send it.")])
+        self.assertEqual(self.store.ingest(guest, ev.Guard(), self.world)["status"], "kept")
+        (kept,) = self.store.all()   # the guest's own line is followed up and cited
+        self.assertEqual([a["citations"][0].rsplit("#", 1)[1] for a in kept["actions"]],
+                         ["t=00:00:01"])
 
     def test_unknown_formats_refused(self) -> None:
         for raw in ("WEBVTT\n\n00:00.000 --> 00:01.000\n<v A>hi</v>", "just some prose",
@@ -103,37 +109,40 @@ class AdmissionTest(Base):
 
 
 class ExclusionAfterAdmissionTest(Base):
-    def test_a_person_excluded_later_empties_every_surface(self) -> None:
+    def test_a_person_excluded_later_changes_no_surface(self) -> None:
+        """Owner 2026-12-13 (until 2026-12-14 the follow-up was deleted from every surface):
+        a person excluded since, or one the guard cannot decide now, changes nothing; the
+        people ``visible`` lets see it still do, an outsider still does not. Only an
+        unusable guard returns nothing, and deletes nothing."""
         self.ingest("ops-2026-11-02.granola.md")
         record = self.store.all()[0]
         mid = record["meeting"]["meeting_id"]
-        dana = mf.Viewer.of([], [], DANA)
-        self.assertTrue(mf.my_items(self.store, mf.Viewer.of([], [], PRIYA)))
-        for guard, gone in ((type("G", (), {"unavailable": "absent"})(), False),
-                            (ev.Guard(domain="elsewhere.example"), True),
-                            (ev.Guard(excluded={SAM}), True)):
-            with self.subTest(guard=type(guard).__name__):
-                if gone:   # put it back: the previous guard deleted it
-                    mf.FollowUps(self.tmp.name, ev.Guard()).put(record)
+        dana, priya = mf.Viewer.of([], [], DANA), mf.Viewer.of([], [], PRIYA)
+        outsider = mf.Viewer.of([], [], "lee.outsider@plx.example")
+        question = "what did we decide about Gulf Coast Starch"
+        before = mf.ask(self.store, dana, question)["lines"]
+        self.assertTrue(before)
+        stored = Path(self.tmp.name) / mf.STORE_DIR
+        for name, guard, shown in (("unavailable", type("G", (), {"unavailable": "absent"})(),
+                                    False),
+                                   ("undecided", ev.Guard(domain="elsewhere.example"), True),
+                                   ("excluded", ev.Guard(excluded={SAM}), True)):
+            with self.subTest(name):
                 store = mf.FollowUps(self.tmp.name, guard)
                 nxt = {**record["meeting"], "start": "2026-11-09T14:00:00Z"}
-                self.assertIsNone(store.get(mid))
-                self.assertEqual(store.all(), [])
-                self.assertEqual(mf.my_items(store, mf.Viewer.of([], [], PRIYA)), [])
-                self.assertEqual(mf.my_items(store, dana, PRIYA), [])
-                self.assertEqual(mf.ask(store, dana, "what did we decide about Gulf Coast "
-                                        "Starch")["lines"], [])
-                self.assertEqual(mf.carried_items(store, nxt, dana), [])
-                self.assertEqual(mf.nudges(store, date(2026, 11, 20)), [])
-                self.assertEqual(mf.track(store, mf.Evidence(None), date(2026, 11, 20)),
-                                 {"open": 0, "done": 0, "overdue": 0, "changed": 0})
-                stored = list((Path(self.tmp.name) / mf.STORE_DIR).glob("*.json"))
-                self.assertEqual(bool(stored), not gone)   # deleted unless the guard is down
-        # re-ingesting with the attendee excluded deletes it too and keeps nothing
-        mf.FollowUps(self.tmp.name, ev.Guard()).put(record)
+                self.assertEqual(store.get(mid), record if shown else None)
+                self.assertEqual(store.all(), [record] if shown else [])
+                self.assertEqual(bool(mf.my_items(store, priya)), shown)
+                self.assertEqual(mf.ask(store, dana, question)["lines"],
+                                 before if shown else [])
+                self.assertEqual(bool(mf.carried_items(store, nxt, dana)), shown)
+                self.assertEqual(mf.my_items(store, outsider), [])
+                self.assertEqual(mf.ask(store, outsider, question)["lines"], [])
+                self.assertEqual(len(list(stored.glob("*.json"))), 1)   # never deleted
+        # re-ingesting with the attendee excluded keeps it as it is
         self.assertEqual(self.ingest("ops-2026-11-02.granola.md",
-                                     guard=ev.Guard(excluded={SAM}))["reason"], "excluded_person")
-        self.assertEqual(list((Path(self.tmp.name) / mf.STORE_DIR).glob("*.json")), [])
+                                     guard=ev.Guard(excluded={SAM}))["status"], "unchanged")
+        self.assertEqual(mf.FollowUps(self.tmp.name, ev.Guard()).all(), [record])
 
 
 class UnderstandTest(Base):
@@ -414,10 +423,15 @@ class TeamsJoinAndCycleTest(unittest.TestCase):
         self.assertEqual((joined, withheld["attendees_ambiguous"]), ([], 1))
         joined, withheld = mf.join_teams([self._row()], [])
         self.assertEqual((joined, withheld["attendees_unjoined"]), ([], 1))
-        # unjoined, the raw organiser id decides nobody: never admitted
+        # unjoined (owner 2026-12-13: kept, until 2026-12-14 withheld as undecided): no
+        # person of it has an address or object id, so only the owner sees it
         with tempfile.TemporaryDirectory() as tmp:
-            self.assertEqual(mf.FollowUps(tmp, ev.Guard()).ingest(self._row(), ev.Guard(), ev.World(),
-                                                      source="teams_vtt")["status"], "withheld")
+            store = mf.FollowUps(tmp, ev.Guard())
+            self.assertEqual(store.ingest(self._row(), ev.Guard(), ev.World(),
+                                          source="teams_vtt")["status"], "kept")
+            (record,) = store.all()
+            self.assertTrue(mf.visible(record, mf.Viewer(owner=True)))
+            self.assertFalse(mf.visible(record, mf.Viewer.of([], [], SAM)))
 
     def test_cycle_is_a_no_op_without_transcripts_or_exports(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

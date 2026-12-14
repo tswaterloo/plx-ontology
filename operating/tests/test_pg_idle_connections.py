@@ -176,13 +176,12 @@ class IdleConnectionTests(unittest.TestCase):
             self.assertEqual(lookup.versions(["h@x"]), {"h@x": 3})
             self.assertEqual(len(made), 2)            # the next lookup logs in again
 
-    def test_the_marked_and_own_issued_sets_wait_for_a_slot_at_the_role_limit(self):
-        """Both sets were read on a login of their own, refused at once at the role's
+    def test_the_marked_set_waits_for_a_slot_at_the_role_limit(self):
+        """The marked set (and, until 12-09, the own-issued set) was read on a login of its own, refused at once at the role's
         limit: the marked set then read as unreadable and every kept page's access check
         said no for 30 s (live 11-21 9:45 AM ET, Home, briefing, team read whole again);
         now the login waits for a slot (``pool.when_free``) and the set is read."""
         from operating.search import document_marks
-        from operating.pg import own_issued
         full = psycopg.OperationalError('FATAL:  too many connections for role "plx_api"')
         tries = []
 
@@ -207,8 +206,7 @@ class IdleConnectionTests(unittest.TestCase):
                 mock.patch.dict(os.environ, {pg_pool.FULL_WAIT_ENV: "5"}):
             ids, handles = document_marks._Marked._read("postgresql://made-up/marks")
             self.assertEqual(ids, {"Doc:1": frozenset({"finance"})})
-            self.assertEqual(own_issued._Hidden._read(), frozenset({"SalesInvoice:1"}))
-        self.assertEqual(len(tries), 6)
+        self.assertEqual(len(tries), 3)
 
 
 class Login(Conn):

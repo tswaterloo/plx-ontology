@@ -23,7 +23,6 @@ import unittest
 from operating import ontology_tools_sql_catalog as catalog
 from operating.pg import business_views as bv
 from operating.pg import business_views_contract as contract
-from operating.pg import business_views_supply_pricing as bvp
 from operating.pg import door, po_value_snapshots as pvs, sql_views
 from operating.tests import test_sql_views_install as tsv
 
@@ -52,26 +51,6 @@ class PairedCurrencyContract(unittest.TestCase):
         self.assertNotIn("total_currency", row.col_reads)
         self.assertNotIn("total_currency", row.col_link_marks)
         self.assertNotIn("total_currency", row.col_names)
-
-    def test_settle_total_clears_total_currency_and_basis_provenance(self) -> None:
-        thing = bv.Thing([bv.Rec("PurchaseOrder:x:1", "PurchaseOrder", "portal.sage_po",
-                                 "all", handles={"api://x/1@v1": "[]"})])
-        row = bv.Row(thing)
-        row.values.update({
-            "total": Decimal("0"), "total_currency": "CAD", "total_basis": "header",
-            "lines_total": Decimal("0"), "lines_total_currency": "CAD", "lines_basis": "verified",
-        })
-        row.col_reads["lines_basis"]["PurchaseOrderLine:1"].add("h1")
-        row.col_link_marks["lines_basis"].add('["finance"]')
-        bvp.settle_total(row)
-        self.assertIsNone(row.values["total"])
-        self.assertIsNone(row.values["total_currency"])
-        self.assertIsNone(row.values["total_basis"])
-        self.assertIsNone(row.values["lines_total"])
-        self.assertIsNone(row.values["lines_total_currency"])
-        self.assertIsNone(row.values["lines_basis"])
-        self.assertNotIn("lines_basis", row.col_reads)
-        self.assertNotIn("lines_basis", row.col_link_marks)
 
     def test_paired_currency_runs_before_stated_rows_and_clears_orphans(self) -> None:
         def build(rd, as_of):
@@ -136,8 +115,8 @@ class PoValueSnapshots(unittest.TestCase):
         c.execute(
             "INSERT INTO biz.purchase_orders "
             "(handle, po_number, supplier, vendor_number, status, total, total_currency, "
-            "total_basis, source_systems, record_class, access_class, col_class, ai_ok, as_of) "
-            "VALUES (%s, %s, 'Test Supplier', 'V1', %s, %s, 'CAD', 'header', 'sage', 'real', "
+            "source_systems, record_class, access_class, col_class, ai_ok, as_of) "
+            "VALUES (%s, %s, 'Test Supplier', 'V1', %s, %s, 'CAD', 'sage', 'real', "
             "%s, 0, %s, %s)",
             (handle, po_num, status, total, ac_id, ai_ok, day),
         )
@@ -198,10 +177,11 @@ class PoValueSnapshots(unittest.TestCase):
         self.assertEqual(got3["added_rows"], 1)
         self.assertGreater(door.stamp(c, "biz"), stamp_before)
 
-        # Day 4: Sage closes PO and clears total to NULL -> BOTH Day 1 and Day 3 remain!
+        # Day 4: Sage closes PO and its document total reads 0 as Sage states it -> BOTH
+        # Day 1 and Day 3 remain!
         c.execute(
-            "UPDATE biz.purchase_orders SET status = 'closed', total = NULL, "
-            "total_currency = NULL, total_basis = NULL WHERE handle = 'po-snap-test-1'"
+            "UPDATE biz.purchase_orders SET status = 'closed', total = 0 "
+            "WHERE handle = 'po-snap-test-1'"
         )
         pvs.run(c, snapshot_date=day4)
         history = c.execute(

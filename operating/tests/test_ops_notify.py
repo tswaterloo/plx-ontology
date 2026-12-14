@@ -69,6 +69,27 @@ class NotifyTest(unittest.TestCase):
         self.assertEqual(self.subjects(), ["[PLX ops] OPEN warning: k expires in 12 days",
                                            "[PLX ops] WORSE high: k expires in 6 days"])
 
+    def test_min_level_mails_only_that_level_and_up_and_an_unknown_name_mails_everything(self):
+        """12-09: alarm mail was switched off since 12-03 because every warning mailed;
+        ``min_level`` lets it go back on for what needs a person."""
+        incidents = {"unit:plx-api.service": inc("plx-api.service (system): failed", "critical"),
+                     "capture:portal": inc("portal capture stale", "high"),
+                     "credential_expiry:k": inc("k expires in 12 days", "warning")}
+        self.cfg["min_level"] = "high"
+        self.run_at(0, incidents)
+        mailed = " ".join(m["subject"] + " " + m.get("text", "") for m in self.box.sent)
+        self.assertIn("plx-api.service", mailed)
+        self.assertIn("portal capture stale", mailed)
+        self.assertNotIn("k expires in 12 days", mailed)
+        self.box.sent.clear()
+        self.run_at(10, {})   # all recover: only the mailed ones are announced as recovered
+        recovered = " ".join(m["subject"] + " " + m.get("text", "") for m in self.box.sent)
+        self.assertNotIn("k expires", recovered)
+        self.box.sent.clear()
+        self.cfg["min_level"] = "no-such-level"
+        self.run_at(8 * 60, {"credential_expiry:k": inc("k expires in 12 days", "warning")})
+        self.assertEqual(self.subjects(), ["[PLX ops] OPEN warning: k expires in 12 days"])
+
     def test_many_changes_in_one_pass_are_one_mail(self):
         many = {f"unit:plx-t{i}.timer": inc(f"plx-t{i}.timer: stopped", "warning")
                 for i in range(12)}

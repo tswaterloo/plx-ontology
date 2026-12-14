@@ -305,6 +305,8 @@ class EndToEnd(Wired):
         gated = self.probe()["systems"]
         self.assertEqual(gated["portal"]["status"], "ready-dry-run")
         self.assertTrue(gated["portal"]["confirm_gated"])
+        only_transport = self.probe({**self.env, guard.WRITES_FLAG: "portal"})
+        self.assertEqual(only_transport["systems"]["portal"]["status"], "ready-dry-run")
         self.assertEqual(gated["teams"]["status"], "ready-dry-run")
         self.assertTrue(gated["teams"]["delegated_only"])
         self.assertEqual(gated["teams"]["connected_users"], 0)
@@ -312,6 +314,7 @@ class EndToEnd(Wired):
         explicit = self.probe({
             **self.env,
             guard.WRITES_FLAG: "portal,teams",
+            aw.APPROVED_ENV: "portal_write",
             guard.ACTION_FLAG: "1",
         })["systems"]
         self.assertEqual(explicit["portal"]["status"], "ready-live")

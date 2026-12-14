@@ -22,6 +22,7 @@ import contextvars
 from datetime import date, datetime, timezone
 import gzip
 import hashlib
+import importlib
 import itertools
 import json
 import logging
@@ -94,7 +95,7 @@ MEASURE_ROUTES = frozenset({
     "/api/work-log",
     # a source and the records read out of it (business rule 11-23: every tool gets everything,
     # the measure session reads as the owner): GET only; no file download or upload route
-    "/api/source", "/api/source/records", "/api/time-saved",
+    "/api/source", "/api/source/records", "/api/source/conversation", "/api/time-saved",
     "/api/sharepoint/folders",
     # every screen as the owner sees it (owner 11-23): the feedback list, the autopilot's
     # audit; the work log's threads and days are under MEASURE_PREFIXES
@@ -234,6 +235,11 @@ try:
 except ImportError:
     _orjson = None
 
+try:
+    import brotli as _brotli
+except ImportError:
+    _brotli = None
+
 
 def _compact_json_bytes(obj: Any) -> bytes:
     """Serialize ``obj`` to compact UTF-8 JSON bytes with no extra whitespace."""
@@ -272,58 +278,6 @@ def sse(event: str, payload: Any) -> str:
 # never a question that waits for ever, while an answer still being worked on keeps going.
 KEEP_ALIVE_SECONDS = 15.0
 KEEP_ALIVE = ": keep-alive\n\n"
-_STREAM_DONE = object()
-
-
-def kept_alive(chunks: Iterator[str], every: float = KEEP_ALIVE_SECONDS) -> Iterator[str]:
-    """``chunks`` as they come, read on a thread of their own (in this context), with
-    ``KEEP_ALIVE`` whenever none came for ``every`` seconds. Closed early (the reader went
-    away): ``chunks`` is closed at its next chunk, as a closed stream was before."""
-    import contextvars
-    import queue
-    import threading
-
-    box: "queue.Queue[Any]" = queue.Queue(maxsize=64)
-    stop = threading.Event()
-
-    def put(item: Any) -> None:
-        while not stop.is_set():
-            try:
-                box.put(item, timeout=0.5)
-                return
-            except queue.Full:
-                continue
-
-    def pump() -> None:
-        try:
-            for chunk in chunks:
-                if stop.is_set():
-                    break
-                put(chunk)
-        except BaseException as error:  # noqa: BLE001 - handed to the reading side
-            put((_STREAM_DONE, error))
-        finally:
-            close = getattr(chunks, "close", None)
-            if callable(close):
-                close()
-            put(_STREAM_DONE)
-
-    threading.Thread(target=contextvars.copy_context().run, args=(pump,), daemon=True,
-                     name="plx-stream").start()
-    try:
-        while True:
-            try:
-                item = box.get(timeout=every)
-            except queue.Empty:
-                yield KEEP_ALIVE
-                continue
-            if item is _STREAM_DONE:
-                return
-            if isinstance(item, tuple) and len(item) == 2 and item[0] is _STREAM_DONE:
-                raise item[1]
-            yield item
-    finally:
-        stop.set()
 
 
 def origin_allowed(origin: str, headers: Any, allowed_origins: frozenset[str]) -> bool:
@@ -486,12 +440,23 @@ from .app_http_helpers import (  # noqa: E402,F401
     POLICY_REFUSED,
     _API_VARY_HEADER,
     _API_VARY_TOKENS,
+    _API_WIRE_VARY_HEADER,
+    _API_WIRE_VARY_TOKENS,
     _POLICY_CODE,
     _accepts_encoding,
     _ensure_vary,
     _etag_matches,
     _weak_etag,
+    _wire_etag,
     public_policy_status,
+)
+from .wire_codec import (  # noqa: E402,F401
+    BATCH_SUB_SCOPE_KEY,
+    MAX_BATCH_ITEMS,
+    WIRE_HEADER_BYTES,
+    WIRE_VERSION_BYTES,
+    dispatch_batch,
+    encode_wire_bytes,
 )
 
 
@@ -518,7 +483,6 @@ _WARM_PRIMARY_ENDPOINTS: tuple[tuple[str, str], ...] = (
     ("/api/assist/workflows", ""),
     ("/api/brief/meetings", ""),
     ("/api/meetings/action-items", ""),
-    ("/api/brief/weekly", ""),
     ("/api/records/list", "view=purchase_orders&limit=25"),
     ("/api/records/list", "view=customers&limit=25"),
     ("/api/records/list", "view=sales_orders&limit=25"),
@@ -535,16 +499,49 @@ _WARM_OPS_ENDPOINTS: tuple[tuple[str, str], ...] = (
 )
 
 
+class _HotCacheEntry:
+    """Mutable per-key hot-read cache entry storing pre-masked JSON plus lazily populated
+    pre-compressed ``br`` / ``gz`` and ``X-PLX-Wire: 1`` compact variants."""
+    __slots__ = (
+        "cache_key", "inputs", "expires_at", "swr_until", "raw", "gz", "br", "etag",
+        "content_type", "door", "size_bytes", "extra_headers",
+        "wire_computed", "wire_raw", "wire_gz", "wire_br", "wire_etag",
+    )
+
+    def __init__(self, *, cache_key: tuple, inputs: Any, expires_at: float, swr_until: float,
+                 raw: bytes, gz: Optional[bytes], br: Optional[bytes],
+                 etag: bytes, content_type: bytes, door: str,
+                 extra_headers: tuple[tuple[bytes, bytes], ...] = ()) -> None:
+        self.cache_key = cache_key
+        self.inputs = inputs
+        self.expires_at = expires_at
+        self.swr_until = swr_until
+        self.raw = raw
+        self.gz = gz
+        self.br = br
+        self.etag = etag
+        self.content_type = content_type
+        self.door = door
+        self.extra_headers = extra_headers
+        self.wire_computed = False
+        self.wire_raw: Optional[bytes] = None
+        self.wire_gz: Optional[bytes] = None
+        self.wire_br: Optional[bytes] = None
+        self.wire_etag: Optional[bytes] = None
+        self.size_bytes = len(raw) + (len(gz) if gz else 0) + (len(br) if br else 0)
+
+
 class _HotReadCache:
     """Short-TTL, reader-scoped, door-scoped, write-invalidated response cache with
     stale-while-revalidate (SWR) for hot GETs.
 
-    Stores pre-masked JSON bytes alongside pre-compressed GZip bytes and weak ETags so warm
-    reads, cold-prewarmed opens, and reloads return in <2ms without repeating Pydantic
-    serialization, regex masking, JSON encoding, or GZip compression. Never caches view-as,
-    streaming, non-200, or unsettled (``reading:true`` / ``stale_since``) responses.
-    Isolation is strictly keyed by ``(reader_key, scope_mark, path, query)`` so any change
-    to reader identity, door, department grants, markings, or exclusions misses at once."""
+    Stores pre-masked JSON bytes alongside pre-compressed Brotli/GZip bytes, optional
+    ``X-PLX-Wire: 1`` compact bytes, and weak ETags so warm reads, cold-prewarmed opens,
+    and reloads return in <2ms without repeating Pydantic serialization, regex masking,
+    JSON encoding, or compression. Never caches view-as, streaming, non-200, or unsettled
+    (``reading:true`` / ``stale_since``) responses. Isolation is strictly keyed by
+    ``(reader_key, scope_mark, path, query)`` so any change to reader identity, door,
+    department grants, markings, or exclusions misses at once."""
 
     SWR_WINDOW_SECONDS: float = 1200.0
 
@@ -587,7 +584,10 @@ class _HotReadCache:
         "/api/time-saved": 60.0,
         "/api/approvals": 20.0,
         "/api/brief/meetings": 30.0,
-        "/api/brief/weekly": 60.0,
+        # never /api/brief/weekly nor /api/brief/{type}/{id}: opening one is the person
+        # asking (``preset_answers``) and its payload changes when the run lands; a kept
+        # response served stale (SWR) while the refresh asked showed the owner an empty
+        # review (12-09 walk)
         "/api/meetings/action-items": 30.0,
         "/api/insights": 30.0,
         "/api/insights/pages": 45.0,
@@ -632,7 +632,6 @@ class _HotReadCache:
         ("/api/label-revisions/", 30.0),
         ("/api/label-changes/", 30.0),
         ("/api/insights/", 30.0),
-        ("/api/brief/", 30.0),
         ("/api/team/", 30.0),
         ("/api/work-log/threads/", 15.0),
         ("/api/autopilot/workflows/", 20.0),
@@ -649,9 +648,8 @@ class _HotReadCache:
         self._swr_window = self.SWR_WINDOW_SECONDS if swr_window is None else max(0.0, float(swr_window))
         self._total_bytes = 0
         self._lock = threading.Lock()
-        # swr_key: (reader_key, scope_mark, path, query)
-        # val: (inputs, expires_at, swr_until, raw, gz_or_none, etag, content_type, door, size_bytes)
-        self._entries: "OrderedDict[tuple, tuple[Any, float, float, bytes, Optional[bytes], bytes, bytes, str, int]]" = OrderedDict()
+        # swr_key: (reader_key, scope_mark, path, query) -> _HotCacheEntry
+        self._entries: "OrderedDict[tuple, _HotCacheEntry]" = OrderedDict()
         # Lightweight ETag-only index so 304 Not Modified still short-circuits in <1ms even
         # when full response bodies were evicted by max_total_bytes (strictly keyed on exact
         # inputs + scope_mark + reader_key and cleared on every write invalidation).
@@ -679,32 +677,80 @@ class _HotReadCache:
             entry = self._entries.get(skey)
             if entry is None:
                 return None
-            if now >= entry[2]:
+            if now >= entry.swr_until:
                 self._entries.pop(skey, None)
-                self._total_bytes = max(0, self._total_bytes - entry[8])
+                self._total_bytes = max(0, self._total_bytes - entry.size_bytes)
                 return None
-            if entry[0] != key[2] or now >= entry[1]:
+            if entry.inputs != key[2] or now >= entry.expires_at:
                 return None
             self._entries.move_to_end(skey)
-            return entry[3], entry[4], entry[5], entry[6], entry[7]
+            return entry.raw, entry.gz, entry.etag, entry.content_type, entry.door
 
     def get_swr(self, key: tuple) -> tuple[Optional[tuple[bytes, Optional[bytes], bytes, bytes, str]], bool]:
         """Return ``(cached_payload, needs_refresh)`` for ``key``. Serves instantly if within
         ``swr_until`` for the exact same ``(reader_key, scope_mark, path, query)`` and signals
         ``needs_refresh=True`` when fresh TTL expired or ``inputs`` moved."""
+        entry, needs_refresh = self.get_entry_swr(key)
+        if entry is None:
+            return None, False
+        return (entry.raw, entry.gz, entry.etag, entry.content_type, entry.door), needs_refresh
+
+    def get_entry_swr(self, key: tuple) -> tuple[Optional[_HotCacheEntry], bool]:
+        """Return ``(_HotCacheEntry, needs_refresh)`` for ``key``."""
         now = time.monotonic()
         skey = self._swr_key(key)
         with self._lock:
             entry = self._entries.get(skey)
             if entry is None:
                 return None, False
-            if now >= entry[2]:
+            if now >= entry.swr_until:
                 self._entries.pop(skey, None)
-                self._total_bytes = max(0, self._total_bytes - entry[8])
+                self._total_bytes = max(0, self._total_bytes - entry.size_bytes)
                 return None, False
             self._entries.move_to_end(skey)
-            is_fresh = (entry[0] == key[2] and now < entry[1])
-            return (entry[3], entry[4], entry[5], entry[6], entry[7]), (not is_fresh)
+            is_fresh = (entry.inputs == key[2] and now < entry.expires_at)
+            return entry, (not is_fresh)
+
+    def store_variant(self, entry: _HotCacheEntry, *,
+                      gz: Optional[bytes] = None, br: Optional[bytes] = None,
+                      wire_computed: Optional[bool] = None,
+                      wire_raw: Optional[bytes] = None,
+                      wire_etag: Optional[bytes] = None,
+                      wire_gz: Optional[bytes] = None,
+                      wire_br: Optional[bytes] = None) -> None:
+        """Lazily attach pre-compressed or compact-wire bytes to an existing cache entry."""
+        added = 0
+        with self._lock:
+            if gz is not None and entry.gz is None:
+                entry.gz = gz
+                added += len(gz)
+            if br is not None and entry.br is None:
+                entry.br = br
+                added += len(br)
+            if wire_computed is not None and not entry.wire_computed:
+                entry.wire_computed = wire_computed
+                if wire_raw is not None:
+                    entry.wire_raw = wire_raw
+                    entry.wire_etag = wire_etag
+                    added += len(wire_raw)
+            if wire_gz is not None and entry.wire_gz is None:
+                entry.wire_gz = wire_gz
+                added += len(wire_gz)
+            if wire_br is not None and entry.wire_br is None:
+                entry.wire_br = wire_br
+                added += len(wire_br)
+            # Compression can yield while a write invalidates or replaces the
+            # entry. Only bytes retained by this cache count toward its budget.
+            if added and self._entries.get(entry.cache_key) is entry:
+                entry.size_bytes += added
+                self._total_bytes += added
+                self._trim_locked()
+
+    def _trim_locked(self) -> None:
+        while self._entries and (len(self._entries) > self._max_entries
+                                 or self._total_bytes > self._max_total_bytes):
+            _, evicted = self._entries.popitem(last=False)
+            self._total_bytes -= evicted.size_bytes
 
     def get_etag(self, key: tuple) -> Optional[tuple[bytes, str]]:
         """Return ``(etag, door)`` when ``key`` matches an exact ``(reader_key, scope_mark,
@@ -725,33 +771,44 @@ class _HotReadCache:
             return entry[2], entry[3]
 
     def put(self, key: tuple, *, raw: bytes, gz: Optional[bytes], etag: bytes,
-            content_type: bytes, door: str, ttl: float) -> None:
+            content_type: bytes, door: str, ttl: float,
+            br: Optional[bytes] = None,
+            extra_headers: tuple[tuple[bytes, bytes], ...] = ()) -> Optional[_HotCacheEntry]:
         if len(raw) > self._max_bytes:
-            return
+            return None
         # Never cache partial/in-progress or stale-served responses
         if b'"reading":true' in raw or b'"reading": true' in raw:
-            return
+            return None
+        # a model panel being worked out (``panel_answers``): its answer lands in the background
+        if b'"status":"asking"' in raw or b'"status": "asking"' in raw:
+            return None
         if b'"stale_since":"' in raw or b'"stale_since": "' in raw:
-            return
-        size = len(raw) + (len(gz) if gz is not None else 0)
+            return None
+        # Never cache a /api/home/bundle response containing any failed sub-part
+        if key[3] == "/api/home/bundle" and (b'"error":{' in raw or b'"error": {' in raw):
+            return None
         now = time.monotonic()
         expires = now + ttl
         swr_until = now + max(ttl, self._swr_window)
         skey = self._swr_key(key)
+        entry = _HotCacheEntry(
+            cache_key=skey, inputs=key[2], expires_at=expires, swr_until=swr_until,
+            raw=raw, gz=gz, br=br, etag=etag, content_type=content_type,
+            door=door, extra_headers=extra_headers,
+        )
         with self._lock:
             prev = self._entries.pop(skey, None)
             if prev is not None:
-                self._total_bytes = max(0, self._total_bytes - prev[8])
-            self._entries[skey] = (key[2], expires, swr_until, raw, gz, etag, content_type, door, size)
-            self._total_bytes += size
+                self._total_bytes = max(0, self._total_bytes - prev.size_bytes)
+            self._entries[skey] = entry
+            self._total_bytes += entry.size_bytes
             self._entries.move_to_end(skey)
             self._etags[skey] = (key[2], swr_until, etag, door)
             self._etags.move_to_end(skey)
             while len(self._etags) > self._max_etags:
                 self._etags.popitem(last=False)
-            while (len(self._entries) > self._max_entries or self._total_bytes > self._max_total_bytes) and len(self._entries) > 1:
-                _, evicted = self._entries.popitem(last=False)
-                self._total_bytes = max(0, self._total_bytes - evicted[8])
+            self._trim_locked()
+        return entry
 
     def invalidate_reader(self, reader_key: str) -> None:
         with self._lock:
@@ -759,7 +816,7 @@ class _HotReadCache:
             for k in dead:
                 evicted = self._entries.pop(k, None)
                 if evicted is not None:
-                    self._total_bytes = max(0, self._total_bytes - evicted[8])
+                    self._total_bytes = max(0, self._total_bytes - evicted.size_bytes)
             for k in [k for k in self._etags if k[0] == reader_key]:
                 self._etags.pop(k, None)
 
@@ -778,7 +835,7 @@ class _HotReadCache:
             for k in dead:
                 evicted = self._entries.pop(k, None)
                 if evicted is not None:
-                    self._total_bytes = max(0, self._total_bytes - evicted[8])
+                    self._total_bytes = max(0, self._total_bytes - evicted.size_bytes)
             for k in [
                 k for k in self._etags
                 if k[0] == reader_key and (
@@ -793,7 +850,7 @@ class _HotReadCache:
             for k in dead:
                 evicted = self._entries.pop(k, None)
                 if evicted is not None:
-                    self._total_bytes = max(0, self._total_bytes - evicted[8])
+                    self._total_bytes = max(0, self._total_bytes - evicted.size_bytes)
             for k in [k for k in self._etags if k[2].startswith(path_prefix)]:
                 self._etags.pop(k, None)
 
@@ -1142,16 +1199,52 @@ class _StreamingSafeGZipMiddleware:
     )
 
     def __init__(self, app: Any, *, minimum_size: int = 256, compresslevel: int = 6,
+                 brotli_quality: int = 5, brotli_cached_quality: int = 6,
                  hot_cache: Optional[_HotReadCache] = None,
                  auth: Any = None, backend: Any = None,
                  warmer: Optional[Any] = None) -> None:
         self.app = app
         self.minimum_size = minimum_size
         self.compresslevel = compresslevel
+        self.brotli_quality = brotli_quality
+        self.brotli_cached_quality = brotli_cached_quality
         self.hot_cache = hot_cache
         self.auth = auth
         self.backend = backend
         self.warmer = warmer
+        self._fast_in_memory_cache_key = (
+            getattr(backend, "doors", None) is None
+            and getattr(backend, "inputs_stamp", None) is None
+            and getattr(auth, "mode", None) == "mock"
+        )
+
+    async def _compress_br(self, data: bytes, *, cached: bool) -> Optional[bytes]:
+        if _brotli is None or len(data) < self.minimum_size:
+            return None
+        q = self.brotli_cached_quality if cached else self.brotli_quality
+        out = (
+            await asyncio.to_thread(_brotli.compress, data, _brotli.MODE_TEXT, q)
+            if len(data) >= 32768
+            else _brotli.compress(data, mode=_brotli.MODE_TEXT, quality=q)
+        )
+        return out if len(out) < len(data) else None
+
+    async def _compress_gz(self, data: bytes) -> Optional[bytes]:
+        if len(data) < self.minimum_size:
+            return None
+        out = (
+            await asyncio.to_thread(gzip.compress, data, self.compresslevel)
+            if len(data) >= 32768
+            else gzip.compress(data, compresslevel=self.compresslevel)
+        )
+        return out if len(out) < len(data) else None
+
+    @staticmethod
+    def _mark_cached_read(scope: dict[str, Any], who: Optional[Reader]) -> None:
+        # Cache hits already passed the session gate but bypass reader() and routing.
+        # Keep service reads out of adoption, as on the normal path.
+        if who is not None and getattr(who.session, "service", None) is None:
+            scope.setdefault("state", {})["plx_adoption_who"] = who
 
     def _cache_key(self, scope: dict[str, Any], path: str, *,
                    warm_reader: Optional[Reader] = None) -> tuple[Optional[tuple], Optional[str], float, Optional[Reader]]:
@@ -1161,10 +1254,11 @@ class _StreamingSafeGZipMiddleware:
         if ttl <= 0.0:
             return None, None, 0.0, None
         query = (scope.get("query_string") or b"").decode("latin-1")
+        if "refresh=1" in query or "refresh=true" in query:
+            return None, None, 0.0, None
         # Streaming insight routes and explicit live/refresh queries must bypass the response cache
         if path.startswith("/api/insights/") and (
             path == "/api/insights/all/stream"
-            or path.endswith("/why")
             or "again=true" in query
             or "live=true" in query
         ):
@@ -1205,7 +1299,15 @@ class _StreamingSafeGZipMiddleware:
             door = door_value(who, access)
             if door is None:
                 return None, None, 0.0, None
-            scope_mark = door
+            stamp_fn = getattr(doors, "stamp", None)
+            if callable(stamp_fn):
+                try:
+                    dstamp = stamp_fn()
+                except Exception:  # noqa: BLE001
+                    dstamp = None
+                scope_mark = f"{door}|{dstamp}" if dstamp is not None else door
+            else:
+                scope_mark = door
         else:
             door = None
             scope_mark = f"local:{who.key}:{getattr(who, 'mode', '')}"
@@ -1225,6 +1327,7 @@ class _StreamingSafeGZipMiddleware:
         warm_reader = scope.get(_WARM_SCOPE_KEY)
         accept = b""
         if_none_match = b""
+        wire_hdr = b""
         has_forwarded = False
         for k, v in scope.get("headers") or ():
             kl = k.lower()
@@ -1232,79 +1335,135 @@ class _StreamingSafeGZipMiddleware:
                 accept = v.lower()
             elif kl == b"if-none-match":
                 if_none_match = v
+            elif kl == WIRE_HEADER_BYTES:
+                wire_hdr = v.strip()
             elif kl in (b"x-forwarded-for", b"x-forwarded-proto"):
                 has_forwarded = True
         # When proxied behind Caddy (which runs compiled Go `encode { zstd better; gzip 6 }` on
-        # non-streaming API content types), skip Python-side gzip when zstd is accepted so Caddy
-        # delivers faster, smaller zstd at zero Python GIL cost.
+        # non-streaming API content types), skip Python-side compression when zstd is accepted so
+        # Caddy delivers faster, smaller zstd at zero Python GIL cost. Otherwise negotiate Brotli
+        # (`br`) ahead of `gzip` directly from Python.
         via_proxy_zstd = _accepts_encoding(accept, b"zstd") and has_forwarded
-        wants_gzip = _accepts_encoding(accept, b"gzip") and not via_proxy_zstd
+        wants_br = _brotli is not None and _accepts_encoding(accept, b"br") and not via_proxy_zstd
+        wants_gzip = _accepts_encoding(accept, b"gzip") and not via_proxy_zstd and not wants_br
+        wants_compress = wants_br or wants_gzip
         is_read = method in ("GET", "HEAD")
+        wants_wire = is_read and wire_hdr == WIRE_VERSION_BYTES
+        vary_header = _API_WIRE_VARY_HEADER if wants_wire else _API_VARY_HEADER
+        vary_tokens = _API_WIRE_VARY_TOKENS if wants_wire else _API_VARY_TOKENS
 
         cache_key: Optional[tuple] = None
         cache_door: Optional[str] = None
         cache_ttl = 0.0
         cache_who: Optional[Reader] = None
         if method == "GET" and self.hot_cache is not None and self.hot_cache.ttl_for(path) > 0.0:
-            # Offload auth/door/inputs_stamp off the single asyncio event loop thread so a
-            # slow file lock or Postgres pool checkout never freezes all concurrent requests.
-            cache_key, cache_door, cache_ttl, cache_who = await asyncio.to_thread(
-                self._cache_key, scope, path, warm_reader=warm_reader)
+            # Pure in-memory mock auth without doors/inputs_stamp avoids asyncio.to_thread
+            # wakeup latency; real Postgres/Entra backends always offload off the event loop.
+            if self._fast_in_memory_cache_key and warm_reader is None and getattr(self.backend, "doors", None) is None:
+                cache_key, cache_door, cache_ttl, cache_who = self._cache_key(
+                    scope, path, warm_reader=None)
+            else:
+                cache_key, cache_door, cache_ttl, cache_who = await asyncio.to_thread(
+                    self._cache_key, scope, path, warm_reader=warm_reader)
             if cache_key is not None and warm_reader is None:
-                hit, needs_refresh = self.hot_cache.get_swr(cache_key)
-                if hit is not None:
+                entry, needs_refresh = self.hot_cache.get_entry_swr(cache_key)
+                if entry is not None:
+                    self._mark_cached_read(scope, cache_who)
                     if needs_refresh and cache_who is not None:
                         warmer = self.warmer() if callable(self.warmer) else self.warmer
                         if callable(getattr(warmer, "refresh_one", None)):
                             warmer.refresh_one(cache_who, path, cache_key[4])
-                    raw_cached, gz_cached, etag_cached, ct_cached, door_cached = hit
-                    if _etag_matches(if_none_match, etag_cached):
+                    use_wire = False
+                    if wants_wire and entry.content_type.startswith(b"application/json"):
+                        if not entry.wire_computed:
+                            w_bytes = encode_wire_bytes(entry.raw)
+                            w_etag = _wire_etag(w_bytes) if w_bytes is not None else None
+                            self.hot_cache.store_variant(
+                                entry, wire_computed=True, wire_raw=w_bytes, wire_etag=w_etag)
+                        if entry.wire_raw is not None and entry.wire_etag is not None:
+                            use_wire = True
+                    etag_cached = entry.wire_etag if use_wire else entry.etag
+                    assert etag_cached is not None
+                    is_batch_sub = BATCH_SUB_SCOPE_KEY in scope
+                    etag_hit = _etag_matches(if_none_match, etag_cached) or (
+                        use_wire and _etag_matches(if_none_match, entry.etag)
+                    ) or (
+                        is_batch_sub
+                        and not use_wire
+                        and entry.wire_etag is not None
+                        and _etag_matches(if_none_match, entry.wire_etag)
+                    )
+                    if etag_hit:
                         headers_304 = [
                             (b"etag", etag_cached),
                             (b"cache-control", b"no-store"),
                             (b"x-content-type-options", b"nosniff"),
-                            (b"vary", _API_VARY_HEADER),
+                            (b"vary", vary_header),
                         ]
-                        if door_cached:
-                            headers_304.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
+                        if use_wire:
+                            headers_304.append((WIRE_HEADER_BYTES, WIRE_VERSION_BYTES))
+                        if entry.door:
+                            headers_304.append((DOOR_HEADER.lower().encode("ascii"), entry.door.encode("ascii")))
                         await send({"type": "http.response.start", "status": 304, "headers": headers_304})
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                         return
-                    use_gz = wants_gzip and gz_cached is not None
-                    if wants_gzip and gz_cached is None and len(raw_cached) >= self.minimum_size:
-                        gz_now = (
-                            await asyncio.to_thread(gzip.compress, raw_cached, self.compresslevel)
-                            if len(raw_cached) >= 16384
-                            else gzip.compress(raw_cached, compresslevel=self.compresslevel)
-                        )
-                        if len(gz_now) < len(raw_cached):
-                            gz_cached = gz_now
-                            use_gz = True
-                    payload = gz_cached if use_gz else raw_cached
+                    raw_target = entry.wire_raw if use_wire else entry.raw
+                    assert raw_target is not None
+                    enc_label: Optional[bytes] = None
+                    payload = raw_target
+                    if wants_br:
+                        cached_br = entry.wire_br if use_wire else entry.br
+                        if cached_br is None and len(raw_target) >= self.minimum_size:
+                            cached_br = await self._compress_br(raw_target, cached=True)
+                            if cached_br is not None:
+                                if use_wire:
+                                    self.hot_cache.store_variant(entry, wire_br=cached_br)
+                                else:
+                                    self.hot_cache.store_variant(entry, br=cached_br)
+                        if cached_br is not None:
+                            payload = cached_br
+                            enc_label = b"br"
+                    elif wants_gzip:
+                        cached_gz = entry.wire_gz if use_wire else entry.gz
+                        if cached_gz is None and len(raw_target) >= self.minimum_size:
+                            cached_gz = await self._compress_gz(raw_target)
+                            if cached_gz is not None:
+                                if use_wire:
+                                    self.hot_cache.store_variant(entry, wire_gz=cached_gz)
+                                else:
+                                    self.hot_cache.store_variant(entry, gz=cached_gz)
+                        if cached_gz is not None:
+                            payload = cached_gz
+                            enc_label = b"gzip"
                     out_headers = [
-                        (b"content-type", ct_cached),
+                        (b"content-type", entry.content_type),
                         (b"content-length", str(len(payload)).encode("ascii")),
                         (b"etag", etag_cached),
                         (b"cache-control", b"no-store"),
                         (b"x-content-type-options", b"nosniff"),
-                        (b"vary", _API_VARY_HEADER),
+                        (b"vary", vary_header),
                     ]
-                    if door_cached:
-                        out_headers.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
-                    if use_gz:
-                        out_headers.append((b"content-encoding", b"gzip"))
+                    if entry.extra_headers:
+                        out_headers.extend(entry.extra_headers)
+                    if use_wire:
+                        out_headers.append((WIRE_HEADER_BYTES, WIRE_VERSION_BYTES))
+                    if entry.door:
+                        out_headers.append((DOOR_HEADER.lower().encode("ascii"), entry.door.encode("ascii")))
+                    if enc_label is not None:
+                        out_headers.append((b"content-encoding", enc_label))
                     await send({"type": "http.response.start", "status": 200, "headers": out_headers})
                     await send({"type": "http.response.body", "body": payload, "more_body": False})
                     return
-                if if_none_match:
+                if if_none_match and not wants_wire:
                     ehit = self.hot_cache.get_etag(cache_key)
                     if ehit is not None and _etag_matches(if_none_match, ehit[0]):
+                        self._mark_cached_read(scope, cache_who)
                         etag_cached, door_cached = ehit
                         headers_304 = [
                             (b"etag", etag_cached),
                             (b"cache-control", b"no-store"),
                             (b"x-content-type-options", b"nosniff"),
-                            (b"vary", _API_VARY_HEADER),
+                            (b"vary", vary_header),
                         ]
                         if door_cached:
                             headers_304.append((DOOR_HEADER.lower().encode("ascii"), door_cached.encode("ascii")))
@@ -1312,7 +1471,7 @@ class _StreamingSafeGZipMiddleware:
                         await send({"type": "http.response.body", "body": b"", "more_body": False})
                         return
 
-        if not wants_gzip and not is_read:
+        if not wants_compress and not is_read:
             await self.app(scope, receive, send)
             return
 
@@ -1356,7 +1515,7 @@ class _StreamingSafeGZipMiddleware:
                 is_etag_eligible = is_read and resp_status == 200 and any(
                     ct.startswith(p) for p in self._ETAG_PREFIXES
                 )
-                if not wants_gzip and not is_etag_eligible:
+                if not wants_compress and not is_etag_eligible:
                     passthrough = True
                     await send(message)
                     return
@@ -1376,51 +1535,99 @@ class _StreamingSafeGZipMiddleware:
                 raw = b"".join(chunks) if len(chunks) > 1 else (chunks[0] if chunks else b"")
                 chunks.clear()
                 headers = list(start_message.get("headers") or ())
-                etag_val: Optional[bytes] = existing_etag
-                if is_etag_eligible and etag_val is None:
-                    etag_val = _weak_etag(raw)
-                    headers.append((b"etag", etag_val))
+                std_etag: Optional[bytes] = existing_etag
+                if is_etag_eligible and std_etag is None:
+                    std_etag = _weak_etag(raw)
+
+                use_wire = False
+                wire_bytes: Optional[bytes] = None
+                wire_etag: Optional[bytes] = None
+                if wants_wire and resp_status == 200 and resp_ct.startswith(b"application/json"):
+                    wire_bytes = encode_wire_bytes(raw)
+                    if wire_bytes is not None:
+                        use_wire = True
+                        wire_etag = _wire_etag(wire_bytes)
+
+                target_raw = wire_bytes if use_wire and wire_bytes is not None else raw
+                etag_val = wire_etag if use_wire and wire_etag is not None else std_etag
+
+                is_cacheable = (
+                    cache_key is not None
+                    and resp_status == 200
+                    and resp_ct.startswith(b"application/json")
+                    and self.hot_cache is not None
+                )
                 compressed: Optional[bytes] = None
-                if len(raw) >= self.minimum_size and wants_gzip:
-                    gz = (
-                        await asyncio.to_thread(gzip.compress, raw, self.compresslevel)
-                        if len(raw) >= 16384
-                        else gzip.compress(raw, compresslevel=self.compresslevel)
+                enc_label: Optional[bytes] = None
+                if wants_br:
+                    compressed = await self._compress_br(target_raw, cached=is_cacheable)
+                    if compressed is not None:
+                        enc_label = b"br"
+                elif wants_gzip:
+                    compressed = await self._compress_gz(target_raw)
+                    if compressed is not None:
+                        enc_label = b"gzip"
+
+                if is_cacheable and self.hot_cache is not None and cache_key is not None:
+                    extra_hdrs = tuple(
+                        (k, v) for k, v in headers if k.lower() == b"server-timing"
                     )
-                    if len(gz) < len(raw):
-                        compressed = gz
-                if cache_key is not None and resp_status == 200 \
-                        and resp_ct.startswith(b"application/json") and self.hot_cache is not None:
-                    self.hot_cache.put(
+                    entry = self.hot_cache.put(
                         cache_key,
                         raw=raw,
-                        gz=compressed,
-                        etag=etag_val or _weak_etag(raw),
+                        gz=compressed if (not use_wire and enc_label == b"gzip") else None,
+                        br=compressed if (not use_wire and enc_label == b"br") else None,
+                        etag=std_etag or _weak_etag(raw),
                         content_type=resp_ct,
                         door=cache_door or "",
                         ttl=cache_ttl,
+                        extra_headers=extra_hdrs,
                     )
+                    if entry is not None and wants_wire:
+                        self.hot_cache.store_variant(
+                            entry,
+                            wire_computed=True,
+                            wire_raw=wire_bytes,
+                            wire_etag=wire_etag,
+                            wire_gz=compressed if (use_wire and enc_label == b"gzip") else None,
+                            wire_br=compressed if (use_wire and enc_label == b"br") else None,
+                        )
+
+                if etag_val is not None:
+                    if existing_etag is None:
+                        headers.append((b"etag", etag_val))
+                    elif use_wire:
+                        headers = [(k, v) for k, v in headers if k.lower() != b"etag"]
+                        headers.append((b"etag", etag_val))
+                if use_wire:
+                    headers.append((WIRE_HEADER_BYTES, WIRE_VERSION_BYTES))
+
                 if etag_val is not None and _etag_matches(if_none_match, etag_val):
                     headers_304 = _ensure_vary([
                         (k, v) for k, v in headers
-                        if k.lower() not in (b"content-length", b"content-encoding", b"content-type")
-                    ])
+                        if k.lower() not in (
+                            b"content-length", b"content-encoding", b"content-type", b"server-timing"
+                        )
+                    ], required=vary_tokens)
                     await send({"type": "http.response.start", "status": 304, "headers": headers_304})
                     await send({"type": "http.response.body", "body": b"", "more_body": False})
                     return
-                if wants_gzip and compressed is not None:
+                if enc_label is not None and compressed is not None:
                     new_headers = [
                         (k, v) for k, v in headers if k.lower() != b"content-length"
                     ]
-                    new_headers.append((b"content-encoding", b"gzip"))
+                    new_headers.append((b"content-encoding", enc_label))
                     new_headers.append((b"content-length", str(len(compressed)).encode("ascii")))
-                    new_headers = _ensure_vary(new_headers)
+                    new_headers = _ensure_vary(new_headers, required=vary_tokens)
                     await send({**start_message, "headers": new_headers})
                     await send({"type": "http.response.body", "body": b"" if method == "HEAD" else compressed, "more_body": False})
                     return
-                out_headers = _ensure_vary(headers) if is_etag_eligible else headers
+                if use_wire:
+                    headers = [(k, v) for k, v in headers if k.lower() != b"content-length"]
+                    headers.append((b"content-length", str(len(target_raw)).encode("ascii")))
+                out_headers = _ensure_vary(headers, required=vary_tokens) if (is_etag_eligible or wants_wire) else headers
                 await send({**start_message, "headers": out_headers})
-                await send({"type": "http.response.body", "body": b"" if method == "HEAD" else raw, "more_body": False})
+                await send({"type": "http.response.body", "body": b"" if method == "HEAD" else target_raw, "more_body": False})
                 return
 
             await send(message)
@@ -1439,6 +1646,13 @@ def _route_threads() -> None:
 _home_group_pages = home_group_pages   # (the name the tests and the route use)
 
 
+# Shared bounded pools: no OS thread made and torn down per request in ``home_bundle`` and
+# ``_briefing_pages``; separate pools, so a bundle part that reads briefing pages never waits
+# on its own pool.
+_BUNDLE_POOL = ThreadPoolExecutor(max_workers=28, thread_name_prefix="plx-bundle")
+_BRIEFING_POOL = ThreadPoolExecutor(max_workers=16, thread_name_prefix="plx-briefing")
+
+
 def _briefing_pages(backend: Any, who: Reader, types: list[str], limit: int,
                     since_visit: bool, must_one: bool = False) -> list[Any]:
     """The first page of each of several event types, read at once; one that could not be
@@ -1453,14 +1667,74 @@ def _briefing_pages(backend: Any, who: Reader, types: list[str], limit: int,
         except (UserFacing, TimeoutError) as error:
             got[kind] = error
 
-    with ThreadPoolExecutor(max_workers=min(len(types), 4)) as pool:
-        for future in [pool.submit(contextvars.copy_context().run, one, kind)
-                       for kind in types]:
-            future.result()
+    futures = [_BRIEFING_POOL.submit(contextvars.copy_context().run, one, kind)
+               for kind in types]
+    for future in futures:
+        future.result()
     pages = [got[t] for t in types if isinstance(got.get(t), m.BriefingItems)]
     if not pages and must_one:
         raise next(e for e in (got[t] for t in types) if isinstance(e, Exception))
     return pages
+
+
+# Modules Home's reads import lazily inside their routes; importing them at start keeps
+# that cost off the first reader's request.
+_FIRST_USE_MODULES: tuple[str, ...] = (
+    "operator_api.home_needs",
+    "operator_api.needs_you",
+    "operator_api.briefs",
+    "operator_api.insights",
+    "operator_api.late_po_rows",
+    "operator_api.recurring_api",
+    "operator_api.autopilot_api",
+    "operator_api.page_store",
+    "operating.briefing",
+    "operating.assist_job",
+    "operating.recurring_instructions",
+    "operating.inbox_triage",
+    "operating.proactive_commitments",
+    "operating.gap_list",
+    "operating.po_status",
+    "operating.alert_kinds",
+)
+
+
+def _warm_first_use(backend: Any) -> None:
+    """Pay first-use costs at start (a background thread; each step optional, a failure
+    only logged): lazy imports, the code version, the Ask catalog, a backend's own warm-up."""
+    for name in _FIRST_USE_MODULES:
+        try:
+            importlib.import_module(name)
+        except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+            log.debug("first-use import %s skipped: %s", name, type(error).__name__)
+    try:
+        from .page_store import code_version
+        code_version()
+    except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+        log.debug("code version warmup skipped: %s", type(error).__name__)
+    if _brotli is not None:
+        try:
+            _brotli.compress(b'{"warm":true}', quality=4)
+        except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+            log.debug("Brotli warmup skipped: %s", type(error).__name__)
+    try:
+        # one JSON document with repeated keys, large enough to be compacted
+        sample = {"items": [{"item_id": n, "display_name": "Example"} for n in range(20)]}
+        encode_wire_bytes(json.dumps(sample).encode("utf-8"))
+    except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+        log.debug("wire warmup skipped: %s", type(error).__name__)
+    try:
+        from . import ask_optionality
+        ask_optionality.warm()
+    except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+        log.debug("Ask catalog warmup skipped: %s", type(error).__name__)
+    for hook in ("warm_startup", "warm_cold_paths"):
+        fn = getattr(backend, hook, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception as error:  # noqa: BLE001 - optional cold-start warmup
+                log.debug("backend %s skipped: %s", hook, type(error).__name__)
 
 
 def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = frozenset(),
@@ -1478,6 +1752,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         identity.start_warming()   # people's names opened ahead of reads (off: nothing)
+        # First-use costs paid once, off the event loop and off any reader's request: the
+        # code version (hashes the source tree), the Ask catalog's registries, and the
+        # modules Home's reads import on first use.
+        threading.Thread(target=_warm_first_use, args=(backend,), daemon=True,
+                         name="plx-first-use-warm").start()
         if state_dir is not None:
             def _warm_startup_metadata() -> None:
                 if callable(getattr(backend, "records_views", None)):
@@ -1557,6 +1836,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     from operating.ops_health import CachedHealth, LatencyWindow
     pages = LatencyWindow()
     ops = CachedHealth(state_dir, pages) if state_dir else None
+    # every request's milliseconds and each Ask's first words, for the 7-day speed alarms
+    from operating import api_speed
+    api_speed.register(state_dir)
     # Each person's own writing style for the drafts written as them and their humanize
     # rewrite (``operating.person_style``: learned from the mail they sent; none for a
     # fixture without a state dir, or PLX_PERSON_STYLE=off)
@@ -1584,7 +1866,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     app.state.adoption_log = adoption
     # the runs under way are marked on disk, so a run a restart cut off is said, not lost
     ask_runs = ar.AskRunRegistry(
-        marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None)
+        marks=ar.RunMarks(ar.Path(state_dir) / "ask-runs") if state_dir else None, frame=sse)
     app.state.ask_runs = ask_runs
     if getattr(backend, "work_log", None) is None:
         backend.work_log = work     # the Ask drafts' cards read the reader's kept Asks
@@ -1776,7 +2058,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         path = getattr(route, "path", "unmatched")
         is_internal_warm = _WARM_SCOPE_KEY in request.scope
         identity.end_request(reveal)   # warm reveals recorded off the request's path
-        if not is_internal_warm:
+        if not is_internal_warm and BATCH_SUB_SCOPE_KEY not in request.scope:
             line = {"at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "method": request.method, "route": path, "status": response.status_code,
                     "ms": ms}
@@ -1790,16 +2072,28 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 line["vault"] = {"calls": reveal.calls, "tokens": reveal.tokens,
                                  "ms": round(reveal.ms, 2)}
             latency_log.info(json.dumps(line))
+            api_speed.route(path, ms)
             if request.method == "GET" and path.startswith("/api/") and path not in (
                     "/api/health", "/api/ready", "/api/ask",
                     "/api/ask/runs/{conversation_id}/stream") and response.status_code < 500:
                 pages.add(ms)
+        # Time the batch once, but attribute each actual page to its own authenticated
+        # route. The batch envelope, speculative reads, and internal warmers are not opens.
+        if not is_internal_warm and path != "/api/batch" and not (
+                request.method == "GET" and request.headers.get("x-plx-ahead") == "1"):
             adopt_who = getattr(request.state, "plx_adoption_who", None)
             if adopt_who is not None and response.status_code < 400:
+                # Cache hits bypass routing. Recover only classified templates,
+                # never pass concrete IDs or query strings to the adoption log.
+                if route is None:
+                    path = next((r.path for r in adoption_reads
+                                 if r.path_regex.fullmatch(request.scope["path"])), "unmatched")
                 classified = _adoption_mod.classify_route(request.method, path)
                 if classified is not None:
                     try:
-                        adoption.record(
+                        # written on the log's own thread: never on the event loop, never
+                        # in the page's response time
+                        adoption.record_later(
                             adopt_who.key,
                             classified[0],
                             classified[1],
@@ -2222,7 +2516,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             try:
                 if center.stopping:
                     return
-                yield sse("release", {"release": code_version()})
+                # the first call hashes the source tree: never on the event loop
+                release_ver = await asyncio.to_thread(code_version)
+                yield sse("release", {"release": release_ver})
                 if door:
                     yield sse("door", {"door": door})
                 while not center.stopping and not await request.is_disconnected():
@@ -2273,9 +2569,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
 
     def _run_ask_events(who: Reader, body: m.AskRequest,
                         emit: Callable[[str, Any], None],
-                        cancelled: Callable[[], bool]) -> None:
+                        cancelled: Callable[[], bool], *, keep: bool = True) -> None:
         """Execute one Ask turn and emit masked SSE events through ``emit``, writing the
-        finished answer (or failure) to the work log even if no HTTP stream is attached."""
+        finished answer (or failure) to the work log even if no HTTP stream is attached.
+        ``keep`` False (a service session's ask): the answer is streamed only, nothing of it
+        kept (work log, kept queries, threads)."""
         started, steps = time.perf_counter(), []
         failed: Optional[str] = None
         answered = False
@@ -2337,6 +2635,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                             pass
                     from . import answer_cost
                     spent = answer_cost.take(payload.answer_id)
+                if event == "answer" and keep:
                     door_fn = getattr(backend, "_ask_door_mark", None)
                     dmark = door_fn(who) if callable(door_fn) else None
                     # the query results it cites open as long as it is kept (``ask_queries``);
@@ -2345,13 +2644,15 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     payload = ask_queries.present(ask_queries.finish(
                         payload, ask_queries.keep(backend, who, payload, dmark),
                         ops_reader(who)))
-                    from . import ask_backs, ask_rerender
+                    from . import ask_backs, ask_rerender, simple_ask
                     ask_backs.threads(backend, who, [payload])
                     notes.ask(who, payload, review={
                         "steps": steps[:40],
                         "stream_ms": stream_ms,
                         **({"cost": spent} if spent else {})},
                         door_mark=dmark,
+                        # the taint mark of the session that answered (``operating.taint``)
+                        untrusted_by=simple_ask.untrusted_take(payload.answer_id),
                         # what its text was printed from, when that prints it again exactly
                         raw=ask_rerender.checked(ask_rerender.take(payload.answer_id), payload))
                     # the door's parts under that mark, so a reopen tells a widened door from
@@ -2359,6 +2660,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     from .ask_reopen_door import remember
                     threading.Thread(target=remember, args=(backend, who, dmark),
                                      name="ask-door-parts", daemon=True).start()
+                if event == "answer":
+                    # as people see it: no statement text, no checker (``ask_plain``); what
+                    # was kept above keeps both
+                    from . import ask_plain
+                    payload = ask_plain.for_person(payload)
                 emit(event, payload)
             if cancelled() and not answered:
                 emit("error", m.ErrorBody(
@@ -2387,7 +2693,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 emit("error", m.ErrorBody(
                     code="internal", message=MESSAGES["internal"].format(incident=incident)))
         finally:
-            if failed and not cancelled():
+            if failed and keep and not cancelled():
                 notes.ask_failed(who, body, failed, steps=steps[:40], stream_ms=int(
                     (time.perf_counter() - started) * 1000))
 
@@ -2399,66 +2705,25 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         User runs execute decoupled from the HTTP connection so a page reload or tab close
         never drops an in-flight answer; only an explicit Stop request cancels it."""
         if getattr(who.session, "canary", False):
-            # Service sessions (canary / page measure) run inline with no registry or work log.
-            def stream() -> Iterator[str]:
-                out: list[str] = []
-                # Yield inline through kept_alive as before.
-                started, steps = time.perf_counter(), []
-                failed: Optional[str] = None
+            # Service sessions (canary / page measure) keep nothing (no work log, no chats
+            # list, no run mark) but run as every Ask does, in the run registry: they end
+            # said like any run (a restart, a stall), and a reader gone stops them.
+            def canary_runner(run: ar.AskRun) -> None:
+                _run_ask_events(who, body, run.emit, run.cancel.is_set, keep=False)
+
+            # under a key of its own: the reader whose claims it carries never reattaches to it
+            canary = ask_runs.start(f"service:{who.key}",
+                                    body.conversation_id or secrets.token_hex(8),
+                                    body.question, canary_runner, machine=True)
+
+            def canary_stream() -> Iterator[str]:
                 try:
-                    events = asks_or_hands_off(who, body)
-                    held: list[str] = []
-                    whole: Optional[str] = None
-                    sent_text: Optional[str] = None
-                    for event, payload in itertools.chain(events, [("", None)]):
-                        if held and event != "token":
-                            for word in re.findall(r"^\s+|\S+\s*", mask_served("".join(held))):
-                                yield sse("token", m.TokenEvent(text=word))
-                            held = []
-                        if whole is not None and event != "token":
-                            full = mask_served(whole)
-                            if full.rstrip() != (sent_text or "").rstrip():
-                                sent_text = full
-                                yield sse("token", m.TokenEvent(text=sent_text, whole=True))
-                            whole = None
-                        if event == "token" and getattr(payload, "whole", False):
-                            held, whole = [], payload.text
-                            ended = re.match(r"(?s).*\s", whole)
-                            part = mask_served(ended.group(0)) if ended is not None else ""
-                            if part.strip() and not (sent_text or "").startswith(part):
-                                sent_text = part
-                                yield sse("token", m.TokenEvent(text=part, whole=True))
-                            if ended is not None and ended.group(0) == whole:
-                                whole = None
-                            continue
-                        if event == "token":
-                            held.append(payload.text)
-                            continue
-                        if event not in m.ASK_EVENTS:
-                            continue
-                        if event == "status":
-                            steps.append({"step": payload.step, "message": payload.message,
-                                          "elapsed_ms": payload.elapsed_ms})
-                        yield sse(event, payload)
-                except UserFacing as error:
-                    failed = error.code
-                    yield sse("error", m.ErrorBody(code=error.code, message=error.message))
-                except TimeoutError:
-                    failed = BUSY.code
-                    yield sse("error", m.ErrorBody(code=BUSY.code, message=BUSY.message))
-                except (KeyError, LookupError):
-                    failed = "not_found"
-                    yield sse("error", m.ErrorBody(code="not_found",
-                                                   message=MESSAGES["not_found"]))
-                except Exception as error:  # noqa: BLE001 - plain words, never a trace
-                    incident = _incident(error, "/api/ask")
-                    failed = f"internal:{incident}"
-                    yield sse("error", m.ErrorBody(
-                        code="internal", message=MESSAGES["internal"].format(incident=incident)))
+                    yield from canary.subscribe(every=KEEP_ALIVE_SECONDS)
                 finally:
-                    _ = (out, failed, steps, started)
+                    canary.stop()   # its reader went away (or it ended): nothing to keep
+
             sent = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
-            return StreamingResponse(stream_encoding(request.headers, kept_alive(stream()), sent),
+            return StreamingResponse(stream_encoding(request.headers, canary_stream(), sent),
                                      media_type="text/event-stream", headers=sent)
 
         conversation_id = body.conversation_id or secrets.token_hex(8)
@@ -2489,7 +2754,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 _run_ask_events(
                     who,
                     run_body,
-                    lambda ev, pl: run.publish(ev, pl, sse(ev, pl)),
+                    run.emit,
                     run.cancel.is_set,
                 )
             finally:
@@ -2770,17 +3035,13 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
              responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
     def late_list(request: Request, offset: int = Query(0, ge=0, le=LIST_OFFSET_MOST), limit: int = Query(25, ge=1, le=100),
                   stale: bool = False, who: Reader = Depends(reader)) -> m.LateList:
-        """Every late purchase order you may see that is neither closed nor probably closed, a
-        page at a time, longest late first (Home shows the first ones: "show all").
-        ``stale=true``: the very late ones that show no sign of life instead (probably closed
-        or missed in the data)."""
-        from . import page_sql
-        if _WARM_SCOPE_KEY in request.scope or page_sql.on() or page_sql.alerts_on():
-            return (backend.late_list(who, offset=offset, limit=limit, stale=True) if stale
-                    else backend.late_list(who, offset=offset, limit=limit))
-        with first_partial():
-            return (backend.late_list(who, offset=offset, limit=limit, stale=True) if stale
-                    else backend.late_list(who, offset=offset, limit=limit))
+        """Home's late purchase orders: the orders the model judged really late and worth
+        chasing when you asked (``answer``: the panel, ``POST /api/panels/late_purchase_orders/ask``),
+        in its order, each with its reason, a page at a time. Nothing is listed or asked
+        until you ask it. Each order your records name carries its own facts (dates, value,
+        lines). ``stale``: the model's list has no quiet group (none listed)."""
+        from . import panel_answers
+        return panel_answers.late_list(backend, who, offset=offset, limit=limit, stale=stale)
 
     @app.get("/api/purchase-orders/closure", response_model=m.PoClosure, tags=["home"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
@@ -2939,8 +3200,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         its own route answers this reader, from the same kept pages and the same permission
         checks, with its own status (a part that failed carries its own error; the others
         stand). One round trip instead of seven; the parts run side by side."""
-        import contextvars
-        from concurrent.futures import ThreadPoolExecutor
         parts: dict[str, Callable[[], Any]] = {
             "home": lambda: home(request, who),
             "sidebar": lambda: sidebar(request, who),
@@ -2980,13 +3239,36 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 known = _known(error) or problem("internal", 500, incident=_incident(
                     error, f"/api/home/bundle:{name}"))
                 return {"status": known.status_code, "body": json.loads(known.body)}
-        with ThreadPoolExecutor(max_workers=len(parts)) as pool:
-            futures = {n: pool.submit(contextvars.copy_context().run, one, n) for n in parts}
-            out = {n: f.result() for n, f in futures.items()}
+        futures = {n: _BUNDLE_POOL.submit(contextvars.copy_context().run, one, n) for n in parts}
+        out = {n: f.result() for n, f in futures.items()}
         # each part's own time (speed plan 9.3 A1): in the log and as Server-Timing, never in the body
         latency_log.info(json.dumps({"route": "/api/home/bundle", "parts_ms": part_ms}))
         return JSONResponse({"parts": out}, headers={"Server-Timing": ", ".join(
             f"{n};dur={ms}" for n, ms in part_ms.items())})
+
+    @app.get("/api/batch", include_in_schema=False)
+    async def batch_reads(
+        request: Request,
+        p: list[str] = Query(default=[]),
+        e: list[str] = Query(default=[]),
+        who: Reader = Depends(reader),
+    ) -> Response:
+        """Coalesced read-only JSON GET batch: dispatches up to 12 sub-paths concurrently
+        through each route's own auth, permissions, door, View-As, canary/walk gates, and
+        ETag/304 validation (``e`` or ``X-PLX-Batch-ETags``)."""
+        if not p or len(p) > MAX_BATCH_ITEMS:
+            return problem("invalid_request", 422)
+        etags_map: Optional[dict[str, str]] = None
+        raw_map = request.headers.get("x-plx-batch-etags")
+        if raw_map:
+            try:
+                parsed = json.loads(raw_map)
+                if isinstance(parsed, dict):
+                    etags_map = {str(k): str(v) for k, v in parsed.items()}
+            except ValueError:
+                return problem("invalid_request", 422)
+        payload = await dispatch_batch(app, request.scope, p, etags_list=e, etags_map=etags_map)
+        return JSONResponse(payload)
 
     @app.get("/api/my-work", response_model=m.MyWork, tags=["actions"],
              responses={401: {"model": m.ErrorResponse}})
@@ -3259,28 +3541,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Switch one of your digests on (at an hour, US Eastern) or off. It runs as you."""
         return m.Digests(digests=backend.digest_set(who, digest_id, body.on, body.hour))
 
-    @app.get("/api/instruct/files/{file_id}/preview", response_model=m.SpreadsheetPreview,
-             tags=["actions"], responses={401: {"model": m.ErrorResponse},
-                                          404: {"model": m.ErrorResponse},
-                                          422: {"model": m.ErrorResponse}})
-    def instruct_file_preview(file_id: str, who: Reader = Depends(reader)) -> Response:
-        """Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you."""
-        from decimal import InvalidOperation
-        import xml.etree.ElementTree as ET
-        import zipfile
-        from operating.instruct_files import parse_xlsx_preview
-        data, kind, name = backend.instruct_file(who, file_id)
-        if kind not in ("xlsx", "csv"):
-            raise UserFacing("preview_unsupported",
-                             "Inline spreadsheet preview is available for Excel and CSV files.", 422)
-        try:
-            parsed = parse_xlsx_preview(data, name or f"{file_id}.{kind}", kind=kind)
-        except (zipfile.BadZipFile, ET.ParseError, KeyError, ValueError, OverflowError, InvalidOperation):
-            raise UserFacing("preview_unreadable",
-                             "That spreadsheet could not be parsed for preview.", 422) from None
-        out = m.SpreadsheetPreview(**parsed)
-        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "no-store"})
-
     @app.get("/api/instruct/files/{file_id}/report", response_model=m.InstructReport,
              tags=["actions"], responses={401: {"model": m.ErrorResponse},
                                           404: {"model": m.ErrorResponse}})
@@ -3300,6 +3560,21 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         from . import report_pages
         page, headers = report_pages.page_html(backend, who, file_id, theme)
         return HTMLResponse(page, headers=headers)
+
+    @app.get("/api/instruct/files/{file_id}/artifact.html", tags=["actions"],
+             response_class=HTMLResponse,
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
+    def instruct_file_artifact(file_id: str, who: Reader = Depends(reader)) -> Response:
+        """An interactive page the Ask built for you (``plx.build_file``), read through the
+        file's own door, under its own policy (``file_build.ARTIFACT_CSP``: its own scripts
+        run, nothing is fetched, no parent, its own origin)."""
+        from . import file_build
+        data, kind, _name = backend.instruct_file(who, file_id)
+        if kind not in file_build.PAGES:
+            raise UserFacing("not_artifact", "That file is not an interactive page.", 404)
+        return HTMLResponse(data.decode("utf-8", "replace"), headers={
+            "Cache-Control": "no-store", "Content-Security-Policy": file_build.ARTIFACT_CSP,
+            "X-Frame-Options": "SAMEORIGIN", "X-Content-Type-Options": "nosniff"})
 
     @app.get("/api/instruct/files/{file_id}/report.{fmt}", tags=["actions"],
              responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
@@ -3365,8 +3640,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     @app.get("/api/insights", response_model=m.InsightList, tags=["insights"],
              responses={401: {"model": m.ErrorResponse}})
     def insights_list(who: Reader = Depends(reader)) -> Response:
-        """Your dashboard: the built-in team, org and customer insights you may see, then
-        the ones you pinned or saved."""
+        """Your dashboard: the tiles you asked (your own, then those shared with you) and
+        the charts you pinned from Ask; ``home`` names Home's cards (your own tiles whose
+        answer is a headline figure). No catalogue is listed."""
         from operator_api.insights import hide_builder_fields
         sent = _insights().insights_list(who).model_dump(mode="json", exclude_none=True)
         if not _builder_reader(who):
@@ -3468,38 +3744,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 raise FILLING   # its read is running in the background; nothing is computed here
         return _insight_sent(who, out)
 
-    @app.get("/api/insights/{insight_id}/why", tags=["insights"],
-             response_class=StreamingResponse, responses=errs)
-    def insight_why(request: Request, insight_id: str = PathParam(pattern=r"^[a-z0-9_]{1,61}$"),
-                    drill: Optional[str] = Query(None, max_length=64),
-                    period: Optional[str] = Query(None, max_length=64),
-                    against: Optional[str] = Query(None, max_length=64),
-                    filter: Optional[str] = Query(None, max_length=2000),
-                    who: Reader = Depends(reader)) -> StreamingResponse:
-        """Why did this figure change: step by step (one JSON object per line), each step read
-        as you and sent as it is read with the best answer so far; stop reading at any step.
-        ``period`` (and ``against``) names the change, ``filter`` (JSON, a dimension to its
-        values) narrows the rows explained, ``drill`` reads one ranked dimension's parts."""
-        narrowed = None
-        if filter is not None:
-            try:
-                narrowed = json.loads(filter)
-            except ValueError:
-                narrowed = None
-            if not isinstance(narrowed, dict):
-                raise UserFacing("invalid_request", "filter is JSON: a dimension to its values.", 422)
-        lines = _insights().insight_why_stream(who, insight_id, drill, period, against, narrowed)
-        first = next(lines, None)       # a figure that cannot be explained is its own error
-
-        def body() -> Iterator[bytes]:
-            if first is not None:
-                yield _compact_json_bytes(first) + b"\n"
-            for line in lines:
-                yield _compact_json_bytes(line) + b"\n"
-        sent = {"Cache-Control": "no-store", "X-Accel-Buffering": "no"}
-        return StreamingResponse(stream_encoding(request.headers, body(), sent),
-                                 media_type="application/x-ndjson", headers=sent)
-
     @app.post("/api/insights/{insight_id}/filtered", response_model=m.InsightResult,
               tags=["insights"], responses=errs)
     def insight_filtered(body: m.FilterEdits,
@@ -3529,7 +3773,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         from . import measure_candidates_api as mc_api
         mc_api.capture_from_saved_tile(
             candidate_store, backend, who,
-            tile_id=out.id, title=out.title, question=out.question or "", sql=body.sql)
+            tile_id=out.id, title=out.title, question=out.question or "", sql=body.sql or "")
         return JSONResponse(out.model_dump(mode="json"))
 
     @app.post("/api/insights/watch", response_model=m.InsightInfo, tags=["insights"],
@@ -3864,7 +4108,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """Per person: activity in every captured system over 7 and 28 days, open work,
         median reply time, a daily trend and busiest hours. The owner and the named Team
         readers see everyone; every other reader only their own row. Each row carries a
-        weekly tracker (done, received, closed, reply time, time saved). Leadership only
+        weekly tracker (done, received, closed, reply time, time saved) and their standing in
+        their role as the model judged it when you asked (``panels``). Leadership only
         (``team_access``): 403 for anyone else."""
         if not team_access.is_leader(backend, who):
             return problem("team_leadership_only", 403)
@@ -3873,14 +4118,14 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return view
         view = view.model_copy(deep=True)
         team_saved(view.people, who, everyone=view.scope == "everyone")
-        # standing by contribution and need within each role (owner 12-02), never by counts
-        from .team_rank import standings
+        # each person's standing in their role is the model's, when the reader asked
+        # (``panel_answers``: Most output, Needs support); none until then
+        from . import panel_answers
         non_shared = [p for p in view.people if not p.shared]
-        ranked_28 = standings(non_shared, days=28)
-        ranked_7 = standings(non_shared, days=7)
+        placed, view.panels = panel_answers.standings(backend, who, non_shared)
         for p in view.people:
-            p.standing = ranked_28.get(p.key)
-            p.standing_7 = ranked_7.get(p.key)
+            p.standing = placed.get(p.key)
+            p.standing_7 = None
         return view
 
     def team_saved(people: list, who: Reader, *, everyone: bool) -> None:
@@ -4000,17 +4245,10 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         by default (``older`` says more are held; weeks=0 gives every week)."""
         return backend.labour(who, weeks)
 
-    @app.get("/api/brief/weekly", response_model=m.Brief, response_model_exclude_none=True,
-             tags=["briefs"], responses={401: {"model": m.ErrorResponse}, 422: {"model": m.ErrorResponse}})
-    def weekly_review(week: Optional[date] = Query(None, description="Any day of the week "
-                                                   "(Monday to Sunday); default: last week"),
-                      who: Reader = Depends(reader)) -> m.Brief:
-        """The weekly ops review: orders booked, shipped and invoiced, on-time shipping, late
-        purchase orders, top alerts, cash position and margin (finance), quality holds, each
-        weekly figure against the week before. Generated from the records you may read, no
-        model call; every figure cites its sources and nothing hidden is counted."""
-        with first_partial():
-            return backend.weekly_review(who, week)
+    # the weekly review and the meeting prep brief: each one Ask answer, kept per person
+    # (``preset_answers``: GET /api/brief/weekly, /api/brief/{type}/{id}, POST open, again)
+    from . import preset_answers
+    preset_answers.install(app, backend, reader)
 
     @app.get("/api/meetings/follow-up/{meeting_id}", response_model=m.MeetingFollowUp,
              tags=["briefs"], responses={401: {"model": m.ErrorResponse},
@@ -4032,21 +4270,6 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         """My action items from recorded meetings (``person``: another person's, shown only
         for meetings you organised), open and overdue first."""
         return backend.my_action_items(who, person)
-
-    @app.get("/api/brief/{object_type}/{object_id:path}", response_model=m.Brief,
-             tags=["briefs"], responses={401: {"model": m.ErrorResponse},
-                                         404: {"model": m.ErrorResponse}})
-    def meeting_brief(object_type: str, object_id: str,
-                      who: Reader = Depends(reader)) -> m.Brief:
-        """The meeting prep brief for a calendar event or meeting (its customers and
-        suppliers matched by the attendee links) or for a customer or supplier itself: open
-        orders and purchase orders, late items and alerts, recent mail and Teams subjects
-        and dates, payments and balance (finance), open promises, quality issues and the
-        last meeting's notes when captured. Cited, bounded, no model call. Not found reads
-        the same as a record you cannot see."""
-        if len(object_type) > 60 or len(object_id) > 700 or not object_id:
-            return problem("invalid_request", 422)
-        return backend.meeting_brief(who, object_type, object_id)
 
     @app.post("/api/email-draft", response_model=m.EmailDraftPrepared, tags=["actions"],
               responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
@@ -4492,6 +4715,107 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return problem("not_found", 404)
         return JSONResponse(out.model_dump(mode="json"))
 
+    @app.get("/api/source/conversation", response_model=m.SourceConversation, tags=["object"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        503: {"model": m.ErrorResponse}})
+    def source_conversation(handle: str = Query(..., min_length=3, max_length=2000),
+                            cursor: str = Query("", max_length=4000),
+                            who: Reader = Depends(reader)) -> Response:
+        """The conversation a cited email or Teams message sits in, as this reader may read
+        it (``source_viewer.conversation``): the email's every message in order, or the Teams
+        chat around the message (``cursor`` pages earlier or later). A source the reader
+        cannot open is not found, as on ``/api/source``; a message they may not read is
+        never listed."""
+        from . import source_viewer
+        try:
+            out = source_viewer.conversation(backend, who, handle, cursor)
+        except ValueError as error:
+            if source_refused(error):
+                return problem("not_found", 404)
+            return problem("invalid_request", 422)
+        except LookupError as error:   # only a not-found: else a logged 500
+            if not source_refused(error):
+                raise
+            return problem("not_found", 404)
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/files/pages", response_model=m.FilePages, tags=["search"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        422: {"model": m.ErrorResponse}, 503: {"model": m.ErrorResponse}})
+    def file_pages_count(handle: str = Query(..., min_length=3, max_length=2000),
+                         who: Reader = Depends(reader)) -> Response:
+        """A file your access opens now (one the Ask made for you, ``file:<id>``; a mail
+        attachment or SharePoint file) as its pages, as Word, PowerPoint, Excel or a PDF
+        reader prints it (``file_pages``): how many and the page size. Not one you may
+        open reads as not found."""
+        from . import file_pages
+        try:
+            name, data = file_pages.opened(backend, who, handle)
+            got = file_pages.pages(name, data)
+        except LookupError:   # a refusal (FilePagesRefused) is said by the UserFacing handler
+            return problem("not_found", 404)
+        out = m.FilePages(handle=handle, name=name, kind=file_pages.ext(name),
+                          pages=got["pages"], width_pt=got.get("width_pt"),
+                          height_pt=got.get("height_pt"))
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/files/pages/{page}", tags=["search"], response_class=Response,
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        503: {"model": m.ErrorResponse}})
+    def file_pages_image(page: int = PathParam(..., ge=1, le=1_000_000),
+                         handle: str = Query(..., min_length=3, max_length=2000),
+                         dpi: int = Query(110, ge=48, le=288),
+                         who: Reader = Depends(reader)) -> Response:
+        """Page ``page`` of that file drawn as an image at ``dpi`` (the viewer's zoom).
+        Not one you may open, or no such page, reads as not found."""
+        from . import file_pages
+        try:
+            name, data = file_pages.opened(backend, who, handle)
+            png, drawn = file_pages.page_png(name, data, page, dpi)
+        except LookupError:   # a refusal (FilePagesRefused) is said by the UserFacing handler
+            return problem("not_found", 404)
+        said = {"X-Plx-Dpi": str(drawn)}
+        if drawn < dpi:
+            said["X-Plx-Dpi-Note"] = (f"This page is large: drawn at {drawn} dpi, not the "
+                                      f"{dpi} asked, to stay within the size this view draws.")
+        return Response(content=png, media_type="image/png", headers={
+            "X-Content-Type-Options": "nosniff", "Cache-Control": "private, no-store", **said})
+
+    @app.get("/api/files/grid", response_model=m.WorkbookGrid, tags=["search"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        422: {"model": m.ErrorResponse}})
+    def file_grid(handle: str = Query(..., min_length=3, max_length=2000),
+                  who: Reader = Depends(reader)) -> Response:
+        """A workbook your access opens now laid out as Excel shows it (every sheet, cell,
+        format, fill, border, merged cell, frozen pane and chart; ``operating.xlsx_grid``).
+        Not one you may open reads as not found."""
+        from . import file_pages
+        try:
+            name, data = file_pages.opened(backend, who, handle)
+            got = file_pages.grid(name, data)
+        except LookupError:   # a refusal (FilePagesRefused) is said by the UserFacing handler
+            return problem("not_found", 404)
+        out = m.WorkbookGrid(handle=handle, **got)
+        return JSONResponse(out.model_dump(mode="json"), headers={"Cache-Control": "private, no-store"})
+
+    @app.get("/api/files/grid/rows", response_model=m.GridRows, tags=["search"],
+             responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse},
+                        422: {"model": m.ErrorResponse}})
+    def file_grid_rows(handle: str = Query(..., min_length=3, max_length=2000),
+                       sheet: int = Query(..., ge=0, le=100_000),
+                       start: int = Query(..., ge=0), end: int = Query(..., ge=1),
+                       who: Reader = Depends(reader)) -> Response:
+        """Rows ``start`` to ``end`` (exclusive) of a sheet of that workbook: every row of
+        a sheet is reachable this way, window by window."""
+        from . import file_pages
+        try:
+            name, data = file_pages.opened(backend, who, handle)
+            got = file_pages.grid_rows(name, data, sheet, start, end)
+        except LookupError:
+            return problem("not_found", 404)
+        return JSONResponse(m.GridRows(**got).model_dump(mode="json"),
+                            headers={"Cache-Control": "private, no-store"})
+
     @app.post("/api/feedback", response_model=m.FeedbackResponse, tags=["feedback"],
               responses={401: {"model": m.ErrorResponse}, 404: {"model": m.ErrorResponse}})
     def feedback(body: m.FeedbackRequest, who: Reader = Depends(reader)) -> Response:
@@ -4621,7 +4945,7 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     def feedback_note(body: m.NoteFeedbackRequest, who: Reader = Depends(reader)) -> Response:
         """A note on a page, a record, a list, the app itself or anything else: general
         feedback needs only the note; a page or record is attached when sent."""
-        entry = fb.record_note(feedback_store, backend, who, body)
+        entry = fb.record_note(feedback_store, backend, who, body, work=work)
         notes.note(who, body, entry)
         return JSONResponse(m.FeedbackResponse(ok=True, feedback_id=entry["id"],
                                                stored_in=["feedback_store"]).model_dump())
@@ -5162,6 +5486,11 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 thread, rec_keys, recipient_emails=rec_emails, recipient_reader=who
             )
             if share is None:
+                # an admin opening the conversation a feedback entry is about (Feedback
+                # triage): its writer's turns, read like a share, through the admin's own
+                # access (``kept_turns`` with the writer as ``shared_owner_key``)
+                share = _feedback_share(who, thread[len("ask:"):])
+            if share is None:
                 return problem("not_found", 404)
             owner_rows, _ = work.events(reader=share["owner_key"], thread=thread, limit=200)
             # Only expose completed Ask turns (never owner's failed prompts or rated feedback)
@@ -5212,7 +5541,9 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                     related[e["seq"]] = e
         meta = work._meta(who.key, thread)
         resumed = kept_turns(who, wl.resume(
-            thread, [{**r, "seq": r["seq"]} for r in rows]))
+            thread, [{**r, "seq": r["seq"]} for r in rows]),
+            own=not (getattr(who.session, "view_as", False)
+                     or getattr(who.session, "canary", False)))
         out = m.WorkLogThread(
             thread=thread, name=meta["name"], pinned=meta["pinned"], case_id=meta["case_id"],
             closed_at=meta["closed_at"], events=[_work_event(r, who, False) for r in rows],
@@ -5237,23 +5568,50 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             return None
         return m.AskInterruptedRun(question=cut["question"], started_at=cut["started_at"])
 
+    def _feedback_share(who: Reader, conversation_id: str) -> Optional[dict]:
+        """The share-shaped opening of an Ask conversation a feedback entry is about, for
+        the owner and the feedback admins only (``fb.is_admin``): the entry's writer is the
+        owner of the turns shown (the conversation id was kept from the writer's own answer
+        when the entry was written). The writer is named as Feedback triage names them
+        (``fb.Viewer``: an excluded writer is "a colleague"). None: not an admin, or no
+        entry is about this conversation."""
+        if not conversation_id or not fb.is_admin(who):
+            return None
+        rows = [r for r in feedback_store.about_conversation(conversation_id)
+                if r.get("reader") and r.get("reader") != who.key]
+        if not rows:
+            return None
+        row = rows[-1]
+        shown = fb.Viewer(backend, who, [row]).entry(row)
+        return {"owner_key": row["reader"], "owner_name": shown.get("reader_name") or fb.COLLEAGUE,
+                "note": "Opened from Feedback triage", "shared_at": row["at"]}
+
     def kept_turns(who: Reader, resumed: dict, *,
-                   shared_owner_key: Optional[str] = None,
+                   shared_owner_key: Optional[str] = None, own: bool = False,
                    withheld_seqs: Optional[set[int]] = None) -> dict:
         """An Ask session's kept turns as this reader may see them now: a turn whose cited
         source is no longer open to them (or cannot be decided) is withheld with the one
         line why; one whose query results were read again under their access now says so
         (``ask_reopen``). When ``shared_owner_key`` is set (verified shared thread), SQL
-        queries saved by that owner are re-checked strictly under ``who``'s own door."""
+        queries saved by that owner are re-checked strictly under ``who``'s own door.
+        ``own``: the person's own chat (never shared, view-as or a service session): a turn
+        is withheld only on a proven loss (``ask_reopen.withheld_own``); a slow or failed
+        re-read shows it with a quiet as-of note (``rechecked``)."""
         from . import ask_reopen
         budget = ask_reopen.Budget()     # the page's time for every turn's re-checks
         for turn in resumed.get("turns") or ():
             turn_seq = turn.pop("_seq", None)
             rechecked: list[str] = []
             # the one decision for a kept answer shown again (``ask_reopen.withheld_now``)
-            held = ask_reopen.withheld_now(backend, who, turn["answer"] or {}, budget=budget,
-                                           rechecked=rechecked,
-                                           shared_owner_key=shared_owner_key)
+            unsettled: list[str] = []
+            if own and shared_owner_key is None:
+                held = ask_reopen.withheld_own(backend, who, turn["answer"] or {},
+                                               budget=budget, rechecked=rechecked,
+                                               unsettled=unsettled)
+            else:
+                held = ask_reopen.withheld_now(backend, who, turn["answer"] or {},
+                                               budget=budget, rechecked=rechecked,
+                                               shared_owner_key=shared_owner_key)
             if held:
                 turn["answer"] = None
                 turn["withheld"] = ask_reopen.reason(held)
@@ -5271,12 +5629,17 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                 ask_queries.present(turn["answer"])
                 if rechecked:
                     turn["rechecked"] = ask_reopen.RECHECKED
+                elif unsettled:
+                    turn["rechecked"] = ask_reopen.not_rechecked(turn.get("at"))
                 if turn["answer"].get("outcome") is None:
                     turn["answer"]["outcome"] = "answered"
                 if not isinstance(turn["answer"].get("latency_ms"), int):
                     review = turn["answer"].get("_review")
                     sms = review.get("stream_ms") if isinstance(review, dict) else None
                     turn["answer"]["latency_ms"] = sms if isinstance(sms, int) else 0
+                # as people see it (``ask_plain``): what is kept keeps its statements
+                from . import ask_plain
+                ask_plain.for_person(turn["answer"], shared=shared_owner_key is not None)
                 turn["answer"].pop("_kept", None)
                 turn["answer"].pop("_cited", None)
                 turn["answer"].pop("_review", None)
@@ -5371,13 +5734,20 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                         if str(existing.get("last_at") or "") < cut["started_at"]:
                             existing["interrupted"] = True
                             existing["last_at"] = cut["started_at"]
+                            existing["question"] = cut["question"] or existing.get("question")
                         continue
-                    title = clean_chat_title(cut["question"], named=False)
+                    kept = work.thread_state(who.key, f"ask:{cut['conversation_id']}")
+                    if kept["hidden"]:
+                        continue
+                    title = clean_chat_title(kept["name"] or cut["question"],
+                                             named=bool(kept["name"]))
                     haystack = f"{title} {cut['question']}".lower()
                     if words and any(w not in haystack for w in words):
                         continue
                     chats_list.append({"conversation_id": cut["conversation_id"],
-                                       "title": title, "named": False, "pinned": False,
+                                       "title": title, "named": bool(kept["name"]),
+                                       "question": cut["question"] or None,
+                                       "pinned": kept["pinned"],
                                        "questions": 1, "last_at": cut["started_at"],
                                        "interrupted": True})
                 if not active:
@@ -5393,18 +5763,24 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                         existing["running"] = True
                         if live.started_at > existing["last_at"]:
                             existing["last_at"] = live.started_at
+                            existing["question"] = live.question or existing.get("question")
                     else:
                         from .work_log import _clean_chat_title as clean_chat_title
                         raw_q = live.question or ""
-                        title = clean_chat_title(raw_q, named=False)
+                        # named, pinned or deleted while its first answer runs (no event yet)
+                        kept = work.thread_state(who.key, f"ask:{live.conversation_id}")
+                        if kept["hidden"]:
+                            continue
+                        title = clean_chat_title(kept["name"] or raw_q, named=bool(kept["name"]))
                         haystack = f"{title} {raw_q}".lower()
                         if words and any(w not in haystack for w in words):
                             continue
                         chats_list.append({
                             "conversation_id": live.conversation_id,
                             "title": title,
-                            "named": False,
-                            "pinned": False,
+                            "named": bool(kept["name"]),
+                            "question": raw_q or None,
+                            "pinned": kept["pinned"],
                             "questions": 1,
                             "last_at": live.started_at,
                             "running": True,
@@ -5422,19 +5798,27 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
                         who: Reader = Depends(reader)) -> Response:
         """Rename, pin or delete one of your own Ask conversations; your chats list after."""
         thread = f"ask:{conversation_id}"
+        # a run of this reader's under way in it: the chat is theirs before its first answer
+        # is logged (renamed, pinned or deleted right after asking: never "not found")
+        live = ask_runs.get(who.key, conversation_id)
+        running = live is not None and not live.done
+        cut = ask_runs.interrupted(who.key, conversation_id)
         try:
             if body.deleted:
-                # a run a restart cut off is forgotten with its conversation
-                cut = ask_runs.interrupted(who.key, conversation_id)
+                # a run a restart cut off is forgotten with its conversation; one under way
+                # is stopped
                 if cut is not None and ask_runs.marks is not None:
                     ask_runs.marks.clear(who.key, conversation_id)
+                if running:
+                    ask_runs.stop(who.key, conversation_id)
                 try:
-                    work.hide(who.key, thread)
+                    work.hide(who.key, thread, running=running)
                 except KeyError:
                     if cut is None:
                         raise
             elif body.name is not None or body.pinned is not None:
-                work.organise(who.key, thread, name=body.name, pinned=body.pinned)
+                work.organise(who.key, thread, name=body.name, pinned=body.pinned,
+                              running=running or cut is not None)
         except (KeyError, ValueError):
             return problem("not_found", 404)
         return ask_chats(None, 100, who)
@@ -5448,6 +5832,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
     ask_share_routes.install(app, backend, work, reader, on_change=_on_share_change)
     from . import tiles   # Home and Insights tiles: saved questions, answered by Ask
     tiles.install(app, backend, reader)
+    from . import panel_answers
+    panel_answers.install(app, backend, reader)
 
     @app.post("/api/work-log/saved", response_model=m.WorkLogPage, tags=["work-log"],
               responses={401: {"model": m.ErrorResponse}})
@@ -5478,7 +5864,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
             reader_name=row.get("reader_name") if admin or row["reader"] == who.key else None,
             **{k: row.get(k) for k in ("rating", "verdict", "note", "expected", "page",
                                        "object_type", "object_id", "label", "item_id",
-                                       "question", "answer")},
+                                       "question", "answer", "answer_id")},
+            conversation_id=ctx.get("conversation_id"),
             claims=row.get("claims") or [], flagged=row.get("flagged") or [],
             withheld=row.get("withheld") or [],
             review_requested=bool(row.get("review_requested")),
@@ -5522,6 +5909,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         from .genie_mcp import handle_mcp_request
         return await handle_mcp_request(request, backend, who, builder=_builder_reader(who))
 
+    adoption_reads = tuple(r for r in app.routes if "GET" in (getattr(r, "methods", None) or ())
+                           and _adoption_mod.classify_route("GET", r.path) is not None)
     return app
 
 

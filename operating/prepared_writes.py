@@ -69,6 +69,7 @@ from operating.card_actions import Journal
 
 JOURNAL = "prepared-writes/journal.jsonl"
 TOOL_NAME = "plx.prepare_write"
+PORTAL_CONTRACT = "workbench_write_as/v1"
 PREPARE_PER_HOUR = 200
 # the model-facing system names and the shape each becomes in the executor's item
 DRAFT_SYSTEMS = {"mail": "email", "teams": "teams"}
@@ -634,6 +635,8 @@ class Desk:
                              "request": None if asked is None else self._stash(dict(asked)),
                              "own": sorted(own),
                              "shown": shown,
+                             **({"portal_contract": PORTAL_CONTRACT}
+                                if any(a.get("kind") == "portal_write" for a in actions) else {}),
                              # a caller that read the record (a document edit) says the diff
                              # it made; else each field's before is the system's
                              "diff": [dict(d) for d in diff] if diff is not None else rows,
@@ -700,9 +703,14 @@ class Desk:
                 ran = True
             if r.get("event") == "undone":
                 state = "undone"
-        if state == "prepared" and first is not None \
-                and now - aw._instant(first["at"]) >= EXPIRES:
-            return "expired"
+        if state == "prepared" and first is not None:
+            if now - aw._instant(first["at"]) >= EXPIRES:
+                return "expired"
+            # Older Portal cards offered a blind inverse and used different fields.
+            # A new prepare gets a distinct id. Completed audit history is unchanged.
+            if first.get("portal_contract") != PORTAL_CONTRACT and any(
+                    a.get("system") == "portal" for a in first.get("shown") or ()):
+                return "expired"
         if state == "confirmed" and not ran and confirmed_at \
                 and now - aw._instant(confirmed_at) >= NOT_RUN_AFTER:
             return "not_run"
@@ -1020,6 +1028,19 @@ class Desk:
                                 f"yourself now: {why}.")
         return problems
 
+    def _portal_current(self, person: Person, action: Mapping[str, Any]) -> bool:
+        """Compare both version and touched fields with a fresh, authorized read."""
+        got = self._read(person, action)
+        if not got or got.get("unreadable"):
+            return False
+        condition = got.get("condition")
+        values = got.get("values")
+        pre = action["precondition"]
+        return (isinstance(condition, Mapping) and isinstance(values, Mapping)
+                and condition.get("updated_at") == pre["updated_at"]
+                and all(k in values and _same(values[k], pre["prior"][k])
+                        for k in action["payload"]))
+
     def confirm(self, person: Person, pid: str, *, preview_hash: str, confirm: bool,
                 now: Optional[datetime] = None, confirmed_live: Optional[bool] = None,
                 acknowledged: Optional[Sequence[str]] = None) -> dict[str, Any]:
@@ -1030,8 +1051,8 @@ class Desk:
             raise Refused(["Nothing is done without your confirm."], 409)
         first, rows = self._own(person, pid)
         if self._state(pid, rows, now) == "expired":
-            raise Refused(["This prepared change is more than a day old: prepare it again "
-                           "so it is checked against the system as it is now."], 409)
+            raise Refused(["This prepared change expired. Prepare it again to check the "
+                           "current record and available actions."], 409)
         executor = self.executor()
         shown = self._shown(person, first, executor, now)
         if shown["preview_hash"] != preview_hash:
@@ -1055,6 +1076,7 @@ class Desk:
             # with its own confirm token; nothing acknowledged it did not show)
             results = executor.run(self._unstash(first["item"]), now, aw.Approval(
                 by=tuple(sorted(person.ids)), origin=origin,
+                portal_current=lambda action: self._portal_current(person, action),
                 confirmed_live=shown["live"] if confirmed_live is None else confirmed_live,
                 acknowledged=tuple(shown["acknowledge"] if acknowledged is None
                                    else acknowledged)))

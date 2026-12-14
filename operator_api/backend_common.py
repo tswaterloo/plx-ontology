@@ -92,7 +92,7 @@ SCREENS_AHEAD = ("_home_served", "home_needs", ("late_list", {"offset": 0, "limi
                  "my_work", "autopilot_area", "autopilot_prepared_list", "assist_drafts",
                  "suggestions", "approvals_queue", "reply_triage", "upcoming_meetings",
                  ("answer_bank", None), "_insights_ahead", ("my_action_items", None),
-                 ("weekly_review", None), "workload", "team_view")
+                 "workload", "team_view")
 # the screens read ahead told whether the reader is a directory employee with no session
 # (``later``): what only a signed-in reader is read ahead for
 AHEAD_LATER = frozenset({"_home_pages_ahead", "_insights_ahead"})

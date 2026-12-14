@@ -66,7 +66,6 @@ class DepartmentPrincipalSpec:
     data_key: str
     mrp_modules: tuple[str, ...] = ()
     portal_roles: tuple[str, ...] = ()
-    entra_job_title_keywords: tuple[str, ...] = ()
     note: str = ""
 
 
@@ -83,7 +82,6 @@ PRODUCTION_PRINCIPAL_SPECS: tuple[DepartmentPrincipalSpec, ...] = (
         department_codes=("QUALITY", "QA", "QC"),
         capability="VIEW_OPERATIONS",
         data_key="operations.quality",
-        entra_job_title_keywords=("quality", "chemist", "formulat", "regulat"),
         note="QA/QC operational staff (L2+ VIEW_OPERATIONS in QUALITY/QA/QC department).",
     ),
     DepartmentPrincipalSpec(
@@ -91,8 +89,7 @@ PRODUCTION_PRINCIPAL_SPECS: tuple[DepartmentPrincipalSpec, ...] = (
         department_codes=("PROC",),
         capability="VIEW_OPERATIONS",
         data_key="operations.procurement",
-        entra_job_title_keywords=("purchas", "procure", "buyer", "sourcing"),
-        note="Purchasing staff (L2+ VIEW_OPERATIONS in PROC department or verified buyer title).",
+        note="Purchasing staff (L2+ VIEW_OPERATIONS in PROC department).",
     ),
     DepartmentPrincipalSpec(
         principal="staff:operations",
@@ -450,8 +447,6 @@ def generate_production_policy(
             rule["mrp_modules"] = list(spec.mrp_modules)
         if spec.portal_roles:
             rule["portal_roles"] = list(spec.portal_roles)
-        if spec.entra_job_title_keywords:
-            rule["entra_job_title_keywords"] = list(spec.entra_job_title_keywords)
         if spec.note:
             rule["note"] = spec.note
 

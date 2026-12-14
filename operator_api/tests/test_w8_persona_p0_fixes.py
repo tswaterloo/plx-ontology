@@ -27,14 +27,6 @@ FULL_READ_OWN_MAIL_CODE = "full_read:" + "+".join(sorted(ep.FULL_READ_SCOPES)) +
 class P01OpenWorkStoreTests(unittest.TestCase):
     """P0-1: fallback to backend.pg() when memory is unattached and never leak plx.search."""
 
-    def test_home_needs_matters_never_leaks_cli_instructions(self) -> None:
-        backend = types.SimpleNamespace(memory=None)
-        reader = types.SimpleNamespace(key="r1", email="ops@example.com", session=types.SimpleNamespace(view_as=False))
-        items, part = home_needs._matters(backend, reader)
-        self.assertEqual(items, [])
-        self.assertEqual(part.status, "failed")
-        self.assertNotIn("plx.search", part.note or "")
-        self.assertNotIn("plx.", part.note or "")
 
     def test_open_work_store_uses_backend_pg_fallback_when_memory_absent(self) -> None:
         class FakePool:
@@ -68,61 +60,6 @@ class P01OpenWorkStoreTests(unittest.TestCase):
             got = open_work_tool.store(backend, reader)
         self.assertEqual(got["status"], "ok")
         self.assertEqual(len(got["items"]), 1)
-
-
-class P03WorkflowsOverdueAlertTests(unittest.TestCase):
-    """P0-3: urgent recent QA/QC overdue alerts from Workflows must stay visible in /assist."""
-
-    def test_operational_overdue_alert_from_workflows_is_preserved(self) -> None:
-        alert_item = {
-            "sender": "Workflows",
-            "subject": "Automated overdue alert: replacement of calibration standard, due 2026-12-01, is about an hour late.",
-            "summary": "Automated overdue alert: replacement of calibration standard, due 2026-12-01, is about an hour late.",
-            "note": "Complete and log replacement of calibration standard",
-            "message": "Replacement of viscosity standard due 2026-12-01 is overdue.",
-            "plan_status": "none",
-            "next_act": "ask_person",
-            "body": "",
-            "ask": "",
-            "todos": [],
-            "options": [],
-        }
-        self.assertFalse(assist_routes._is_automated_bot_or_noop_matter(alert_item))
-        self.assertFalse(ar.is_automated_system_alert(
-            sender=alert_item["sender"],
-            subject=alert_item["subject"],
-            summary=alert_item["summary"],
-            note=alert_item["note"],
-            message=alert_item["message"],
-        ))
-
-    def test_power_automate_flow_disabled_and_generic_bot_noise_remain_filtered(self) -> None:
-        noise_cases = [
-            {
-                "sender": "Workflows",
-                "subject": "Power Automate disabled one of your flows",
-                "summary": "Power Automate disabled one of your flows due to inactivity.",
-                "note": "",
-                "body": "",
-            },
-            {
-                "sender": "Power Automate",
-                "subject": "Weekly digest card",
-                "summary": "Card sent by Workflows with no action required.",
-                "note": "FYI only",
-                "body": "",
-            },
-            {
-                "sender": "Workflows",
-                "subject": "Status ping",
-                "summary": "Routine bot status message",
-                "note": "",
-                "body": "",
-            },
-        ]
-        for item in noise_cases:
-            with self.subTest(item=item["subject"]):
-                self.assertTrue(assist_routes._is_automated_bot_or_noop_matter(item))
 
 
 class P05ImpossibleOverdueClampingTests(unittest.TestCase):

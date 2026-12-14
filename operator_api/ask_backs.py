@@ -10,7 +10,8 @@ call:
   its rows; a search hit is the row carrying its citation; a record is every row that holds
   its number (the record number in its title). A sentence is backed when those rows hold one
   of its figures by the figure check's own test (``held_by``, the figure check's rule ``ask_inspect.sort_figures``: a value as read or
-  rounded to the places printed, a column total, a row count, a code as written), or, for a
+  rounded to the places printed, a column total, a row count of more than one row, a code as
+  written), or, for a
   record, when the sentence names the record. A figure the rows hold only as the year of a
   date they hold does not, by itself, make a sentence backed (every dated row holds the
   year). A sentence several results or messages hold is given to those holding the most of
@@ -35,9 +36,15 @@ import re
 from decimal import Decimal, InvalidOperation
 from typing import Any, Mapping, Optional, Sequence
 
+from operating.record_handles import record_key
+
 LOG = logging.getLogger("operator_api.ask_backs")
 
 _TABLE_RULE = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
+# a Markdown list item's own marker ("1.", "2)", "-"), which the sentence splitter gives as a
+# span of its own: list syntax, never a sentence of the answer (12-09 walk: the marker "1."
+# was backed by every source holding a 1, and the app marked it inside "the 1.25 rate")
+_LIST_MARKER = re.compile(r"^\s*(?:\d+[.)]|[-*+])\s*$")
 
 
 def figure_value(token: str) -> Optional[Decimal]:
@@ -80,32 +87,63 @@ def _put(o: Any, k: str, v: Any) -> None:
 class _Rows:
     """One result: what each of its rows holds, and what all of them hold together."""
 
-    def __init__(self, table: Any) -> None:
+    def __init__(self, table: Any, *, sql: Optional[bool] = None) -> None:
         self.cols = [str(c) for c in _get(table, "columns") or []]
         self.rows = [list(r or []) for r in _get(table, "rows") or []]
         self.result = str(_get(table, "result") or "")
         self.view_cols = _view_columns(table)
         self.whole = self._read(self.rows, int(_get(table, "records") or len(self.rows)))
         self.each = [self._read([r], None) for r in self.rows]
-        # a result with a ``handle`` column says which record each row is: its rows are
-        # those records', never another record's whose number a row also holds
-        self.keyed = any(c.lower() == "handle" for c in self.cols)
+        from . import ask_evidence
+        names = [c.strip().lower() for c in self.cols]
+        if self.result or _get(table, "query") or _get(table, "work") or _get(table, "measure"):
+            sql = True
+        # _cited unions all hit fields. A search hit has its own citation even
+        # when another hit populated the handle column. SQL pages without
+        # statements are identified by the answer's saved _sql_tables slots.
+        self.search = sql is False and _get(table, "profile") is not None
+        declared = ask_evidence._HANDLE_COLS | {"final_url", "url"}
+        primary = "handle" if "handle" in names else None
+        if not primary and declared.intersection(names) == {"record_handle"}:
+            primary = "record_handle"
+        self.keyed = not self.search and primary is not None
+        fields = {primary} if self.keyed else declared
+        self.identity = [(j, c) for j, c in enumerate(names) if c in fields]
+        self.duplicate = len(self.identity) != len({c for _, c in self.identity})
+        # A reference in a query (e.g. a related order) proves a read, not
+        # ownership of the other columns. Legacy citation-only hits stay hits.
+        legacy_hit = sql is None and [name for _, name in self.identity] == ["citation"]
+        self.reference_only = not (self.keyed or self.search or legacy_hit)
+        self.versions: dict[str, dict[str, list[int]]] = {}
+        if self.identity:
+            for i, row in enumerate(self.rows):
+                for value in self.sources(row):
+                    versions = self.versions.setdefault(record_key(value), {})
+                    slots = versions.setdefault(value, [])
+                    # A duplicate field cannot establish ownership. Its spelling
+                    # must still prevent an older fallback from winning.
+                    if not self.duplicate:
+                        slots.append(i)
 
     def _read(self, rows: list[list[Any]], count: Any) -> Any:
         from . import ask_refs
         got: dict[str, Any] = {"columns": self.cols, "rows": rows}
-        if count is not None:
+        # a result's row count backs a figure that counts its rows; one row counts nothing
+        # (it is the row itself), so its "1" never makes "1 kg" or "1%" that result's
+        # (12-09 walk: a 1-row stock read backed every "1" in the answer)
+        if count is not None and count != 1:
             got["row_count"] = count
         return ask_refs.backing([{"type": "tool_call", "name": ask_refs.SQL_TOOL,
                                   "result": got}], dated=False)
 
-    def citing(self, handle: str) -> list[int]:
-        """The rows that are this source (a search hit's row carries its citation; a row of
-        a result with handles carries the record's): the same record whatever version of
-        it was read (the handle before "@")."""
-        bare = handle.split("@", 1)[0]
-        return [i for i, r in enumerate(self.rows)
-                if any(str(c or "").strip().split("@", 1)[0] == bare for c in r)]
+    def sources(self, row: list[Any]) -> list[str]:
+        from . import ask_evidence
+        values = [(name, row[j].strip()) for j, name in self.identity
+                  if j < len(row) and isinstance(row[j], str) and row[j].strip()]
+        if self.search:
+            source = ask_evidence._mapping_handle(dict(values))
+            return [source] if source else []
+        return list(dict.fromkeys(value for _, value in values))
 
     def row(self, i: int) -> dict[str, Any]:
         return {c: (v if not isinstance(v, Mapping) else v.get("value")) for c, v in zip(self.cols, self.rows[i])}
@@ -203,7 +241,7 @@ def _sentences(text: str) -> list[Sentence]:
         if caption is None:
             for a, b in ask_refs.sentence_spans(part):
                 raw = part[a:b]
-                if _TABLE_RULE.match(raw):
+                if _TABLE_RULE.match(raw) or _LIST_MARKER.match(raw):
                     continue
                 if not raw.lstrip().startswith("|"):
                     before = raw.strip()
@@ -279,7 +317,26 @@ def threads(backend: Any, reader: Any, answers: Sequence[Any]) -> None:
             _put(it, "thread", k)
 
 
-def _own_title(it: Any, tables: Sequence[_Rows]) -> None:
+def _citing(tables: Sequence[_Rows], handle: str) -> Optional[dict[int, list[int]]]:
+    """All rows for one spelling across the answer. None means no identity was
+    found. An empty dict means ambiguity, which must not fall back to a title."""
+    if not handle or handle.startswith("sql://"):
+        return None
+    key = record_key(handle)
+    versions: dict[str, dict[int, list[int]]] = {}
+    for k, table in enumerate(tables):
+        for value, rows in table.versions.get(key, {}).items():
+            matches = versions.setdefault(value, {})
+            if rows:
+                matches[k] = rows
+    if not versions:
+        return None
+    if handle in versions:
+        return versions[handle]
+    return next(iter(versions.values())) if len(versions) == 1 else {}
+
+
+def _own_title(it: Any, tables: Sequence[_Rows], matched: dict[int, list[int]]) -> None:
     """A record titled by another record's number (a kept "Lot R-0433": its item's code)
     titled by its own (``ask_evidence.record_number``), as the row carrying its handle holds
     it: "Lot 14780-14781 · R-0433". Left as it is when no such row holds its own number."""
@@ -289,10 +346,10 @@ def _own_title(it: Any, tables: Sequence[_Rows]) -> None:
     kind = str(_get(it, "kind") or "")
     if not handle or handle.startswith("sql://") or not kind:
         return
-    for t in tables:
+    for k, t in enumerate(tables):
         if not t.keyed:
             continue
-        for i in t.citing(handle):
+        for i in matched.get(k, []):
             row = t.row(i)
             number, of = ask_evidence.record_number(kind, row)
             own = ask_evidence._own_number(kind, row)
@@ -318,22 +375,24 @@ def backs(answer: Any) -> None:
 
 
 def _backs(answer: Any, items: Sequence[Any]) -> None:
-    from . import ask_inspect, ask_refs, ask_refs_figures
-    from .presentation import shown_words
-    for it in items:
-        # a kept title in the words people read ("Sage oe order header" is a Sage sales order)
-        title = _get(it, "title")
-        if isinstance(title, str) and shown_words(title) != title:
-            _put(it, "title", shown_words(title))
+    from . import ask_inspect, ask_queries, ask_refs, ask_refs_figures
+    # Do not infer the source system from title wording. _own_title checks row identity.
     sentences = _sentences(str(_get(answer, "direct_answer") or ""))
-    tables = [_Rows(t) for t in _get(answer, "cited") or []]
-    for it in items:
-        _own_title(it, tables)
+    # A missing legacy provenance vector is different from an explicitly empty one.
+    cited = _get(answer, "cited") or []
+    slots = _get(answer, "_sql_tables")
+    known = isinstance(slots, (tuple, list)) and all(
+        type(i) is int and 0 <= i < len(cited) for i in slots)
+    sql_slots = set(slots) if known else set()
+    tables = [_Rows(t, sql=k in sql_slots if known else None) for k, t in enumerate(cited)]
     claims: list[tuple[Any, bool, dict[int, list[str]]]] = []
     reads: list[list[int]] = []
     uses: list[tuple[list[tuple[int, int]], set[str]]] = []
     for it in items:
         handle = str(_get(it, "handle") or "").strip()
+        matched = _citing(tables, handle)
+        if matched:
+            _own_title(it, tables, matched)
         # a record's number is in its title (before " · ", where a title says what the record
         # is of: "Lot 14780-14781 · R-0433"); a query result's title names no record
         # read with the answer's own tokenizer, so "14780-14781" is the "14780" and "14781"
@@ -347,25 +406,30 @@ def _backs(answer: Any, items: Sequence[Any]) -> None:
         used: list[tuple[int, int]] = []
         record = False
         if handle.startswith("sql://"):
+            saved = ask_queries.saved_row(handle)
             for k, t in enumerate(tables):
-                if t.result == handle:
+                if saved and t.result == saved[0] and saved[1] < len(t.each):
+                    read_in.append(k)
+                    held_backs.append(t.each[saved[1]])
+                    used.append((k, saved[1]))
+                elif t.result == handle:
                     read_in.append(k)
                     held_backs.append(t.whole)
                     used.extend((k, i) for i in range(len(t.rows)))
         else:
-            # a record a result's row carries by handle is those rows only; one no row
-            # carries is found by its number, and only in results whose rows carry no
-            # handle (in one that does, each row is the record its handle names)
-            cited_rows = any(t.citing(handle) for t in tables) if handle else False
-            # its own row in a result with handles makes it a record; a search hit's row
-            # citing it (a message, a file) does not
-            own_rows = any(t.keyed and t.citing(handle) for t in tables) if handle else False
+            # Only genuinely unkeyed results can support number-based attribution.
+            # Conflicting versions or duplicate identity columns withhold that fallback.
+            cited_rows = matched is not None
+            own_rows = any(tables[k].keyed for k in matched or {})
             for k, t in enumerate(tables):
-                rows = t.citing(handle) if handle else []
-                if not rows and codes and not cited_rows and not t.keyed:
-                    rows, record = t.naming(codes), record or bool(t.naming(codes))
+                rows = (matched or {}).get(k, [])
+                if codes and not cited_rows and not t.identity and not t.search:
+                    rows = t.naming(codes)
+                    record = record or bool(rows)
                 if rows:
                     read_in.append(k)
+                    if matched and t.reference_only:
+                        continue
                     held_backs.extend(t.each[i] for i in rows)
                     used.extend((k, i) for i in rows)
             record = record or own_rows or not cited_rows
@@ -428,7 +492,7 @@ def _backs(answer: Any, items: Sequence[Any]) -> None:
                           if not handle.startswith("sql://") else set())
         facts = _facts(tables, used, [(sentences[n][3], found[n]) for n in kept], titled,
                        grouped=handle.startswith("sql://"), rows_out=rows)
-        if handle.startswith("sql://") and rows and _get(it, "open_url"):
+        if ask_queries.rid_of(handle) and rows and _get(it, "open_url"):
             # a query result opens at the rows the answer's figures came from: their records
             from urllib.parse import quote
             _put(it, "open_url", "/source?handle=" + quote(

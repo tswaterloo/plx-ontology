@@ -44,7 +44,7 @@ lock, ``_incremental_plan`` reads that log: when the kept table is the last kept
 functions composing the facts; the same gated schemes, partitions and files) and every
 logged row names a type, only those types are read (step 2 with ``link_type = ANY``, by
 their partitions' type index; the same query, so a type's facts are the full build's),
-then, still under no lock, their rows in ``link_marks`` replaced in one transaction
+then, still under no lock, only missing, changed and obsolete marks written in one transaction
 (readers do not take it while the state is ``building``) and the catch-up folded in; the
 swap only moves the state. Else a full build, its reason on the build record
 (``full_why``). A kept build takes the log rows it started from off; a delta layer whose
@@ -206,10 +206,53 @@ _GROUPED = ("SELECT r.name, r.markings, h.handle, max(r.until COLLATE \"C\") FRO
 # into a keyed table (one writer at a time: a layer's fold, the build's catch-up)
 _ADD = ("INSERT INTO {table} AS k (link_type, markings, handle, until) " + _GROUPED +
         " ON CONFLICT (link_type, markings, handle) DO UPDATE "
-        "SET until = GREATEST(k.until, EXCLUDED.until)")
+        "SET until = GREATEST(k.until, EXCLUDED.until) "
+        # only a moved end is written: an unconditional DO UPDATE wrote a new version of
+        # every kept row a layer touched (12-13: the table doubled to 13 GB between builds)
+        "WHERE GREATEST(k.until, EXCLUDED.until) IS DISTINCT FROM k.until")
 # into the staging table: plain appends, nothing for two workers to wait on
 _STAGE = (f"INSERT INTO {PARTS} (link_type, markings, handle, until) " + _GROUPED)
 _STAGE_DEFAULT = _STAGE
+
+
+def _merge_changed_types(cur: Any, types: Sequence[str]) -> tuple[int, int]:
+    """Reconcile just the logged types with the full build's grouped result.
+
+    Only the refresher writes the kept table while building. Compare both sides in
+    one snapshot, including types with no staged rows left. Filter before the
+    upsert so replaying an unchanged key doesn't even lock its tuple for update.
+    Only differences are materialized, in Postgres where the join can spill.
+    Unlike the additive layer fold, an exact refresh can shorten a mark's end.
+    """
+    if not types:
+        return 0, 0
+    cur.execute(f"ANALYZE {PARTS}")
+    cur.execute(f"""
+        WITH changes AS MATERIALIZED (
+            SELECT link_type, markings, handle, staged.until,
+                   staged.link_type IS NULL AS gone
+            FROM (SELECT link_type, markings, handle, until FROM ontology.link_marks
+                  WHERE link_type = ANY(%(types)s::text[])) AS kept
+            FULL JOIN (SELECT link_type, markings, handle, max(until) AS until
+                       FROM {PARTS} WHERE link_type = ANY(%(types)s::text[])
+                       GROUP BY 1, 2, 3) AS staged
+            USING (link_type, markings, handle)
+            WHERE kept.link_type IS NULL OR staged.link_type IS NULL
+               OR kept.until IS DISTINCT FROM staged.until
+        ), removed AS (
+            DELETE FROM ontology.link_marks AS k USING changes AS c
+            WHERE c.gone AND (k.link_type, k.markings, k.handle) =
+                             (c.link_type, c.markings, c.handle)
+            RETURNING 1
+        ), written AS (
+            INSERT INTO ontology.link_marks (link_type, markings, handle, until)
+            SELECT link_type, markings, handle, until FROM changes WHERE NOT gone
+            ON CONFLICT (link_type, markings, handle) DO UPDATE SET until = EXCLUDED.until
+            RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM removed), (SELECT count(*) FROM written)
+    """, {"types": list(types)})
+    return cur.fetchone()
 
 
 def _range_where(c: str) -> str:
@@ -807,21 +850,14 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     if types is not None:
-        # 3. the changed types replaced in the kept table, no lock: readers do not take it
-        # while the state is not kept (``building`` since the start), and nothing else
-        # writes it then (a layer folds only into a current slice); one transaction
+        # 3. Readers fall back to link_rows while building. Layers use the catch-up
+        # table, so the comparison and all the writes share one stable set of marks.
         with conn.transaction(), conn.cursor() as cur:
             cur.execute("SET LOCAL work_mem = '256MB'")
-            cur.execute("DELETE FROM ontology.link_marks WHERE link_type = ANY(%s::text[])",
-                        (types,))
-            removed = cur.rowcount
-            cur.execute("INSERT INTO ontology.link_marks (link_type, markings, handle, until) "
-                        f"SELECT link_type, markings, handle, max(until) FROM {PARTS} "
-                        "GROUP BY 1, 2, 3")
-            added = cur.rowcount
+            removed, written = _merge_changed_types(cur, types)
             cur.execute(f"DROP TABLE {PARTS}")
             cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
-        say(f"replaced {len(types)} link types ({removed} rows off, {added} on), "
+        say(f"merged {len(types)} link types ({removed} deleted, {written} inserted or updated), "
             f"{time.monotonic() - began:.0f} s")
         _catch_up(conn, schemes, "ontology.link_marks")
     else:

@@ -14,8 +14,8 @@ from typing import Any, Iterator, Mapping, Sequence
 from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
     BUSINESS_SCHEMES, IDENTITY_TIERS, NEVER_AUTHORITY_LINEAGES, SOLID_TIERS,
-    Cell, Reader, Rec, Row, Thing, _binds, _marks, _marks_size, _rep_handle, _text,
-    binding_rank, customer_things, fill, money, name_linked, party_handle, pick,
+    Reader, Rec, Row, Thing, _binds, _marks, _rep_handle, _text, add_cell, cells_sql,
+    customer_things, fill, money, name_linked, order_cells, party_handle, pick,
     to_date, unique_things, view)
 from operating.pg.business_views_contract import RECORD_GRAIN
 from operating.pg.business_views_chain import (
@@ -28,7 +28,7 @@ from operating.pg.business_views_links import (
 )
 from operating.pg.business_views_supply import (
     ORDER_SUPPLIER_MEMOS, ORDER_SUPPLIER_READS, PO_PROPS, billed_suppliers, order_supplier_of,
-    product_things, purchase_model, record_first, supplier_things,
+    product_things, purchase_model, issued, supplier_things,
 )
 
 DOC_SCHEMES = BUSINESS_SCHEMES + ("graph-mail", "sharepoint")
@@ -38,25 +38,13 @@ DOC_SCHEMES = BUSINESS_SCHEMES + ("graph-mail", "sharepoint")
 
 def _doc_records(rd: Reader, object_type: str, props: Sequence[str]) -> dict[str, Rec]:
     """Read held records of ``object_type`` including ``graph-mail`` and ``sharepoint``
-    document-extracted objects (same authority, removal, and marking rules as
+    document-extracted objects (same cell order, removal, and marking rules as
     ``Reader.records``)."""
     gone = rd.removed(object_type) | rd.hidden()
     out: dict[str, Rec] = {}
     pool: dict[Any, Any] = {}
     same = pool.setdefault
-    rows = rd._rows(
-        "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
-        "COALESCE(s.lineage, v.lineage) AS lineage, f.property, f.field_path, c.value, "
-        "c.value_num, c.currency, k.authority_rank, k.markings AS km, k.unit, k.tax_basis "
-        "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
-        "AND v.superseded_at IS NULL "
-        "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-        "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
-        "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
-        "JOIN value_fields f ON f.field = c.field "
-        "JOIN value_kinds k ON k.kind = c.kind "
-        f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})",
-        {"t": object_type, **_binds("p", props)})
+    rows = rd._rows(cells_sql(props), {"t": object_type, **_binds("p", props)})
     for row in rows:
         oid = row["object_id"]
         if oid in gone:
@@ -74,17 +62,8 @@ def _doc_records(rd: Reader, object_type: str, props: Sequence[str]) -> dict[str
         if lineage:
             lineage = same(lineage, lineage)
             rec.lineages.add(lineage)
-        rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
-            row["value"], row["value_num"], same(row["currency"], row["currency"]),
-            same(row["field_path"] or "", row["field_path"] or ""),
-            row["authority_rank"] if row["authority_rank"] is not None else 1 << 30,
-            same(row["km"] or "[]", row["km"] or "[]"), handle,
-            same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]),
-            lineage))
-    for rec in out.values():
-        for cells in rec.cells.values():
-            cells.sort(key=lambda c: (c.rank, _marks_size(rec.handles.get(c.handle, "")),
-                                      c.field_path, c.handle, str(c.value)))
+        add_cell(rec, row, handle, lineage, same)
+    order_cells(out.values())
     return out
 
 
@@ -152,8 +131,7 @@ def _doc_clusters(rd: Reader, object_type: str, recs: Mapping[str, Rec]) -> list
     for oid in sorted(recs):
         groups[find(oid)].append(recs[oid])
     things = []
-    for members in groups.values():
-        members.sort(key=lambda r: (binding_rank(r.binding), r.object_id))
+    for members in groups.values():   # listed by record id (``sorted(recs)``)
         marks = set().union(*(link_marks.get(r.object_id, set()) for r in members))
         things.append(Thing(members, marks))
     things.sort(key=lambda t: t.rep.object_id)
@@ -202,7 +180,7 @@ RECEIPT_PO_LINK = "Receipt.receives"
        ("lot_handle", "text", "handle of linked lot (join lots on handle)")],
       reads=("ReceiptLine", "Receipt", "PurchaseOrderLine", "PurchaseOrder", "Product", "Lot"),
       memos=("products", "lots", "purchase_orders"),
-      covers=False, version=6, classed=True, grain=RECORD_GRAIN)
+      covers=False, version=8, classed=True, grain=RECORD_GRAIN)
 def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("ReceiptLine", RECEIPT_LINE_PROPS)
     if not recs:
@@ -286,7 +264,7 @@ def _receipt_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 
         if po_thing is not None:
             set_col_handle(row, "po_handle", po_thing, po_lmarks, extra_oids=po_extra_oids)
-            numbered_po = Thing(record_first(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False)))
+            numbered_po = issued(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False))
             if fill(row, numbered_po, "po_number", "po_number") is None:
                 if fill(row, numbered_po, "po_number", "sage_po_number") is None:
                     fill(row, numbered_po, "po_number", "fm_po_number")
@@ -372,7 +350,7 @@ SO_NUM_PROPS = ("order_number", "sage_order_number", "bc_number")
        ("order_handle", "text", "handle of linked sales order (join sales_orders on handle)")],
       reads=("Quote", "ForwarderQuote", "Customer", "SalesOrder"),
       memos=("customers",),
-      covers=False, version=4, grain=RECORD_GRAIN)
+      covers=False, version=6, grain=RECORD_GRAIN)
 def _quotes(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     q_recs = rd.records("Quote", QUOTE_PROPS)
     fq_recs = _doc_records(rd, "ForwarderQuote", FQ_PROPS)
@@ -468,7 +446,7 @@ FB_PO_LINK = "FreightBill.for_purchase_order"
         "its link, else the one order po_reference names by a number that order alone holds "
         "exactly (business_views_links.PoNumbers with no supplier)")],
       reads=("FreightBill", "SalesOrder", "PurchaseOrder"),
-      covers=False, version=4, grain=RECORD_GRAIN)
+      covers=False, version=5, grain=RECORD_GRAIN)
 def _freight_bills(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = _doc_records(rd, "FreightBill", FREIGHT_BILL_PROPS)
     if not recs:
@@ -623,7 +601,7 @@ def _safe_clusters(rd: Reader, otype: str, recs: Mapping[str, Rec]) -> list[Thin
              "SalesInvoice", "Customer", "Supplier", "Lot", "ReceiptLine", "Receipt",
              "Product", "Batch", *ORDER_SUPPLIER_READS),
       memos=("customers", "suppliers", "products", "lots", *ORDER_SUPPLIER_MEMOS),
-      covers=False, version=5, labels=("product_code", "lot"), grain=RECORD_GRAIN)
+      covers=False, version=6, labels=("product_code", "lot"), grain=RECORD_GRAIN)
 def _certificates_of_analysis(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = _doc_records(rd, "CertificateOfAnalysis", COA_PROPS)
     if not recs:

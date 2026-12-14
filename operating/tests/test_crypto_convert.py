@@ -12,10 +12,13 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 from operating.crypto import DataClass, Envelope, Field, KeyRing, MemoryKeyStore
+from operating.crypto.envelope import ENVELOPE_V1, ENVELOPE_V2, AccessLabel
+from operating.crypto.errors import DecryptError, LabelError
 from operating.crypto.local import LocalDevProvider
 from operating.tests import pg_testdb
 
@@ -27,6 +30,8 @@ except ImportError:  # pragma: no cover
 
 KEYRING: KeyRing | None = None
 READER = "plx_conv_test_reader"
+# the row's access label, as the crypto service's door reads it (bound into every v2 envelope)
+LABEL = {"access_class": "access_class", "handle": "handle"}
 
 
 @unittest.skipIf(psycopg is None, "no psycopg")
@@ -35,7 +40,8 @@ class ConvertTest(unittest.TestCase):
     def setUpClass(cls) -> None:
         global KEYRING
         cls.tmp = Path(tempfile.mkdtemp(prefix="plx-convert-"))
-        cls.env = mock.patch.dict(os.environ, {"PLX_CRYPTO_LOCAL_DEV": "1"})
+        cls.env = mock.patch.dict(os.environ, {"PLX_CRYPTO_LOCAL_DEV": "1",
+                                               "PLX_BACKUP_DIR": str(cls.tmp)})
         cls.env.start()
         key_file = LocalDevProvider.create_key_file(cls.tmp / "keks.json", ["comms-kek", "identity-kek"])
         KEYRING = KeyRing(MemoryKeyStore(), LocalDevProvider(key_file),
@@ -54,13 +60,25 @@ class ConvertTest(unittest.TestCase):
         cls.env.stop()
         shutil.rmtree(cls.tmp)
 
+    def restore_tested(self, conn, ok: bool = True, hours: float = 1.0,
+                       without: tuple = ()) -> None:
+        """The restore-test record of a backup taken ``hours`` from now holding every table
+        of the test's schema and the key table (``plx_backup.record_restore_test``'s shape)."""
+        tables = [f"conv.{r[0]}" for r in conn.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'conv'")]
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(time.time() + hours * 3600))
+        (self.tmp / "restore-test.json").write_text(json.dumps({
+            "schema": "plx-restore-test/v1", "ok": ok, "stamp": stamp,
+            "restored_tables": [t for t in tables + ["crypto_svc.data_keys"] if t not in without]}))
+
     def setUp(self) -> None:
+        (self.tmp / "restore-test.json").unlink(missing_ok=True)
         with psycopg.connect(self.dsn, autocommit=True) as conn:
             conn.execute("DROP SCHEMA IF EXISTS conv CASCADE")
             conn.execute("DROP SCHEMA IF EXISTS crypto CASCADE")
             conn.execute("CREATE SCHEMA conv")
             conn.execute("CREATE TABLE conv.mail (id bigserial PRIMARY KEY, mbx text NOT NULL, "
-                         "sent date NOT NULL, subject text, body jsonb, n int)")
+                         "sent date NOT NULL, subject text, body jsonb, n int, access_class int, handle text)")
             conn.execute("CREATE INDEX mail_n ON conv.mail (n)")
             conn.execute("CREATE INDEX mail_subject ON conv.mail (subject)")
             conn.execute("CREATE VIEW conv.mail_v AS SELECT id, mbx, subject FROM conv.mail")
@@ -72,7 +90,7 @@ class ConvertTest(unittest.TestCase):
             f"GRANT SELECT ON conv.mail_v TO {READER};")
         self.spec = convert.load_spec({
             "table": "conv.mail", "key": "id", "parts": 4, "workers": 3, "min_free_gb": 0,
-            "views_sql": str(self.views_sql), "drop_indexes": [],
+            "views_sql": str(self.views_sql), "drop_indexes": [], "label": LABEL,
             "columns": [
                 {"source": "subject", "target": "subject_enc", "class": "comms",
                  "scope_sql": "mbx", "period_sql": "to_char(sent, 'YYYY-MM')"},
@@ -85,10 +103,12 @@ class ConvertTest(unittest.TestCase):
     def insert(self, n: int, start: int = 0) -> None:
         with self.conn() as conn:
             for i in range(start, start + n):
-                conn.execute("INSERT INTO conv.mail (mbx, sent, subject, body, n) VALUES (%s, %s, %s, %s, %s)",
+                conn.execute("INSERT INTO conv.mail (mbx, sent, subject, body, n, access_class, handle) "
+                             "VALUES (%s, %s, %s, %s, %s, %s, %s)",
                              (f"mbx-{i % 3}", f"2026-{1 + i % 11:02d}-15",
                               None if i % 7 == 6 else f"Subject {i} from person{i}@example.com",
-                              json.dumps({"text": f"body {i}", "to": [f"p{i}@example.com"]}), i))
+                              json.dumps({"text": f"body {i}", "to": [f"p{i}@example.com"]}), i,
+                              None if i % 9 == 8 else i % 4, None if i % 5 == 4 else f"h{i}"))
 
     def plain_rows(self, table: str = "mail") -> dict[str, tuple]:
         with self.conn() as conn:
@@ -98,10 +118,11 @@ class ConvertTest(unittest.TestCase):
     def opened_rows(self) -> dict[str, tuple]:
         out = {}
         with self.conn() as conn:
-            for k, mbx, subject, body in conn.execute(
-                    "SELECT id::text, mbx, subject_enc, body_enc FROM conv.mail"):
+            for k, mbx, subject, body, ac, handle in conn.execute(
+                    "SELECT id::text, mbx, subject_enc, body_enc, access_class, handle FROM conv.mail"):
                 get = lambda col, blob: None if blob is None else self.envelope.open(
-                    Field(DataClass.COMMS, "conv.mail", col, mbx), k, bytes(blob)).decode()
+                    Field(DataClass.COMMS, "conv.mail", col, mbx), k, bytes(blob),
+                    AccessLabel(ac, handle)).decode()
                 b = get("body_enc", body)
                 out[k] = (mbx, get("subject_enc", subject),
                           json.dumps(json.loads(b), sort_keys=True) if b is not None else None)
@@ -138,6 +159,16 @@ class ConvertTest(unittest.TestCase):
                     self.assertEqual(conn.execute("SELECT count(*) FROM conv.mail_v").fetchone()[0], n)
                     conn.execute("RESET ROLE")
                     self.assertEqual(conn.execute("SELECT count(*) FROM conv.mail__plain").fetchone()[0], n)
+                    # the plaintext goes only after a restore test of a later backup passed
+                    for record in (None, {"ok": False}, {"hours": -1},
+                                   {"without": ("crypto_svc.data_keys",)},
+                                   {"without": ("conv.mail",)}):
+                        if record is not None:
+                            self.restore_tested(conn, **record)
+                        with self.assertRaises(convert.ConvertError, msg=str(record)):
+                            convert.finish(conn, self.spec)
+                        conn.rollback()
+                    self.restore_tested(conn)
                     done = convert.finish(conn, self.spec)
                     self.assertGreater(done["plain_bytes_dropped"], 0)
                     self.assertIsNone(conn.execute("SELECT to_regclass('conv.mail__plain')").fetchone()[0])
@@ -191,10 +222,12 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(self.plain_rows(), before)
         self.convert_all()
         with self.conn() as conn:   # written to the converted table after the swap
+            # a writer that seals binds the row's label (as capture does)
             sealed = self.envelope.seal(Field(DataClass.COMMS, "conv.mail", "subject_enc", "mbx-1"),
-                                        "500", "written after the swap", "2026-11")
-            conn.execute("INSERT INTO conv.mail (id, mbx, sent, subject_enc, n) VALUES (500, 'mbx-1', "
-                         "'2026-11-30', %s, 500)", (sealed,))
+                                        "500", "written after the swap", "2026-11",
+                                        AccessLabel(2, "h500"))
+            conn.execute("INSERT INTO conv.mail (id, mbx, sent, subject_enc, n, access_class, handle) "
+                         "VALUES (500, 'mbx-1', '2026-11-30', %s, 500, 2, 'h500')", (sealed,))
             conn.execute("DELETE FROM conv.mail WHERE id = 4")
             conn.commit()
             self.assertEqual(convert.rollback(conn, self.spec, self.envelope), "swapped")
@@ -208,7 +241,7 @@ class ConvertTest(unittest.TestCase):
                              "written after the swap")
 
     def test_unknown_or_unsafe_input_stops_before_writing(self):
-        base = {"table": "conv.mail", "key": "id", 
+        base = {"table": "conv.mail", "key": "id", "label": LABEL,
                 "columns": [{"source": "subject", "target": "subject_enc", "class": "comms",
                              "scope_sql": "mbx", "period_sql": "'2026-11'"}]}
         bad = {"unknown field": {**base, "compress": True},
@@ -216,7 +249,11 @@ class ConvertTest(unittest.TestCase):
                "backup class": {**base, "columns": [{**base["columns"][0], "class": "backup"}]},
                "no scope": {**base, "columns": [{**base["columns"][0], "scope_sql": ""}]},
                "bad table": {**base, "table": "conv.mail; drop"},
-               "keyring by import path": {**base, "keyring": "os:system"}}
+               "keyring by import path": {**base, "keyring": "os:system"},
+               "no label said": {k: v for k, v in base.items() if k != "label"},
+               "label without class": {**base, "label": {"handle": "handle"}},
+               "label unknown field": {**base, "label": {**LABEL, "scope": "mbx"}},
+               "label as text": {**base, "label": "access_class"}}
         for name, raw in bad.items():
             with self.assertRaises(convert.ConvertError, msg=name):
                 convert.load_spec(raw)
@@ -254,7 +291,7 @@ class ConvertTest(unittest.TestCase):
         self.insert(5)
         spec = convert.load_spec({
             "table": "conv.mail", "key": "id", "parts": 2, "workers": 1, "min_free_gb": 10 ** 9,
-            "views_sql": str(self.views_sql), 
+            "views_sql": str(self.views_sql), "label": LABEL,
             "columns": [{"source": "subject", "target": "subject_enc", "class": "comms",
                          "scope_sql": "mbx", "period_sql": "'2026-11'"}]})
         with self.conn() as conn:
@@ -273,7 +310,7 @@ class ConvertTest(unittest.TestCase):
         self.insert(20)
         spec = convert.load_spec({
             "table": "conv.mail", "key": "id", "parts": 3, "workers": 2, "min_free_gb": 0,
-            "views_sql": str(self.views_sql.with_name("v2.sql")),
+            "views_sql": str(self.views_sql.with_name("v2.sql")), "label": LABEL,
             "columns": [{"source": "subject", "target": "subject_enc", "class": "comms",
                          "scope_sql": "mbx", "period_sql": "'2026-11'", "drop_source": False,
                          "only_where": "n % 2 = 0"}]})
@@ -286,19 +323,20 @@ class ConvertTest(unittest.TestCase):
         with self.conn() as conn:
             convert.build_indexes(conn, spec)
             convert.swap(conn, spec, self.envelope)
-            for k, n, subject, sealed, mbx in conn.execute(
-                    "SELECT id::text, n, subject, subject_enc, mbx FROM conv.mail").fetchall():
+            for k, n, subject, sealed, mbx, ac, h in conn.execute(
+                    "SELECT id::text, n, subject, subject_enc, mbx, access_class, handle "
+                    "FROM conv.mail").fetchall():
                 want = before[k][1]
                 if n % 2 == 0 and want is not None:
                     self.assertIsNone(subject)
                     self.assertEqual(self.envelope.open(Field(DataClass.COMMS, "conv.mail", "subject_enc", mbx),
-                                                        k, bytes(sealed)).decode(), want)
+                                                        k, bytes(sealed), AccessLabel(ac, h)).decode(), want)
                 else:
                     self.assertEqual((subject, sealed), (want, None))
             self.assertEqual(convert.rollback(conn, spec, self.envelope), "swapped")
         self.assertEqual(self.plain_rows(), before)
         with self.assertRaises(convert.ConvertError):
-            convert.load_spec({**{"table": "conv.mail", "key": "id"}, "columns": [{
+            convert.load_spec({**{"table": "conv.mail", "key": "id", "label": LABEL}, "columns": [{
                 "source": "subject", "target": "s_enc", "class": "comms", "scope_sql": "mbx",
                 "period_sql": "'x'", "only_where": "true"}]})          # would drop the kept rows
 
@@ -331,9 +369,53 @@ class ConvertTest(unittest.TestCase):
             with self.subTest(drop=bad), self.assertRaises(convert.ConvertError):
                 convert.load_spec({**self.spec_dict(), "drop_columns": bad})
 
+    def test_sealed_values_are_bound_to_the_row_label(self):
+        """The conversion writes v2 envelopes bound to each row's access label (read from the
+        row in the same statement as the value): a row relabelled afterwards (someone with
+        write access swapping access_class or handle) no longer opens with the label the door
+        reads; an unbound spec (label null) writes v1, which a label check refuses."""
+        self.insert(10)
+        self.convert_all()
+        f = Field(DataClass.COMMS, "conv.mail", "subject_enc", "mbx-1")
+        with self.conn() as conn:
+            got = conn.execute("SELECT id::text, subject_enc, access_class, handle FROM conv.mail "
+                               "WHERE subject_enc IS NOT NULL").fetchall()
+            self.assertEqual({bytes(r[1])[0] for r in got}, {ENVELOPE_V2})
+            k, blob, ac, h = next(r for r in got if r[2] is not None and r[3] is not None
+                                  and self._mbx(conn, r[0]) == "mbx-1")
+            blob = bytes(blob)
+            self.assertIn(b"Subject", self.envelope.open(f, k, blob, AccessLabel(ac, h)))
+            conn.execute("UPDATE conv.mail SET access_class = %s WHERE id = %s", (ac + 100, int(k)))
+            ac2 = conn.execute("SELECT access_class FROM conv.mail WHERE id = %s", (int(k),)).fetchone()[0]
+            for label in (AccessLabel(ac2, h), AccessLabel(ac, h + "x"), AccessLabel(ac, None),
+                          AccessLabel(None, h)):
+                with self.subTest(label=label), self.assertRaises(DecryptError):
+                    self.envelope.open(f, k, blob, label)
+            with self.assertRaises(LabelError):   # a v2 value never opens without its label
+                self.envelope.open(f, k, blob)
+        unbound = convert.load_spec({**self.spec_dict(), "label": None})
+        self.setUp()
+        self.insert(3)
+        with self.conn() as conn:
+            convert.prepare(conn, unbound)
+        convert.run(self.dsn, unbound, KEYRING, read_lag=lambda: 0, log=lambda m: None)
+        with self.conn() as conn:
+            k, blob, mbx, ac, h = conn.execute(
+                "SELECT id::text, subject_enc, mbx, access_class, handle FROM conv.mail__enc "
+                "WHERE subject_enc IS NOT NULL LIMIT 1").fetchone()
+        blob = bytes(blob)
+        self.assertEqual(blob[0], ENVELOPE_V1)
+        fld = Field(DataClass.COMMS, "conv.mail", "subject_enc", mbx)
+        self.assertIn(b"Subject", self.envelope.open(fld, k, blob))
+        with self.assertRaises(LabelError):
+            self.envelope.open(fld, k, blob, AccessLabel(ac, h))
+
+    def _mbx(self, conn, k: str) -> str:
+        return conn.execute("SELECT mbx FROM conv.mail WHERE id = %s", (int(k),)).fetchone()[0]
+
     def spec_dict(self) -> dict:
         return {"table": "conv.mail", "key": "id", "parts": 3, "workers": 2, "min_free_gb": 0,
-                "views_sql": str(self.views_sql),
+                "views_sql": str(self.views_sql), "label": LABEL,
                 "columns": [{"source": "subject", "target": "subject_enc", "class": "comms",
                              "scope_sql": "mbx", "period_sql": "to_char(sent, 'YYYY-MM')"},
                             {"source": "body", "target": "body_enc", "class": "comms",
@@ -388,6 +470,7 @@ class ConvertTest(unittest.TestCase):
     def cells_spec(self, **over) -> "convert.Spec":
         return convert.load_spec({
             "table": "conv.cells", "key": ["src", "field"], "parts": 4, "workers": 2, "min_free_gb": 0,
+            "label": None,   # opened in Postgres by its audience door, never by the service's
             "columns": [{"source": "value", "target": "value_enc", "class": "comms",
                          "scope_sql": "'cells-' || (src % 3)", "period_sql": "'2026-11'",
                          "drop_source": False,
@@ -435,6 +518,7 @@ class ConvertTest(unittest.TestCase):
                     with self.assertRaises(Exception):
                         self.envelope.open(Field(DataClass.COMMS, "conv.cells", "value_enc", "cells-1"),
                                            convert.row_key([1, 3]), bytes(blob))
+                    self.restore_tested(conn)
                     convert.finish(conn, spec)
 
     def test_composite_key_catchup_and_rollback(self):
@@ -508,11 +592,11 @@ class ConvertTest(unittest.TestCase):
                 convert.check(conn, self.cells_spec())
         for bad in ([], ["src", "src"], ["src", "Bad"], ["a", "b", "c", "d", "e"]):
             with self.subTest(key=bad), self.assertRaises(convert.ConvertError):
-                convert.load_spec({"table": "conv.cells", "key": bad, "columns": [
+                convert.load_spec({"table": "conv.cells", "key": bad, "label": None, "columns": [
                     {"source": "value", "target": "value_enc", "class": "comms", "scope_sql": "'s'",
                      "period_sql": "'p'"}]})
         with self.assertRaises(convert.ConvertError):   # a key column is never sealed
-            convert.load_spec({"table": "conv.cells", "key": ["src", "value"], "columns": [
+            convert.load_spec({"table": "conv.cells", "key": ["src", "value"], "label": None, "columns": [
                 {"source": "value", "target": "value_enc", "class": "comms", "scope_sql": "'s'",
                  "period_sql": "'p'"}]})
         self.assertEqual(convert.row_key(["a:1", "b"]) != convert.row_key(["a", "1b"]), True)
@@ -557,7 +641,7 @@ class ConvertTest(unittest.TestCase):
         return convert.load_spec({
             "table": "conv.links", "key": ["link_id", "link_type"], "parts": 2, "workers": 2,
             "min_free_gb": 0, "constraints_sql": str(self.constraints_sql),
-            "views_sql": str(self.links_views),
+            "views_sql": str(self.links_views), "label": None,
             "columns": [{"source": "reason", "target": "reason_enc", "class": "comms",
                          "scope_sql": "'links'", "period_sql": "'2026-11'"},
                         {"source": "why_not", "target": "why_not_enc", "class": "comms",
@@ -641,6 +725,7 @@ class ConvertTest(unittest.TestCase):
                     conn.execute("INSERT INTO conv.links (link_id, link_type, reason_id, why_not) "
                                  "VALUES ('new', 'B.x', 1, 'w')")
                     conn.commit()
+                    self.restore_tested(conn)
                     for leaf in leaves:
                         convert.finish(conn, leaf)
                     self.assertEqual(convert.finish_parent(conn, spec), {"dropped": ["reason"]})

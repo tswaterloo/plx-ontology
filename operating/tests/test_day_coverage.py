@@ -9,6 +9,7 @@ from pathlib import Path
 import unittest
 
 from operating import autopilot as ap
+from operating.autopilot_propose import routes
 from operating import autopilot_handlers
 from operating import day_coverage as dc
 from operating.tests.test_autopilot_replay import World
@@ -281,9 +282,9 @@ class InvoiceSend(World):
         self.assertEqual(got[due]["owner_hint"], OURS_OID)
         self.assertEqual(got[due]["customer_to"], "ap@synth-customer.example")
         spec = next(a for a in reg["autopilots"] if a["id"] == "invoice_send")
-        self.assertTrue(ap.matches(spec["when"], got[due]))
+        self.assertTrue(routes({**spec, "enabled": True}, got[due]))
         po_spec = next(a for a in reg["autopilots"] if a["id"] == "po_followup")
-        self.assertFalse(ap.matches(po_spec["when"], got[due]))
+        self.assertFalse(routes({**po_spec, "enabled": True}, got[due]))
         owners, why = ap.owners_of("hinted", {**got[due], "owner_hint": None},
                                    directory=directory, addresses_of={}, roles={})
         self.assertEqual((owners, why), ([], "owner_unknown"))

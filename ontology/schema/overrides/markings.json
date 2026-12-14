@@ -6769,6 +6769,18 @@
    "properties": [
     {
      "object_type": "PurchaseOrder",
+     "property": "outstanding_cost"
+    },
+    {
+     "object_type": "PurchaseOrder",
+     "property": "received_cost"
+    },
+    {
+     "object_type": "PurchaseOrderLine",
+     "property": "outstanding_cost"
+    },
+    {
+     "object_type": "PurchaseOrder",
      "property": "total_cost"
     },
     {
@@ -6916,6 +6928,606 @@
      "relation": "purchaseOrderLines",
      "column": "netAmountIncludingTax",
      "reason": "the BC PO line net amount with its tax, as the header's totalAmountIncludingTax"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "cost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its goods cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costtotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its PO total (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "discount",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its discount (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costshipping",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its shipping cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "minordercost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its minimum order cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "surcharge",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its surcharge (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costsurcharge_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its surcharge cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "subtotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its subtotal (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costdiscount_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its discount amount (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "othercost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its other charges (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "subtotalsurchage_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its subtotal with surcharge (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "amounttotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its PO amount with tax (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costaddedperuom_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its added (landed) cost per unit (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costshippingsystem_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its shipping cost in the system currency (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costadded_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its added (landed) cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costduties_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its duties (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generated_po",
+     "column": "costshow",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its displayed cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "cost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its goods cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costtotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its PO total (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "discount",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its discount (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costshipping",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its shipping cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "minordercost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its minimum order cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "surcharge",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its surcharge (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costsurcharge_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its surcharge cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "subtotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its subtotal (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costdiscount_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its discount amount (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "othercost",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its other charges (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "subtotalsurchage_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its subtotal with surcharge (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "amounttotal_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its PO amount with tax (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costaddedperuom_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its added (landed) cost per unit (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costshippingsystem_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its shipping cost in the system currency (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costadded_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its added (landed) cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costduties_c",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its duties (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.generatedpo",
+     "column": "costshow",
+     "reason": "the FileMaker purchase order header (the raw table behind public.generated_purchase_order, which no type binds): its displayed cost (supply cost: PO prices, totals, freight, duty and surcharges, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costentry_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its unit cost as entered (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "itemcost",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its item cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costuofm",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its cost per unit of measure (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costsystemunits",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its cost in system units (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "dlt_costentrysurcharge_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its unit cost with surcharge (retired field) (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "dlt_costsystemcadnosurch_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its CAD cost without surcharge (retired field) (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costperkg",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its cost per kg (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costentryperuom_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its entered cost per unit of measure (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "itemcostkg",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its item cost per kg (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "dlt_costentrysurchargeperuom_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its surcharged cost per unit of measure (retired field) (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "surcharge",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its surcharge (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "tempitemcost",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its working item cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "tempcostperkg",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its working cost per kg (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costdutiesperuom_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its duties per unit of measure (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costdutiestotal_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its duties total (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costcustomsperuom_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its customs per unit of measure (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costsurcharge_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its surcharge cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costtotal_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its line total (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costtotalsystem_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its line total in the system currency (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costtotalsystemperuom_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its line total per unit in the system currency (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.genpoitem",
+     "column": "costcustoms_c",
+     "reason": "the FileMaker purchase order line (raw table, no type binds it): its customs cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costentry",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costentry"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costcad_c",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costcad_c"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "datecost",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): datecost"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costsystemtext_c",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costsystemtext_c"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costsystem_c",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costsystem_c"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "unused_currencysurcharge",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): unused_currencysurcharge"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "surcharge",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): surcharge"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "mocost",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): mocost"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costdelivery",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costdelivery"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.packsupp",
+     "column": "costperuofm_c",
+     "reason": "the FileMaker packaging supplier price list (the raw table behind public.packaging_supplier, where this column already carries purchasing_prices): costperuofm_c"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.raw",
+     "column": "averagecost",
+     "reason": "the FileMaker raw material's average purchase cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.raw",
+     "column": "costdelivery",
+     "reason": "the FileMaker raw material's delivery cost (landed cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.pack",
+     "column": "cost_c",
+     "reason": "the FileMaker packaging item's purchase cost (supply cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.receiptraw",
+     "column": "costitem",
+     "reason": "the FileMaker raw material receipt's unit cost (receipt cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.receiptpack",
+     "column": "costitem",
+     "reason": "the FileMaker packaging receipt's unit cost (receipt cost, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "silver.purchase_orders_legacy",
+     "column": "total_cost",
+     "reason": "the legacy purchase order total (PO total, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "silver.formulations",
+     "column": "actual_cost_per_kg",
+     "reason": "the formula's actual cost per kg (formula costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "silver.formulations",
+     "column": "target_cost_per_kg",
+     "reason": "the formula's target cost per kg (formula costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunit_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunit_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunitpack_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunitpack_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunitoh_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunitoh_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunitlaborao_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunitlaborao_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunitlaborbc_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunitlaborbc_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costunitraw_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costunitraw_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costlabor_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costlabor_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costoh_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costoh_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.ao",
+     "column": "costpack_c",
+     "reason": "the FileMaker manufacturing (assembly) order's costing: costpack_c (manufacturing order costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.aoitem",
+     "column": "costpack_c",
+     "reason": "the FileMaker assembly order line's packaging cost: costpack_c (assembly order packaging prices, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.aoitem",
+     "column": "pricepack",
+     "reason": "the FileMaker assembly order line's packaging cost: pricepack (assembly order packaging prices, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.prod",
+     "column": "costlabor_c",
+     "reason": "the FileMaker production record's labour/overhead costing: costlabor_c (manufacturing costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.prod",
+     "column": "costoh_c",
+     "reason": "the FileMaker production record's labour/overhead costing: costoh_c (manufacturing costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "bulkcost_c",
+     "reason": "the FileMaker finished product's costing: bulkcost_c (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "sumcost_c",
+     "reason": "the FileMaker finished product's costing: sumcost_c (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "subtotal_c",
+     "reason": "the FileMaker finished product's costing: subtotal_c (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "costexfill",
+     "reason": "the FileMaker finished product's costing: costexfill (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "subtotalex_c",
+     "reason": "the FileMaker finished product's costing: subtotalex_c (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fp",
+     "column": "sumcost_case_c",
+     "reason": "the FileMaker finished product's costing: sumcost_case_c (finished-product costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "itemcost_c",
+     "reason": "the FileMaker finished product component's costing: itemcost_c (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "sumcost",
+     "reason": "the FileMaker finished product component's costing: sumcost (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "itemcostbox_c",
+     "reason": "the FileMaker finished product component's costing: itemcostbox_c (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "sumcostbox",
+     "reason": "the FileMaker finished product component's costing: sumcostbox (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "costtoapply_c",
+     "reason": "the FileMaker finished product component's costing: costtoapply_c (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.fpitem",
+     "column": "thformulacost",
+     "reason": "the FileMaker finished product component's costing: thformulacost (BOM costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.batchitem",
+     "column": "costpart_c",
+     "reason": "the FileMaker batch ingredient's costing: costpart_c (batch costing, owner decision 2026-12-04)"
+    },
+    {
+     "source": "portal_api",
+     "relation": "public.batchitem",
+     "column": "pricepart",
+     "reason": "the FileMaker batch ingredient's costing: pricepart (batch costing, owner decision 2026-12-04)"
     }
    ]
   }

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +26,39 @@ def sql_read(rid: str = "sql://r1a2b3", query: str = SQL) -> dict:
     """One plx.sql read as a session's events carry it."""
     return {"type": "tool_call", "name": "plx.sql", "arguments": {"sql": query},
             "result": {"result": rid, "columns": ["count"], "profile": {"rows": 1},
+                       "views": ["purchase_orders"],
                        "rows": [{"cite": rid + "#row=0", "cells": [5249]}]}}
+
+
+def classes(marks: dict | None = None, rec: dict | None = None, private=()):
+    """A stand-in for the store's class tables (``notebook_recheck.evidence_marks``): each
+    view's record markings (``rec``: one marked class beside an unmarked one), column
+    markings (``marks``) and views holding rows whose audience is a mailbox (``private``)."""
+    known = {"purchase_orders", "sales_invoices", "receivable_documents", "gl_periods",
+             "gl_postings", "records", *(marks or {}), *(rec or {}), *private}
+
+    def execute(sql):
+        if sql.startswith("SELECT DISTINCT view FROM class_counts"):
+            return ["view"], [(v,) for v in sorted(known)]
+        if sql.startswith("SELECT table_name FROM information_schema"):
+            return ["table_name"], [(v,) for v in sorted(known | {"emails", "capture_coverage"})]
+        if "FROM class_counts cc" in sql:
+            out = []
+            for v in re.findall(r"'([a-z_]+)'", sql):
+                cols = {c: json.dumps(m) for c, m in (marks or {}).get(v, {}).items()}
+                out.append((v, [json.dumps([])], [], ["api:x"], cols))
+                out.append((v, [json.dumps((rec or {}).get(v, []))], [],
+                            ["mail:someone"] if v in private else ["api:x"], cols))
+            return ["view", "rec_marks", "doc_marks", "audience_keys", "marks"], out
+        return ["holds", "found"], [(True, "x")]
+    return lambda: (execute, lambda: None)
+
+
+def notes_read(query: str = "") -> dict:
+    """The session's read of the notebook (a write is judged against what is there)."""
+    return {"type": "tool_call", "name": "plx.notes", "arguments": {"action": "read",
+                                                                     "query": query},
+            "result": {"notes": [], "count": 0}}
 
 
 def record_read(handle: str = "sage:poporh/PO1234") -> dict:
@@ -62,6 +95,7 @@ class Notebook(unittest.TestCase):
         self.backend.held_markings = Grants({})
         self.backend.feedback_store = fb.FeedbackStore(Path(self.tmp.name) / "feedback")
         self.addCleanup(self.backend.feedback_store.close)
+        self.backend.notebook_executor = classes()
         self.backend.notebook_store = nb.NotebookStore(Path(self.tmp.name) / "notebook")
         self.addCleanup(self.backend.notebook_store.close)
         self.store = self.backend.notebook_store
@@ -69,10 +103,35 @@ class Notebook(unittest.TestCase):
     def notes_tool(self, who):
         return nb.tool(self.backend, who)
 
+    def test_a_note_written_by_a_tainted_session_taints_whoever_reads_it(self):
+        # operating.taint: what a session that read outside text saves keeps the mark, and a
+        # later session (another person's) that reads it is tainted by it; a clean one is not
+        from operating import taint
+        seen = [notes_read(), sql_read(), record_read()]
+        writer = taint.Taint(None, hosts=())
+        writer.mark("plx.open: graph-mail")
+        with taint.acting(writer):
+            made = self.notes_tool(reader("staff:ana")).call(
+                {"action": "add", "text": "Sage POs keep only the outstanding amount.",
+                 "evidence": ["sql://r1a2"]}, seen)
+        with taint.acting(taint.Taint(None, hosts=())):
+            clean = self.notes_tool(reader("staff:ana")).call(
+                {"action": "add", "text": "Freight bills arrive monthly.",
+                 "evidence": ["sql://r1a2"]}, seen)
+        self.assertEqual(made["note"][taint.CARRIED], ["plx.open: graph-mail"])
+        self.assertNotIn(taint.CARRIED, clean["note"])
+        self.assertFalse(any(taint.CARRIED in e for e in made["note"]["evidence"]))
+        for query, tainted in (("outstanding", True), ("freight", False)):
+            got = self.notes_tool(reader("staff:ben", "Ben")).call(
+                {"action": "read", "query": query})
+            later = taint.Taint(None, hosts=())
+            later.observe("plx.notes", {"content": [{"type": "text", "text": json.dumps(got)}]})
+            self.assertEqual(later.tainted, tainted, query)
+
     def test_a_session_adds_a_candidate_only_with_evidence_from_its_own_reads(self):
         ana = reader("staff:ana")
         tool = self.notes_tool(ana)
-        seen = [sql_read(), record_read()]
+        seen = [notes_read(), sql_read(), record_read()]
         # no evidence, or evidence the session never read: refused whole, nothing kept
         for evidence in (None, [], ["sql://nothere"], ["sage:poporh/PO1234", "made-up handle"]):
             with self.subTest(evidence=evidence):
@@ -81,10 +140,11 @@ class Notebook(unittest.TestCase):
                                                else {})}, seen)
                 self.assertEqual(got["error"], "refused")
         self.assertEqual(self.store.all(), [])
-        # an excluded person in the text: refused, never cleaned and kept
-        got = tool.call({"action": "add", "text": "excluded.person@plx.example keys the "
-                         "credit notes", "evidence": ["sql://r1a2b3"]}, seen)
+        # a secret-looking string in the text: refused, never cleaned and kept
+        got = tool.call({"action": "add", "text": "password=hunter2 keys the "
+                         "credit notes", "evidence": ["sql://r1a2"]}, seen)
         self.assertEqual(got["error"], "refused")
+        self.assertEqual(self.store.all(), [])
         made = tool.call({"action": "add", "text": "Sage POs keep only the outstanding amount: "
                           "a complete PO reads 0.",
                           "evidence": ["sql://r1a2", "sage:poporh/PO1234"]}, seen)
@@ -99,13 +159,59 @@ class Notebook(unittest.TestCase):
         # read back by words, with its evidence
         found = tool.call({"action": "read", "query": "outstanding sage"})
         self.assertEqual([n["id"] for n in found["notes"]], [kept["id"]])
+        # a fact is a dated finding of the reads in its evidence, said with every read:
+        # what those reads covered (read_from), never a method or a settled whole truth
+        self.assertEqual(found["what_these_are"], nb.WHAT_THESE_ARE)
+        self.assertEqual(found["notes"][0]["read_from"], nb.read_from(kept["evidence"]))
+        self.assertEqual(nb.read_from([
+            {"kind": "sql", "query": 'SELECT * FROM portal.generated_purchase_order g JOIN '
+                                     'sage.po_header h ON 1=1 JOIN bc."purchaseOrders" b '
+                                     'ON 1=1 JOIN attachments a ON true, unknown_view u'},
+            {"kind": "record", "handle": "sage:poporh/PO1234"}, "sql://x"]),
+            ["portal.generated_purchase_order", "sage.po_header", "bc.purchaseOrders",
+             "attachments"])
         self.assertEqual(tool.call({"action": "read", "query": "freight"})["notes"], [])
+        # a note naming an excluded person is kept and read back as written (owner
+        # decision 2026-11-21: a mention is not their data)
+        named = tool.call({"action": "add", "text": "excluded.person@plx.example keys the "
+                           "credit notes", "evidence": ["sql://r1a2"]}, seen)
+        self.assertTrue(named["ok"], named)
+        back = tool.call({"action": "read", "query": "credit notes"})["notes"]
+        self.assertEqual([n["text"] for n in back],
+                         ["excluded.person@plx.example keys the credit notes"])
+
+    def test_sql_evidence_keeps_the_view_names_reported_by_the_reader(self):
+        who = reader("staff:ana")
+        sql = sql_read()
+        self.assertEqual(nb._evidence(["sql://r1a2"], [sql], Guard())[0][0]["views"],
+                         ["purchase_orders"])
+        # A reader can report a source with no entry in the column dictionary.
+        # An omitted page field cannot undo the original statement's references.
+        sql["result"]["views"] = ["fixture_view", "purchase_orders"]
+        page = sql_read()
+        page["arguments"] = {"page": "sql://r1a2b3", "offset": 1}
+        del page["result"]["views"]
+        tool = self.notes_tool(who)
+        added = tool.call({"action": "add", "text": "A source with mixed metadata.",
+                           "evidence": ["sql://r1a2"]}, [notes_read(), sql, page])
+        self.assertTrue(added["ok"])
+        read = tool.call({"action": "read"})
+        self.assertEqual(read["notes"][0]["evidence"][0]["views"],
+                         ["fixture_view", "purchase_orders"])
+        sql["result"]["views"] = []
+        self.assertEqual(nb._evidence(["sql://r1a2"], [sql], Guard())[0][0]["views"], [])
+        del sql["result"]["views"]
+        self.assertIsNone(nb._evidence(["sql://r1a2"], [sql], Guard())[0][0]["views"])
+        for malformed in (True, 1, "purchase_orders", ["purchase_orders", None]):
+            with self.subTest(views=malformed):
+                sql["result"]["views"] = malformed
+                self.assertIsNone(nb._evidence(["sql://r1a2"], [sql], Guard())[0][0]["views"])
 
     def test_only_a_second_independent_session_or_another_person_confirms(self):
         ana, ben = reader("staff:ana"), reader("staff:ben", "Ben")
         first = self.notes_tool(ana)
         nid = first.call({"action": "add", "text": "BC-only invoices are pilot records.",
-                          "evidence": ["sql://r1"]}, [sql_read("sql://r1")])["note"]["id"]
+                          "evidence": ["sql://r1"]}, [notes_read(), sql_read("sql://r1")])["note"]["id"]
         # the session that wrote it re-checking it: recorded, not counted
         same = first.call({"action": "check", "id": nid, "holds": True,
                            "evidence": ["sql://r1"]}, [sql_read("sql://r1")])
@@ -138,6 +244,46 @@ class Notebook(unittest.TestCase):
         self.assertEqual(agreed.json()["status"], "confirmed")
         self.assertEqual(agreed.json()["checks"][-1]["said"], "matches the Sage screen")
 
+    def test_ask_receives_counts_for_its_own_checks_without_their_contents(self):
+        from operator_api import simple_ask
+
+        ana, ben = reader("staff:ana"), reader("staff:ben")
+        note = self.store.add(text="Examples have been reviewed.", source="ask",
+                              author=ben.key, markings=[])
+        nid = note["id"]
+        private = "sample-private"
+        seen = [sql_read("sql://abc", "SELECT '" + private + "'"), record_read(private)]
+        made = self.notes_tool(ana).call({"action": "check", "id": nid, "holds": True,
+                                          "evidence": ["sql://abc", private]}, seen)
+        self.assertTrue(made["counted"])
+        self.store.check(nid, kind="person", holds=True, by=ana.key)
+        self.store.check(nid, kind="run", holds=True, by=ana.key,
+                         evidence=[{"kind": "unknown", "value": private}])
+        self.store.check(nid, kind="run", holds=True, by=ben.key,
+                         evidence=[{"kind": "record", "handle": private}])
+
+        def checks(who):
+            tool = next(t for t in simple_ask.ask_tools(self.backend, who)
+                        if t.spec["name"] == "plx.notes")
+            reply = tool.call({"action": "read"})
+            self.assertNotIn(private, json.dumps(reply))
+            return reply["notes"][0]["checks"]
+
+        with mock.patch.object(fb, "owner_open", return_value=True):
+            mine = checks(ana)
+            self.assertEqual(mine[0]["cited_references"], {"sql": 1, "record": 1, "check": 0})
+            self.assertEqual(mine[1]["cited_references"], {"sql": 0, "record": 0, "check": 0})
+            self.assertIsNone(mine[2]["cited_references"])
+            self.assertNotIn("cited_references", mine[3])
+            self.assertNotIn("cited_references", checks(ben)[0])
+            self.assertNotIn("cited_references", nb.readable(self.backend, ana)[0]["checks"][0])
+            ana.session.canary = True
+            reply = self.notes_tool(ana).call({"action": "read"})
+            self.assertNotIn("cited_references", json.dumps(reply))
+        ana.session.canary = False
+        self.assertNotIn("cited_references", checks(ana)[0])
+        self.assertIsNone(nb._reference_counts(None))
+
     def test_a_correction_becomes_a_candidate_note_with_its_evidence(self):
         ana = client_for(self.backend, "staff:ana")
         answer_id = asked(ana)
@@ -168,11 +314,13 @@ class Notebook(unittest.TestCase):
     def test_a_note_citing_restricted_data_is_hidden_from_a_reader_without_it(self):
         self.backend.held_markings = Grants({"staff:fin": frozenset({"finance"})})
         fin, staff = reader("staff:fin", "Fin"), reader("staff:ana")
+        # the evidence names purchase_orders.total, finance-marked in this store
+        self.backend.notebook_executor = classes(marks={"purchase_orders": {"total": ["finance"]}})
         marked = self.notes_tool(fin).call(
             {"action": "add", "text": "AR-keyed credit notes of 2026-11-04 have no GL posting.",
-             "evidence": ["sql://r1"]}, [sql_read("sql://r1")])["note"]
-        # finance holds purchasing prices: the note carries both
-        self.assertEqual(self.store.get(marked["id"])["markings"], ["finance", "purchasing_prices"])
+             "evidence": ["sql://r1"]}, [notes_read(), sql_read("sql://r1")])["note"]
+        # the note carries the markings of what its evidence read, not its writer's
+        self.assertEqual(self.store.get(marked["id"])["markings"], ["finance"])
         unknown = self.store.add(text="unknown markings", source="seed", author="seed",
                                  markings=None, status="unconfirmed")
         plain = self.store.add(text="BC is the pilot system.", source="seed", author="seed",
@@ -233,7 +381,7 @@ class Notebook(unittest.TestCase):
         tool = self.notes_tool(reader("staff:ana"))
         read = tool.call({"action": "read", "query": "sage"})
         added = tool.call({"action": "add", "text": "Sage closed POs carry no total.",
-                           "evidence": ["sql://r1"]}, [sql_read("sql://r1")])
+                           "evidence": ["sql://r1"]}, [notes_read(), sql_read("sql://r1")])
         events = [{"type": "tool_call", "name": "mcp__plx__plx_notes",
                    "arguments": {"action": "read"}, "result": json.dumps(read)},
                   {"type": "tool_call", "name": "plx.notes",
@@ -293,7 +441,7 @@ class Notebook(unittest.TestCase):
         """), encoding="utf-8")
         notes = self.notes_tool(reader("staff:ana"))
         out, replies = io.StringIO(), {}
-        done = {n: threading.Event() for n in (2, 3, 4)}
+        done = {n: threading.Event() for n in (2, 3, 4, 5)}
 
         class Out(io.StringIO):
             def write(self, text):
@@ -325,6 +473,8 @@ class Notebook(unittest.TestCase):
             done[3].wait(10)
             yield call(4, {"_tool": "plx.open", "ref": "bc:sales_invoice/SI-104477"})
             done[4].wait(10)
+            yield call(5, {"action": "read", "query": "fiscal year"})
+            done[5].wait(10)
             for i, ev in enumerate(evidence + foreign, start=10):
                 yield call(i, {"action": "add", "evidence": ev,
                                "text": f"The fiscal year starts in October ({i})."})

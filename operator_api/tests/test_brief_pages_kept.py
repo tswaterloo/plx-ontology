@@ -12,7 +12,6 @@ from __future__ import annotations
 import contextlib
 import tempfile
 import unittest
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -61,80 +60,6 @@ class WeeklyKeptTests(unittest.TestCase):
             got = briefs.weekly_review_of(View(), week, archive=archive, reader="r1",
                                           today=today)
         return got, budgets
-
-    def test_a_finished_week_is_read_whole_once_then_served_kept(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = br.WeeklyArchive(Path(tmp) / "w.sqlite")
-            got, budgets = self.run_week(archive, None, date(2026, 11, 10))
-            self.assertEqual(budgets, [None])
-            again, budgets = self.run_week(archive, None, date(2026, 11, 10))
-            self.assertEqual(budgets, [])                 # from the archive
-            self.assertEqual(again["sections"], got["sections"])
-
-    def test_the_read_ahead_reads_last_week_whole_and_keeps_it(self):
-        budgets = []
-
-        def weekly(call, held, alerts, *, budget_seconds, **kw):
-            budgets.append(budget_seconds)
-            return review(budget_seconds)
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = SimpleNamespace(data_dir=Path(tmp))
-            backend._weekly_archive = lambda: briefs.BriefsMixin._weekly_archive(backend)
-            backend._weekly_times = lambda: briefs.BriefsMixin._weekly_times(backend)
-            backend._weekly_took = lambda s: briefs.BriefsMixin._weekly_took(backend, s)
-            job = briefs.BriefsMixin._weekly_ahead(backend, SimpleNamespace(key="r1"))
-            with mock.patch.object(br, "weekly_review", weekly), \
-                    mock.patch.object(briefs, "_grant_key", lambda view, held: "g1"):
-                job(View())
-                job(View())
-            self.assertEqual(budgets, [None])
-            self.assertEqual(len(backend._weekly_archive().weeks("r1", "g1")), 1)
-
-    def test_this_week_and_a_finished_week_are_read_with_no_budget_and_a_cut_page_is_not_kept(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            archive = br.WeeklyArchive(Path(tmp) / "w.sqlite")
-            _, budgets = self.run_week(archive, date(2026, 11, 9), date(2026, 11, 10))
-            self.assertEqual(budgets, [None])
-            _, budgets = self.run_week(archive, date(2026, 11, 2), date(2026, 11, 10),
-                                       stopped=True)
-            self.assertEqual(budgets, [None])
-            self.assertEqual(archive.weeks("r1", "g1"), [])          # a cut page is not kept
-            _, budgets2 = self.run_week(archive, date(2026, 11, 2), date(2026, 11, 10))
-            self.assertEqual(budgets2, [None])
-            self.assertEqual(len(archive.weeks("r1", "g1")), 1)
-
-    def test_the_read_ahead_has_no_cut_mark_and_reads_the_week_again_when_it_was_not_kept(self):
-        budgets = []
-
-        def weekly(call, held, alerts, *, budget_seconds, **kw):
-            budgets.append(budget_seconds)
-            return review(budget_seconds, stopped=True)
-        with tempfile.TemporaryDirectory() as tmp:
-            backend = SimpleNamespace(data_dir=Path(tmp))
-            backend._weekly_archive = lambda: briefs.BriefsMixin._weekly_archive(backend)
-            backend._weekly_times = lambda: briefs.BriefsMixin._weekly_times(backend)
-            backend._weekly_took = lambda s: briefs.BriefsMixin._weekly_took(backend, s)
-            job = briefs.BriefsMixin._weekly_ahead(backend, SimpleNamespace(key="r1"))
-            with mock.patch.object(br, "weekly_review", weekly), \
-                    mock.patch.object(briefs, "_grant_key", lambda view, held: "g1"):
-                job(View())
-                job(View())
-            self.assertEqual(budgets, [None, None])
-            self.assertFalse((Path(tmp) / "weekly-cut.json").exists())
-
-    def test_no_archive_or_no_grant_reads_with_no_budget(self):
-        budgets = []
-
-        def weekly(call, held, alerts, *, budget_seconds, **kw):
-            budgets.append(budget_seconds)
-            return review(budget_seconds)
-        with mock.patch.object(br, "weekly_review", weekly):
-            briefs.weekly_review_of(View(), None, today=date(2026, 11, 10))
-            with tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.object(briefs, "_grant_key", lambda view, held: None):
-                briefs.weekly_review_of(View(), None, archive=br.WeeklyArchive(
-                    Path(tmp) / "w.sqlite"), reader="r1", today=date(2026, 11, 10))
-        self.assertEqual(budgets, [None, None])
 
 
 class UpcomingKeptTests(unittest.TestCase):
@@ -208,34 +133,6 @@ class WeeklyLatePos(unittest.TestCase):
             m.BriefSection(key="late_pos", title="Late purchase orders (open now)",
                            state="empty")])
 
-    def test_still_reading_is_said_and_a_read_list_is_listed(self):
-        reading = m.LateList(total=0, offset=0, items=[], reading=True)
-        got = {s.key: s for s in briefs.late_from_home(self.review(), lambda: reading).sections}
-        late = got["late_pos"]
-        self.assertEqual((late.state, late.rows, late.figures), ("unread", [], []))
-        self.assertIn("Still reading", late.note)
-        done = m.LateList(total=0, offset=0, items=[])
-        self.assertEqual({s.key: s for s in briefs.late_from_home(
-            self.review(), lambda: done).sections}["late_pos"].state, "empty")
-
-        def broken():
-            raise RuntimeError("down")
-        self.assertEqual(briefs.late_from_home(self.review(), broken), self.review())
-
-    def test_the_review_lists_a_page_of_late_orders_and_opens_every_one(self):
-        """Audit #10: the review listed 10 late orders and said "N more not listed" with no
-        way to them; it lists the late list's page and links the whole list."""
-        asked = []
-
-        def late():
-            asked.append(briefs.LATE_ROWS)
-            items = [m.LatePo(object_id=f"PurchaseOrder:{i}", label=f"PO {i}", open_url=f"/po/{i}",
-                              days_late=i, reason="past its promised date") for i in range(briefs.LATE_ROWS)]
-            return m.LateList(total=250, offset=0, items=items)
-        got = {s.key: s for s in briefs.late_from_home(self.review(), late).sections}["late_pos"]
-        self.assertEqual((len(got.rows), got.more, got.more_href), (100, 150, "/late"))
-        self.assertGreaterEqual(briefs.LATE_ROWS, 100)
-
 
 class WeeklyNoTimeoutTests(unittest.TestCase):
     """The weekly review has no time limit (a reader's week takes 424-714 s): it is run
@@ -255,21 +152,4 @@ class WeeklyNoTimeoutTests(unittest.TestCase):
         b.weekly_run = run
         return b
 
-    def test_the_route_runs_the_week_on_the_weekly_workers_with_no_timeout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            b = self.backend(tmp)
-            with self.assertRaises(Exception):   # no signed-in reader in this fake: 404
-                briefs.BriefsMixin.weekly_review(b, SimpleNamespace(key="r1"), None)
-            self.assertEqual(b.calls, [("weekly queue", True)])
 
-    def test_the_reading_page_estimates_from_measured_builds_and_none_before_any(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            b = self.backend(tmp)
-            b.weekly_reading = briefs.BriefsMixin.weekly_reading.__get__(b)
-            first = b.weekly_reading(SimpleNamespace(key="r1"))
-            self.assertEqual((first.reading, first.ready_about, first.sections), (True, None, []))
-            for seconds in (424.0, 600.0, 714.0):
-                b._weekly_took(seconds)
-            got = b.weekly_reading(SimpleNamespace(key="r1"))
-            self.assertTrue(got.reading and got.ready_about)
-            self.assertEqual(b._weekly_seconds(), 600.0)

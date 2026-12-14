@@ -229,7 +229,7 @@ class ChaseAndHolds(Engine):
                 self.assertEqual(self.kinds(pc.TELL_FIRST,
                                             may_read=lambda a, h=hidden: a != h), [])
 
-    def test_teams_chases_count_only_in_chats_whose_members_are_cleared(self):
+    def test_teams_chases_count_in_every_chat_whoever_is_a_member(self):
         w = TextWorld()
         so = order(w, customer(w), day(-10))
         w.teams(so, day(3), "19:cleared", GUEST_OID)
@@ -242,9 +242,11 @@ class ChaseAndHolds(Engine):
                    "19:mixed": (GUEST_OID, EXCLUDED_OID)}
         summary = self.run_rules(w, people=chat_people(members))
         (gap,) = self.kinds(pc.CHASING)
-        self.assertEqual([m["channel"] for m in gap["event"]["messages"]], ["teams", "teams"])
+        # the chat an excluded person is a member of counts too: who is in a chat decides
+        # nothing (business rule 2026-11-21)
+        self.assertEqual([m["channel"] for m in gap["event"]["messages"]], ["teams"] * 4)
         self.assertTrue(gap["summary"].startswith("Lead, not firm: "))   # no customer link
-        self.assertEqual(summary["not_evaluated"][pc.CHASE]["message_not_cleared"], 2)
+        self.assertEqual(summary["not_evaluated"][pc.CHASE]["message_not_cleared"], 0)
         self.assertNotIn("secret pricing", json.dumps(gap))
         # no chat membership known: every chat is withheld (fail closed)
         self.store.unlink()

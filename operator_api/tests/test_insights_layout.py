@@ -3,7 +3,9 @@ taken off and added back, refused for another's or an unknown id, a failed read 
 page, and the stream's ``eager`` paging that reaches every tile. isolated-fixture."""
 from __future__ import annotations
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from operator_api import insights as ins
@@ -12,6 +14,7 @@ from operator_api import memory as mem
 from operator_api.errors import UserFacing
 from operator_api.tests.test_insights import ME, Backend, Mixin, OUTPUT, sql_out
 from operator_api.tests.test_memory import Guard, reader
+from operating.saved_tiles import TileStore
 from operating.tests import pg_testdb
 
 try:
@@ -43,6 +46,14 @@ class Layout(unittest.TestCase):
         self.memory.guard = lambda: Guard()
         self.memory.names = lambda: frozenset()
         self.b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True, memory=self.memory)
+        # what each person's dashboard lists: the tiles they asked (owner 12-09: no catalogue)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.b.data_dir = Path(tmp.name)
+        store = TileStore(self.b.data_dir)
+        for who, n in (("ana", 12), ("ben", 3)):
+            for i in range(n):
+                store.add(reader(who).key, f"{who} question {i}?", "insights", now=1000.0 + i)
 
     def ids(self, who):
         return [i.id for i in self.b.insights_list(who).items]
@@ -50,8 +61,10 @@ class Layout(unittest.TestCase):
     def test_order_and_removal_are_kept_per_person_and_a_tile_is_added_back(self):
         ana, ben = reader("ana"), reader("ben")
         standard = self.ids(ana)
-        self.assertGreater(len(standard), 10)
-        self.assertEqual(self.ids(ben), standard)
+        self.assertEqual(len(standard), 12)
+        bens = self.ids(ben)
+        self.assertEqual(len(bens), 3)
+        self.assertFalse(set(bens) & set(standard))
         mine = [standard[3], standard[0], standard[1]]
         out = self.b.insight_layout(ana, m.InsightLayout(order=mine, hidden=[standard[2]]))
         self.assertEqual(self.ids(ana)[:3], mine)
@@ -61,7 +74,7 @@ class Layout(unittest.TestCase):
         # none lost or doubled: shown plus hidden is the whole standard dashboard
         self.assertEqual(sorted(self.ids(ana) + [standard[2]]), sorted(standard))
         # another person is untouched
-        self.assertEqual(self.ids(ben), standard)
+        self.assertEqual(self.ids(ben), bens)
         self.assertFalse(self.b.insights_list(ben).customised)
         # adding it back
         self.b.insight_layout(ana, m.InsightLayout(order=mine + [standard[2]], hidden=[]))
@@ -78,7 +91,7 @@ class Layout(unittest.TestCase):
 
     def test_an_unknown_or_withheld_id_is_refused_and_nothing_is_kept(self):
         ana = reader("ana")
-        for bad in ("nope", "s99999"):
+        for bad in ("nope", "s99999", self.ids(reader("ben"))[0]):
             with self.assertRaises(UserFacing) as e:
                 self.b.insight_layout(ana, m.InsightLayout(order=[bad], hidden=[]))
             self.assertEqual(e.exception.code, "insight_layout_unknown")

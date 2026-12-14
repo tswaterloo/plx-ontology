@@ -107,13 +107,6 @@ def _model_agent(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
     if not text.strip() and event.get("channel") == "teams":
         from . import autopilot_chat as _chat_text
         text = _chat_text.message_text(queue.path.parent.parent, event)
-    from .assist_readings import is_automated_system_alert, is_noop_model_summary
-    if is_automated_system_alert(
-        sender=event.get("sender") or "",
-        subject=event.get("subject") or "",
-        message=text,
-    ):
-        return out, "system_noise"
     mine = sorted(addresses_of.get(owner) or ())
     sent_to = {str(a).lower() for a in [*(event.get("to") or ()), *(event.get("cc") or ())]}
     person = next((a for a in mine if a in sent_to), mine[0] if mine else owner)
@@ -137,17 +130,6 @@ def _model_agent(queue: Queue, held: dict[str, Any], summary: Mapping[str, Any],
         out["held_back"] = held_back
     if got.empty:
         return out, why
-    if not got.ask and not got.reply and not got.proposals:
-        if is_noop_model_summary(got.summary) or is_noop_model_summary(got.note):
-            return out, "nothing_to_do"
-        if is_automated_system_alert(
-            sender=event.get("sender") or "",
-            subject=event.get("subject") or "",
-            summary=got.summary,
-            note=got.note,
-            message=" ".join(str(t.get("what") or "") for t in (got.todos or ()) if isinstance(t, Mapping)),
-        ):
-            return out, "system_noise"
     summary_text = str(got.summary or "").strip()
     if not summary_text:
         todo_what = next(
@@ -578,92 +560,18 @@ def _pg_subtx(pg: Any) -> Any:
     return contextlib.nullcontext()
 
 
-def _excluded_name_pattern(
-    pg: Any,
-    guard: Any,
-    excluded_names: Optional[Sequence[str]] = None,
-    *,
-    held: Optional[dict[str, Any]] = None,
-) -> Optional[re.Pattern[str]]:
-    """Build a word-boundary case-insensitive regex matching excluded people's names from
-    explicit ``excluded_names``, ``guard.names``, and ``biz.staff`` rows matching excluded OIDs."""
-    names: set[str] = set()
-    for n in (excluded_names or ()):
-        s = str(n or "").strip()
-        if len(s) >= 2:
-            names.add(s)
-    guard_names = getattr(guard, "names", None)
-    if isinstance(guard_names, re.Pattern):
-        if not names:
-            return guard_names
-    elif isinstance(guard_names, (list, tuple, set, frozenset)):
-        for n in guard_names:
-            s = str(n or "").strip()
-            if len(s) >= 2:
-                names.add(s)
-    staff_key = "_excluded_staff_names"
-    if held is not None and staff_key in held:
-        staff_names = held[staff_key]
-    else:
-        staff_names = set()
-        if pg is not None:
-            try:
-                with _pg_subtx(pg):
-                    reg = pg.execute("SELECT to_regclass('biz.staff')").fetchone()
-                    if reg and reg[0] is not None:
-                        for pid, sname, email in pg.execute(
-                            "SELECT person_id, COALESCE(to_jsonb(s)->>'name', ''), "
-                            "COALESCE(email, '') FROM biz.staff s WHERE person_id IS NOT NULL"
-                        ).fetchall():
-                            if _guard_excludes_token(guard, pid) or _guard_excludes_token(guard, email):
-                                full = str(sname or "").strip()
-                                if len(full) >= 2:
-                                    staff_names.add(full)
-                                    for part in full.split():
-                                        if len(part) >= 3:
-                                            staff_names.add(part)
-                                em = str(email or "").strip()
-                                if em:
-                                    staff_names.add(em)
-            except Exception:  # noqa: BLE001 - optional biz.staff in minimal test fixtures
-                staff_names = set()
-        if held is not None:
-            held[staff_key] = staff_names
-    names.update(staff_names)
-    if not names:
-        return guard_names if isinstance(guard_names, re.Pattern) else None
-    ordered = sorted(names, key=len, reverse=True)
-    return re.compile(r"(?i)(?<![A-Za-z0-9])(?:" + "|".join(re.escape(n) for n in ordered) + r")(?![A-Za-z0-9])")
-
-
-def _row_mentions_excluded(
-    guard: Any,
-    name_pat: Optional[re.Pattern[str]],
-    *,
-    reader: Any,
-    people: Any,
-    subject: Any,
-    text: Any,
-) -> bool:
+def _row_involves_excluded(guard: Any, *, reader: Any, people: Any) -> bool:
+    """Whether a memory row is an excluded person's own (its reader) or involves one (its
+    ``people``): their data, never used to draft for anyone. A row whose subject or text
+    merely names one is not (Only their own mail stays out of
+    learning; a mention is not their data)."""
     for tok in str(reader or "").split(","):
         if _guard_excludes_token(guard, tok):
             return True
     if isinstance(people, (list, tuple, set, frozenset)):
-        for person in people:
-            if _guard_excludes_token(guard, person):
-                return True
-            if name_pat is not None and name_pat.search(str(person or "")):
-                return True
-    elif isinstance(people, str) and people.strip():
-        if _guard_excludes_token(guard, people):
-            return True
-        if name_pat is not None and name_pat.search(people):
-            return True
-    combined = f"{subject or ''} {text or ''}"
-    if name_pat is not None and name_pat.search(combined):
-        return True
-    if _guard_excludes_token(guard, combined):
-        return True
+        return any(_guard_excludes_token(guard, person) for person in people)
+    if isinstance(people, str) and people.strip():
+        return _guard_excludes_token(guard, people)
     return False
 
 
@@ -700,15 +608,14 @@ def _query_pg_memory_items(
     domain: Optional[str],
     *,
     people_guard: Any = None,
-    excluded_names: Optional[Sequence[str]] = None,
     state_dir: Optional[Path] = None,
     held: Optional[dict[str, Any]] = None,
     require_exclusion: bool = False,
 ) -> list[dict[str, Any]]:
     """Read active user + role/domain + company-wide rows from ``memory.item`` in one fast
     parameterized query. Never leaks another user's private rows, deprecated Ask fragment
-    facts, or any row touching an excluded person (fail-closed when exclusion is unavailable
-    and required)."""
+    facts, or any row of or involving an excluded person (fail-closed when exclusion is
+    unavailable and required); a row that merely names one is read like any other."""
     if pg is None:
         return []
     guard = _active_people_guard(people_guard, state_dir=state_dir, held=held)
@@ -751,21 +658,13 @@ def _query_pg_memory_items(
         "ORDER BY importance DESC, at DESC, id DESC LIMIT 1000",
         (sorted(exact_readers), owner_list),
     ).fetchall()
-    name_pat = _excluded_name_pattern(pg, guard, excluded_names, held=held) if guard is not None else None
     out: list[dict[str, Any]] = []
     for row in rows:
         rid, reader, kind, source, at, subject, text, importance, confidence = row[:9]
         people = row[9] if len(row) >= 10 else ()
         if str(kind or "").strip().lower() == "fact" and str(source or "").strip().lower() == "ask":
             continue
-        if guard is not None and _row_mentions_excluded(
-            guard,
-            name_pat,
-            reader=reader,
-            people=people,
-            subject=subject,
-            text=text,
-        ):
+        if guard is not None and _row_involves_excluded(guard, reader=reader, people=people):
             continue
         out.append({
             "id": rid,
@@ -807,7 +706,6 @@ def resolve_memory_entries(
     work: Optional[Mapping[str, Any]] = None,
     now: Optional[dt.datetime] = None,
     people_guard: Any = None,
-    excluded_names: Optional[Sequence[str]] = None,
 ) -> list[dict[str, Any]]:
     """Retrieve, filter, rank, and deduplicate active persistent memory entries for
     ``owner_person`` across user, role/domain, and company-wide scopes.
@@ -836,7 +734,6 @@ def resolve_memory_entries(
             owner_person,
             wanted_domain or None,
             people_guard=people_guard,
-            excluded_names=excluded_names,
             state_dir=state_dir,
             held=held,
         ))
@@ -952,7 +849,6 @@ def memory_context_for_reader(
     work: Optional[Mapping[str, Any]] = None,
     now: Optional[dt.datetime] = None,
     people_guard: Any = None,
-    excluded_names: Optional[Sequence[str]] = None,
 ) -> str:
     """Shared persistent-memory context block for BOTH Assist planning and Ask context.
 
@@ -974,7 +870,6 @@ def memory_context_for_reader(
         work=work,
         now=now,
         people_guard=people_guard,
-        excluded_names=excluded_names,
     )
     if not resolved:
         return ""

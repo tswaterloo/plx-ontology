@@ -134,14 +134,14 @@ class PoCardIdentityFailClosedTests(unittest.TestCase):
 
 
 class ShipmentsCoveringRequiredDateTests(unittest.TestCase):
-    def test_shipments_carries_covering_submission_required_date_like_sales_orders(self):
+    def test_shipments_keep_the_orders_own_required_date_like_sales_orders(self):
         from operating.pg.business_views import Cell, Rec
 
         def make_rec(oid: str, binding: str, props: dict[str, object]) -> Rec:
             h = f"api://{binding}/{oid}"
             cells = {
                 k: [Cell(value=v, num=None, currency=None, field_path=f"row.{k}",
-                         rank=1, marks="[]", handle=h, unit=None, tax_basis=None, lineage=None)]
+                         recorded_at=None, marks="[]", handle=h, unit=None, tax_basis=None, lineage=None)]
                 for k, v in props.items()
             }
             return Rec(object_id=oid, object_type=oid.split(":")[0], binding=binding,
@@ -159,7 +159,7 @@ class ShipmentsCoveringRequiredDateTests(unittest.TestCase):
             "order_date": "2026-10-01",
             "required_date": "2026-11-10",
         })
-        # Individual order has own-day entry default (required_date == order_date) -> covered_by sub1!
+        # Individual order states its own day as required date (required_date == order_date)
         ord_rec = make_rec(ord_oid, "portal.sage_oe_order_header", {
             "order_number": "OR-901",
             "customer_po": "PO901",
@@ -198,12 +198,14 @@ class ShipmentsCoveringRequiredDateTests(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row.values["order_number"], "OR-901")
-        self.assertEqual(row.values["required_date"], dt.date(2026, 11, 10))
-        self.assertIsNone(row.values["required_date_note"])
-        self.assertTrue(row.values["on_time"])
-        self.assertEqual(row.values["days_late"], -2)
-        # Lineage preserves covering submission's record for ACL enforcement
-        self.assertIn(sub_oid, row.col_reads["required_date"])
+        # owner 12-09 (a1867b7c62, facts not blanks): the order's own stated date is kept,
+        # never replaced by a covering submission's; it is said as possibly an entry default
+        # and no lateness is asserted from it (the reader judges from the two dates)
+        self.assertEqual(row.values["required_date"], dt.date(2026, 10, 5))
+        self.assertEqual(row.values["required_date_note"], "required_date_own_day")
+        self.assertIsNone(row.values["on_time"])
+        self.assertIsNone(row.values["days_late"])
+        self.assertNotIn(sub_oid, row.col_reads["required_date"])
 
 
 if __name__ == "__main__":

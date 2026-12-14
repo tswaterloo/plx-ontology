@@ -1,7 +1,8 @@
 """Saved-question tiles (``operator_api.tiles``): a tile's answer is the Ask model's, asked as
-its reader off the request path, pinned with the data version it read, asked again only
-when that data moved (and the tile was looked at), withheld at once when the reader's
-access changed, and never another reader's answer. Evidence: isolated-fixture."""
+its reader off the request path, ONLY when the person asks (adds it or presses Ask again:
+owner 12-09); their own pinned answer is shown whatever their door mark unless a re-read
+positively shows a loss; a shared tile's recipient keeps the strict check; never another
+reader's answer. Evidence: isolated-fixture."""
 from __future__ import annotations
 
 import json
@@ -55,6 +56,8 @@ class Harness:
         self.prepare = False
         self.move_during: dict[str, str] = {}
         self.settings: list = []
+        self.tile_runs: list = []   # each run's ``tile`` (the card's choice asked for)
+        self.during = None   # called while a run is out (a person acting meanwhile)
         harness = self
 
         class Asker:
@@ -85,6 +88,16 @@ class Harness:
             patch = mock.patch(target, value)
             patch.start()
             test.addCleanup(patch.stop)
+        # a tile is only what a person added (owner 12-09): the catalogue's revenue question
+        # these tests ask is A's own tile under a fixed id (REV), shared with B so B asks it
+        # as B
+        rev = next(q["question"] for q in tiles.catalogue()["questions"]
+                   if tiles.default_id(q["id"]) == "d-revenue")
+        with self.store._db() as conn:
+            conn.execute("INSERT INTO tiles VALUES (?, ?, ?, ?, ?)",
+                         (REV, A, rev, "home", time.time()))
+        self.store.share(A, REV, recipient_key=B, recipient_email="", recipient_name="B",
+                         recipient_oid="b" * 8, owner_name="A")
 
     @staticmethod
     def session(key: str, **kw):
@@ -98,8 +111,12 @@ class Harness:
     def who(self, key: str, **kw):
         return self.reader(self.session(key, **kw))
 
-    def ask(self, reader, request, *, cache=None, quiet=False, run_settings=None):
+    def ask(self, reader, request, *, cache=None, quiet=False, run_settings=None, tile=False):
         self.asked.append((reader.key, request.question, quiet))
+        self.tile_runs.append(tile)
+        if self.during is not None:
+            during, self.during = self.during, None
+            during()
         self.settings.append(run_settings)
         views = self.reads.get(request.question, self.reads["default"])
         kw = dict(reader_key=reader.key, door_mark=self.doors[reader.key],
@@ -122,30 +139,54 @@ class Harness:
         return {t["id"]: t for t in tiles.board(self.backend, who)["tiles"]}
 
 
-REV = "d-revenue"
+REV = "t00000000000000ae"   # an own tile id (TileStore.add: "t" + 16 hex)
 
 
 class Tiles(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict("os.environ", {tiles.REASK_MIN_ENV: "0", tiles.MODEL_ENV: "",
-                                             tiles.EFFORT_ENV: ""})
+        env = mock.patch.dict("os.environ", {tiles.MODEL_ENV: "", tiles.EFFORT_ENV: ""})
         env.start()
         self.addCleanup(env.stop)
         self.h = Harness(self)
         self.a = self.h.who(A)
 
-    def look(self, who, *ids):
+    def ask(self, who, *ids):
+        """The person asks (adds the tile or presses Ask again): ``TileStore.ask``."""
         q = {t["id"]: t["question"] for t in self.h.board(who).values()}
-        return self.h.store.seen(who.key, who.session.subject_oid, [(i, q[i]) for i in ids])
+        return [self.h.store.ask(who.key, who.session.subject_oid, i, q[i], "first")
+                for i in ids]
 
-    def test_first_look_asks_as_the_reader_off_the_request_path_and_pins_with_working(self):
-        self.assertIsNone(self.h.board(self.a)[REV]["text"])   # nothing asked by the board
-        self.assertEqual(self.look(self.a, REV), 1)
+    def look(self, who, *ids):
+        """The app says the tiles are on screen (the frozen app's ``tilesSeen``)."""
+        return self.client(who).post("/api/tiles/seen", json={"ids": list(ids)})
+
+    def client(self, who):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from fastapi.responses import JSONResponse
+        from operator_api.errors import UserFacing
+        app = FastAPI()
+        app.add_exception_handler(UserFacing, lambda _r, e: JSONResponse(
+            {"code": e.code}, status_code=e.status))
+        tiles.install(app, self.h.backend, lambda: who)
+        return TestClient(app)
+
+    def test_the_person_asking_asks_once_as_them_off_the_request_path_and_pins_working(self):
+        face = self.h.board(self.a)[REV]
+        # never asked: said plainly, never "being worked out" (the app shows that for new,
+        # wanted, asking and withheld with no text)
+        self.assertEqual((face["status"], face["text"], face["note"]),
+                         ("failed", None, tiles._NOT_ASKED))
+        self.assertEqual(self.look(self.a, REV).json(), {"wanted": 0})   # a look asks nothing
+        tiles.run_due(self.h.backend)
         self.assertEqual(self.h.asked, [])
+        self.ask(self.a, REV)
+        self.assertEqual(self.h.board(self.a)[REV]["status"], "wanted")   # in flight: said
         tiles.run_due(self.h.backend)
         self.assertEqual(len(self.h.asked), 1)
         key, question, quiet = self.h.asked[0]
         self.assertEqual((key, quiet), (A, True))
+        self.assertEqual(self.h.tile_runs, [True])   # the model chooses how the card shows it
         self.assertNotRegex(question, re.compile(r"select|sum\(|measure_", re.I))
         face = self.h.board(self.a)[REV]
         self.assertEqual((face["status"], face["text"]), ("ready", f"answer 1 for {A}"))
@@ -154,44 +195,224 @@ class Tiles(unittest.TestCase):
         self.assertEqual(held["marks"], {"view:invoices": mark("v1")})   # only what it read
         opened = tiles._face(self.h.board(self.a)[REV], held, tiles._door(self.h.backend, self.a),
                              full=True)
-        self.assertEqual(opened["working"]["queries"][0]["query"], "SELECT ...")
-        self.assertEqual(opened["working"]["figures"], ["total = 10 + 20 = 30, from invoices"])
+        # people never see a statement or the figure checker's lines (owner 12-09,
+        # ``ask_plain``); the pinned answer keeps both for its reads again
+        self.assertIsNone(opened["working"]["queries"][0]["query"])
+        self.assertEqual(opened["working"]["figures"], [])
+        self.assertEqual(held["answer"]["cited"][0]["query"], "SELECT ...")
+        self.assertEqual(held["answer"]["working"], ["total = 10 + 20 = 30, from invoices"])
         self.assertEqual([s["label"] for s in opened["working"]["sources"]], ["invoices"])
 
-    def test_asked_again_only_when_data_it_read_moved_and_it_was_looked_at(self):
-        self.look(self.a, REV)
-        tiles.run_due(self.h.backend)
-        self.h.marks["view:purchase_orders"] = "p2"   # a view it did not read
-        self.look(self.a, REV)
+    def test_no_run_without_the_persons_ask_whatever_moves(self):
+        # owner 12-09: "only recompute when the person asks"
+        from operator_api import ask_reopen
+        c = self.client(self.a)
+        self.assertEqual(c.post("/api/tiles", json={"question": "Which POs are late?"}
+                                ).status_code, 200)   # added: asked once
+        mine = next(t["id"] for t in self.h.board(self.a).values() if t["kind"] == "mine"
+                    and t["id"] != REV)
         tiles.run_due(self.h.backend)
         self.assertEqual(len(self.h.asked), 1)
-        self.h.marks["view:invoices"] = "v2"          # read, but nobody looked since
-        tiles.run_due(self.h.backend)
+        c.put("/api/tiles/freshness", json={"freshness": "live"})   # kept, asks nothing
+        self.assertEqual(c.get("/api/tiles").json()["freshness"], "live")
+        self.h.marks["view:invoices"] = "v2"                         # its data moved
+        held = self.h.store.answer(A, mine)
+        old_look = {k: v for k, v in held["answer"].items() if k != "tile_look"}
+        with self.h.store._db() as conn:                             # made for an old card
+            conn.execute("UPDATE answers SET answer = ? WHERE reader = ? AND tile_id = ?",
+                         (json.dumps(old_look), A, mine))
+        self.h.backend.ask_withheld = lambda *a, **k: ask_reopen.UNREAD
+        self.h.doors[A] = "door-a-moved"                             # its door moved
+        for _ in range(3):
+            self.look(self.a, mine, REV)
+            got = c.get("/api/tiles").json()
+            c.get(f"/api/tiles/{mine}")
+            tiles.run_due(self.h.backend)
         self.assertEqual(len(self.h.asked), 1)
-        self.look(self.a, REV)
+        face = next(t for t in got["tiles"] if t["id"] == mine)
+        self.assertEqual((face["status"], face["text"]), ("ready", f"answer 1 for {A}"))
+        # rows wanted for reasons the person did not give (left from before the rule) go
+        # back to what they hold, unasked, and are never shown as being worked out
+        for why in ({"why": "data", "moved": ["view:invoices"]}, {"why": "access", "door": "x"},
+                    {"why": "look"}, {"why": "first"}, {"why": "data", "retried": True}, {}):
+            with self.subTest(why=why):
+                self.h.store.want(A, mine, why)
+                self.assertEqual(self.h.board(self.a)[mine]["status"], "ready")
+                self.assertEqual(tiles.run_due(self.h.backend).get("not_asked"), 1)
+                self.assertEqual(self.h.store.answer(A, mine)["status"], "ready")
+        self.h.store.ask(A, "a" * 8, REV, self.h.board(self.a)[REV]["question"], "first")
+        self.h.store.want(A, REV, {"why": "data"})   # a never-answered row wanted by a look
+        tiles.run_due(self.h.backend)
+        face = self.h.board(self.a)[REV]
+        self.assertEqual((face["status"], face["note"]), ("failed", tiles._NOT_ASKED))
+        self.assertEqual(len(self.h.asked), 1)
+        # the person presses Ask again: asked, in full, once
+        self.assertEqual(c.post(f"/api/tiles/{mine}/again").status_code, 200)
+        self.assertEqual(self.h.board(self.a)[mine]["status"], "wanted")
+        tiles.run_due(self.h.backend)
         tiles.run_due(self.h.backend)
         self.assertEqual(len(self.h.asked), 2)
-        face = self.h.board(self.a)[REV]
-        self.assertEqual(face["text"], f"answer 2 for {A}")
-        self.assertEqual(face["changed"]["moved"], ["invoices"])
-        self.assertEqual(face["changed"]["before_text"], f"answer 1 for {A}")
-        self.assertEqual(self.h.store.answer(A, REV)["marks"], {"view:invoices": mark("v2")})
+        self.assertEqual(self.h.board(self.a)[mine]["text"], f"answer 2 for {A}")
 
-    def test_moved_data_waits_out_the_minimum_interval_but_access_changes_do_not(self):
-        with mock.patch.dict("os.environ", {tiles.REASK_MIN_ENV: "7200"}):
+    def test_a_moved_door_and_a_slow_reread_show_the_owners_answer_and_ask_nothing(self):
+        # 12-09 live loop: the owner's late-PO tile under a moved door mark, its re-read too
+        # slow (insight_too_slow): withheld, re-asked for "access" ($1.06, 128 s), pinned,
+        # withheld again on the next move, re-asked... the owner never saw an answer
+        from operator_api import ask_reopen
+        self.ask(self.a, REV)
+        tiles.run_due(self.h.backend)
+        pinned_as_of = self.h.store.answer(A, REV)["as_of"]
+        unsettled = (ask_reopen.UNREAD, ask_reopen.UNDECIDED, ask_reopen.NOT_KEPT,
+                     ask_reopen.UPDATING)
+        for n, why in enumerate(unsettled):
+            with self.subTest(why=why):
+                self.h.backend.ask_withheld = lambda *a, _w=why, **k: _w
+                self.h.doors[A] = f"door-a-moved-{n}"
+                for _ in range(3):
+                    face = self.h.board(self.a)[REV]
+                    self.assertEqual((face["status"], face["text"], face["as_of"]),
+                                     ("ready", f"answer 1 for {A}", pinned_as_of))
+                    tiles.run_due(self.h.backend)
+                self.assertEqual(len(self.h.asked), 1)
+        # the recheck raises (cannot be decided at all) or the door cannot be read: shown
+        self.h.backend.ask_withheld = mock.Mock(side_effect=TimeoutError("slow"))
+        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 1 for {A}")
+        self.h.doors[A] = None
+        out = tiles.board(self.h.backend, self.a)
+        self.assertEqual({t["id"]: t["text"] for t in out["tiles"]}[REV], f"answer 1 for {A}")
+        self.assertEqual(out["note"], tiles._DOOR_UNREAD)
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 1)
+        # decided open: shown and held under the live mark
+        self.h.doors[A] = "door-a-open"
+        self.h.backend.ask_withheld = lambda *a, **k: None
+        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 1 for {A}")
+        self.assertEqual(self.h.store.answer(A, REV)["door_mark"],
+                         tiles._door(self.h.backend, self.a))
+
+    def test_only_a_positive_loss_withholds_and_only_ask_again_asks(self):
+        from operator_api import ask_reopen
+        self.ask(self.a, REV)
+        tiles.run_due(self.h.backend)
+        c = self.client(self.a)
+        # (last: a decision that is none of ours, e.g. instruction_withheld's "withheld",
+        # is a closed source, never shown as unsettled)
+        for n, why in enumerate((ask_reopen.SOURCE_CLOSED, ask_reopen.REFUSED,
+                                 ask_reopen.MOVED, "withheld")):
+            with self.subTest(why=why):
+                self.h.backend.ask_withheld = lambda *a, _w=why, **k: _w
+                self.h.doors[A] = f"door-a-narrower-{n}"
+                face = self.h.board(self.a)[REV]
+                self.assertIsNone(face["text"])
+                self.assertEqual(face["status"], "failed")   # not "being worked out"
+                self.assertIn(ask_reopen.reason(why), face["note"])
+                opened = c.get(f"/api/tiles/{REV}").json()
+                self.assertIsNone(opened["text"])
+                self.assertNotIn("answer", opened)
+                tiles.run_due(self.h.backend)
+                self.assertEqual(len(self.h.asked), 1 + n)   # nothing asked by the loss
+                c.post(f"/api/tiles/{REV}/again")             # the person asks
+                self.assertEqual(self.h.board(self.a)[REV]["status"], "wanted")
+                tiles.run_due(self.h.backend)
+                self.assertEqual(len(self.h.asked), 2 + n)
+                self.h.backend.ask_withheld = lambda *a, **k: self.fail("same mark: no re-read")
+                self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer {2 + n} for {A}")
+
+    def test_a_shared_tile_seen_by_its_recipient_keeps_the_strict_recheck(self):
+        from operator_api import ask_reopen
+        b = self.h.who(B)
+        self.ask(b, REV)
+        tiles.run_due(self.h.backend)
+        self.assertEqual(self.h.board(b)[REV]["text"], f"answer 1 for {B}")
+        for n, why in enumerate((ask_reopen.UNREAD, ask_reopen.UNDECIDED,
+                                 ask_reopen.SOURCE_CLOSED)):
+            with self.subTest(why=why):
+                self.h.backend.ask_withheld = lambda *a, _w=why, **k: _w
+                self.h.doors[B] = f"door-b-moved-{n}"
+                face = self.h.board(b)[REV]
+                self.assertEqual((face["kind"], face["text"], face["status"]),
+                                 ("shared", None, "failed"))
+                self.assertTrue(face["note"])
+                self.assertIsNone(self.client(b).get(f"/api/tiles/{REV}").json()["text"])
+        self.h.doors[B] = None
+        self.h.backend.ask_withheld = lambda *a, **k: None
+        self.assertIsNone(self.h.board(b)[REV]["text"])   # access unread: not shown
+        self.h.doors[B] = "door-b-open"
+        self.assertEqual(self.h.board(b)[REV]["text"], f"answer 1 for {B}")   # decided open
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 1)
+
+    def test_a_run_decides_a_door_not_held_and_a_failed_run_waits_for_ask_again(self):
+        # 12-09 live: the runner's door was not decided ahead; it is decided once on the
+        # runner's thread. A run that fails is said on the tile and asked again only when
+        # the person presses Ask again (never on a look)
+        decided: list = []
+        door_now = {"ok": True}
+
+        def decide_now(reader):
+            decided.append(reader.key)
+            if door_now["ok"]:
+                self.h.doors[reader.key] = "door-a"
+        self.h.backend.doors = SimpleNamespace(decide_now=decide_now)
+        self.h.doors[A] = None
+        self.ask(self.a, REV)
+        tiles.run_due(self.h.backend)
+        self.assertEqual((len(self.h.asked), decided), (1, [A]))
+        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 1 for {A}")
+        c = self.client(self.a)
+        self.h.doors[A], door_now["ok"] = None, False   # cannot be decided: fails closed
+        c.post(f"/api/tiles/{REV}/again")
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 1)
+        held = self.h.store.answer(A, REV)
+        self.assertIn("could not be checked", held["note"])
+        self.assertEqual(held["status"], "ready")       # the earlier answer stays
+        self.h.doors[A], door_now["ok"] = "door-a", True
+        boom = mock.Mock(side_effect=RuntimeError("boom"))
+        self.h.backend.ask = boom
+        c.post(f"/api/tiles/{REV}/again")
+        tiles.run_due(self.h.backend)
+        for _ in range(4):
             self.look(self.a, REV)
             tiles.run_due(self.h.backend)
-            self.h.marks["view:invoices"] = "v2"
-            self.look(self.a, REV)
-            self.assertEqual(tiles.run_due(self.h.backend)["held"], 1)
-            self.assertEqual(len(self.h.asked), 1)
-            self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 1 for {A}")
-            tiles.run_due(self.h.backend, now=time.time() + 7300)   # the interval is over
-            self.assertEqual(len(self.h.asked), 2)
-            self.h.doors[A] = "door-a-other"                         # access: at once
-            self.assertIsNone(self.h.board(self.a)[REV]["text"])
+        self.assertEqual(boom.call_count, 1)            # never retried by a look
+        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 1 for {A}")
+        self.h.backend.ask = self.h.ask
+        c.post(f"/api/tiles/{REV}/again")
+        tiles.run_due(self.h.backend)
+        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 2 for {A}")
+
+    def test_another_session_of_the_person_never_asks(self):
+        # 12-09 live: a walk session's look re-asked the owner's tile every two minutes
+        asker = self.h.backend.agent_ask
+        asker._door_mark = lambda session: ("door-walk" if getattr(session, "service", None)
+                                            else self.h.doors.get(session.key))
+        walk = self.h.reader(SimpleNamespace(key=A, subject_oid=A.split(":", 1)[1],
+                                             view_as=False, canary=False, service="ops_walk"))
+        self.ask(self.a, REV)
+        tiles.run_due(self.h.backend)
+        for _ in range(5):
+            self.look(walk, REV)
+            self.h.board(walk)
             tiles.run_due(self.h.backend)
-            self.assertEqual(len(self.h.asked), 3)
+        self.assertEqual(len(self.h.asked), 1)
+        own = self.h.board(self.a)[REV]
+        self.assertEqual((own["text"], own["note"]), (f"answer 1 for {A}", None))
+
+    def test_an_answer_with_no_card_shows_its_words_and_no_table_picked_from_it(self):
+        self.ask(self.a, REV)
+        tiles.run_due(self.h.backend)
+        held = self.h.store.answer(A, REV)
+        held["answer"] = {**held["answer"], "direct_answer": "7 open POs are late.",
+                          "blocks": [{"kind": "table", "columns": ["PO"], "rows": [["PO1"]],
+                                      "total": 37}]}
+        for presentation in (None, {"refused": "unbound", "left_off": []}):
+            held["answer"]["presentation"] = presentation
+            face = tiles._face(self.h.board(self.a)[REV], held,
+                               tiles._door(self.h.backend, self.a))
+            self.assertEqual(face["text"], "7 open POs are late.")
+            self.assertEqual(face["presentation"], presentation)
+            self.assertNotIn("printed_table", face)
 
     def test_tile_runs_use_their_own_model_and_effort_when_set_and_never_feed_the_ask_cache(self):
         self.assertIsNone(tiles.run_settings({}))
@@ -203,58 +424,41 @@ class Tiles(unittest.TestCase):
                          tiles.run_settings({tiles.MODEL_ENV: "x-y"})[1:])
         with mock.patch.dict("os.environ", {tiles.MODEL_ENV: "claude-sonnet-5-5",
                                             tiles.EFFORT_ENV: "high"}):
-            self.look(self.a, REV)
+            self.ask(self.a, REV)
             tiles.run_due(self.h.backend)
         self.assertEqual(self.h.settings, [("claude-sonnet-5-5", "high")])
         self.assertEqual(len(cache_mod.CACHE), 0)
         self.assertEqual(self.h.board(self.a)[REV]["status"], "ready")
 
-    def test_data_that_moves_during_the_run_keeps_the_old_mark_so_it_is_asked_again(self):
-        self.look(self.a, REV)
+    def test_data_that_moves_during_the_run_keeps_the_old_mark(self):
+        self.ask(self.a, REV)
         self.h.move_during = {"view:invoices": "v9"}
         tiles.run_due(self.h.backend)
         self.assertEqual(self.h.store.answer(A, REV)["marks"], {"view:invoices": mark("v1")})
-        self.h.move_during = {}
-        self.look(self.a, REV)
-        tiles.run_due(self.h.backend)
-        self.assertEqual(len(self.h.asked), 2)
-        self.assertEqual(self.h.store.answer(A, REV)["marks"], {"view:invoices": mark("v9")})
 
-    def test_changed_access_withholds_the_pinned_answer_at_once_and_asks_again(self):
-        self.look(self.a, REV)
+    def test_view_as_shows_no_answer_and_asks_nothing(self):
+        self.ask(self.a, REV)
         tiles.run_due(self.h.backend)
-        self.h.doors[A] = "door-a-narrower"
-        face = self.h.board(self.a)[REV]
-        self.assertIsNone(face["text"])
-        self.assertEqual(face["status"], "asking")
-        tiles.run_due(self.h.backend)
-        self.assertEqual(self.h.board(self.a)[REV]["text"], f"answer 2 for {A}")
-        self.assertEqual(self.h.store.answer(A, REV)["door_mark"],
-                         tiles._door(self.h.backend, self.a))
-
-    def test_unreadable_access_or_view_as_shows_no_answer_and_asks_nothing(self):
-        self.look(self.a, REV)
-        tiles.run_due(self.h.backend)
-        self.h.doors[A] = None
-        out = tiles.board(self.h.backend, self.a)
-        self.assertTrue(all(t["text"] is None for t in out["tiles"]))
-        self.assertTrue(out["note"])
-        self.h.doors[A] = "door-a"
         viewing = self.h.who(A, view_as=True)
         out = tiles.board(self.h.backend, viewing)
         self.assertTrue(all(t["text"] is None for t in out["tiles"]))
         self.assertEqual(out["note"], tiles._VIEWING_AS)
+        self.assertEqual(self.client(viewing).post(f"/api/tiles/{REV}/again").status_code, 422)
+        self.assertEqual(self.h.store.wanted(), [])
 
     def test_a_shared_tile_shares_the_question_and_each_reader_gets_their_own_answer(self):
         mine = self.h.store.add(A, "Which of my suppliers are slowest?", "home")
         self.h.store.share(A, mine["id"], recipient_key=B, recipient_email="", recipient_name="B",
                            recipient_oid="b" * 8, owner_name="A")
         b = self.h.who(B)
-        self.look(self.a, mine["id"])
+        self.ask(self.a, mine["id"])
         tiles.run_due(self.h.backend)
         self.assertIsNone(self.h.board(b)[mine["id"]]["text"])   # never A's answer
         self.assertEqual(self.h.board(b)[mine["id"]]["kind"], "shared")
         self.look(b, mine["id"])
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 1)                    # B's look asks nothing
+        self.client(b).post(f"/api/tiles/{mine['id']}/again")   # B asks
         tiles.run_due(self.h.backend)
         self.assertEqual(self.h.asked[-1][0], B)
         self.assertEqual(self.h.board(b)[mine["id"]]["text"], f"answer 2 for {B}")
@@ -262,9 +466,78 @@ class Tiles(unittest.TestCase):
         self.h.store.unshare(A, mine["id"], B)
         self.assertNotIn(mine["id"], self.h.board(b))
 
+    def test_a_run_that_died_with_its_process_is_asked_again_when_the_runner_starts(self):
+        # the person's ask is not lost to a restart mid-run
+        self.ask(self.a, REV)
+        row = self.h.store.wanted()[0]
+        self.assertTrue(self.h.store.claim(row))
+        self.assertEqual(self.h.store.wanted(), [])
+        self.assertFalse(self.h.store.ask(A, "a" * 8, REV, row["question"], "asked"))
+        self.h.backend._tiles_thread = None
+        with mock.patch.object(tiles.threading, "Thread") as thread:
+            tiles.start(self.h.backend)
+        thread.return_value.start.assert_called_once()
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 1)
+        self.assertEqual(self.h.board(self.a)[REV]["status"], "ready")
+
+    def test_a_changed_question_is_asked_for_the_editor_and_a_default_becomes_theirs(self):
+        client = self.client(self.a)
+        b = self.h.who(B)
+        mine = self.h.store.add(A, "Which orders are late?", "home")
+        self.h.store.share(A, mine["id"], recipient_key=B, recipient_email="", recipient_name="B",
+                           recipient_oid="b" * 8, owner_name="A")
+        self.ask(self.a, mine["id"])
+        self.ask(b, mine["id"])
+        tiles.run_due(self.h.backend)
+        self.assertEqual(len(self.h.asked), 2)
+        got = client.patch(f"/api/tiles/{mine['id']}", json={"question": "Which POs are late?"})
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertEqual(got.json()["id"], mine["id"])
+        # every answer to the old words goes; the editor's new words are asked (they asked),
+        # the colleague's is theirs to ask
+        self.assertIsNone(self.h.store.answer(B, mine["id"]))
+        tiles.run_due(self.h.backend)
+        self.assertEqual([k for k, _q, _ in self.h.asked[2:]], [A])
+        self.assertEqual(self.h.asked[-1][1], "Which POs are late?")
+        self.assertEqual(self.h.board(b)[mine["id"]]["note"], tiles._NOT_ASKED)
+        # an offered (default) question becomes the reader's own question
+        offered = next(t for t in self.h.board(self.a).values() if t["kind"] == "default")
+        got = client.patch(f"/api/tiles/{offered['id']}",
+                           json={"question": "Revenue this quarter?"})
+        self.assertEqual(got.status_code, 200, got.text)
+        board = self.h.board(self.a)
+        self.assertNotIn(offered["id"], board)
+        self.assertEqual(board[got.json()["id"]]["question"], "Revenue this quarter?")
+        self.assertEqual(board[got.json()["id"]]["kind"], "mine")
+        # the question changed while a run on the old words was out (review 12-08): that
+        # answer is never pinned to the new words; the new words are asked next
+        tiles.run_due(self.h.backend)
+        mine2 = self.h.store.add(A, "Which suppliers are late?", "home")
+        self.ask(self.a, mine2["id"])
+        before = len(self.h.asked)
+        self.h.during = lambda: client.patch(f"/api/tiles/{mine2['id']}",
+                                             json={"question": "Which carriers are late?"})
+        with self.assertLogs("operator_api.tiles", "INFO") as said:
+            tiles.run_due(self.h.backend)
+        self.assertEqual(self.h.asked[before][1], "Which suppliers are late?")
+        self.assertTrue(any("question changed" in line for line in said.output))
+        face = self.h.board(self.a)[mine2["id"]]
+        self.assertIsNone(face["text"])
+        self.assertEqual(face["question"], "Which carriers are late?")
+        tiles.run_due(self.h.backend)
+        self.assertEqual(self.h.asked[-1][1], "Which carriers are late?")
+        self.assertEqual(self.h.board(self.a)[mine2["id"]]["status"], "ready")
+        # empty words and someone else's tile are refused
+        self.assertEqual(client.patch(f"/api/tiles/{mine['id']}", json={"question": " "}
+                                      ).status_code, 422)
+        theirs = self.h.store.add(B, "Theirs?", "home")
+        self.assertEqual(client.patch(f"/api/tiles/{theirs['id']}", json={"question": "x"}
+                                      ).status_code, 404)
+
     def test_a_question_that_prepares_work_is_not_pinned(self):
         self.h.prepare = True
-        self.look(self.a, REV)
+        self.ask(self.a, REV)
         tiles.run_due(self.h.backend)
         face = self.h.board(self.a)[REV]
         self.assertEqual(face["status"], "failed")
@@ -275,21 +548,24 @@ class Tiles(unittest.TestCase):
         q = {t["id"]: t["question"] for t in self.h.board(self.a).values()}
         visible, _ = tiles.visible(self.h.backend, self.a, self.h.store)
         self.assertNotIn("d-no_such_question", visible)
+        self.assertEqual(self.client(self.a).post("/api/tiles/d-no_such_question/again"
+                                                  ).status_code, 404)
         mine = self.h.store.add(A, "What changed today?", "insights")
-        self.look(self.a, mine["id"])
+        self.ask(self.a, mine["id"])
         self.h.store.remove(A, mine["id"])
         tiles.run_due(self.h.backend)
         self.assertEqual(self.h.asked, [])
         self.assertIn(REV, q)
 
-    def test_every_tile_looked_at_is_asked_exactly_once_at_1_10_and_60(self):
+    def test_every_asked_tile_is_asked_exactly_once_and_unasked_never_at_1_10_and_60(self):
         for n in (1, 10, 60):
             with self.subTest(n=n):
                 h = Harness(self)
                 h.backend.ask = h.ask
                 who = h.who(A)
                 made = [h.store.add(A, f"Question {n}-{i}?", "insights")["id"] for i in range(n)]
-                h.store.seen(A, "a" * 8, [(t, f"Question {n}-{i}?") for i, t in enumerate(made)])
+                for i, t in enumerate(made):
+                    h.store.ask(A, "a" * 8, t, f"Question {n}-{i}?", "first")
                 started = time.monotonic()
                 tiles.run_due(h.backend)
                 self.assertLess(time.monotonic() - started, 5.0)
@@ -297,8 +573,15 @@ class Tiles(unittest.TestCase):
                                  sorted(f"Question {n}-{i}?" for i in range(n)))
                 board = h.board(who)
                 self.assertTrue(all(board[t]["status"] == "ready" for t in made))
-                tiles.run_due(h.backend)
+                for t in made:   # wanted by anything but the person: none asked, none lost
+                    h.store.want(A, t, {"why": "data"})
+                h.doors[A] = "door-a-moved"
+                started = time.monotonic()
+                self.assertEqual(tiles.run_due(h.backend).get("not_asked"), n)
+                self.assertLess(time.monotonic() - started, 5.0)
                 self.assertEqual(len(h.asked), n)
+                board = h.board(who)
+                self.assertEqual(sum(1 for t in made if board[t]["text"]), n)
 
 
 class Suggested(unittest.TestCase):
@@ -307,8 +590,7 @@ class Suggested(unittest.TestCase):
 
     def setUp(self):
         from operator_api import notebook as nb
-        env = mock.patch.dict("os.environ", {tiles.REASK_MIN_ENV: "0", tiles.MODEL_ENV: "",
-                                             tiles.EFFORT_ENV: ""})
+        env = mock.patch.dict("os.environ", {tiles.MODEL_ENV: "", tiles.EFFORT_ENV: ""})
         env.start()
         self.addCleanup(env.stop)
         self.h = Harness(self)
@@ -326,26 +608,50 @@ class Suggested(unittest.TestCase):
             {"question": "Which payments am I chased for?", "notes": [fin["id"]],
              "markings": ["finance"]}])
 
-    def test_the_reader_starts_with_their_suggested_questions_and_no_department_set(self):
+    def test_a_suggestion_is_only_an_offer_never_placed_or_asked_until_added(self):
+        # owner 12-09: nobody starts with defaults; a tile is only what the person added
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
         a, b = self.h.who(A), self.h.who(B)
         board = tiles.board(self.h.backend, a)
         self.assertNotIn("home", board)
-        mine = [t for t in board["tiles"] if t["kind"] == "suggested"]
-        self.assertEqual([t["question"] for t in mine], ["Which of my purchase orders are late?"])
-        self.assertRegex(mine[0]["id"], tiles.TILE_ID)
+        self.assertEqual([t for t in board["tiles"] if t["id"] != REV and (
+            t["kind"] in tiles.ASKED or t["kind"] == "suggested")], [],
+            "nothing but the harness's own tile is placed")
+        catalogue = {tiles.default_id(q["id"]) for q in tiles.catalogue()["questions"]}
+        offers = [t for t in board["tiles"] if t["kind"] == "default"
+                  and t["id"] not in catalogue]
+        self.assertEqual([t["question"] for t in offers], ["Which of my purchase orders are late?"])
+        self.assertRegex(offers[0]["id"], tiles.TILE_ID)
         self.assertIsNone(board["suggested_note"])
         other = tiles.board(self.h.backend, b)
-        self.assertEqual([t for t in other["tiles"] if t["kind"] == "suggested"], [])
-        self.assertIn("nothing is noted yet", other["suggested_note"])
-        # asked as its reader like any tile, off the request path
-        tid = mine[0]["id"]
-        self.h.store.seen(A, "a" * 8, [(tid, mine[0]["question"])])
+        self.assertEqual([t for t in other["tiles"] if t["kind"] == "default"
+                          and t["id"] not in catalogue], [])
+        self.assertIsNone(other["suggested_note"])
+        tid = offers[0]["id"]
+        # the app saying it is on screen asks nothing (the route), and one wanted before this
+        # rule (kept in the store) is never asked by the runner either
+        app = FastAPI()
+        tiles.install(app, self.h.backend, lambda: a)
+        client = TestClient(app)
+        default_shown = sorted(catalogue)[0]
+        got = client.post("/api/tiles/seen", json={"ids": [tid, default_shown, "d-unknown"]})
+        self.assertEqual(got.status_code, 200)
+        self.assertEqual(got.json()["wanted"], 0)
+        self.h.store.ask(A, "a" * 8, tid, offers[0]["question"], "first")   # left from before
+        out = tiles.run_due(self.h.backend)
+        self.assertEqual(self.h.asked, [])
+        self.assertEqual(out.get("offered"), 1)
+        self.assertEqual(self.h.board(a)[tid]["text"], None)
+        # added by the person: their own tile, asked as them
+        added = client.post("/api/tiles", json={"question": offers[0]["question"],
+                                                "place": "home"}).json()
+        self.assertEqual(added["kind"], "mine")
         tiles.run_due(self.h.backend)
         self.assertEqual(self.h.asked, [(A, "Which of my purchase orders are late?", True)])
-        self.assertEqual(self.h.board(a)[tid]["status"], "ready")
         # a viewing-as session gets none of the person's suggestions
         self.assertEqual([t for t in tiles.board(self.h.backend, self.h.who(A, view_as=True))
-                          ["tiles"] if t["kind"] == "suggested"], [])
+                          ["tiles"] if t["kind"] == "default" and t["id"] not in catalogue], [])
 
 
 class Catalogue(unittest.TestCase):
@@ -358,8 +664,6 @@ class Catalogue(unittest.TestCase):
             self.assertNotRegex(q["question"], re.compile(r"\bselect\b|\{where|measure_|sql", re.I))
         # no department sets: which questions a person starts with is suggested from their work
         self.assertEqual(set(cat), {"about", "questions"})
-        builtin = json.loads((Path(tiles.__file__).with_name("insights_builtin.json")).read_text())
-        self.assertGreaterEqual(len(ids), len(builtin["insights"]))
 
 
 if __name__ == "__main__":

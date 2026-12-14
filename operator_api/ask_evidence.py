@@ -577,6 +577,19 @@ def _title_for(
     return kind
 
 
+def _mapping_handle(mapping: Mapping[str, Any],
+                    ref_map: Optional[Mapping[str, str]] = None) -> Optional[str]:
+    """Source of one hit, in the same priority for extraction and presentation."""
+    return (
+        _is_handle(mapping.get("citation"), ref_map)
+        or _is_handle(mapping.get("handle"), ref_map)
+        or _is_handle(mapping.get("file_handle"), ref_map)
+        or _is_handle(mapping.get("message_handle"), ref_map)
+        or _is_handle(mapping.get("final_url"), ref_map)
+        or _is_handle(mapping.get("url"), ref_map)
+    )
+
+
 def _extract_from_mapping(
     mapping: Mapping[str, Any],
     *,
@@ -587,15 +600,7 @@ def _extract_from_mapping(
     view_type: Optional[str] = None,
     view_kind: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    handle = (
-        _is_handle(mapping.get("citation"), ref_map)
-        or _is_handle(mapping.get("handle"), ref_map)
-        or _is_handle(mapping.get("file_handle"), ref_map)
-        or _is_handle(mapping.get("message_handle"), ref_map)
-        or _is_handle(mapping.get("final_url"), ref_map)
-        or _is_handle(mapping.get("url"), ref_map)
-        or _is_handle(fallback_handle, ref_map)
-    )
+    handle = _mapping_handle(mapping, ref_map) or _is_handle(fallback_handle, ref_map)
     if not handle:
         return None
     kind = _kind_for_handle(handle, view_kind=view_kind)
@@ -752,6 +757,10 @@ def _extract_object_id_row(
 
 
 def _merge_item(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
+    # One number can occur in different result rows. A merged card must never
+    # point to one arbitrary row as the source of them all.
+    if existing.get("_row_cite") != incoming.get("_row_cite"):
+        existing.pop("_row_cite", None)
     if incoming.get("opened"):
         existing["opened"] = True
     if not incoming.get("_from_search"):
@@ -771,6 +780,30 @@ def _merge_item(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
         existing["_text"] = incoming["_text"]
     if incoming.get("_fields"):
         existing.setdefault("_fields", {}).update(incoming["_fields"])
+
+
+def _one_card_per_record(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``items`` with every item whose handle names the same record merged into the first
+    (``_merge_item``), its distinct row readings joined; order kept, nothing dropped."""
+    first: dict[str, dict[str, Any]] = {}
+    out: list[dict[str, Any]] = []
+    for it in items:
+        key = _canonical_key(str(it.get("handle") or ""))
+        had = first.get(key)
+        if had is None:
+            first[key] = it
+            out.append(it)
+            continue
+        said = [x for x in (had.get("excerpt"), it.get("excerpt")) if x]
+        _merge_item(had, it)
+        # what the answer said or referenced of the merged row still counts for the card
+        had["_said"] = had.get("_said") or it.get("_said")
+        for row in (it.get("_row"), *(it.get("_rows_also") or ())):
+            if isinstance(row, tuple):
+                had.setdefault("_rows_also", []).append(row)
+        if len(said) == 2 and said[1] not in said[0]:
+            had["excerpt"] = f"{said[0]}; {said[1]}"
+    return out
 
 
 def _canonical_key(handle: str) -> str:
@@ -891,7 +924,11 @@ _SYSTEM_NAMES = {
 def _row_ref(result: Mapping[str, Any], row: Mapping[str, Any]) -> tuple[str, Optional[int]]:
     """(result id, row number in the whole result) of one ``plx.sql`` row."""
     m = re.search(r"#row=([0-9]+)$", str(row.get("cite") or ""))
-    return (str(result.get("result") or ""), int(m.group(1)) if m else None)
+    try:
+        index = int(m.group(1)) if m else None
+    except ValueError:
+        index = None
+    return str(result.get("result") or ""), index
 
 
 def _systems_of(value: Any) -> list[str]:
@@ -941,9 +978,36 @@ def _cell_text(value: Any) -> str:
     return " ".join(str(text or "").split())
 
 
-def _row_snapshot(row_map: Mapping[str, Any]) -> Optional[str]:
-    """One row as read: ``column: value`` for each filled cell, in the result's order."""
-    parts = [f"{k}: {_cell_text(v)[:80]}" for k, v in row_map.items() if _cell_text(v)]
+def _said_value(text: str) -> str:
+    """A cell as people read it: a calendar day ("2025-12-04") as "4 Dec 2025", anything
+    else (a time, a code, an amount) as read."""
+    from datetime import date
+    try:
+        day = date.fromisoformat(text) if len(text) == 10 else None
+    except ValueError:
+        day = None
+    return f"{day.day} {day:%b %Y}" if day is not None else text
+
+
+def _row_snapshot(row_map: Mapping[str, Any], shown: Sequence[str] = ()) -> Optional[str]:
+    """One row as read, for people (owner 12-09: "po_number: ... verdict: late" dumps): each
+    filled cell as "Column name value" in the result's order, an amount with its currency
+    column ("Total 9006.67 CAD"), a day as "27 Nov 2026"; a cell already in the card's title
+    (``shown``: its number and party), a handle and a bare currency column are not repeated.
+    No column is chosen or renamed by what it means: every other cell is said."""
+    said_in_title = {str(v).strip().lower() for v in shown if v}
+    parts = []
+    for k, v in row_map.items():
+        text = _cell_text(v)
+        if not text or k == "handle" or k.endswith("_handle") or (
+                k.endswith("_currency") and k[:-len("_currency")] in row_map):
+            continue
+        if text.lower() in said_in_title:
+            continue
+        cur = _cell_text(row_map.get(f"{k}_currency"))
+        label = k.replace("_", " ").strip()
+        label = label[:1].upper() + label[1:]
+        parts.append(f"{label} {_said_value(text)[:80]}{' ' + cur if cur else ''}")
     text = " · ".join(parts)
     return (text[:_SNAPSHOT_CHARS - 1] + "…") if len(text) > _SNAPSHOT_CHARS else (text or None)
 
@@ -1068,6 +1132,7 @@ def file_places_finder(backend: Any) -> Optional[Any]:
     (``biz.sharepoint_files``, any version: the handle before "@") and mail attachment
     (``biz.attachments``, its name; an attachment has no folder) among ``handles``, for
     ``machine_files``. None without a database."""
+    from operating.crypto import comms   # the comms columns opened (switch off: the tables)
     from . import assist_routes
     pool = assist_routes._pool(backend)
     if pool is None:
@@ -1084,13 +1149,14 @@ def file_places_finder(backend: Any) -> Optional[Any]:
             if bare:
                 rows = pg.execute(
                     "SELECT b, f.name, f.path FROM unnest(%s::text[]) AS b, LATERAL (SELECT name, "
-                    "path FROM biz.sharepoint_files WHERE handle >= b || '@' AND handle < b || '@~' "
-                    "ORDER BY handle DESC LIMIT 1) AS f", (list(bare),)).fetchall()
+                    f"path FROM {comms.relation('sharepoint_files')} f0 WHERE f0.handle >= b || '@' "
+                    "AND f0.handle < b || '@~' "
+                    "ORDER BY f0.handle DESC LIMIT 1) AS f", (list(bare),)).fetchall()
                 out.update({bare[b]: (str(name or ""), str(path or "")) for b, name, path in rows
                             if b in bare})
             if att:
-                rows = pg.execute("SELECT handle, name FROM biz.attachments WHERE handle = ANY(%s)",
-                                  (list(att),)).fetchall()
+                rows = pg.execute(f"SELECT a.handle, a.name FROM {comms.relation('attachments')} a "
+                                  "WHERE a.handle = ANY(%s)", (list(att),)).fetchall()
                 out.update({att[h]: (str(name or ""), "") for h, name in rows if h in att})
             pg.rollback()
         return out
@@ -1250,6 +1316,18 @@ def _mark_sources(items: list[dict[str, Any]], sources: Mapping[str, Sequence[st
     new: dict[str, dict[str, Any]] = {}
     for ref, said in sources.items():
         row = _ROW_MARK.match(ref)
+        if rid_of(ref):   # a whole result: the statement's source is its rows
+            its = [it for it in items if it.get("handle") == ref
+                   or (isinstance(it.get("_row"), tuple) and it["_row"][0] == ref)]
+            if not its:
+                LOG.warning("ask evidence: source mark %s names nothing this session read",
+                            ref[:80])
+            for it in its:
+                kept = it.setdefault("_said", [])
+                kept.extend(x for x in said if x not in kept)
+                if not said and not kept:
+                    kept.append("")
+            continue
         if row:
             it = by_row.get((row.group(1), int(row.group(2))))
         else:
@@ -1385,9 +1463,9 @@ class Answered:
     def stands_on(self, item: Mapping[str, Any]) -> bool:
         """A row its references name (or a whole result it sums), or a record or file it
         names by its own number or title."""
-        row = item.get("_row")
-        if isinstance(row, tuple) and row[0]:
-            if row[0] in self.whole or (row[1] is not None and (row[0], row[1]) in self.rows):
+        for row in (item.get("_row"), *(item.get("_rows_also") or ())):
+            if isinstance(row, tuple) and row[0] and (
+                    row[0] in self.whole or (row[1] is not None and (row[0], row[1]) in self.rows)):
                 return True
         title = item.get("title")
         if str(item.get("handle") or "").startswith(_MESSAGE_SCHEMES):
@@ -1416,6 +1494,7 @@ def evidence_items(
     portal_ids: Any = None,
     file_places: Any = None,
     left_out: Optional[dict[str, str]] = None,
+    row_origins: Optional[dict[str, str]] = None,
 ) -> list[dict[str, Any]]:
     """Extract exact original items read during an Ask run, expand short refs, rank what
     the answer names first (then what was opened), and attach direct external source URLs
@@ -1652,8 +1731,11 @@ def evidence_items(
                         else f"{kind_label} {num}"[:220]
                     )
                     syn_handle = row_handle(bare_view, num, who)
+                    rid, index = _row_ref(result, row)
+                    cite = row.get("cite")
                     row_candidates.append({
-                        "_row": _row_ref(result, row),
+                        "_row": (rid, index),
+                        "_row_cite": cite if index is not None and cite == f"{rid}#row={index}" else None,
                         "handle": syn_handle,
                         "system": _row_system(row_map, view_sys),
                         "kind": kind_label,
@@ -1662,7 +1744,7 @@ def evidence_items(
                         "when": when[:64] if when else None,
                         # the row as the session read it (the reader's own result): what it shows
                         # when the record itself cannot be opened
-                        "excerpt": _row_snapshot(row_map),
+                        "excerpt": _row_snapshot(row_map, (num, who)),
                         "opened": False,
                         # a search page is not the record (12-02 watch: 37 such links, none
                         # opened): the record's own handle is found by its number
@@ -1723,6 +1805,9 @@ def evidence_items(
 
     if find_rows is not None:
         resolve_rows(items, find_rows)
+        # rows of one record read from two results (a PO's header and its lines) resolve to
+        # the record's one handle: one card, with each row's reading (12-09: copies listed)
+        items = _one_card_per_record(items)
     if record_systems is not None:
         items = name_live_system(items, record_systems)
 
@@ -1831,6 +1916,9 @@ def evidence_items(
     for it in items:
         if it["handle"] in machine:
             continue
+        if (row_origins is not None and it.get("_row_cite") and not it.get("_rows_also")
+                and it["handle"].startswith("record://") and not it.get("open_url")):
+            row_origins[it["handle"]] = it["_row_cite"]
         calculation_item(it)   # however a query result came in (a mark, a reference): ours
         ext_url, ext_label = links.get(it["handle"], (None, None))
         if it.get("_live_copy"):

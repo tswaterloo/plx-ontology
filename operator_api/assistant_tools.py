@@ -133,7 +133,10 @@ TEMPLATE_SPEC = {
 DOCUMENT_SPEC = {
     "name": DOCUMENT,
     "description": (
-        "Make a file the person can download. Anything a person reads (a report, a "
+        "Make a file the person can download from a page or typed tables. For any other "
+        "file, or one you want to design yourself in full (a workbook with formulas, "
+        "charts and formats of your choosing, a Word or PowerPoint file, an interactive "
+        "page), write it with plx.build_file instead. Anything a person reads (a report, a "
         "quote, a letter, a memo, a deck, a one-pager) is a page you design: give page "
         "(and slides when they asked for a deck or PowerPoint), with kind pdf, docx or "
         "pptx; content, sheets and tables are for data files (xlsx, csv). "
@@ -207,14 +210,31 @@ DOCUMENT_SPEC = {
         "its end and top). purpose: report, quote, "
         "letter, memo or other. A quote or letter to a customer is the company's own "
         "document: <div data-plx-letterhead></div> is filled with its letterhead (name, "
-        "address, phone, as on its own sent quotations); a quote follows the company's own "
-        "quotation as it sends them (Quotation, date of issue {{today}}, page, quote number; "
-        "Sold To and Ship To, the customer's whole address as their records hold it; Reference, PO Number, Customer No., Salesperson, Order Date, Ship Via, Terms; "
-        "lines of Qty Ord., Item Number, Description, Unit Price, UOM, Extended Price; "
-        "Comments, tax summary, Subtotal, Total sales tax, Total order), every price, "
-        "quantity, rate and total a reference to the records you read, and nothing on it "
-        "the records do not hold (a value not on record is left blank and said in your "
-        "answer). slides: only for a deck: the same language, one <section "
+        "address, phone, as on its own sent quotations); a quote's layout is read, never "
+        "assumed: call layout_from house (or the document they point to) first. Every "
+        "price, quantity, rate and total is a reference to the records you read, every "
+        "amount in the currency its own record states (its currency column read beside "
+        "it), that currency printed on the page; nothing on it the records do not hold (a "
+        "value not on record is left blank and said in your "
+        "answer). layout_from: the layout the page follows: house (the company's own, as "
+        "it sends them) or any document's handle: file:<id> of a file they uploaded or you "
+        "made, a sharepoint:// or mail-attachment handle you found ('like the quote we sent "
+        "<customer>' is that sent quotation's attachment: find it). Call first with "
+        "layout_from and no page: you get its layout (its rows of fixed words, [value] where "
+        "a value goes, page size, fonts, where its pictures and logo sit, its table headers; "
+        "for house also the letterhead and the person's remembered choices), then design "
+        "the page to match it and call again with the same layout_from and the page. Its "
+        "values (another customer's name, items, prices) are never copied: every value on "
+        "the page comes from this answer's records, and one typed from the reference "
+        "refuses the page. The company's logo is printed by the host inside <div "
+        "data-plx-letterhead></div>; you never write an image. When the layout matters and "
+        "the choice is not clear (no remembered choice for this purpose and customer, more "
+        "than one layout plausible), ask the person with plx.ask_person (for example: our "
+        "standard quote / match the one we sent <customer> / upload your own / tell me "
+        "where to look); a standard quote with nothing unclear uses the house layout "
+        "without asking. When they chose, give remember: person (their choice for every "
+        "document of this purpose) or customer (with customer: for that customer only), "
+        "and it is read back next time. slides: only for a deck: the same language, one <section "
         "data-plx-slide> per slide, each 1280 x 720 px (it shares the page's <style>; a "
         "few large elements a slide, nothing past its edges). A page that breaks a rule is "
         "refused with each problem named: fix those and call again. "
@@ -223,19 +243,18 @@ DOCUMENT_SPEC = {
         "paragraph per line: '# '/'## ' headings, '- ' bullets, **bold**, *italic*, tables as "
         "'| a | b |' rows with a '|---|---|' row under the header, '---' a divider, and for "
         "a marked-up version {++added++} / {--removed--} (Word tracked changes). kind docx "
-        "(Word) or pdf (the same Markdown), xlsx (Excel, laid out in the house style for "
-        "you: a Read Me tab first with the key figures and contents, each table on its own "
-        "tab, charts beside their rows, a Sources tab; never style cells yourself). For an "
+        "(Word) or pdf (the same Markdown), xlsx (Excel, laid out by the Workbench's own "
+        "renderer: a Read Me tab, each table on its own tab, a Sources tab). For an "
         "xlsx give typed tables: sheets [{name, title, subtitle, columns: [{name, type, "
         "currency, currency_column, total}], rows}], type one of text, id (codes, invoice, "
         "PO and batch numbers: never summed), integer, number, money, percent (12.5 is "
         "12.5%), date (2026-12-14), link (a cell {text, url} to an original); currency an "
         "ISO code for the whole column, or currency_column the column holding each row's; "
-        "money columns in one currency are totalled, any other column only with total: "
-        "true. figures: the key figures for the Read Me, each {label, value, type, "
+        "a column gets a total row only when you set total: true on it (never one total "
+        "across currencies: the file then states the sum per currency). figures: the key figures for the Read Me, each {label, value, type, "
         "currency, note, of: {table, column, how: sum|count|smallest|largest}}: with of, the "
         "file computes it from that table and marks it checked; without, it shows as stated "
-        "in the answer. summary: up to 3 short sentences, the first the document's "
+        "in the answer. summary: short sentences, the first the document's "
         "message ('Petra paid USD 55.5k to Robertet; 5 of 8 invoices were Sidia's "
         "material'); next_steps: what the reader should do, if the question asks it; title "
         "each chart with its finding as a sentence. Write numbers as numbers, never with "
@@ -246,15 +265,15 @@ DOCUMENT_SPEC = {
         "supplier holds only what is on record or asked for: no terms, dates, conditions or "
         "notes you made up, no internal ids, statuses or tool words: a figure no result of "
         "yours holds stays out of the file or goes in a plain note, and you say so in the "
-        "answer; a figure from a result is written as its {{...}} reference, as in the answer. charts: up to 8 "
-        "charts, each {\"sql\": <a SELECT you ran with plx.sql>, \"type\", \"title\", "
+        "answer; a figure from a result is written as its {{...}} reference, as in the answer. charts: "
+        "each {\"sql\": <a SELECT you ran with plx.sql>, \"type\", \"title\", "
         "\"x\", \"y\": [...], options as in a chart block}: the statement is read again as "
         "the person and the chart drawn from its rows (a native chart in Word, Excel and "
         "PowerPoint); a line '[chart N]' in content places chart N, the rest go at the end. "
-        "tables: up to 8 tables, each {\"sql\": <a SELECT you ran with plx.sql>, "
+        "tables: each {\"sql\": <a SELECT you ran with plx.sql>, "
         "\"title\"}: name each column as the reader should read it (AS \"PO number\"), "
         "EVERY row of the statement is read again as the person and put in the "
-        "file (up to 50,000 rows in xlsx/csv, 5,000 in docx/pdf, 30 in pptx), so a list "
+        "file, so a list "
         "of all orders, customers or lines is a table, never rows you type into content; "
         "a line '[table N]' in content places table N (the rest go at the end); a csv "
         "of one table needs only content '[table 1]'. The result says each table's row "
@@ -272,7 +291,7 @@ DOCUMENT_SPEC = {
         "properties": {"name": {"type": "string"},
                        "kind": {"type": "string", "enum": ["docx", "xlsx", "pdf", "pptx", "csv"]},
                        "content": {"type": "string"},
-                       "charts": {"type": "array", "maxItems": 8,
+                       "charts": {"type": "array",
                                   "items": {"type": "object", "required": ["sql", "type", "y"]}},
                        "tables": {"type": "array",
                                   "items": {"type": "object", "required": ["sql"],
@@ -300,11 +319,10 @@ DOCUMENT_SPEC = {
                                            "total": {"type": "boolean"}}}},
                                    "headers": {"type": "array", "items": {"type": "string"}},
                                    "rows": {"type": "array", "items": {"type": "array"}},
-                                   "totals": {"type": "boolean"},
                                },
                            },
                        },
-                       "summary": {"type": "array", "maxItems": 3, "items": {"type": "string"}},
+                       "summary": {"type": "array", "items": {"type": "string"}},
                        "next_steps": {"type": "array", "items": {"type": "string"}},
                        "figures": {
                            "type": "array",
@@ -326,6 +344,9 @@ DOCUMENT_SPEC = {
                        "page": {"type": "string"},
                        "purpose": {"type": "string", "enum": [
                            "report", "quote", "letter", "memo", "other"]},
+                       "layout_from": {"type": "string", "maxLength": 2000},
+                       "customer": {"type": "string", "maxLength": 300},
+                       "remember": {"type": "string", "enum": ["person", "customer"]},
                        "slides": {"type": "string"},
                        "citations": {
                            "type": "array",
@@ -422,15 +443,10 @@ RUNS = {"hourly": "every hour", "daily": "every morning", "weekly": "Monday morn
 WATCH_SPEC = {
     "name": WATCH,
     "description": (
-        "Watch a number for the person and tell them on their Home when it crosses a line "
-        "or moves. It runs by itself as them, on their own access, at the schedule given "
+        "Watch a number for the person and tell them on their Home when it crosses a "
+        "line. It runs by itself as them, on their own access, at the schedule given "
         "(default daily), and the alert offers the why question so the reason is read when "
-        "it fires. Either a measure of the catalogue (plx.sql's measures: its id or name): "
-        "default, tell them when the latest days (default 7) are unusual, 2 spreads or more "
-        "from the usual level of the 12 periods before; move_pct: when it moves by that "
-        "percent or more against the same days just before; above / below: a number the "
-        "measure's value crosses (the only way for a snapshot measure like open or late "
-        "orders; read its value first to propose a line). Or one of their pinned charts "
+        "it fires. The number is a line on one of their pinned charts "
         "(insight: its id, s<n>; a question asked on the page /insights#insight-s<n> is "
         "about that chart): call with insight alone first to see its columns and latest "
         "rows, then with column, op (above/below), value, row (latest: the last row along "
@@ -446,11 +462,6 @@ WATCH_SPEC = {
     "inputSchema": {
         "type": "object", "additionalProperties": False,
         "properties": {
-            "measure": {"type": "string"},
-            "days": {"type": "integer", "minimum": 1, "maximum": 365},
-            "move_pct": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000},
-            "above": {"type": "number"},
-            "below": {"type": "number"},
             "schedule": {"type": "string", "enum": ["hourly", "daily", "weekly"]},
             "insight": {"type": "string", "pattern": "^s[0-9]{1,18}$"},
             "column": {"type": "string", "maxLength": 63},
@@ -467,7 +478,6 @@ WATCH_SPEC = {
     },
 }
 CHART_ONLY = ("insight", "column", "op", "value", "row", "where", "confirmed", "token")
-MEASURE_ONLY = ("measure", "days", "move_pct", "above", "below")
 SHOWN_ROWS = 6     # a pinned chart's last rows shown to choose a line from
 
 
@@ -503,7 +513,7 @@ class AssistantToolsMixin:
     ``template_store`` (``TemplatesMixin``) and ``_prepare_document`` / ``_instruct_guard``
     (``InstructMixin``)."""
 
-    def assistant_tools(self, reader: Any) -> list[Any]:
+    def assistant_tools(self, reader: Any, *, exact_offset: bool = False) -> list[Any]:
         """The reader's assistant tools (``plx.notes``, ``plx.remember``, ``plx.template``,
         ``plx.make_document``, ``plx.read_document``, ``plx.read_web_link``, ...) for the
         Ask; none that cannot be made, and none for a session that is not the person's own
@@ -524,10 +534,21 @@ class AssistantToolsMixin:
         if callable(getattr(self, "_prepare_document", None)):
             out.append(LocalTool(spec=DOCUMENT_SPEC,
                                  call=lambda a: self._document_call(reader, a)))
-        if callable(getattr(self, "_pw_withheld", None)) \
-                and callable(getattr(self, "_instruct_guard", None)):
+        if callable(getattr(self, "_uploads", None)):
+            from . import file_build   # any file, written by the model's own program
+            out.append(LocalTool(spec=file_build.SPEC,
+                                 call=lambda a: file_build.call(self, reader, a)))
+            # any file the person may read, seen as they see it (``file_build.look``)
+            out.append(LocalTool(spec=file_build.LOOK_SPEC,
+                                 call=lambda a: file_build.look(self, reader, a)))
+            # the files the Ask's workspace gives the person (``plx-give``), kept the same
+            # way; reached from the workspace only, never listed to the model
+            out.append(LocalTool(spec=file_build.GIVE_SPEC,
+                                 call=lambda a: file_build.give(self, reader, a),
+                                 shell_only=True))
+        if callable(getattr(self, "_pw_doc_bytes", None)):
             from . import doc_read_tool
-            out.append(doc_read_tool.tool(self, reader))
+            out.append(doc_read_tool.tool(self, reader, exact_offset=exact_offset))
         from . import web_read_tool
         out.append(web_read_tool.tool(self, reader))
         if callable(getattr(self, "quote_tool", None)):
@@ -555,37 +576,25 @@ class AssistantToolsMixin:
     # -- plx.watch_measure --------------------------------------------------------------
 
     def _watch_call(self, reader: Any, args: Mapping[str, Any]) -> Any:
-        """Save and schedule a monitor over one measure for ``reader`` (``insights.
-        measure_watch``): their own saved insight, run as them, its alert on their Home."""
-        from . import insights as ins
-        from .errors import UserFacing
+        """Save and schedule a line on one of ``reader``'s pinned charts (``_watch_chart``):
+        their own saved insight, run as them, its alert on their Home. A catalogue measure
+        is no longer a way in (12-09: the model decides what a term means; the number is a
+        chart of a statement the model wrote): any argument the tool does not take is
+        refused by name, nothing kept."""
         store = self.insight_store()  # type: ignore[attr-defined]
         if store is None:
             return {"not_kept": "Saved insights are not set up on this server."}
+        other = sorted(set(args) - set(WATCH_SPEC["inputSchema"]["properties"]))
+        if other:
+            return {"not_kept": "plx.watch_measure takes no " + ", ".join(other)
+                                + ": watch a line on a pinned chart of the number "
+                                  "(insight: s<n>)"}
         schedule = args.get("schedule") or "daily"
         if schedule not in ("hourly", "daily", "weekly"):
             return {"not_kept": "schedule is hourly, daily or weekly"}
-        chart = [k for k in CHART_ONLY if args.get(k) is not None]
-        if chart or args.get("insight") is not None:
-            if any(args.get(k) is not None for k in MEASURE_ONLY):
-                return {"not_kept": "watch a measure or a pinned chart (insight), not both"}
-            return self._watch_chart(reader, store, args, schedule)
-        if args.get("measure") is None:
-            return {"not_kept": "name a measure, or a pinned chart (insight: s<n>)"}
-        try:
-            spec = ins.measure_watch(args.get("measure"), args.get("days"),
-                                     args.get("move_pct"), args.get("above"),
-                                     args.get("below"))
-            saved = store.save(reader, spec)
-            got = store.set_schedule(reader, saved.id, schedule, "crosses", spec.watch)
-        except UserFacing as why:
-            return {"not_kept": why.message}
-        if got is None:
-            return {"not_kept": "The monitor could not be scheduled."}
-        return {"watching": got.title, "runs": RUNS[schedule],
-                "tells_them": "on their Home when it crosses the line, with the why "
-                              f"question to ask: {got.question}",
-                "definition": spec.about, "open": f"/insights#insight-{got.id}"}
+        if args.get("insight") is None:
+            return {"not_kept": "name a pinned chart (insight: s<n>)"}
+        return self._watch_chart(reader, store, args, schedule)
 
     def _watch_chart(self, reader: Any, store: Any, args: Mapping[str, Any],
                      schedule: str) -> Any:
@@ -932,20 +941,6 @@ class AssistantToolsMixin:
                     break
         return out
 
-    def _learned_text_withheld(self, text: str, guard: Any) -> Optional[str]:
-        withheld_fn = getattr(self, "_pw_withheld", None)
-        if callable(withheld_fn):
-            return withheld_fn(text, guard)
-        from .feedback import _ADDRESS, _UUID, _excluded_address, _excluded_id
-        if guard is None or getattr(guard, "unavailable", "absent"):
-            return ("Templates are paused right now (people exclusion unavailable); "
-                    "nothing was cloned.")
-        if any(_excluded_id(guard, oid.lower()) for oid in _UUID.findall(text)) or any(
-                _excluded_address(guard, a.lower()) for a in _ADDRESS.findall(text)):
-            return ("That template names a person whose data the assistant may not read, "
-                    "so it cannot be cloned here.")
-        return None
-
     def _learned_templates_list(self, reader: Any, *, doc_type: Optional[str],
                                 query: Optional[str]
                                 ) -> tuple[Optional[list[dict[str, Any]]], Optional[str], bool]:
@@ -1158,9 +1153,6 @@ class AssistantToolsMixin:
             text = doc_edit.text_of(out_name, data)
         except doc_edit.Refused:
             return {"refused": dsa.STYLE_REFUSED["unreadable"]}
-        withheld = self._learned_text_withheld(f"{out_name}\n{text}", guard)
-        if withheld:
-            return {"refused": withheld.replace(": edit it in SharePoint.", ".")}
         people = sorted({a.lower() for a in _ADDRESS.findall(text)})
         row = uploads_fn().prepare(
             reader.key, name=out_name, kind=fmt, data=data, target=None, people=people)
@@ -1202,23 +1194,10 @@ class AssistantToolsMixin:
         except rt.TemplateNotFoundError:
             return False
 
-    def _repo_guard(self) -> tuple[Any, Optional[str]]:
-        from . import templates as tp
-        guard_fn = getattr(self, "_instruct_guard", None)
-        if not callable(guard_fn):
-            return None, tp.REFUSED["people_exclusion_unavailable"]
-        guard = guard_fn()
-        if guard is None or getattr(guard, "unavailable", False):
-            return None, tp.REFUSED["people_exclusion_unavailable"]
-        return guard, None
-
     def _repo_templates_list(
         self, *, doc_type: Optional[str], query: Optional[str],
     ) -> tuple[list[dict[str, Any]], Optional[str]]:
         from operating import repo_templates as rt
-        _guard, err = self._repo_guard()
-        if err is not None:
-            return [], err
         rows = rt.list_repo_templates(
             doc_type=doc_type or None,
             query=query or None,
@@ -1248,9 +1227,6 @@ class AssistantToolsMixin:
     def _repo_template_get(self, template_id: str) -> dict[str, Any]:
         from operating import repo_templates as rt
         from . import templates as tp
-        _guard, err = self._repo_guard()
-        if err is not None:
-            return {"refused": err}
         repo_id = self._strip_repo_prefix(template_id)
         try:
             tpl = rt.get_repo_template(repo_id, templates_dir=self._repo_templates_dir())
@@ -1309,20 +1285,6 @@ class AssistantToolsMixin:
             return mask_served(without_doubt_marks(value))
         return value
 
-    @staticmethod
-    def _flatten_strings(value: Any) -> list[str]:
-        out: list[str] = []
-        if isinstance(value, Mapping):
-            for k, v in value.items():
-                out.append(str(k))
-                out.extend(AssistantToolsMixin._flatten_strings(v))
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                out.extend(AssistantToolsMixin._flatten_strings(item))
-        elif value is not None:
-            out.append(str(value))
-        return out
-
     def _repo_template_render(
         self, reader: Any, template_id: str, raw_data: Any, *,
         custom_name: Optional[str] = None,
@@ -1334,9 +1296,6 @@ class AssistantToolsMixin:
         from .feedback import _ADDRESS
         if not template_id:
             return {"refused": "Name template_id (from plx.template action list)."}
-        guard, err = self._repo_guard()
-        if err is not None:
-            return {"refused": err}
         repo_id = self._strip_repo_prefix(template_id)
         try:
             tpl = rt.get_repo_template(repo_id, templates_dir=self._repo_templates_dir())
@@ -1349,10 +1308,6 @@ class AssistantToolsMixin:
         else:
             return {"refused": "data must be an object mapping template fields to values."}
         clean_name = str(self._clean_repo_data(custom_name)).strip() if custom_name else None
-        input_text = "\n".join([clean_name or "", *self._flatten_strings(data)])
-        withheld = self._learned_text_withheld(input_text, guard)
-        if withheld:
-            return {"refused": withheld.replace(": edit it in SharePoint.", ".")}
 
         fmt = str(tpl.get("output_format") or "").lower()
         if fmt == "markdown":
@@ -1362,9 +1317,6 @@ class AssistantToolsMixin:
                 )
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 return {"refused": str(exc)}
-            withheld_out = self._learned_text_withheld(rendered, guard)
-            if withheld_out:
-                return {"refused": withheld_out.replace(": edit it in SharePoint.", ".")}
             return {
                 "source": "repo",
                 "template_id": f"repo:{repo_id}",
@@ -1390,9 +1342,6 @@ class AssistantToolsMixin:
             text = doc_edit.text_of(out_name, xlsx_bytes)
         except doc_edit.Refused:
             return {"refused": "Rendered workbook could not be verified."}
-        withheld_out = self._learned_text_withheld(f"{out_name}\n{text}", guard)
-        if withheld_out:
-            return {"refused": withheld_out.replace(": edit it in SharePoint.", ".")}
         people = sorted({a.lower() for a in _ADDRESS.findall(text)})
         row = uploads_fn().prepare(
             reader.key, name=out_name, kind="xlsx", data=xlsx_bytes, target=None, people=people,
@@ -1442,6 +1391,17 @@ class AssistantToolsMixin:
             if bad:
                 return {"refused": f"Citation {n}: {', '.join(bad)} must be text: send it "
                         "again with each as text."}
+        layout = args.get("layout_from")
+        if layout is not None and (not isinstance(layout, str) or not layout.strip()):
+            return {"refused": "layout_from is house or a document's handle (file:<id>, "
+                    "sharepoint://..., a mail attachment's graph-mail://...#attachment=...)."}
+        if args.get("remember") is not None and (
+                args.get("remember") not in ("person", "customer") or not layout
+                or (args["remember"] == "customer" and not _words(args.get("customer")))):
+            return {"refused": "remember is person or customer (customer needs customer: "
+                    "who the document is for), given with the layout_from they chose."}
+        if layout and not (isinstance(args.get("page"), str) and args["page"].strip()):
+            return self._layout_call(reader, args)
         if isinstance(args.get("page"), str) and args.get("page").strip():
             try:
                 return self._page_document_call(reader, args, kind, guard)
@@ -1466,10 +1426,6 @@ class AssistantToolsMixin:
                     "(Excel) for the chart, or the CSV without it."}
         from operating import instruct_files as files
         placed = files.Placement()   # what the file holds, as its builder made it
-        if kind in ("xlsx", "csv") and files.data_rows(str(args.get("content") or "")) \
-                > files.MAX_ROWS:
-            return {"refused": f"More than {files.MAX_ROWS:,} rows typed into content: put "
-                    "a list of rows in tables (its SELECT; every row is read for the file)."}
         try:
             charts = self._document_charts(reader, args.get("charts"))
             tables, held = self._document_tables(reader, args.get("tables"), kind)
@@ -1502,6 +1458,47 @@ class AssistantToolsMixin:
         return out
 
 
+    def _layout_call(self, reader: Any, args: Mapping[str, Any]) -> Any:
+        """``layout_from`` without a page: the layout the page is to follow
+        (``doc_layout``): the house layout of the purpose with the letterhead, the logo kept
+        and the person's remembered choices, or a document's layout read through its door."""
+        from operator_api import company_logo, doc_layout, report_page as rp
+        state = getattr(self, "state_dir", None)
+        purpose = str(args.get("purpose") or "report").lower()
+        handle = str(args["layout_from"]).strip()
+        if handle == doc_layout.HOUSE:
+            best = doc_layout.house(state, purpose)
+            logo = company_logo.load(state)
+            mine = doc_layout.remembered(getattr(self, "memory", None), reader, purpose,
+                                         _words(args.get("customer")))
+            return {
+                "layout_from": doc_layout.HOUSE, "purpose": purpose,
+                "rows": doc_layout.rows(best.get("units") or ()) if best else [],
+                "letterhead": rp.letterhead_lines(state),
+                "logo": ({"kept": True, "from": (logo["source"] or {}).get("path")}
+                         if logo else {"kept": False}),
+                "remembered": mine if mine else (
+                    "none kept" if mine is not None else "their memory can't be read right "
+                    "now: say so if you ask them"),
+                "note": ("The company's own layout of a " + purpose + ", from the newest one "
+                         "it sent three or more times: follow it and call again with "
+                         "layout_from house and the page." if best else
+                         "No " + purpose + " layout the company sent repeatedly is on "
+                         "record: design it as a careful company document.")
+                + " remembered: what the person chose before (for this customer first)."}
+        try:
+            got = doc_layout.reference(self, reader, handle)
+        except doc_layout.Unopened as why:
+            return why.result
+        # its values and its file name (which may name its own customer) stay here
+        got.pop("_guarded", None)
+        got.pop("name", None)
+        got["note"] = ("Its layout only, never its values. Design the page to match it "
+                       "(structure, fixed words, fonts as far as they print here, where the "
+                       "logo sits: <div data-plx-letterhead></div> gets the company's) and "
+                       "call again with this layout_from and the page.")
+        return got
+
     def _page_document_call(self, reader: Any, args: Mapping[str, Any], kind: str,
                             guard: Any) -> Any:
         """A report page the model designed (``report_page``): checked against the
@@ -1510,7 +1507,8 @@ class AssistantToolsMixin:
         to 1280 x 720 without anything running past the page. A page that breaks a rule is
         refused with every problem named (the model fixes them and calls again)."""
         import datetime as _dt
-        from operator_api import report_files, report_layout as rl, report_page as rp
+        from operator_api import company_logo, doc_layout, report_files, \
+            report_layout as rl, report_page as rp
         from operating import report_pdf
         from operating.doc_house import _clean_words
         from . import ask_refs, doc_tables
@@ -1530,6 +1528,8 @@ class AssistantToolsMixin:
                     "language with one <section data-plx-slide> per slide (1280 x 720 px), "
                     "designed as slides; or make the page as pdf or docx."}
         name = _words(args.get("name")) or "Report"
+        layout = str(args.get("layout_from") or "").strip()
+        ref_name = "the company's house layout"
 
         def read_all(statement: str) -> Mapping[str, Any]:
             try:
@@ -1560,9 +1560,20 @@ class AssistantToolsMixin:
             root, out = rp.fill(args["page"], sources, found=found, clean=cleaned, today=today,
                                 typed=typed,
                                 letterhead=rp.letterhead_lines(getattr(self, "state_dir", None)),
+                                logo=company_logo.load(getattr(self, "state_dir", None)),
                                 internal=purpose not in ("quote", "letter"),
                                 dated=purpose in ("quote", "letter"))
             problems += out.problems
+            if layout != doc_layout.HOUSE and layout:
+                # a page made after another document: none of that document's own values
+                # typed on it (read again now, through its door, as on every call)
+                try:
+                    ref = doc_layout.reference(self, reader, layout)
+                    guarded, ref_name = ref["_guarded"], str(ref.get("name") or layout)
+                except doc_layout.Unopened as why:
+                    return {"refused": "The layout_from document can't be read now ("
+                            + str(why) + "): nothing was made."}
+                problems += doc_layout.copied(args["page"] + slides_raw, guarded, seen)
             slides_root = None
             if slides_raw.strip():
                 styles = "".join(re.findall(r"<style[^>]*>.*?</style>", args["page"], re.S | re.I))
@@ -1609,6 +1620,15 @@ class AssistantToolsMixin:
         if doc.kind != kind:
             out_d["made_as"] = (f"The {kind} could not be made on this server, so it was made "
                                 f"as {doc.kind}: say so.")
+        if args.get("remember") and layout:
+            customer = _words(args.get("customer")) if args["remember"] == "customer" else ""
+            kept_id = doc_layout.remember(
+                getattr(self, "memory", None), reader, purpose=purpose, customer=customer,
+                handle=layout, name=ref_name)
+            out_d["remembered"] = (
+                f"Kept: their {purpose}s" + (f" for {customer}" if customer else "")
+                + " follow this layout from now on." if kept_id else
+                "Not kept: their memory could not keep this choice here; say so.")
         return out_d
 
     def _document_tables(self, reader: Any, raw: Any, kind: str
@@ -1658,14 +1678,13 @@ class AssistantToolsMixin:
         """The charts a document asks for, each drawn from the rows of its statement read
         again now as ``reader`` (their door; ``insights.read_sql``), never from numbers the
         model wrote. One that cannot be read or drawn refuses the document with why."""
-        from operating.instruct_files import MAX_DOC_CHARTS
         from . import charts as ch
         from .errors import UserFacing
         from .insights import read_sql
         if raw is None:
             return []
-        if not isinstance(raw, list) or len(raw) > MAX_DOC_CHARTS:
-            raise UserFacing("chart", f"A document holds up to {MAX_DOC_CHARTS} charts.", 422)
+        if not isinstance(raw, list):
+            raise UserFacing("chart", "charts is a list of charts.", 422)
         out = []
         for n, item in enumerate(raw, 1):
             spec = ch.parse(item)
@@ -1683,6 +1702,13 @@ class AssistantToolsMixin:
         return out
 
 
+def _bare(value: Any) -> Any:
+    """A string the output firewall wrapped (``injection_guard``: an ``untrusted_text``
+    envelope) as its text; any other value as it is."""
+    from operating.injection_guard import is_envelope
+    return value["untrusted_text"] if is_envelope(value) else value
+
+
 def documents(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     """The files the session made (``plx.make_document`` results, and the edited copy a
     ``plx.edit_document`` kept, in order, each once): name, kind, size and download link,
@@ -1691,13 +1717,42 @@ def documents(events: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     made again under the same name and kind (the session's revision of it)."""
     from .simple_ask import _parsed
     out: list[dict[str, Any]] = []
+    built: set[str] = set()   # the download links plx.build_file kept
     for event in events:
         name = str(event.get("name") or "").split("__")[-1].replace(".", "_")
         if event.get("type") != "tool_call" or event.get("is_error") \
                 or name not in (DOCUMENT.replace(".", "_"), EDITED.replace(".", "_"),
-                                TEMPLATE.replace(".", "_"), "plx_quote"):
+                                TEMPLATE.replace(".", "_"), "plx_quote", "plx_build_file",
+                                "plx_shell"):
             continue
         result = _parsed(event.get("result"))
+        # the files a program made and the person keeps; the files the workspace gave them
+        # (``plx-give``: a plx.shell command's ``kept``, the same keeping)
+        if name in ("plx_build_file", "plx_shell"):
+            for item in (result.get("kept") or () if isinstance(result, Mapping) else ()):
+                if not isinstance(item, Mapping):
+                    continue
+                # a host tool's strings reach the run as the firewall's envelopes (the
+                # workspace's result): the app's own words, read back bare
+                item = {k: _bare(v) for k, v in item.items()}
+                url = item.get("download_url")
+                if isinstance(url, str) and url.startswith("/api/instruct/files/f_"):
+                    # a new version (of a file given, or built again under its name) takes
+                    # the older one's place; the older file itself is kept
+                    older = str(item.get("version_of") or "")
+                    older = f"/api/instruct/files/{older[len('file:'):]}" \
+                        if older.startswith("file:f_") else None
+                    shown = str(item.get("name") or "File")[:200]
+                    out = [d for d in out if d["download_url"] not in (url, older)
+                           and not (d["name"] == shown and d["download_url"] in built)]
+                    built.add(url)
+                    out.append({"name": shown,
+                                "kind": str(item.get("kind") or "bin")[:12],
+                                "size": int(item.get("size") or 0), "download_url": url,
+                                "changes": [],
+                                **({"artifact_url": item["artifact_url"]}
+                                   if item.get("artifact_url") else {})})
+            continue
         if name == "plx_quote":   # a finished quote's customer document (``quote_api``)
             result = result.get("document") if isinstance(result, Mapping) else None
         changes: list[dict[str, str]] = []

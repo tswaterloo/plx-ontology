@@ -545,12 +545,9 @@ class _PathsMixin:
         marks = set(link.get("markings", ()))
         for end in ("from", "to"):
             marks |= set(types.get(link[end], {}).get("markings", ()))
-        names = self._pair_wheres(lb)
-        for tid, spec in types.items():
-            for prop in spec.get("properties", ()):
-                if any(f"{tid}.{prop['name']}@{s['binding']}" in names
-                       for s in prop.get("sources", ())):
-                    marks |= set(prop.get("markings", ()))
+        by_where = _schema_index(self.base.schema)[1]
+        for where in self._pair_wheres(lb):
+            marks |= by_where.get(where, frozenset())
         return marks
 
     def _binding(self, bid: str | None) -> tuple[str, Mapping[str, Any]] | None:
@@ -605,13 +602,7 @@ class _PathsMixin:
         that read a link binding's key paths (``side``: ``from_binding`` or
         ``to_binding`` only)."""
         if self._where_index is None:
-            index: dict[tuple[str, str], list[str]] = {}
-            for tid, spec in self.base.schema.object_types.items():
-                for prop in spec.get("properties", ()):
-                    for source in prop.get("sources", ()):
-                        index.setdefault((source["binding"], source["path"]), []).append(
-                            f"{tid}.{prop['name']}@{source['binding']}")
-            self._where_index = {k: tuple(v) for k, v in index.items()}
+            self._where_index = _schema_index(self.base.schema)[0]
         out: set[str] = set()
         pairs = [(lb.get("from_binding"), p["from"], lb.get("to_binding"), p["to"])
                  for p in lb.get("pairs", ())]
@@ -621,3 +612,34 @@ class _PathsMixin:
             if side in (None, "to_binding"):
                 out.update(self._where_index.get((tb, tp), ()))
         return out
+
+
+# One schema-wide index per schema (a tools instance is made per call; the schema is the
+# same object across them): rebuilding it per instance and scanning every property per link
+# was most of plx.process's CPU (tests.test_packaging_oracle_count, 12-11: 260 of 309 s).
+_INDEXES: "dict[int, tuple[Any, tuple[Any, Any]]]" = {}
+_INDEXES_MAX = 8
+
+
+def _schema_index(schema: Any) -> "tuple[dict[tuple[str, str], tuple[str, ...]], dict[str, frozenset[str]]]":
+    """(``(binding, path)`` -> the build-report ``where`` names of the properties reading
+    it, ``where`` name -> that property's markings) for ``schema``, built once per schema
+    object (held with the schema itself, so an id is never reused for another)."""
+    held = _INDEXES.get(id(schema))
+    if held is not None and held[0] is schema:
+        return held[1]
+    index: dict[tuple[str, str], list[str]] = {}
+    marks: dict[str, frozenset[str]] = {}
+    for tid, spec in schema.object_types.items():
+        for prop in spec.get("properties", ()):
+            prop_marks = frozenset(prop.get("markings", ()))
+            for source in prop.get("sources", ()):
+                where = f"{tid}.{prop['name']}@{source['binding']}"
+                index.setdefault((source["binding"], source["path"]), []).append(where)
+                marks[where] = marks.get(where, frozenset()) | prop_marks
+    built = ({k: tuple(v) for k, v in index.items()}, marks)
+    if len(_INDEXES) >= _INDEXES_MAX:
+        _INDEXES.pop(next(iter(_INDEXES)))
+    _INDEXES[id(schema)] = (schema, built)
+    return built
+

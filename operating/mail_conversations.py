@@ -27,6 +27,8 @@ Ends with the CTE ``named``: one row per conversation waiting or unknown (``repl
 with the customer, the latest message's time, ask and mailboxes (``people``)."""
 from __future__ import annotations
 
+from typing import Any, Sequence
+
 _SQL = r"""ours AS (SELECT DISTINCT lower(split_part(email, '@', 2)) AS d FROM staff WHERE email LIKE '%@%'),
 fx AS MATERIALIZED (SELECT f.handle, f.kind, f.summary FROM comms_findings f WHERE f.said_at >= now() - interval '31 days' AND f.kind IN ('request', 'complaint')),
 cp AS MATERIALIZED (SELECT c.mailbox, c.thread, nullif(c.message_id, '') AS message_id, c.handle, c.sender, c.sender_domain, c.received_at, c.customers, c.subject, c.is_bulk, c.bulk_sender, c.owner_replied_at FROM email_copies c WHERE c.thread IS NOT NULL AND c.received_at >= now() - interval '30 days'),
@@ -46,3 +48,55 @@ def customer_conversations_sql() -> str:
     """The CTE list a statement writes after ``WITH`` (``{customer_conversations}``), ending
     in ``named``."""
     return _SQL
+
+
+
+def conversation_of(conn: Any, relation: str, handle: str, own: Sequence[str]) -> list[tuple]:
+    """ONE message's conversation, by the same rule as ``customer_conversations_sql``: its
+    mailbox's thread and every thread that shares a Message-ID with a thread reached (a fixed
+    point, any chain length), read from ``relation`` (an email view; a reader's guarded one
+    admits only their rows). Each round is two indexed lookups (``thread = ANY``, ``message_id
+    = ANY``): a join of the guarded view with itself defeats its indexes (60 s on 3.3M rows).
+
+    Returns one row per message (``message_id``, else the copy's own handle), oldest first:
+    ``(handle, at, sender, to, cc, subject, said, attachments, mailbox, is_cited)``; the cited
+    copy for the cited message, else a copy in one of ``own`` (the reader's mailboxes), else
+    the one in the cited copy's mailbox, first.
+    Empty when ``relation`` does not hold the cited handle (or a newer version of its copy)."""
+    base = handle.split("@", 1)[0]
+    cited = conn.execute(
+        f"SELECT handle, thread, nullif(message_id, '') FROM {relation} WHERE handle = %(h)s "
+        f"OR (handle >= %(b_at)s AND handle < %(b_hi)s) ORDER BY (handle = %(h)s) DESC, handle DESC "
+        f"LIMIT 1", {"h": handle, "b_at": base + "@", "b_hi": base + "A"}).fetchone()
+    if cited is None:
+        return []
+    cited_handle, thread, message = cited
+    cited_box = conn.execute(f"SELECT mailbox FROM {relation} WHERE handle = %(c)s LIMIT 1",
+                             {"c": cited_handle}).fetchone()
+    threads: set[str] = set()
+    ids: set[str] = set()
+    next_threads = {thread} if thread else set()
+    next_ids = {message} if message else set()
+    while next_threads or next_ids:
+        threads |= next_threads
+        if next_threads:
+            next_ids |= {r[0] for r in conn.execute(
+                f"SELECT DISTINCT message_id FROM {relation} WHERE thread = ANY(%(t)s) "
+                "AND nullif(message_id, '') IS NOT NULL", {"t": sorted(next_threads)})}
+        next_ids -= ids
+        ids |= next_ids
+        next_threads = ({r[0] for r in conn.execute(
+            f"SELECT DISTINCT thread FROM {relation} WHERE message_id = ANY(%(m)s) "
+            "AND thread IS NOT NULL", {"m": sorted(next_ids)})} if next_ids else set()) - threads
+        next_ids = set()
+    key = "coalesce(nullif(message_id, ''), handle)"
+    return conn.execute(
+        f"SELECT * FROM (SELECT DISTINCT ON ({key}) handle, coalesce(sent_at, received_at) AS at, "
+        f"sender, to_addresses, cc_addresses, subject, said, attachments, mailbox, "
+        f"{key} = %(ck)s AS is_cited FROM {relation} "
+        f"WHERE thread = ANY(%(t)s) OR handle = %(c)s "
+        f"ORDER BY {key}, (handle = %(c)s) DESC, (mailbox = ANY(%(own)s)) DESC, "
+        f"(mailbox = %(cm)s) DESC, handle) x "
+        f"ORDER BY at NULLS FIRST, handle",
+        {"t": sorted(threads), "c": cited_handle, "ck": message or cited_handle,
+         "own": list(own), "cm": cited_box[0] if cited_box else None}).fetchall()

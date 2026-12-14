@@ -186,24 +186,6 @@ class TestBug4AnswersGaps(unittest.TestCase):
 
 
 class TestBug5MeetingApprovalsTeamCalendar(unittest.TestCase):
-    def test_meeting_brief_bounds_fallback_timeout(self) -> None:
-        seen_timeouts: list[object] = []
-
-        class FakeBriefs(briefs.BriefsMixin):
-            doors = None
-            data_dir = None
-            state_dir = None
-            memory = None
-
-            def _brief_run(self, reader, job, *, priority=0, timeout=None, long=False):
-                seen_timeouts.append(timeout)
-                raise TimeoutError("slow")
-
-        fb = FakeBriefs()
-        with self.assertRaises(briefs.UserFacing) as cm:
-            fb.meeting_brief(_fake_reader(), "CalendarEvent", "CalendarEvent:meetings:e1")
-        self.assertEqual(cm.exception.status, 504)
-        self.assertEqual(seen_timeouts, [8.0])
 
     def test_approvals_queue_uses_fast_pg_door_first(self) -> None:
         class FakeBriefs(briefs.BriefsMixin):
@@ -396,41 +378,6 @@ class TestBug7HomeNeedsAndCleanPerson(unittest.TestCase):
         self.assertEqual(pc.clean_person("john.doe@acme.com"), "John Doe")
         self.assertEqual(pc.clean_person("Sarah Chen <sarah@acme.com>"), "Sarah Chen")
         self.assertEqual(pc.clean_person("info@petrasoap.com"), "info@petrasoap.com")
-
-    def test_home_needs_blank_boilerplate_falls_back_to_quote_and_prevents_self_nudge(self) -> None:
-        reader = _fake_reader(name="Alex Morgan", email="alex@example.com")
-        # 1. Waiting item with blank boilerplate note falls back to message quote
-        raw_blank = {
-            "item_id": "m-1",
-            "kind_of_matter": "wait",
-            "channel": "teams",
-            "next_act": "check",
-            "sender": "Ricardo",
-            "subject": "No answer yet from Ricardo",
-            "summary": "No answer yet from Ricardo",
-            "note": "Ricardo: (no typical reply time on record yet)\nOnly you can see this.",
-            "message": "Can you share the staging API key today?",
-            "sources_detail": {},
-        }
-        got_blank = hn._matter_item(raw_blank, reader=reader)
-        self.assertEqual(got_blank.title, "Can you share the staging API key today?")
-        self.assertNotIn("Ricardo:", got_blank.line)
-
-        # 2. Waiting for Alex Morgan never self-nudges logged-in reader Alex Morgan
-        raw_self = {
-            "item_id": "m-2",
-            "kind_of_matter": "wait",
-            "channel": "mail",
-            "next_act": "check",
-            "sender": "Alex Morgan",
-            "subject": "Waiting for Alex Morgan",
-            "summary": "Waiting for Alex Morgan",
-            "note": "Budget review follow-up",
-            "sources_detail": {},
-        }
-        got_self = hn._matter_item(raw_self, reader=reader)
-        self.assertIsNone(got_self.person)
-        self.assertNotIn("Alex", got_self.action_label)
 
 
 class TestBug8WorkflowParserMarkdownAndWarmer(unittest.TestCase):

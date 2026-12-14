@@ -279,6 +279,29 @@ describe("Track O4-FE: Clean 6-item sidebar, sidebar pins, Cmd+K Workspaces, and
     expect(window.location.search).toBe("");
   });
 
+  it("the sidebar's Ask starts a new chat while on Ask, and opens Ask as left from any other page (owner 12-09)", async () => {
+    window.history.replaceState(null, "", "/ask?c=abc123");
+    nav.path = "/ask";
+    nav.search = "c=abc123";
+    const { unmount } = render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    const nav1 = await screen.findByRole("navigation", { name: "Workbench" });
+    expect(within(nav1).getByRole("link", { name: /^Ask$/ })).toHaveAttribute("href", "/ask?new=1");
+    unmount();
+    nav.path = "/insights";
+    nav.search = "";
+    render(
+      <WShell>
+        <div>Body</div>
+      </WShell>,
+    );
+    const nav2 = await screen.findByRole("navigation", { name: "Workbench" });
+    expect(within(nav2).getByRole("link", { name: /^Ask$/ })).toHaveAttribute("href", "/ask");
+  });
+
   it("does not open search on a plain Ask address", async () => {
     window.history.replaceState(null, "", "/ask");
     nav.path = "/ask";

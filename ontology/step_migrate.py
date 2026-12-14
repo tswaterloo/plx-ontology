@@ -3386,14 +3386,11 @@ def build_from_state(the_plan: Mapping[str, Any], new: Any, state: Path, out: Pa
     kept readings of captured files (a file is never read again when a reading is kept)."""
     import os
     import tempfile
-    from integrations.captured_text import kept_readings
-    from integrations.kept_members import kept_members
     from ontology import build_budget, project
     from ontology.delta import _internal_domains
-    from ontology.project_incremental import MEMBERS, READINGS
     from operating import build_steps
     from operating.host import state_captures
-    from ontology.schema_migrate import served_families
+    from ontology.schema_migrate import open_projection_stores, served_families
     from operating.pg.ontology_migrate import delta_mark
 
     why_people = build_budget.people_guard()
@@ -3403,7 +3400,6 @@ def build_from_state(the_plan: Mapping[str, Any], new: Any, state: Path, out: Pa
         preflight_resources(out, dsn)
 
     mark = delta_mark(dsn)   # before the snapshot: anything later is queued at the apply
-    projection = state / "projection"
     with contextlib.ExitStack() as stack:
         sources = state_captures(state, stack, internal_domains=_internal_domains(os.environ))
         never = require_state_sources(the_plan["steps"]["run"], new, sources,
@@ -3411,8 +3407,7 @@ def build_from_state(the_plan: Mapping[str, Any], new: Any, state: Path, out: Pa
         unopened = open_snapshots(sources)
         blobs = [s.blobs for s in sources.values()
                  if isinstance(getattr(s, "blobs", None), (str, Path))]
-        stack.enter_context(kept_readings(projection / READINGS))
-        stack.enter_context(kept_members(projection / MEMBERS, blobs))
+        open_projection_stores(stack, state, blobs)
         tmp = scratch or Path(stack.enter_context(tempfile.TemporaryDirectory(
             prefix=".step-migrate-", dir=out.parent)))
         steps = build_steps.post_project(state, tenant, scratch=tmp)

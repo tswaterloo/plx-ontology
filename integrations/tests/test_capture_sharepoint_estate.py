@@ -1714,6 +1714,18 @@ class EstateCliTests(unittest.TestCase):
         self.assertEqual(drive.calls, [])
 
 
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
+
+
 if __name__ == "__main__":
     unittest.main()
 

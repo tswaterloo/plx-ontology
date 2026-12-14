@@ -22,6 +22,7 @@ stripped), not a quote: a quote is read through ``plx.read`` from the cited sour
 from __future__ import annotations
 
 import concurrent.futures as cf
+import contextlib
 import datetime as dt
 import json
 import os
@@ -338,7 +339,12 @@ def search(understanding: Any, actor: Any, *, k: int = 20,
                     raise _NoVectors()
                 return rt.dense(c, scope, vectors, model, n,
                                 ef_search=weights.dense_ef_search,
-                                timeout_ms=DENSE_TIMEOUT_MS)
+                                timeout_ms=DENSE_TIMEOUT_MS,
+                                # a connection of its own per partition walk, closed
+                                # after it: never kept idle in this process's pool, so
+                                # the walks hold at most their host-wide slots
+                                # (``retrievers.WalkSlots``)
+                                lend=lambda: contextlib.closing(connect(target)))
             jobs["dense"] = dense_job
         older: dict[str, Any] = {}
         if oldmail_leg.enabled():

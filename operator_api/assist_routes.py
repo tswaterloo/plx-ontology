@@ -158,68 +158,7 @@ def _names_of(backend: Any) -> Optional[Callable[[Any], Mapping[str, str]]]:
 
 
 _MC_APPROVAL_AUTOPILOTS = frozenset({"job_approval", "approval_request", "mc_approval_pending"})
-_MC_APPROVAL_SPAM_RE = re.compile(
-    r"(?:\bmerge\s+approval\s+for\b"
-    r"|\bstage\s+task-\d+\b"
-    r"|\bvia\s+chief\s+of\s+staff\s*:\s*get\s+everything\s+merged\b"
-    r"|\bget\s+everything\s+merged\b"
-    r"|\bmerge[- ]gate\b"
-    r"|\bpr\s+merge[- ]class\b"
-    r"|\bautomated\s+ci\s+approval\b)",
-    re.IGNORECASE,
-)
-_TASK_ID_RE = re.compile(r"\b(TASK-\d+)\b", re.IGNORECASE)
 _SUBJECT_PREFIX_RE = re.compile(r"^(?:(?:re|fw|fwd)\s*:\s*)+", re.IGNORECASE)
-_WORKFLOWS_BOT_SENDER_RE = re.compile(
-    r"^(?:workflows(?:\s*\(power\s+automate\))?|power\s+automate|microsoft\s+power\s+automate|"
-    r"microsoft\s+flow|teams\s+workflows?)$",
-    re.IGNORECASE,
-)
-_WORKFLOWS_FLOW_NOISE_RE = re.compile(
-    r"(?:\bdisabled\s+one\s+of\s+your\s+flows\b|"
-    r"\bpower\s+automate\s+(?:disabled|suspended|failed|turned\s+off)\b|"
-    r"\bmicrosoft\s+flow\s+(?:disabled|suspended|failed|turned\s+off)\b)",
-    re.IGNORECASE,
-)
-_WORKFLOWS_BOT_TEXT_RE = re.compile(
-    r"(?:\bworkflows\s+bot\b|\bpower\s+automate\s+(?:escalation|alert|notification|flow|disabled)\b|"
-    r"\bdisabled\s+one\s+of\s+your\s+flows\b|"
-    r"\bcard\s+sent\s+by\s+workflows\b|\bautomated\s+escalation\s+from\s+workflows\b)",
-    re.IGNORECASE,
-)
-_WORKFLOWS_ACTIONABLE_ALERT_RE = re.compile(
-    r"(?:\boverdue\b|\bpast\s+due\b|\bdue\s+\d{4}-\d{2}-\d{2}\b|\bcalibrat\w*\b|"
-    r"\bviscosity\b|\breplace(?:ment)?\b|\bre-?test\w*\b|\binspection\b|"
-    r"\bqc\s+hold\b|\bquality\s+hold\b|\blot\s+[A-Z0-9-]+\b|\bbatch\s+[A-Z0-9-]+\b|"
-    r"\bexpir(?:ing|ed)\b|\bmaintenance\b|\bcomplete\s+and\s+log\b|\baction\s+required\b|"
-    r"\bpurchase\s+order\b|\bsales\s+order\b|\bshipment\b|\binvoice\b)",
-    re.IGNORECASE,
-)
-_NOOP_MATTER_RE = re.compile(
-    r"(?:\bno\s+reply\s+(?:is\s+)?(?:needed|required|necessary|wanted)\b"
-    r"|\bso\s+no\s+reply\b"
-    r"|\bno\s+(?:action|response)\s+(?:is\s+)?(?:needed|required|necessary)\b"
-    r"|\bnothing\s+to\s+do\b|\bfyi\s+only\b)",
-    re.IGNORECASE,
-)
-_WITHHELD_PRIVATE_RE = re.compile(
-    r"(?:\bdetails\s+withheld(?:\s+as\s+(?:private|hr-related|confidential|personal))?\b"
-    r"|^personal\s+(?:staff|tax|hr|medical|payroll)\s+(?:matter|filing|message)\b)",
-    re.IGNORECASE,
-)
-_UNSOLICITED_SPAM_RE = re.compile(
-    r"(?:\bunsolicited\s+(?:offer|sales|outreach|pitch|email)\b"
-    r"|\b40hq\s+ocean\s+rate\s+list\b"
-    r"|\b(?:add(?:ed)?|join)\s+(?:to\s+)?(?:the\s+)?\d{4}\s+rfq\s+bid\s+distribution\s+list\b"
-    r"|\bcold\s+(?:sales|outreach|pitch)\b)",
-    re.IGNORECASE,
-)
-_CALENDAR_INVITE_RE = re.compile(
-    r"^(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|"
-    r"updated\s+invitation|meeting\s+invite)\s*:",
-    re.IGNORECASE,
-)
-_WAIT_PREFIX_RE = re.compile(r"^(?:no\s+answer\s+yet\s+from|waiting\s+on)\s+[^:.\n]+[:.\s-]*", re.IGNORECASE)
 
 
 def _norm_subject_key(text: Any) -> str:
@@ -227,95 +166,10 @@ def _norm_subject_key(text: Any) -> str:
     return " ".join(cleaned.lower().split())
 
 
-def _is_automated_bot_or_noop_matter(item: Any) -> bool:
-    """True for automated Workflows/Power Automate bot escalations, withheld private/HR
-    placeholders, unsolicited cold-sales/rate-list noise, planned ``next_act == 'nothing'``
-    matters, explicit no-reply/no-op items with no draft/todos/options, or empty-draft
-    calendar invite/RSVP noise."""
-    if isinstance(item, Mapping):
-        sender = str(item.get("sender") or "").strip()
-        subject = str(item.get("subject") or "").strip()
-        summary = str(item.get("summary") or "").strip()
-        note = str(item.get("note") or "").strip()
-        message = str(item.get("message") or "").strip()
-        ask = str(item.get("ask") or "").strip()
-        plan_status = str(item.get("plan_status") or "").strip().lower()
-        plan_reason = str(item.get("plan_reason") or "").strip()
-        next_act = str(item.get("next_act") or "").strip().lower()
-        body = str(item.get("body") or "").strip()
-        todos = item.get("todos") or ()
-        options = item.get("options") or ()
-    else:
-        sender = str(getattr(item, "sender", "") or "").strip()
-        subject = str(getattr(item, "subject", "") or "").strip()
-        summary = str(getattr(item, "summary", "") or "").strip()
-        note = str(getattr(item, "note", "") or "").strip()
-        message = str(getattr(item, "message", "") or "").strip()
-        ask = str(getattr(item, "ask", "") or "").strip()
-        plan_status = str(getattr(item, "plan_status", "") or "").strip().lower()
-        plan_reason = str(getattr(item, "plan_reason", "") or "").strip()
-        next_act = str(getattr(item, "next_act", "") or "").strip().lower()
-        body = str(getattr(item, "body", "") or "").strip()
-        todos = getattr(item, "todos", ()) or ()
-        options = getattr(item, "options", ()) or ()
-
-    combined_bot = " ".join(x for x in (subject, summary, note, message[:500]) if x)
-    if combined_bot and _WORKFLOWS_FLOW_NOISE_RE.search(combined_bot):
-        return True
-    is_workflow_bot = bool(
-        (sender and _WORKFLOWS_BOT_SENDER_RE.match(sender))
-        or (combined_bot and _WORKFLOWS_BOT_TEXT_RE.search(combined_bot))
-    )
-    if is_workflow_bot:
-        # Preserve genuine operational alerts dispatched via Teams Workflows / Power Automate
-        # (e.g., QA/QC calibration or equipment overdue alerts assigned to a staff member),
-        # while still dropping flow-lifecycle noise, empty cards, and explicit no-op notices.
-        if not combined_bot or _NOOP_MATTER_RE.search(combined_bot):
-            return True
-        if plan_status == "planned" and next_act == "nothing" and not ask:
-            return True
-        if not _WORKFLOWS_ACTIONABLE_ALERT_RE.search(combined_bot):
-            return True
-
-    # Withheld private/personal/HR placeholder matters carry no usable content for Assist
-    # and should never sit at the top of a staff member's operational work list.
-    for text in (subject, summary, note):
-        if text and _WITHHELD_PRIVATE_RE.search(text):
-            return True
-
-    if not body and not options and plan_status != "stale":    # stale: its draft is withheld, not empty
-        if not summary and subject.lower() in ("", "prepared for you:", "prepared for you"):
-            return True
-        if summary and _NOOP_MATTER_RE.search(summary):
-            return True
-
-    has_actionable = bool(body or todos or options) or plan_status == "stale"
-    if not has_actionable:
-        if plan_status == "planned" and next_act == "nothing" and not ask:
-            return True
-        for text in (subject, summary, note):
-            if text and _UNSOLICITED_SPAM_RE.search(text):
-                return True
-        for text in (summary, note, ask, plan_reason):
-            if text and _NOOP_MATTER_RE.search(text):
-                return True
-        if (subject and _CALENDAR_INVITE_RE.match(subject)) or (summary and _CALENDAR_INVITE_RE.match(summary)):
-            return True
-    return False
-
-
-def is_automation_notice(card: Any) -> bool:
-    """A prepared card made from an automation notice (our own alarm mail among them): never a
-    person's ask, so on neither Assist's nor Home's Needs you (one definition for both)."""
-    from operating.assist_readings import is_automated_system_alert
-    return is_automated_system_alert(sender=card.sender, subject=card.subject, summary=card.summary,
-                                     note=card.note, message=card.message)
-
-
 def _is_mc_approval_spam(item: Any) -> bool:
-    """True when a raw matter dict or ``AutopilotPrepared`` card is a Mission Control
-    approval, merge-gate, or automated CI approval item that should stay out of the
-    default human queue unless explicitly requested."""
+    """True when a raw matter dict or ``AutopilotPrepared`` card is a Mission Control approval
+    (by its kind, its autopilot or its MCApproval source: keys, never words in its text), kept
+    out of the default list unless requested (owner 11-24: MC approvals stay in MC)."""
     if isinstance(item, Mapping):
         if str(item.get("kind_of_matter") or "").strip().lower() == "approval":
             return True
@@ -326,26 +180,11 @@ def _is_mc_approval_spam(item: Any) -> bool:
             return True
         if str(detail.get("approval") or "").startswith("MCApproval:"):
             return True
-        fields = (
-            item.get("subject"), item.get("summary"), item.get("note"),
-            item.get("message"), item.get("sender"),
-        )
-    else:
-        if str(getattr(item, "autopilot", "") or "").strip().lower() in _MC_APPROVAL_AUTOPILOTS:
-            return True
-        fields = (
-            getattr(item, "subject", ""),
-            getattr(item, "summary", ""),
-            getattr(item, "note", ""),
-            getattr(item, "message", ""),
-            getattr(item, "sender", ""),
-        )
-    combined = " ".join(str(f or "") for f in fields if f)
-    return bool(combined and _MC_APPROVAL_SPAM_RE.search(combined))
+        return False
+    return str(getattr(item, "autopilot", "") or "").strip().lower() in _MC_APPROVAL_AUTOPILOTS
 
 
 _TEAMS_THREAD_IN_HANDLE_RE = re.compile(r"(?:teams-(?:chat|channel)://)([^/@]+)", re.IGNORECASE)
-_PREPARED_PREFIX_RE = re.compile(r"^prepared\s+for\s+you\s*:\s*", re.IGNORECASE)
 
 
 def _thread_keys_from_handles(handles: Iterable[Any], subject_key: Any = None) -> set[str]:
@@ -415,242 +254,46 @@ def _queue_item_thread_keys(state: Any, item_ids: Sequence[str]) -> dict[str, se
     return out
 
 
-def _active_prepared_job_texts(backend: Any, reader: Any) -> list[str]:
-    """Return normalized request/piece texts for this reader's active Assist jobs (either
-    currently queued/running or holding an undecided prepared piece) so ``/api/autopilot/drafts``
-    does not duplicate a request that already appears in Assist's 'Ready for you' / 'Working'
-    queues."""
-    jobs_fn = getattr(backend, "assist_jobs", None)
-    if not callable(jobs_fn):
-        return []
-    try:
-        res = jobs_fn(reader)
-    except Exception:  # noqa: BLE001 - best-effort dedupe against active jobs
-        return []
-    raw_jobs = (
-        res.get("jobs") if isinstance(res, Mapping) else getattr(res, "jobs", ())
-    ) or ()
-    texts: list[str] = []
-    for job in raw_jobs:
-        status = str(
-            (job.get("status") if isinstance(job, Mapping) else getattr(job, "status", "")) or ""
-        ).strip().lower()
-        pieces = (job.get("pieces") if isinstance(job, Mapping) else getattr(job, "pieces", ())) or ()
-        has_undecided_prepared = any(
-            str((p.get("status") if isinstance(p, Mapping) else getattr(p, "status", "")) or "").lower() == "prepared"
-            and not (p.get("decision") if isinstance(p, Mapping) else getattr(p, "decision", None))
-            for p in pieces
-        )
-        if status not in ("queued", "running") and not has_undecided_prepared:
-            continue
-        req_text = str(
-            (job.get("request") if isinstance(job, Mapping) else getattr(job, "request", "")) or ""
-        ).strip()
-        piece_titles = [
-            str((p.get("title") if isinstance(p, Mapping) else getattr(p, "title", "")) or "").strip()
-            for p in pieces
-        ]
-        combined = " ".join(x for x in (req_text, *piece_titles) if x).strip()
-        if combined:
-            texts.append(combined)
-    return texts
-
-
-def _sender_matches(a: str, b: str) -> bool:
-    sa = (a or "").strip().lower()
-    sb = (b or "").strip().lower()
-    if not sa or not sb:
-        return False
-    if sa == sb:
-        return True
-    la = sa.split("@", 1)[0].split()[0]
-    lb = sb.split("@", 1)[0].split()[0]
-    return bool(la and lb and len(la) >= 3 and la == lb)
-
-
-def _item_matches_job_text(item: m.AutopilotPrepared, job_texts: Sequence[str]) -> bool:
-    if not job_texts or getattr(item, "jobs", None):
-        return False
-    from .home_needs import _same_event_overlap
-    subj = _PREPARED_PREFIX_RE.sub("", str(item.subject or "")).strip()
-    summ = _PREPARED_PREFIX_RE.sub("", str(item.summary or "")).strip()
-    item_text = " ".join(x for x in (subj, summ, str(item.note or "")) if x).strip()
-    if not item_text:
-        return False
-    subj_low = " ".join(subj.lower().split())
-    summ_low = " ".join(summ.lower().split())
-    for jt in job_texts:
-        jt_low = " ".join(jt.lower().split())
-        if len(subj_low) >= 24 and subj_low in jt_low:
-            return True
-        if len(summ_low) >= 24 and summ_low in jt_low:
-            return True
-        if _same_event_overlap(item_text, jt):
-            return True
-    return False
-
-
 def _dedupe_prepared_items(
     items: Sequence[m.AutopilotPrepared],
     *,
     item_thread_keys: Optional[Mapping[str, set[str]]] = None,
-    active_job_texts: Sequence[str] = (),
 ) -> list[m.AutopilotPrepared]:
-    """Deduplicate identical titles/subjects, repeated ``TASK-NNNN`` items, and duplicate
-    conversation/wait pairs on the same thread across matters (keeping the richest/newest
-    item), drop legacy queue cards (``ap_...``) that duplicate an already-shown matter by
-    underlying thread/handle, topic, or sender+time window, and suppress un-drafted items
-    already covered by an active prepared/running Assist job. Distinct queue cards (such as
-    a meeting brief, system-change job card, approval card, or separate threads from the same
-    sender) are never collapsed against one another."""
-    from .home_needs import _same_event_overlap
+    """The same work reached twice, by keys only: a legacy queue card (``ap_...``) on a thread
+    a listed matter holds, and reply drafts on one thread (the newest kept). Matters are
+    never merged here (a wait or promise and the conversation of one thread are one item by
+    its subject key, ``home_needs.are_same_event_raw_matters``), and nothing is merged by a
+    title, a task number in the text, a sender, a time window or shared words (audit 12-08
+    F5: two customers whose readings both said "Asks when the order will ship" became one
+    row and the second customer was gone). A job started from a card shows on that card
+    (``from_item``)."""
     keys_map = item_thread_keys or {}
 
-    # Pass 1: deduplicate matters against one another (and against active prepared jobs).
-    kept_matters: list[m.AutopilotPrepared] = []
-    seen_matter_tasks: set[str] = set()
-    seen_matter_titles: set[tuple[str, str]] = set()
-    seen_matter_exact: set[tuple[str, str, str]] = set()
-    matter_thread_keys: set[str] = set()
+    def keys(item: m.AutopilotPrepared) -> set[str]:
+        return set(keys_map.get(str(item.item_id or ""), ()))
 
-    for item in items:
-        if str(item.item_id or "").startswith("ap_"):
-            continue
-        if active_job_texts and _item_matches_job_text(item, active_job_texts):
-            # Record its thread keys so any matching legacy ap_... duplicate is also suppressed.
-            matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
-            continue
-        subj_norm = _norm_subject_key(item.subject)
-        sum_norm = " ".join(str(item.summary or "").lower().split())
-        sender_norm = str(item.sender or "").strip().lower()
-        combined = f"{item.subject or ''} {item.summary or ''}"
-        task_match = _TASK_ID_RE.search(combined)
-        tid = task_match.group(1).upper() if task_match else ""
-        title_key = subj_norm or sum_norm
-        if tid:
-            if tid in seen_matter_tasks:
-                continue
-            seen_matter_tasks.add(tid)
-        if title_key:
-            if sum_norm:
-                exact_key = (title_key, sum_norm, sender_norm)
-                if exact_key in seen_matter_exact:
-                    continue
-                seen_matter_exact.add(exact_key)
-            pair_key = (title_key, sender_norm or str(item.channel or ""))
-            if pair_key in seen_matter_titles:
-                continue
-            seen_matter_titles.add(pair_key)
-        # Collapse conversation + wait pairs on the same thread/sender/topic
-        item_is_wait = bool(_WAIT_PREFIX_RE.match(str(item.subject or "")) or _WAIT_PREFIX_RE.match(str(item.summary or "")))
-        item_text = f"{_WAIT_PREFIX_RE.sub('', str(item.subject or ''))} {item.summary or ''} {item.note or ''}".strip()
-        dup_wait_idx: Optional[int] = None
-        for idx, prev in enumerate(kept_matters):
-            prev_is_wait = bool(_WAIT_PREFIX_RE.match(str(prev.subject or "")) or _WAIT_PREFIX_RE.match(str(prev.summary or "")))
-            if item_is_wait == prev_is_wait:
-                continue
-            prev_sender = str(prev.sender or "").strip().lower()
-            if sender_norm and prev_sender and not _sender_matches(sender_norm, prev_sender):
-                continue
-            prev_text = f"{_WAIT_PREFIX_RE.sub('', str(prev.subject or ''))} {prev.summary or ''} {prev.note or ''}".strip()
-            if _same_event_overlap(item_text, prev_text):
-                dup_wait_idx = idx
-                break
-        if dup_wait_idx is not None:
-            prev = kept_matters[dup_wait_idx]
-            prev_score = (1 if (prev.body or "").strip() else 0, 0 if _WAIT_PREFIX_RE.match(str(prev.subject or "")) else 1)
-            cur_score = (1 if (item.body or "").strip() else 0, 0 if item_is_wait else 1)
-            if cur_score > prev_score:
-                kept_matters[dup_wait_idx] = item
-            matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
-            continue
-        kept_matters.append(item)
-        matter_thread_keys.update(keys_map.get(str(item.item_id or ""), ()))
-
-    # Precompute lightweight descriptors for kept matters to compare against legacy ap_... cards
-    matter_descs = []
-    for m_item in kept_matters:
-        m_text = " ".join(
-            x for x in (
-                _WAIT_PREFIX_RE.sub("", str(m_item.subject or "")),
-                str(m_item.summary or ""),
-                str(m_item.note or ""),
-                str(m_item.message or "")[:240],
-            )
-            if x
-        ).strip()
-        matter_descs.append((
-            str(m_item.sender or "").strip().lower(),
-            str(m_item.channel or "").strip().lower(),
-            _as_utc(m_item.created_at),
-            m_text,
-        ))
-
-    # Pass 2: rebuild output in original order, filtering legacy ap_... cards that duplicate
-    # any kept matter or active prepared Assist job, and collapsing duplicate reply drafts on
-    # the same email/chat thread to the newest active one.
-    kept_matter_ids = {id(m_item) for m_item in kept_matters}
+    matter_keys: set[str] = set()
+    for x in items:
+        if not str(x.item_id or "").startswith("ap_"):
+            matter_keys |= keys(x)
     out: list[m.AutopilotPrepared] = []
-    kept_replies: list[tuple[int, str, str, set[str], set[str], set[str], Optional[datetime], bool]] = []
+    reply_at: list[tuple[int, set[str], Optional[datetime]]] = []
     for item in items:
         is_ap = str(item.item_id or "").startswith("ap_")
-        if not is_ap:
-            if id(item) not in kept_matter_ids:
-                continue
-        else:
-            if active_job_texts and _item_matches_job_text(item, active_job_texts):
-                continue
-            if not getattr(item, "jobs", None):
-                q_keys = keys_map.get(str(item.item_id or ""), set())
-                if q_keys and (q_keys & matter_thread_keys):
-                    continue
-                subj_norm = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
-                sum_norm = " ".join(_PREPARED_PREFIX_RE.sub("", str(item.summary or "")).lower().split())
-                sender_norm = str(item.sender or "").strip().lower()
-                task_match = _TASK_ID_RE.search(f"{item.subject or ''} {item.summary or ''}")
-                tid = task_match.group(1).upper() if task_match else ""
-                title_key = subj_norm or sum_norm
-                if tid and tid in seen_matter_tasks:
-                    continue
-                if title_key and sum_norm and (title_key, sum_norm, sender_norm) in seen_matter_exact:
-                    continue
-                q_chan = str(item.channel or "").strip().lower()
-                q_dt = _as_utc(item.created_at)
-                q_text = " ".join(x for x in (
-                    _PREPARED_PREFIX_RE.sub("", str(item.subject or "")),
-                    _PREPARED_PREFIX_RE.sub("", str(item.summary or "")),
-                    str(item.note or ""), str(item.message or "")[:240],
-                ) if x).strip()
-                if any(
-                    (q_text and m_text and _same_event_overlap(q_text, m_text))
-                    or (q_chan and q_chan == m_chan and _sender_matches(sender_norm, m_sender)
-                        and q_dt is not None and m_dt is not None
-                        and abs((q_dt - m_dt).total_seconds()) <= 900.0)
-                    for m_sender, m_chan, m_dt, m_text in matter_descs
-                ):
-                    continue
-        if str(item.kind or "").strip().lower() == "reply" and not getattr(item, "jobs", None):
-            r_chan = str(item.channel or "").strip().lower()
-            r_subj = _norm_subject_key(_PREPARED_PREFIX_RE.sub("", str(item.subject or "")))
-            r_keys = set(keys_map.get(str(item.item_id or ""), ()))
-            r_send = {str(item.sender).strip().lower()} if item.sender and "@" in str(item.sender) else set()
-            r_cc = {str(v).strip().lower() for v in (item.cc or ()) if v and "@" in str(v)}
-            r_dt = _as_utc(item.created_at)
-            dup_pos = next((
-                k_i for k_i, (_oi, kc, ks, kk, ksend, kcc, _kd, _ka) in enumerate(kept_replies)
-                if (r_keys and kk and (r_keys & kk))
-                or (r_chan == "mail" and kc == "mail" and r_subj and r_subj == ks
-                    and r_send and ksend and ((r_send & ksend) or (r_send & kcc) or (ksend & r_cc)))
-            ), None)
-            if dup_pos is not None:
-                oi, kc, ks, kk, ksend, kcc, kd, ka = kept_replies[dup_pos]
-                if (r_dt is not None and (kd is None or r_dt > kd)) or (r_dt == kd and ka and not is_ap):
+        if is_ap and not getattr(item, "jobs", None) and keys(item) & matter_keys:
+            continue
+        if is_ap and str(item.kind or "").strip().lower() == "reply" and not getattr(item, "jobs", None):
+            k, at = keys(item), _as_utc(item.created_at)
+            pos = next((j for j, (_o, kk, _d) in enumerate(reply_at) if k and (k & kk)), None)
+            if pos is not None:
+                oi, kk, kd = reply_at[pos]
+                if at is not None and (kd is None or at > kd):
                     out[oi] = item
-                    kept_replies[dup_pos] = (oi, r_chan, r_subj, r_keys | kk, r_send | ksend, r_cc | kcc, r_dt, is_ap)
+                    reply_at[pos] = (oi, kk | k, at)
                 else:
-                    kept_replies[dup_pos] = (oi, kc, ks, kk | r_keys, ksend | r_send, kcc | r_cc, kd, ka)
+                    reply_at[pos] = (oi, kk | k, kd)
                 continue
-            kept_replies.append((len(out), r_chan, r_subj, r_keys, r_send, r_cc, r_dt, is_ap))
+            reply_at.append((len(out), k, at))
         out.append(item)
     return out
 
@@ -745,167 +388,6 @@ def _list_read_limits(pg: Any) -> None:
         pg.execute(f"SET statement_timeout = '{LIST_STATEMENT_TIMEOUT}'")
 
 
-def _pg_subtx(pg: Any) -> Any:
-    """Savepoint context when ``pg`` supports psycopg ``transaction()``, else a no-op context
-    for lightweight test doubles. Prevents an optional query failure (e.g. ``plx_api`` lacking
-    privileges on base tables) from poisoning subsequent queries on the same connection."""
-    from contextlib import nullcontext
-    tx_fn = getattr(pg, "transaction", None)
-    return tx_fn() if callable(tx_fn) else nullcontext()
-
-
-def _already_replied_matter_ids(
-    pg: Any,
-    reader_ids: set[str],
-    reader_emails: set[str],
-    items: Sequence[Mapping[str, Any]],
-) -> set[str]:
-    """Return ``item_id`` values of open conversation matters where ``assist.card_readings`` /
-    ``assist.readings``, ``biz.emails``, or ``biz.teams_messages`` already records a newer reply
-    sent by the reader on the same thread/subject after the matter's ``basis_at``."""
-    conv = [
-        i for i in items
-        if str(i.get("kind_of_matter") or "").strip().lower() == "conversation"
-        and _as_utc(i.get("basis_at")) is not None
-    ]
-    if not conv or (not reader_ids and not reader_emails):
-        return set()
-    answered: set[str] = set()
-    mids = [str(i["item_id"]) for i in conv if i.get("item_id")]
-    basis_by_id = {str(i["item_id"]): _as_utc(i.get("basis_at")) for i in conv if i.get("item_id")}
-    # 1. Check assist.card_readings (API-granted view) or assist.readings for a newer reading
-    #    from this reader in the same thread_key. Each probe runs in its own savepoint so a
-    #    privilege denial on base tables never poisons subsequent queries on ``pg``.
-    if reader_ids:
-        reader_id_list = sorted(o.lower() for o in reader_ids if o)
-        for matter_rel, reading_rel in (
-            ("assist.matter_items", "assist.card_readings"),
-            ("assist.matters", "assist.readings"),
-        ):
-            try:
-                with _pg_subtx(pg):
-                    has_tables = pg.execute(
-                        f"SELECT to_regclass('{matter_rel}') IS NOT NULL "
-                        f"AND to_regclass('{reading_rel}') IS NOT NULL"
-                    ).fetchone()
-                    if has_tables and has_tables[0] is True:
-                        rows = pg.execute(
-                            f"SELECT m.matter_id FROM {matter_rel} m "
-                            "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
-                            "AND EXISTS ("
-                            f"  SELECT 1 FROM {reading_rel} r "
-                            "  WHERE coalesce(r.thread_key, r.message_key) = m.subject_key "
-                            "    AND lower(coalesce(r.sender_person, '')) = ANY(%s) "
-                            "    AND r.said_at > m.basis_at"
-                            ")",
-                            (mids, reader_id_list),
-                        ).fetchall()
-                        for r in rows or ():
-                            if r and isinstance(r[0], str):
-                                answered.add(r[0])
-                        break
-            except Exception:  # noqa: BLE001 - try fallback view/table without poisoning transaction
-                continue
-
-    # 2. Check biz.emails for a newer reply sent by this reader on the same normalized subject
-    remaining_mail = [
-        i for i in conv
-        if str(i.get("item_id")) not in answered
-        and str(i.get("channel") or "").lower() == "mail"
-        and _norm_subject_key(i.get("subject"))
-    ]
-    if remaining_mail and reader_emails:
-        try:
-            with _pg_subtx(pg):
-                has_emails = pg.execute("SELECT to_regclass('biz.emails') IS NOT NULL").fetchone()
-                if has_emails and has_emails[0] is True:
-                    min_basis = min(basis_by_id[str(i["item_id"])] for i in remaining_mail)
-                    domains = sorted({
-                        str(addr).strip().lower().partition("@")[2]
-                        for addr in reader_emails
-                        if "@" in str(addr) and str(addr).strip().lower().partition("@")[2]
-                    })
-                    since_floor = min_basis - timedelta(days=1)
-                    if domains:
-                        sent_rows = pg.execute(
-                            "SELECT subject, coalesce(sent_at, received_at) "
-                            f"FROM {_comms_rel('emails', named=True)} "
-                            "WHERE sender_domain = ANY(%s) "
-                            "  AND received_at >= %s "
-                            "  AND lower(coalesce(sender, '')) = ANY(%s) "
-                            "  AND coalesce(sent_at, received_at) > %s "
-                            "  AND subject IS NOT NULL AND subject <> ''",
-                            (domains, since_floor, sorted(reader_emails), min_basis),
-                        ).fetchall()
-                    else:
-                        sent_rows = pg.execute(
-                            "SELECT subject, coalesce(sent_at, received_at) "
-                            f"FROM {_comms_rel('emails', named=True)} "
-                            "WHERE lower(coalesce(sender, '')) = ANY(%s) "
-                            "  AND coalesce(sent_at, received_at) > %s "
-                            "  AND subject IS NOT NULL AND subject <> ''",
-                            (sorted(reader_emails), min_basis),
-                        ).fetchall()
-                    latest_by_subj: dict[str, datetime] = {}
-                    for subj, at_val in sent_rows or ():
-                        at_dt = _as_utc(at_val)
-                        key = _norm_subject_key(subj)
-                        if key and at_dt is not None:
-                            prev = latest_by_subj.get(key)
-                            if prev is None or at_dt > prev:
-                                latest_by_subj[key] = at_dt
-                    for i in remaining_mail:
-                        iid = str(i["item_id"])
-                        key = _norm_subject_key(i.get("subject"))
-                        sent_dt = latest_by_subj.get(key)
-                        b_dt = basis_by_id.get(iid)
-                        if sent_dt is not None and b_dt is not None and sent_dt > b_dt:
-                            answered.add(iid)
-        except Exception:  # noqa: BLE001
-            pass
-
-    # 3. Check biz.teams_messages for a newer Teams message from this reader in the same chat
-    remaining_teams = [
-        i for i in conv
-        if str(i.get("item_id")) not in answered
-        and str(i.get("channel") or "").lower() == "teams"
-    ]
-    if remaining_teams and (reader_ids or reader_emails):
-        t_mids = [str(i["item_id"]) for i in remaining_teams]
-        sender_tokens = sorted({*(o.lower() for o in reader_ids if o), *reader_emails})
-        for matter_rel in ("assist.matter_items", "assist.matters"):
-            try:
-                with _pg_subtx(pg):
-                    has_teams = pg.execute(
-                        "SELECT to_regclass('biz.teams_messages') IS NOT NULL "
-                        f"AND to_regclass('{matter_rel}') IS NOT NULL"
-                    ).fetchone()
-                    if has_teams and has_teams[0] is True:
-                        rows = pg.execute(
-                            f"SELECT m.matter_id FROM {matter_rel} m "
-                            "WHERE m.matter_id = ANY(%s) AND m.kind = 'conversation' "
-                            "AND EXISTS ("
-                            f"  SELECT 1 FROM {_comms_rel('teams_messages')} tm "
-                            "  WHERE tm.chat = m.subject_key "
-                            "    AND ("
-                            "      CASE WHEN left(coalesce(tm.sender, ''), 1) = '{' "
-                            "           THEN lower(coalesce((tm.sender::jsonb)->>'id', '')) "
-                            "           ELSE lower(coalesce(tm.sender, '')) END"
-                            "    ) = ANY(%s) "
-                            "    AND tm.created_at > m.basis_at"
-                            ")",
-                            (t_mids, sender_tokens),
-                        ).fetchall()
-                        for r in rows or ():
-                            if r and isinstance(r[0], str):
-                                answered.add(r[0])
-                        break
-            except Exception:  # noqa: BLE001 - try fallback relation without poisoning transaction
-                continue
-
-    return answered
-
-
 def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                  fresh: bool = False, include_queue: bool = True,
                  matter_id: Optional[str] = None,
@@ -914,7 +396,7 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                  scope: Optional[str] = None) -> m.AutopilotDrafts:
     """The reader's matters as ``AutopilotDrafts`` (module text); ``fresh``: the queue's
     cards read now, not from the kept list (an answer to a write). Mission Control
-    merge-gate / automated CI approvals stay out of the default human queue unless
+    approvals (by kind) stay out of the default human queue unless
     ``include_approvals=True`` or ``kind='approvals'``. Defaults to the reader's own
     matters (``everyone=False``); owners may pass ``scope='all'`` for the team-wide view."""
     from operating import assist_matters as am
@@ -928,7 +410,6 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         qitems = [
             qi for qi in queue.items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
-            and not _is_automated_bot_or_noop_matter(qi)
         ]
         qitems = _dedupe_prepared_items(sorted(qitems, key=lambda i: i.created_at, reverse=True))
         return m.AutopilotDrafts(items=qitems, never_senders=queue.never_senders,
@@ -1043,18 +524,11 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         queue_items = list(read_queue(reader).items) if include_queue else []
     never = backend._apa_never(state, ids)
     # a matter made from one of the remaining queue triggers' items is listed as that item's
-    # own card (its prepared changes, holds and links), read as the queue lists it; automated
-    # internal system monitoring alerts (staging/UAT health checks, BC sync, email-relay,
-    # cos@petrasoap.com PR merge-class gates) are excluded from the employee's queue
-    from operating.assist_plan_hygiene import is_low_signal_fyi_or_casual_ping
-    from operating.assist_readings import is_automated_system_alert
-    from .home_needs import (
-        _is_legacy_zombie_matter,
-        _is_planner_or_placeholder_matter,
-        are_same_event_raw_matters,
-        raw_matter_richness,
-    )
-    seen_sigs: set[tuple[str, str, str, str]] = set()
+    # own card (its prepared changes, holds and links), read as the queue lists it. Nothing is
+    # dropped by a sender list or a keyword over its text, nor merged by a title (audit 12-08
+    # F4, F5): what a message is, is the reading model's call; a wait and the conversation of
+    # one thread are one item (keys); an MC approval is listed only on request (by its kind).
+    from .home_needs import _is_legacy_zombie_matter, are_same_event_raw_matters, raw_matter_richness
     kept_raw: list[Mapping[str, Any]] = []
     for i in got["items"]:
         if i["queue_card"]:
@@ -1064,32 +538,8 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
             continue
         if approvals_only and not is_mc_spam:
             continue
-        if not is_mc_spam and _is_planner_or_placeholder_matter(i):
-            continue
         if not is_mc_spam and not all_ages and _is_legacy_zombie_matter(i):
             continue
-        if not is_mc_spam and is_automated_system_alert(
-            sender=i.get("sender"),
-            subject=i.get("subject"),
-            summary=i.get("summary"),
-            note=i.get("note"),
-            message=i.get("message"),
-        ):
-            continue
-        if not is_mc_spam and _is_automated_bot_or_noop_matter(i):
-            continue
-        if not is_mc_spam and is_low_signal_fyi_or_casual_ping(i):
-            continue
-        sig = (
-            str(i.get("owner") or "").lower(),
-            str(i.get("kind_of_matter") or ""),
-            " ".join(str(i.get("summary") or "").lower().split()),
-            " ".join(str(i.get("note") or "").lower().split()),
-        )
-        if matter_id is None and sig[2] and sig in seen_sigs:
-            continue
-        if sig[2]:
-            seen_sigs.add(sig)
         if matter_id is None:
             dup_idx = next(
                 (idx for idx, existing in enumerate(kept_raw) if are_same_event_raw_matters(existing, i)),
@@ -1100,25 +550,6 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
                     kept_raw[dup_idx] = i
                 continue
         kept_raw.append(i)
-
-    # Suppress open conversation matters where the reader already sent a newer reply on the
-    # same thread or subject after basis_at.
-    if matter_id is None and kept_raw:
-        reader_emails = {
-            str(v).strip().lower()
-            for v in (
-                getattr(reader, "email", None),
-                *(getattr(getattr(reader, "session", None), "identities", ()) or ()),
-            )
-            if v and "@" in str(v)
-        }
-        try:
-            with pool.connection() as pg:
-                replied_ids = _already_replied_matter_ids(pg, ids, reader_emails, kept_raw)
-        except Exception:  # noqa: BLE001
-            replied_ids = set()
-        if replied_ids:
-            kept_raw = [i for i in kept_raw if str(i.get("item_id")) not in replied_ids]
 
     items = _put_off(backend, state, [_with_hand(_prepared(i), hands, ids) for i in kept_raw])
     _recheck_matters(backend, reader, pool, kept_raw, items)
@@ -1132,25 +563,27 @@ def matters_list(backend: Any, reader: Reader, *, all_ages: bool = False,
         if m_keys:
             item_thread_keys[mid] = m_keys
     if include_queue:
+        from operating.assist_readings import is_own_alarm
         filtered_queue = [
             qi for qi in queue_items
             if (show_approvals if _is_mc_approval_spam(qi) else not approvals_only)
-            and not is_automation_notice(qi)
-            and not is_low_signal_fyi_or_casual_ping(qi)
+            and not is_own_alarm(qi.subject)     # our alarm mailer's stamp: provenance
         ]
         if filtered_queue:
             item_thread_keys.update(_queue_item_thread_keys(state, [qi.item_id for qi in filtered_queue]))
         items = sorted(items + filtered_queue, key=lambda i: i.created_at, reverse=True)
     if matter_id is None:
-        job_texts = _active_prepared_job_texts(backend, reader)
-        items = _dedupe_prepared_items(
-            items,
-            item_thread_keys=item_thread_keys,
-            active_job_texts=job_texts,
-        )
+        items = _dedupe_prepared_items(items, item_thread_keys=item_thread_keys)
     _mark_conversations(items, item_thread_keys)
+    closed = [m.AutopilotClosed(
+        item_id=str(c["item_id"]), summary=str(c.get("summary") or c.get("subject") or ""),
+        sender=c.get("sender"), channel=c.get("channel"),
+        closed_at=c["closed_at"].isoformat() if hasattr(c.get("closed_at"), "isoformat")
+        else (str(c["closed_at"]) if c.get("closed_at") else None),
+        reason=str(c.get("closed_reason") or ""), why=str(c.get("closed_why") or ""))
+        for c in got.get("closed") or ()] if matter_id is None else []
     return m.AutopilotDrafts(items=items, never_senders=never, older=got["older"],
-                             status=got["status"], reason=got["reason"],
+                             closed=closed, status=got["status"], reason=got["reason"],
                              stale_since=got["as_of"].isoformat()
                              if got["status"] == "stale" and got.get("as_of") else None)
 
@@ -1423,305 +856,98 @@ class AssistRefineResponse(BaseModel):
     fx_source: str = ""
     fx_date: str = ""
     changes: list[AssistRefineChange] = Field(default_factory=list)
-    engine: str = "structured"
+    engine: str = "model"
     note: str = ""
 
 
-_REFINE_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_SIGN_OFF_RE = re.compile(
-    r"^(?:thanks|thank\s+you|best(?:\s+regards)?|regards|kind\s+regards|warm\s+regards|cheers|sincerely)\b",
-    re.IGNORECASE,
-)
 _MATTER_HEX_RE = re.compile(r"^[0-9a-f]{24}$")
 _JOB_PIECE_ID_RE = re.compile(r"^([^:\s]{4,80}):(\d+)$")
-_SOFTEN_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bASAP\b", re.IGNORECASE), "at your earliest convenience"),
-    (re.compile(r"\bimmediately\b", re.IGNORECASE), "as soon as practical"),
-    (re.compile(r"\bmust\b", re.IGNORECASE), "would appreciate if we could"),
-    (re.compile(r"\bneed you to\b", re.IGNORECASE), "could you please"),
-    (re.compile(r"\boverdue\b", re.IGNORECASE), "past our target date"),
-    (re.compile(r"\burgent(?:ly)?\b", re.IGNORECASE), "time-sensitive"),
-    (re.compile(r"\brequire(?:s|d)?\b", re.IGNORECASE), "would appreciate"),
-)
-_FILLER_LINE_RE = re.compile(
-    r"^(?:i\s+hope\s+(?:this|you\s+are)\b.*|please\s+do\s+not\s+hesitate\s+to\b.*|"
-    r"thank\s+you\s+in\s+advance\s+for\s+your\s+(?:prompt\s+)?attention\b.*|"
-    r"just\s+following\s+up\s+on\s+the\s+below\s+email\.?)$",
-    re.IGNORECASE,
-)
+
+# Why a refine was refused, as the person reads it (``operating.draft_refine.Refused``).
+REFINE_REFUSED = {  # guard-ok: display text per typed refusal, decides nothing
+    "no_model": "No model is set up to rewrite drafts on this server, so the draft is unchanged.",
+    "people_screen_unavailable": "The draft stays as it was: the people screen could not be "
+                                 "read, and the model is only asked once it can be.",
+    "excluded_in_thread": "This draft names someone whose mail the assistant may not read, so it "
+                          "was not rewritten. Edit it by hand.",
+    "pay_or_hr": "This draft holds pay or HR matter, so it was not sent to the model. Edit it by hand.",
+    "draft_model_unsafe": "The drafting model is not set up safely on this server, so the draft is "
+                          "unchanged.",
+    "draft_failed": "The model did not answer. The draft is unchanged; try again.",
+    "address_not_in_material": "The rewrite added the address {detail}, which is not on the draft "
+                               "or in your instruction. Write the full address to add it.",
+    "line_field_added": "The rewrite added a field to a line item ({detail}), so it was not applied.",
+    "nothing_useful": "The rewrite came back empty, so it was not applied.",
+    "copy_tics": "The rewrite did not read like plain writing, so it was not applied. Try again or "
+                 "edit by hand.",
+    "empty_instruction": "Tell the assistant how to adjust this draft first.",
+}
 
 
-def _insert_before_signoff(body: str, addition: str) -> str:
-    clean_add = addition.strip()
-    if not clean_add:
-        return body
-    raw = body.strip()
-    if not raw:
-        return clean_add
-    paragraphs = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
-    if paragraphs and _SIGN_OFF_RE.match(paragraphs[-1]):
-        paragraphs.insert(len(paragraphs) - 1, clean_add)
-    else:
-        paragraphs.append(clean_add)
-    return "\n\n".join(paragraphs)
+def _refine_changes(before: Any, after: Any, refined: Any) -> list[AssistRefineChange]:
+    """What changed, said to the person: subject, recipients, FX and every figure taken out
+    are read from the two drafts themselves; the model's own lines say the rest."""
+    out: list[AssistRefineChange] = []
+    if after.subject != before.subject:
+        out.append(AssistRefineChange(field="subject", summary=f"Subject: \"{after.subject}\""))
+    for name, old, new in (("to", before.to, after.to), ("cc", before.cc, after.cc)):
+        low_old, low_new = {a.lower() for a in old}, {a.lower() for a in new}
+        added = [a for a in new if a.lower() not in low_old]
+        gone = [a for a in old if a.lower() not in low_new]
+        if added:
+            out.append(AssistRefineChange(field=name, summary=f"Added {name.upper()}: {', '.join(added)}"))
+        if gone:
+            out.append(AssistRefineChange(field=name, summary=f"Removed {name.upper()}: {', '.join(gone)}"))
+    if after.fx_rate != before.fx_rate:
+        out.append(AssistRefineChange(field="fx_rate", summary=f"FX rate {before.fx_rate} -> {after.fx_rate}"))
+    if after.lines != before.lines:
+        out.append(AssistRefineChange(field="lines", summary="Line items changed"))
+    if refined.removed:
+        out.append(AssistRefineChange(field="figures", summary="Figures taken out: "
+                                      + "; ".join(refined.removed)))
+    if refined.added:
+        out.append(AssistRefineChange(field="figures", summary="Figures put in: "
+                                      + "; ".join(refined.added)))
+    out.extend(AssistRefineChange(field="body", summary=c) for c in refined.changes)
+    return out
 
 
-def _soften_paragraph(text: str) -> tuple[str, bool]:
-    out = text
-    for pat, repl in _SOFTEN_SUBS:
-        out = pat.sub(repl, out)
-    if out != text:
-        return out, True
-    stripped = text.strip()
-    if not stripped:
-        return text, False
-    if re.match(r"^(?:when\s+you\s+have\s+a\s+moment|if\s+possible|we\s+would\s+appreciate)", stripped, re.IGNORECASE):
-        return text, False
-    lowered_first = stripped[0].lower() + stripped[1:] if len(stripped) > 1 and stripped[0].isupper() and not stripped[:2].isupper() else stripped
-    return f"When you have a moment, {lowered_first}", True
-
-
-def _apply_structured_refinement(item_id: str, body: AssistRefineRequest) -> AssistRefineResponse:
+def _refine_with_model(backend: Any, reader: Reader, item_id: str,
+                       body: AssistRefineRequest) -> AssistRefineResponse:
+    """The draft revised by the drafting model, its figures and recipients bound
+    (``operating.draft_refine``); a refusal is said, the draft never changed another way."""
+    from operating import autopilot_drafter as ad
+    from operating import draft_refine as dr
     from operating.card_text import mask_served
-
-    instruction = mask_served(" ".join(body.instruction.split()))
-    next_body = mask_served(body.body or "")
-    next_subject = mask_served(body.subject or "")
-    next_to = [x.strip() for x in (body.to or []) if str(x).strip()]
-    next_cc = [x.strip() for x in (body.cc or []) if str(x).strip()]
-    next_lines = [dict(ln) for ln in (body.lines or []) if isinstance(ln, Mapping)]
-    next_fx_rate = body.fx_rate
-    next_fx_source = (body.fx_source or "").strip()
-    next_fx_date = (body.fx_date or "").strip()
-    changes: list[AssistRefineChange] = []
-    notes: list[str] = []
-
-    context_blob = " ".join([body.context_summary or "", *(body.facts or ())])
-    known_emails = _REFINE_EMAIL_RE.findall(context_blob)
-
-    clauses = [
-        c.strip()
-        for c in re.split(
-            r"\s*;\s*|\s*,\s*(?=(?:cc|add\s+cc|copy|to|send\s+to|subject|change\s+subject|"
-            r"soften|warmer|more\s+polite|shorter|concise|brief|tighten|firmer|urgent|"
-            r"swap|replace|change|set\s+qty|qty|quantity|fx|exchange\s+rate|discount|"
-            r"add|mention|include|note)\b)",
-            instruction,
-            flags=re.IGNORECASE,
-        )
-        if c.strip()
-    ]
-    if not clauses:
-        clauses = [instruction]
-
-    matched_any = False
-
-    for clause in clauses:
-        low = clause.lower()
-
-        # 1.
-        cc_m = re.match(r"^(?:add\s+)?(?:cc|copy)\s*:?\s+(.+)$", clause, re.IGNORECASE)
-        if cc_m:
-            matched_any = True
-            target = cc_m.group(1).strip()
-            emails = _REFINE_EMAIL_RE.findall(target)
-            if not emails:
-                token = re.sub(r"[^a-z0-9._-]", "", target.split()[0].lower())
-                emails = [e for e in known_emails if token and e.lower().startswith(token)]
-            if emails:
-                added: list[str] = []
-                existing_low = {e.lower() for e in next_cc}
-                for e in emails:
-                    if e.lower() not in existing_low:
-                        next_cc.append(e)
-                        existing_low.add(e.lower())
-                        added.append(e)
-                if added:
-                    changes.append(AssistRefineChange(field="cc", summary=f"Added CC: {', '.join(added)}"))
-            else:
-                notes.append(f"Confirm exact email address to CC {target}.")
-                changes.append(AssistRefineChange(field="cc", summary=f"Flagged CC request for {target} (confirm address)"))
-            continue
-
-        # 2.
-        subj_m = re.match(r"^(?:change\s+|set\s+|update\s+)?subject(?:\s+to)?\s*:?\s+(.+)$", clause, re.IGNORECASE)
-        if subj_m:
-            matched_any = True
-            new_subj = subj_m.group(1).strip().strip("\"'")
-            if new_subj and new_subj != next_subject:
-                next_subject = new_subj
-                changes.append(AssistRefineChange(field="subject", summary=f"Updated subject to \"{new_subj}\""))
-            continue
-
-        # 3. Swap / change packaging
-        pkg_m = re.match(
-            r"^(?:swap|change|switch|update)\s+packaging(?:\s+(?:to|for|with))?\s*(.*)$",
-            clause,
-            re.IGNORECASE,
-        )
-        if pkg_m:
-            matched_any = True
-            spec = pkg_m.group(1).strip().strip("\"'")
-            if next_lines:
-                for ln in next_lines:
-                    ln["packaging_note"] = spec or "Alternate packaging option requested"
-                changes.append(
-                    AssistRefineChange(
-                        field="lines",
-                        summary=f"Updated packaging note on {len(next_lines)} line(s)" + (f" to \"{spec}\"" if spec else ""),
-                    )
-                )
-            line_text = (
-                f"Could we update the packaging to {spec} and confirm any impact on unit pricing and lead time?"
-                if spec
-                else "Could we review the alternate packaging option and confirm any impact on pricing and lead time?"
-            )
-            if spec and re.search(r"\bpackaging\b", next_body, re.IGNORECASE):
-                updated_body = re.sub(
-                    r"\b(?:current\s+|standard\s+)?packaging\b",
-                    f"{spec} packaging",
-                    next_body,
-                    count=1,
-                    flags=re.IGNORECASE,
-                )
-                if updated_body != next_body:
-                    next_body = updated_body
-                else:
-                    next_body = _insert_before_signoff(next_body, line_text)
-            else:
-                next_body = _insert_before_signoff(next_body, line_text)
-            changes.append(AssistRefineChange(field="body", summary=f"Adjusted draft for packaging ({spec or 'alternate option'})"))
-            continue
-
-        # 4. Generic replace X with Y
-        rep_m = re.match(r"^(?:replace|change)\s+[\"']?(.+?)[\"']?\s+(?:with|to)\s+[\"']?(.+?)[\"']?$", clause, re.IGNORECASE)
-        if rep_m:
-            old_val, new_val = rep_m.group(1).strip(), rep_m.group(2).strip()
-            if old_val and new_val and old_val.lower() != new_val.lower():
-                pat = re.compile(re.escape(old_val), re.IGNORECASE)
-                replaced_body = pat.sub(new_val, next_body)
-                line_hits = 0
-                for ln in next_lines:
-                    for k in ("description", "packaging_note", "item"):
-                        if isinstance(ln.get(k), str) and pat.search(ln[k]):
-                            ln[k] = pat.sub(new_val, ln[k])
-                            line_hits += 1
-                if replaced_body != next_body or line_hits > 0:
-                    matched_any = True
-                    next_body = replaced_body
-                    changes.append(AssistRefineChange(field="body", summary=f"Replaced \"{old_val}\" with \"{new_val}\""))
-                    if line_hits > 0:
-                        changes.append(AssistRefineChange(field="lines", summary=f"Updated {line_hits} line field(s)"))
-                    continue
-
-        # 5. Soften paragraph N or whole draft
-        soft_m = re.match(r"^(?:soften|make\s+warmer|warmer|more\s+polite|friendlier)(?:\s+(?:paragraph|para|p)\s*(\d+))?$", clause, re.IGNORECASE)
-        if soft_m:
-            matched_any = True
-            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", next_body.strip()) if p.strip()]
-            para_num = int(soft_m.group(1)) if soft_m.group(1) else None
-            if paragraphs:
-                if para_num is not None and 1 <= para_num <= len(paragraphs):
-                    updated_p, changed_p = _soften_paragraph(paragraphs[para_num - 1])
-                    paragraphs[para_num - 1] = updated_p
-                    next_body = "\n\n".join(paragraphs)
-                    changes.append(AssistRefineChange(field="body", summary=f"Softened tone in paragraph {para_num}"))
-                else:
-                    changed_any_p = False
-                    for idx_p, p in enumerate(paragraphs):
-                        if idx_p == 0 and re.match(r"^(?:hi|hello|dear)\b", p, re.IGNORECASE) and len(p) < 40:
-                            continue
-                        if _SIGN_OFF_RE.match(p):
-                            continue
-                        updated_p, changed_p = _soften_paragraph(p)
-                        if changed_p:
-                            paragraphs[idx_p] = updated_p
-                            changed_any_p = True
-                    if not changed_any_p:
-                        paragraphs.insert(min(1, len(paragraphs)), "Thanks for your help looking into this when you have a moment.")
-                    next_body = "\n\n".join(paragraphs)
-                    changes.append(AssistRefineChange(field="body", summary="Softened tone across draft"))
-            continue
-
-        # 6. Shorter / concise
-        if re.match(r"^(?:make\s+(?:it\s+)?)?(?:shorter|concise|brief|tighten|trim)\b", low):
-            matched_any = True
-            kept_lines = [ln for ln in next_body.splitlines() if not _FILLER_LINE_RE.match(ln.strip())]
-            condensed = re.sub(r"\n{3,}", "\n\n", "\n".join(kept_lines)).strip()
-            if condensed == next_body.strip():
-                paragraphs = [p.strip() for p in re.split(r"\n\s*\n", condensed) if p.strip()]
-                if len(paragraphs) > 3:
-                    condensed = "\n\n".join([paragraphs[0], paragraphs[1], paragraphs[-1]])
-            next_body = condensed
-            changes.append(AssistRefineChange(field="body", summary="Tightened draft for brevity"))
-            continue
-
-        # 7. Firmer / direct / urgent
-        if re.match(r"^(?:make\s+(?:it\s+)?)?(?:firmer|more\s+direct|direct|urgent|escalate)\b", low):
-            matched_any = True
-            next_body = _insert_before_signoff(
-                next_body,
-                "Please confirm status and exact ship/delivery timing by end of day so we can keep production on schedule.",
-            )
-            changes.append(AssistRefineChange(field="body", summary="Made ask firmer with clear timing expectation"))
-            continue
-
-        # 8. FX rate adjustment
-        fx_m = re.match(r"^(?:set\s+|update\s+)?(?:fx(?:\s+rate)?|exchange\s+rate)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)\b(.*)$", clause, re.IGNORECASE)
-        if fx_m:
-            matched_any = True
-            rate_val = float(fx_m.group(1))
-            if rate_val > 0:
-                next_fx_rate = round(rate_val, 6)
-                tail = fx_m.group(2).strip()
-                if tail:
-                    next_fx_source = tail.lstrip("(-: ").rstrip(")")
-                changes.append(AssistRefineChange(field="fx_rate", summary=f"Updated FX rate to {next_fx_rate:.4f}"))
-            continue
-
-        # 9. Quantity adjustment
-        qty_m = re.match(r"^(?:set\s+|update\s+)?(?:qty|quantity)\s*(?:to|=)?\s*(\d+(?:\.\d+)?)\b", clause, re.IGNORECASE)
-        if qty_m and next_lines:
-            matched_any = True
-            q_val = float(qty_m.group(1))
-            if q_val >= 0:
-                next_lines[0]["quantity"] = q_val
-                changes.append(AssistRefineChange(field="lines", summary=f"Updated line 1 quantity to {q_val:g}"))
-            continue
-
-        # 10. Explicit add/mention/include/note clause
-        add_m = re.match(r"^(?:add|mention|include|note(?:\s+that)?|ask\s+(?:about|for)|confirm)\s*:?\s+(.+)$", clause, re.IGNORECASE)
-        if add_m:
-            matched_any = True
-            point = add_m.group(1).strip()
-            sentence = point[0].upper() + point[1:] if point else ""
-            if sentence and sentence[-1] not in ".!?":
-                sentence += "."
-            next_body = _insert_before_signoff(next_body, sentence)
-            changes.append(AssistRefineChange(field="body", summary=f"Added detail: {sentence[:80]}"))
-            continue
-
-    if not matched_any:
-        sentence = instruction[0].upper() + instruction[1:]
-        if sentence[-1] not in ".!?":
-            sentence += "."
-        next_body = _insert_before_signoff(next_body, sentence)
-        changes.append(AssistRefineChange(field="body", summary=f"Applied refinement note: {instruction[:80]}"))
-
+    env_of = getattr(backend, "_ap_env", None)
+    env = env_of() if callable(env_of) else {}
+    writer = getattr(backend, "autopilot_writer", None)
+    if writer is None:
+        writer = ad.from_environ(env)
+    exclusion = getattr(backend, "_apa_exclusion", None)
+    people = exclusion(env) if callable(exclusion) else None
+    before = dr.Draft(body=mask_served(body.body or ""), subject=mask_served(body.subject or ""),
+                      to=[x.strip() for x in (body.to or []) if str(x).strip()],
+                      cc=[x.strip() for x in (body.cc or []) if str(x).strip()],
+                      lines=[dict(ln) for ln in (body.lines or []) if isinstance(ln, Mapping)],
+                      fx_rate=body.fx_rate)
+    facts = [mask_served(str(f)) for f in [body.title, body.context_summary, *(body.facts or ())]
+             if str(f or "").strip()]
+    try:
+        refined = dr.refine(writer, people, getattr(reader, "display_name", "") or "",
+                            before, body.instruction, facts)
+    except dr.Refused as refused:
+        text = REFINE_REFUSED.get(refused.why, "The draft could not be rewritten ({why}); it is "
+                                  "unchanged.").format(detail=refused.detail, why=refused.why)
+        status = 409 if refused.why in ("no_model", "people_screen_unavailable",
+                                         "draft_model_unsafe", "draft_failed") else 422
+        raise UserFacing("refine_refused", text, status)
+    after = refined.draft
     return AssistRefineResponse(
-        item_id=item_id,
-        body=next_body,
-        subject=next_subject,
-        to=next_to,
-        cc=next_cc,
-        lines=next_lines,
-        fx_rate=next_fx_rate,
-        fx_source=next_fx_source,
-        fx_date=next_fx_date,
-        changes=changes,
-        engine="structured",
-        note=" ".join(notes),
-    )
+        item_id=item_id, body=after.body, subject=after.subject, to=after.to, cc=after.cc,
+        lines=after.lines, fx_rate=after.fx_rate, fx_source=(body.fx_source or "").strip(),
+        fx_date=(body.fx_date or "").strip(), changes=_refine_changes(before, after, refined),
+        engine="model", note=refined.note)
 
 
 def _verify_refine_access(backend: Any, reader: Reader, item_id: str) -> None:
@@ -1758,14 +984,7 @@ def refine_assist_item(
     _verify_refine_access(backend, reader, item_id)
     if not (body.instruction or "").strip():
         raise UserFacing("invalid_request", "Tell the assistant how to adjust this draft first.", 422)
-    custom = getattr(backend, "assist_refiner", None)
-    if callable(custom):
-        res = custom(reader, item_id, body)
-        if isinstance(res, AssistRefineResponse):
-            return res
-        if isinstance(res, Mapping):
-            return AssistRefineResponse(item_id=item_id, **res)
-    return _apply_structured_refinement(item_id, body)
+    return _refine_with_model(backend, reader, item_id, body)
 
 
 def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -> None:
@@ -1877,9 +1096,11 @@ def install(app: Any, backend: Any, reader: Callable[..., Reader], notes: Any) -
               tags=["actions"], responses={**_ERR, 403: {"model": m.ErrorResponse}})
     def assist_item_refine(item_id: str, body: AssistRefineRequest,
                            who: Reader = Depends(reader)) -> AssistRefineResponse:
-        """Refine an Assist draft, reply, or Quote/PO payload in-place inside the card.
-        Returns a preview with structured change notes for Before/After comparison; never
-        sends emails or writes to external systems."""
+        """Refine an Assist draft, reply, or Quote/PO payload in-place inside the card: the
+        drafting model rewrites it from the instruction, every figure and recipient bound to
+        the draft, the instruction and the card's facts (``operating.draft_refine``). Returns
+        a preview with the change notes for Before/After comparison; never sends emails or
+        writes to external systems."""
         return refine_assist_item(backend, who, item_id, body)
 
 

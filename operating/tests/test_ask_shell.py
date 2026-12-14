@@ -381,6 +381,57 @@ class Host(unittest.TestCase):
                                         "arguments": {"command": "id", "cwd": "/"}}})
         self.assertTrue(bad["result"]["isError"])
 
+    @NEEDS
+    def test_a_file_the_command_renders_reaches_the_model_as_images(self):
+        # a sheet 60 columns wide is drawn whole (every column) and shown in parts, as
+        # image content after the text; a picture outside /work and an HTML page are said,
+        # never shown or silently dropped
+        server = self._server(self)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        row = ",".join(f"column {c} value" for c in range(60))
+        got = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "plx.shell", "arguments": {"command": (
+                                 f"printf '{row}\\n{row}\\n' > wide.csv && plx-look wide.csv"
+                                 " && plx-show /etc/passwd; echo '<p>x</p>' > p.html; "
+                                 "plx-look p.html")}}})
+        result = got["result"]
+        self.assertFalse(result["isError"], result)
+        text, images = result["content"][0], result["content"][1:]
+        self.assertEqual(text["type"], "text")
+        body = text["text"]
+        self.assertGreater(len(images), 1, body)   # one wide page, in parts
+        self.assertTrue(all(b["type"] == "image" and b["mimeType"] in (
+            "image/png", "image/jpeg") for b in images))
+        for b in images:
+            self.assertNotIn(b["data"][:200], body)   # never in the text
+        self.assertIn('"rows_by_columns"', body)
+        self.assertIn("only a picture in /work is shown", body)
+        self.assertIn("plx.build_file", body)            # the HTML page: where to see it
+
+    @NEEDS
+    def test_the_notebook_from_the_shell_is_the_sessions_own_tool(self):
+        from operating import local_channel
+        from operating.agent_session import LocalTool
+        asked = []
+
+        def notes(args, seen):
+            asked.append((dict(args), [e.get("result", {}).get("result") for e in seen]))
+            return {"ok": True, "notes": [], "count": 0}
+        channel = local_channel.LocalChannel.for_session(
+            {"plx.notes": LocalTool(spec={"name": "plx.notes"}, call=notes,
+                                    sees_results=True)}, list)
+        self.addCleanup(channel.close)
+        server = self._server(self)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        # the gate's notice of its channel, as serve_gate sends it once the client has the list
+        self.assertIsNone(server.handle(channel.notice()))
+        got = server.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                             "params": {"name": "plx.shell", "arguments": {
+                                 "command": "plx-notes read freight"}}})
+        result = got["result"]
+        self.assertFalse(result["isError"], result)
+        self.assertEqual(asked, [({"action": "read", "query": "freight"}, [])])
+
 
 @NEEDS
 class Parity(unittest.TestCase):
@@ -494,6 +545,168 @@ class Parity(unittest.TestCase):
             "> out.$n) & done; wait; for n in 1 2 3 4 5 6 7 8 9 10; do wc -l < out.$n; done")
         self.assertEqual([int(x) for x in out["stdout"].split()], list(range(1, 11)), out)
         self.assertEqual(len(out["reads"]), 10)
+
+
+class GiveFiles(unittest.TestCase):
+    """A file the Ask makes in its workspace reaches the person only by ``plx-give``: read
+    out of the sandbox, kept for the session's person by the app (``file_build.give``, the
+    same keeping as plx.build_file) and listed in the answer's documents; a file not kept is
+    said, never listed; the model never sees or calls the workspace's own give tool."""
+
+    _server = Host._server
+
+    def _given(self, host):
+        from operating import local_channel
+        from operating.agent_session import LocalTool
+        from operator_api import file_build
+        from operator_api.tests.test_file_build import Reader
+        channel = local_channel.LocalChannel.for_session(
+            {local_channel.GIVE_TOOL: LocalTool(
+                spec=file_build.GIVE_SPEC, call=lambda a: file_build.give(host, Reader(), a),
+                shell_only=True)}, list)
+        self.addCleanup(channel.close)
+        return channel
+
+    @staticmethod
+    def _shell(server, ident, command):
+        got = server.handle({"jsonrpc": "2.0", "id": ident, "method": "tools/call",
+                             "params": {"name": "plx.shell", "arguments": {
+                                 "command": command}}})
+        return got["result"]
+
+    @NEEDS
+    def test_a_workbook_made_in_the_workspace_reaches_the_answer_whole(self):
+        import io
+        import openpyxl
+        from operator_api import assistant_tools
+        from operator_api.tests.test_file_build import Host as AppHost
+        app = AppHost()
+        server = self._server(self)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        self.assertIsNone(server.handle(self._given(app).notice()))
+        root = server._shell().root
+        made = {}
+        for n in (1, 10, 60):   # rows of a sheet: none lost, none doubled
+            make = ("import openpyxl\n"
+                    "wb = openpyxl.Workbook(); ws = wb.active; ws.title = 'Batches'\n"
+                    "ws.append(['batch', 'kg'])\n"
+                    f"for i in range({n}): ws.append([f'B-{{i:03d}}', i * 2.5])\n"
+                    f"wb.save('/work/book{n}.xlsx')\n")
+            result = self._shell(server, 10 + n, (
+                f"python3 - <<'EOF'\n{make}EOF\n"
+                f"printf 'a,b\\n1,2\\n' > notes{n}.csv && plx-give book{n}.xlsx notes{n}.csv"))
+            self.assertFalse(result["isError"], result)
+            event = {"type": "tool_call", "name": "plx.shell",
+                     "result": result["content"][0]["text"]}
+            docs = assistant_tools.documents([event])
+            self.assertEqual([(d["name"], d["kind"]) for d in docs],
+                             [(f"book{n}.xlsx", "xlsx"), (f"notes{n}.csv", "csv")], result)
+            self.assertTrue(all(d["download_url"].startswith("/api/instruct/files/f_")
+                                and d["size"] > 0 for d in docs))
+            self.assertNotIn("not_kept", json.loads(event["result"]))
+            made[n] = docs
+        # kept for the session's person only, the bytes the sandbox wrote
+        books = [k for k in app.up.kept if k[2] == "xlsx"]
+        self.assertEqual([(k[0], k[1]) for k in books],
+                         [("ana", f"book{n}.xlsx") for n in (1, 10, 60)])
+        for (_key, _name, _kind, data), n in zip(books, (1, 10, 60)):
+            rows = list(openpyxl.load_workbook(io.BytesIO(data)).active.values)
+            self.assertEqual(rows, [("batch", "kg")]
+                             + [(f"B-{i:03d}", i * 2.5) for i in range(n)])
+        # nothing read out of the sandbox stays on the host
+        self.assertEqual([p.name for p in root.iterdir() if p.name.startswith("give-")], [])
+
+    @NEEDS
+    def test_a_file_not_kept_is_said_and_never_in_the_answer(self):
+        from operator_api import assistant_tools, file_build
+        from operator_api.tests.test_file_build import Host as AppHost, Reader
+        server = self._server(self)
+        server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        # outside /work, or the workspace's own folder: refused in the sandbox, nothing given
+        for i, path in enumerate(("/etc/passwd", "/work/.plx/out/1.stdout", "nothing.csv")):
+            result = self._shell(server, 3 + i, f"plx-give {path}")
+            body = json.loads(result["content"][0]["text"])
+            self.assertNotEqual(body["exit_code"], 0, body)
+            self.assertNotIn("kept", body)
+            self.assertIn("nothing was given", json.dumps(body))
+        # no app session to give to (no channel): said, with the way that does reach them
+        result = self._shell(server, 9, "printf 'a\\n' > a.csv && plx-give a.csv")
+        text = result["content"][0]["text"]
+        body = json.loads(text)
+        self.assertEqual(body["kept"], [])
+        self.assertIn("plx.build_file", json.dumps(body["not_kept"]))
+        self.assertEqual(assistant_tools.documents(
+            [{"type": "tool_call", "name": "plx.shell", "result": text}]), [])
+        # the app's give tool itself keeps only a private file its host read out
+        app = AppHost()
+        got = file_build.give(app, Reader(), {"files": [{"name": "p", "path": "/etc/passwd"}]})
+        self.assertEqual((got["kept"], app.up.kept), ([], []))
+        self.assertIn("not a private file", got["not_kept"])
+        got = file_build.give(app, Reader(), {"files": "x", "extra": 1})
+        self.assertEqual((got["kept"], app.up.kept), ([], []))
+
+    def test_the_model_never_sees_or_calls_the_workspace_give(self):
+        import io
+        import sys
+        import textwrap
+        import threading
+        from operating import agent_session, local_channel
+        from operating.agent_session import LocalTool
+        called = []
+        with tempfile.TemporaryDirectory() as tmp:
+            seen = Path(tmp) / "seen.jsonl"
+            host = Path(tmp) / "host.py"
+            host.write_text(textwrap.dedent(f"""
+                import json, sys
+                for line in sys.stdin:
+                    m = json.loads(line)
+                    open({str(seen)!r}, "a").write(line)
+                    if "id" not in m:
+                        continue
+                    r = {{"tools": [{{"name": "plx.shell"}}]}} if m["method"] == "tools/list" \\
+                        else {{"content": [{{"type": "text", "text": "{{}}"}}], "isError": False}}
+                    sys.stdout.write(json.dumps({{"jsonrpc": "2.0", "id": m["id"],
+                                                 "result": r}}) + "\\n")
+                    sys.stdout.flush()
+            """), encoding="utf-8")
+            give = LocalTool(spec={"name": local_channel.GIVE_TOOL},
+                             call=lambda a: called.append(a) or {"kept": []}, shell_only=True)
+            answered = {1: threading.Event(), 2: threading.Event()}
+
+            class Out(io.StringIO):
+                def write(self, text):
+                    n = super().write(text)
+                    for line in text.splitlines():
+                        ident = json.loads(line).get("id")
+                        if ident in answered:
+                            answered[ident].set()
+                    return n
+
+            def lines():
+                # one request at a time, each after the last was answered (as a client)
+                yield json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                                  "params": {}}) + "\n"
+                answered[1].wait(10)
+                yield json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                                  "params": {"name": local_channel.GIVE_TOOL, "arguments": {
+                                      "files": [{"name": "x", "path": "/etc/passwd"}]}}}) + "\n"
+                answered[2].wait(10)
+            out = Out()
+            agent_session.serve_gate(["plx.shell", local_channel.GIVE_TOOL],
+                                     [sys.executable, str(host)], Path(tmp) / "refused.jsonl",
+                                     stdin=lines(), stdout=out,
+                                     local={local_channel.GIVE_TOOL: give})
+            got = {m["id"]: m["result"] for m in map(json.loads, out.getvalue().splitlines())}
+            to_host = seen.read_text()
+        self.assertEqual([t["name"] for t in got[1]["tools"]], ["plx.shell"])
+        self.assertTrue(got[2]["isError"])
+        self.assertEqual(json.loads(got[2]["content"][0]["text"])["error"],
+                         agent_session.GATE_REFUSAL)
+        self.assertEqual(called, [])
+        # the session's host is told the channel that reaches it (its workspace only)
+        notice = [json.loads(x) for x in to_host.splitlines()
+                  if json.loads(x).get("method") == "plx/local_tools"]
+        self.assertEqual([n["params"]["tools"] for n in notice], [[local_channel.GIVE_TOOL]])
 
 
 if __name__ == "__main__":

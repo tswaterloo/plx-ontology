@@ -20,7 +20,7 @@ can never share a door.
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import logging
 import os
@@ -50,6 +50,20 @@ def reader_key(reader: Any) -> Optional[tuple]:
             getattr(reader, "mode", None), bool(getattr(s, "view_as", False)))
 
 
+def walk_own_key(reader: Any) -> Optional[tuple]:
+    """The door key of the person's OWN sign-in that a walk session (service ``ops_walk``) of
+    ``reader`` would match: ``reader_key`` with the service left out. None for any other
+    reader (a canary, a measure, a view-as, a person's own session, an unknown service)."""
+    key = reader_key(reader)
+    s = getattr(reader, "session", None)
+    if key is None or getattr(s, "view_as", False):
+        return None
+    from operating.session_identity import SERVICE_WALK
+    if getattr(s, "service", None) != SERVICE_WALK:
+        return None
+    return key[:4] + (None,) + key[5:]
+
+
 class Held:
     __slots__ = ("door", "dsn", "stamp", "decided_at", "served_at", "reader", "comms")
 
@@ -71,6 +85,7 @@ class Doors:
         self._record_inflight: dict[tuple, threading.Event] = {}
         self._lock = threading.Lock()
         self._started = False
+        self._stopping: Future[None] = Future()
         self._first_pass = threading.Event()
         self._stamp: Optional[int] = None
         self._counts = {"decides": 0, "inline": 0, "failed": 0}
@@ -126,6 +141,33 @@ class Doors:
             return None
         mark = decided.get("access_mark")
         return mark if isinstance(mark, str) and mark else None
+
+    def walk_equals_own(self, reader: Any) -> bool:
+        """True only when ``reader`` is a walk session whose permissions are PROVEN identical to
+        the person's own sign-in: the same reader key in every part but the service (tenant,
+        principals, clearance, the full-read grant, mode, not view-as), AND the person's own
+        door is held fresh and decides the same access mark (classes, column allow-lists,
+        hidden handles, revocation epoch) as the walk's own door. Any part unknown or
+        different: False, and the walk keeps its separate door mark (never widened)."""
+        own = walk_own_key(reader)
+        mine = reader_key(reader)
+        if own is None or mine is None:
+            return False
+        now = time.monotonic()
+        with self._lock:
+            held_walk, held_own = self._held.get(mine), self._held.get(own)
+            stamp = self._stamp
+        marks = []
+        for held in (held_walk, held_own):
+            if held is None or now - held.decided_at > MAX_AGE_SECONDS or (
+                    stamp is not None and held.stamp != stamp):
+                return False
+            decided = held.door if isinstance(held.door, dict) else getattr(held.door, "decided", None)
+            mark = decided.get("access_mark") if isinstance(decided, dict) else None
+            if not isinstance(mark, str) or not mark:
+                return False
+            marks.append(mark)
+        return marks[0] == marks[1]
 
     def decide_now(self, reader: Any) -> Optional[tuple[Any, str]]:
         """Decide ``reader``'s door on this thread (a GET that found none: ``get`` logged it),
@@ -249,6 +291,8 @@ class Doors:
         if key is None:
             return False
         with self._lock:
+            if self._stopping.done():
+                return False
             existing = self._inflight.get(key)
             if existing is None:
                 mine = threading.Event()
@@ -273,7 +317,18 @@ class Doors:
             # no deadline (business rule 11-23): the decision is waited for to its end; the owner's
             # first one reads the Teams windows for a minute and more
             if hasattr(worker, "submit"):
-                door, dsn, stamp, comms = worker.submit(reader, grant_ahead).result()
+                # The access queue can lose its consumers at shutdown. The executor's
+                # threads are joined by Python even though the refresher is a daemon.
+                future = worker.submit(reader, grant_ahead)
+                wait((future, self._stopping), return_when=FIRST_COMPLETED)
+                if self._stopping.done():
+                    future.cancel()  # queued only; a running grant belongs to its worker
+                    with self._lock:
+                        self._inflight.pop(key, None)
+                    assert mine is not None
+                    mine.set()
+                    return False
+                door, dsn, stamp, comms = future.result()
             else:
                 door, dsn, stamp, comms = worker.run(reader, grant_ahead)
         except Exception as exc:  # noqa: BLE001 - logged; the reader is read the old way
@@ -355,6 +410,12 @@ class Doors:
             self._last_log = now
         return done
 
+    def stop(self) -> None:
+        """Release deciders before the backend stops consuming access jobs."""
+        with self._lock:
+            if not self._stopping.done():
+                self._stopping.set_result(None)
+
     def start(self, readers: Any = ()) -> None:
         """The refresher thread (once); ``readers``: decided on its first pass, before
         ``ready`` (the readers with a recent session)."""
@@ -366,10 +427,10 @@ class Doors:
             self.want(reader)
 
         def loop() -> None:
-            while True:
+            while not self._stopping.done():
                 try:
                     self.run_once()
                 except Exception as exc:  # noqa: BLE001 - logged; the next pass tries again
                     log.warning("doors pass failed: %s", type(exc).__name__)
-                time.sleep(LOOP_SECONDS)
+                wait((self._stopping,), timeout=LOOP_SECONDS)
         threading.Thread(target=loop, name="doors-ahead", daemon=True).start()

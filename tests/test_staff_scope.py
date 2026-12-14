@@ -120,12 +120,19 @@ class StaffPolicyTests(unittest.TestCase):
         self.assertEqual(CaseRuntime._employee_acl_denial(fake, ACTOR, "sharepoint", record),
                          EMPLOYEE_ACL_DENIED)
 
-    def test_excluded_people_never_appear(self):
+    def test_excluded_peoples_own_units_never_appear(self):
         runtime, _live, _mirror = _runtime()
         policy = _policy(runtime)
-        for key in (f"mail:{EXCLUDED}", "teams:chat:with-excluded", "mc:ops/with-excluded",
-                    "meetings:calendar:" + EXCLUDED):
+        for key in (f"mail:{EXCLUDED}", "meetings:calendar:" + EXCLUDED):
             self.assertFalse(policy.may_read(ACTOR, key), key)
+
+    def test_a_unit_naming_an_excluded_person_is_read_as_any(self):
+        # A chat they are in, a business unit
+        # naming them
+        runtime, _live, _mirror = _runtime()
+        policy = _policy(runtime)
+        for key in ("teams:chat:with-excluded", "mc:ops/with-excluded"):
+            self.assertTrue(policy.may_read(ACTOR, key), key)
 
     def test_exclusion_unavailable_grants_business_families_only(self):
         runtime, _live, _mirror = _runtime(PeopleExclusion(unavailable="excluded_people_oids_absent"))
@@ -269,9 +276,10 @@ class SharedMailboxTests(unittest.TestCase):
             self.assertFalse(allows(ops, drive="b!driveRestricted1"))   # by drive id
             self.assertFalse(allows(ops, drive=None))                   # no drive: closed
             self.assertTrue(allows(f"{host}/sites/Finance-Team/a.pdf"))  # not the Finance site
-            self.assertFalse(allows(ops, modifier=EXCLUDED))
-            self.assertFalse(allows(ops, modifier=None))             # nobody recorded
-            self.assertFalse(allows(ops, created_by=EXCLUDED))
+            # who created or last changed it decides nothing (owner 2026-11-21)
+            self.assertTrue(allows(ops, modifier=EXCLUDED))
+            self.assertTrue(allows(ops, modifier=None))
+            self.assertTrue(allows(ops, created_by=EXCLUDED))
             self.assertFalse(allows(f"{host.replace('t.', 't-my.')}/personal/x_plx/Documents/a"))
             self.assertFalse(allows(f"{host}/Shared Documents/a"))    # no site segment
             self.assertFalse(allows(None))
@@ -457,7 +465,9 @@ class SiteInheritanceTests(unittest.TestCase):
 
 class PlannerTests(unittest.TestCase):
     """Plans are business records: every staff reader sees every plan and task (a plan's
-    unit names no members), except anything naming an excluded person."""
+    unit names no members); a person they name, excluded or not, decides nothing (owner
+    decisions 2026-11-21 and 2026-11-23, ccf523b514); an exclusion that cannot be decided
+    grants none."""
 
     PLAN = "PlanAAAAAAAAAAAAAAAAAAAAAAAA"
 
@@ -477,7 +487,7 @@ class PlannerTests(unittest.TestCase):
         plan = f"meetings:plan:{self.PLAN}"
         policy = _policy(runtime, keys=KEYS + [plan],
                          units={**UNITS, plan: Unit("personal", frozenset({EXCLUDED}))})
-        self.assertFalse(policy.may_read(ACTOR, plan))
+        self.assertTrue(policy.may_read(ACTOR, plan))
         runtime, _live, _mirror = _runtime(PeopleExclusion(unavailable="excluded_people_oids_absent"))
         self.assertFalse(_policy(runtime, keys=KEYS + [plan],
                                  units={**UNITS, plan: Unit("personal")}).may_read(ACTOR, plan))
@@ -500,7 +510,7 @@ class PlannerTests(unittest.TestCase):
 
         self.assertTrue(visible("group:g-ops", OTHER))
         self.assertTrue(visible("group:g-ops"))
-        self.assertFalse(visible("group:g-ops", EXCLUDED))      # names an excluded person
+        self.assertTrue(visible("group:g-ops", EXCLUDED))       # names an excluded person
         self.assertFalse(visible("group:g-ops", status="read"))  # not the capture's shape
         self.assertFalse(gate.item_visible(ACTOR, resource, None))
         audience.allows = lambda *_a: False

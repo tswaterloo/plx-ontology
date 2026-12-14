@@ -25,6 +25,7 @@
 #   plx-release switch <id>     preflight, then current -> <id>, previous -> the old current
 #                               (atomic). A failed preflight switches nothing, nor does (in
 #                               Postgres mode) a migration of <id> that Postgres does not hold.
+#                               Then the host config of <id> is installed (host_install below).
 #   plx-release rollback        current -> previous (and previous -> the one rolled back)
 #   plx-release restart [--with-ingest] [--cold]
 #       Restart (start when stopped: the API and the app are always up, 11-14) plx-api and
@@ -441,6 +442,16 @@ build() {
          node node_modules/next/dist/bin/next build > "$tmp/.app-build.log" 2>&1) \
         || { tail -20 "$tmp/.app-build.log" >&2; die "app build failed"; }
     fi
+    # Older app trees have no sidecar builder. A .next copied from a release
+    # made by an older tool may also lack compressed files. Finish it in staging,
+    # before the permission seal, and reuse completed copies on backend-only builds.
+    if [ -f "$tmp/app/scripts/precompress-static.mjs" ] && [ ! -f "$tmp/app/.next/PLX_PRECOMPRESSED" ]; then
+      [ -d "$tmp/app/.next/static" ] || die "app build missing .next/static"
+      (cd "$tmp/app" && PATH="$PLX_NODE/bin:/usr/bin:/bin" PLX_PRECOMPRESS_WORKERS=2 \
+         nice -n 15 node scripts/precompress-static.mjs >> "$tmp/.app-build.log" 2>&1) \
+        || { tail -20 "$tmp/.app-build.log" >&2; die "app static compression failed"; }
+      touch "$tmp/app/.next/PLX_PRECOMPRESSED"
+    fi
     built_app=1
   fi
   [ "$built_app" = 1 ] || app_tree=""
@@ -543,7 +554,36 @@ switch() {
   relink current "$id"
   [ "$old" != none ] && relink previous "$old"
   log "switch $old -> $id"
+  host_install "$id"
   echo "current: $id (previous: $old). Long-running units load it on: $0 restart"
+}
+
+# host_install <id>: the switched release's reviewed host config (units, drop-ins, ops scripts)
+# installed by its own deploy/ops/host/install.py --release (12-14: a deploy never
+# leaves host drift behind; before, every deploy that changed a host file left plx-host-drift
+# red until someone installed by hand, and a stale copy once nearly undid a backup fix). The
+# drift with its redacted diff and the undo folder of every file replaced go to
+# $PLX_RELEASES/host-install/<id>-<time>.log, one line to history.log. A rollback installs the
+# release it returns to. It never fails the switch (the release is already current): a failed
+# install is logged, said here and stays in the hourly host-drift alarm.
+# PLX_RELEASE_HOST_INSTALL: auto (default) installs only for the host's own release root
+# (/data/plx-releases, where its units run from): a test's or a staging root never writes the
+# host's /etc; 1 always (tests with a stub installer), 0 never.
+host_install() {
+  local id=$1 tool="$PLX_RELEASES/$1/deploy/ops/host/install.py" out rc=0 said
+  local mode=${PLX_RELEASE_HOST_INSTALL:-auto}
+  [ "$mode" = auto ] && { [ "$(readlink -f "$PLX_RELEASES")" = "$(readlink -f /data/plx-releases)" ] && mode=1 || mode=0; }
+  [ "$mode" = 1 ] || { log "host install of $id off (PLX_RELEASE_HOST_INSTALL=${PLX_RELEASE_HOST_INSTALL:-auto}, releases at $PLX_RELEASES)"; return 0; }
+  [ -f "$tool" ] || { log "host install of $id skipped: the release has no deploy/ops/host/install.py"; return 0; }
+  out="$PLX_RELEASES/host-install/$id-$(date -u +%Y%m%dT%H%M%SZ).log"
+  as_root mkdir -p "$(dirname "$out")"
+  said=$(mktemp)
+  python3 -I "$tool" --release "$id" >"$said" 2>&1 || rc=$?
+  as_root tee "$out" <"$said" >/dev/null
+  rm -f "$said"
+  log "host install of $id: exit $rc: $(tail -1 "$out" 2>/dev/null | cut -c1-300) (log $out)"
+  [ "$rc" = 0 ] || echo "plx-release: the host config of $id was not fully installed (exit $rc): $out" >&2
+  return 0
 }
 
 rollback() {
@@ -909,8 +949,8 @@ deploy() {
   clear_alarm release-migrate
   # Auto-prune stale releases after a healthy deploy so frequent deploys never exhaust /data;
   # run in a subshell so an unreadable /proc or prune error never fails a healthy deploy.
-  if [ "${PLX_RELEASE_KEEP:-5}" != 0 ]; then
-    ( prune --keep "${PLX_RELEASE_KEEP:-5}" ) || echo "$(plx_now) plx-release: post-deploy prune skipped" >&2
+  if [ "${PLX_RELEASE_KEEP:-2}" != 0 ]; then
+    ( prune --keep "${PLX_RELEASE_KEEP:-2}" ) || echo "$(plx_now) plx-release: post-deploy prune skipped" >&2
   fi
   echo "$(plx_now) deployed release $id"
 }
@@ -1254,7 +1294,8 @@ list() {
 }
 
 prune() {
-  local keep=5
+  # owner 12-13: current and previous are all a rollback needs; older ones rebuild from git
+  local keep=2
   [ "${1:-}" = "--keep" ] && keep=$2
   local cur prev busy d n=0
   cur=$(current_id); prev=$(basename "$(readlink "$PLX_RELEASES/previous" 2>/dev/null || echo none)")
@@ -1264,6 +1305,10 @@ prune() {
   # that fails prunes nothing (as_root dies)
   busy=$(as_root bash -c 'for p in "$1"/[0-9]*; do readlink "$p/cwd" 2>/dev/null || true; done' _ "$PROC" | sort -u)
   [ -n "$busy" ] || die "prune: no process's working directory could be read: nothing pruned"
+  # a process started with a release's path in its arguments (python3 <release>/x.py) or with
+  # a file of it mapped keeps that release too, wherever its working directory is
+  busy="$busy
+$(as_root bash -c 'for p in "$1"/[0-9]*; do { tr "\0" " " < "$p/cmdline"; } 2>/dev/null; echo; { awk "{print \$6}" "$p/maps"; } 2>/dev/null; done; true' _ "$PROC" | { grep -o "$PLX_RELEASES/[^/ ]*" || true; } | sort -u)"
   for d in $(ls -1td "$PLX_RELEASES"/*/ 2>/dev/null); do
     d=${d%/}; local id; id=$(basename "$d")
     [ -L "$d" ] && continue   # current/previous: links, never releases (rm -rf would drop the link)

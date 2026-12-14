@@ -36,6 +36,57 @@ class UnitRule(unittest.TestCase):
                             ("role", sql_views.ROLE)):
             pg.execute("SELECT set_config(%s, %s, true)", (name, value))
 
+    def test_attachment_floor_keeps_the_guarded_order_across_date_slices(self):
+        import psycopg
+        from unittest import mock
+        from operating.pg import comms_search as cs, rls
+
+        g = sql_views.guarded_schema()
+        tool = tbc.EmailsThroughTheDoor.tool(self)
+        with psycopg.connect(self.dsn) as pg, pg.transaction(force_rollback=True):
+            # The newest dates contain only inaccessible rows. All the
+            # eligible copies tie, including the two copies of one message.
+            pg.execute(f"UPDATE {bv.SCHEMA}.emails SET attachments = 1, "
+                       "received_at = '2026-09-20T12:00:00Z'")
+            pg.execute(f"UPDATE {bv.SCHEMA}.emails SET ai_ok = false, "
+                       "received_at = '2026-09-21T12:00:00Z' WHERE handle IN "
+                       f"(SELECT handle FROM {bv.SCHEMA}.emails ORDER BY handle LIMIT 2)")
+            with pg.transaction(force_rollback=True):
+                self._as_reader(pg, [])
+                self.assertIsNone(cs.attachment_dates(pg, g))
+            self.assertIsNone(cs.attachment_dates(pg, sql_views.person_schema()))
+            with mock.patch.object(rls, "dates_views", return_value={"emails": "pg_temp.missing"}):
+                self.assertIsNone(cs.attachment_dates(pg, g))
+            with mock.patch.object(rls, "dates_views", return_value={}):
+                dates = cs.attachment_dates(pg, g)
+            self.assertEqual(dates, f"{bv.SCHEMA}.emails")
+
+            for actor in tbc.READERS:
+                with mock.patch.object(tbc.ts, "_people_tag", return_value=self.tag):
+                    _, settings = tool._comms_reader(actor)
+                for key, value in settings.items():
+                    pg.execute("SELECT set_config(%s, %s, true)", (key, value))
+                visible = pg.execute(
+                    f"SELECT received_at, handle FROM {g}.email_copies WHERE attachments > 0 "
+                    "ORDER BY received_at DESC, handle DESC").fetchall()
+                self.assertGreater(len(visible), 2)
+                for multiplier in (1, len(visible) + 1):
+                    # Force respectively an empty recent slice and a split
+                    # below the last candidate. Check a cursor inside the tie.
+                    with self.subTest(multiplier=multiplier, reader=actor.principals), \
+                            mock.patch.object(cs, "PLAIN_FLOOR_MULT", multiplier):
+                        for start in (0, 2, len(visible) - 1, len(visible)):
+                            params = {"walk": 2, "since": "2026-09-20", "until": "2026-09-22"}
+                            if start:
+                                params["c_at"], params["c_h"] = visible[start - 1]
+                            flags = dict(guarded=g, party_kind=None, since=True,
+                                         until=True, after=bool(start))
+                            rows = visible[start:start + params["walk"]]
+                            want = (*rows[-1], len(rows)) if rows else None
+                            for source in (None, dates):
+                                query = cs.attachment_floor_sql(**flags, dates=source)
+                                self.assertEqual(pg.execute(query, params).fetchone(), want)
+
     def test_the_unit_rule_is_sized_whole_and_read_by_no_index(self):
         """In the AI's views a reader's held units are one test on the row (``bc.UNIT_OP``)
         that no index serves and the planner sizes as nearly every row: as ``unit = ANY(<held

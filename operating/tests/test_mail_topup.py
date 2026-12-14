@@ -154,18 +154,19 @@ class NewerMailTests(unittest.TestCase):
                          [])
 
     def test_the_people_exclusion_holds_for_newer_mail_and_fails_closed(self):
-        # B excluded: its mailbox is never read, and B's message in A's mailbox is withheld.
+        # B excluded: its mailbox is never read; B's message in A's mailbox is A's and is
+        # found.
         excluded = PeopleExclusion.from_env({**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": BOX_B})
         answer = self.search(self.server(READER_A, exclusion=excluded), query="PO100234")
         self.assertIn(("MSG-2", True), self.listed(answer))
-        self.assertNotIn("MSG-3", json.dumps(answer))
+        self.assertIn("MSG-3", json.dumps(answer))
         self.assertNotIn("MSG-B2", json.dumps(answer))
         # A excluded: nothing of A, projected or newer.
         excluded = PeopleExclusion.from_env({**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": BOX_A})
         answer = self.search(self.server(READER_A, exclusion=excluded), query="PO100234")
         self.assertEqual(self.listed(answer), [])
-        # The same for an unrestricted reader (owner-open): B's mailbox and B's message
-        # in A's mailbox stay withheld, newer or projected.
+        # The same for an unrestricted reader (owner-open): B's own mailbox stays withheld,
+        # B's message in A's mailbox is found, newer or projected.
         import dataclasses
         from operating import employee_permissions
         excluded = PeopleExclusion.from_env({**ENV, "PLX_EXCLUDED_PEOPLE_OIDS": BOX_B})
@@ -179,7 +180,8 @@ class NewerMailTests(unittest.TestCase):
             answer = self.search(server, query="PO100234")
             self.assertTrue(server._scope.startswith("unrestricted:"))
         self.assertIn(("MSG-2", True), self.listed(answer))
-        for hidden in ("MSG-3", "MSG-B1", "MSG-B2"):
+        self.assertIn("MSG-3", json.dumps(answer))
+        for hidden in ("MSG-B1", "MSG-B2"):
             self.assertNotIn(hidden, json.dumps(answer))
         # A guard that cannot decide serves no captured message at all.
         undecided = PeopleExclusion(unavailable="excluded_people_oids_absent")

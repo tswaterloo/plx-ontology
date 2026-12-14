@@ -242,6 +242,71 @@ class FeedbackLoop(unittest.TestCase):
         self.assertTrue(all(e["page"] is None and e["object_id"] is None
                             for e in got["entries"]))
 
+    def test_a_note_given_on_an_ask_answer_keeps_its_reference_and_admins_open_it_with_their_own_access(self):
+        """12-10 gap: a note sent from Ask was stored with page /ask and nothing else, so
+        nobody could tell which answer it meant. The answer on screen is kept as a
+        reference (its id, its question and conversation as the server kept them for the
+        writer), never its text; the owner and the admins open the conversation through
+        the Ask reopen path, decided by their own access."""
+        from operator_api import ask_reopen as ar
+        from operator_api import work_log as wl
+        self.backend.work_log = wl.WorkLog(None, guard=lambda: Guard())
+        self.ana = client_for(self.backend, "staff:ana")
+        self.ben = client_for(self.backend, "staff:ben")
+        self.owner = client_for(self.backend, "staff:owner")
+        question = "which suppliers carry a currency surcharge"
+        answer_id = asked(self.ana, question)
+        cid = self.backend._kept[answer_id]["conversation_id"]
+        thread = f"/api/work-log/threads/ask:{cid}"
+        # no feedback is about it yet: another reader's chat is not found, even for the owner
+        self.assertEqual(self.owner.get(thread).status_code, 404)
+        sent = self.ana.post("/api/feedback/note", json={
+            "kind": "page", "note": "every supplier is marked surcharge", "page": "/ask",
+            "answer_id": answer_id})
+        self.assertEqual(sent.status_code, 200, sent.text)
+        entry = self.owner.get("/api/feedback").json()["entries"][0]
+        self.assertEqual((entry["answer_id"], entry["question"], entry["conversation_id"]),
+                         (answer_id, question, cid))
+        stored = self.backend.feedback_store.get(sent.json()["feedback_id"])
+        self.assertIsNone(stored["answer"])                    # a reference, never a copy
+        self.assertEqual(stored["context"]["answer_ref"], "attached")
+        # the owner (an admin) opens it; what each turn shows is decided by the owner's
+        # own access, as for a share
+        opened = self.owner.get(thread)
+        self.assertEqual(opened.status_code, 200, opened.text)
+        turns = opened.json()["resume"]["turns"]
+        self.assertEqual([t["answer"]["answer_id"] for t in turns], [answer_id])
+        seen = []
+
+        def closed(reader, _handles, **_kw):
+            seen.append(reader.key)
+            return ar.SOURCE_CLOSED
+        with mock.patch.object(self.backend, "ask_withheld", closed):
+            turn = self.owner.get(thread).json()["resume"]["turns"][0]
+        self.assertEqual((turn["answer"], turn["withheld"]), (None, ar.SOURCE_CLOSED))
+        self.assertTrue(seen and all("staff:owner" in k for k in seen))
+        # a reader who is not an admin never opens it
+        self.assertEqual(self.ben.get(thread).status_code, 404)
+
+        # another reader's answer id is never attached: the note is kept, the miss is said
+        with self.assertLogs("operator_api.feedback", "WARNING"):
+            other = self.ben.post("/api/feedback/note", json={
+                "kind": "page", "note": "this list is wrong", "answer_id": answer_id})
+        kept = self.backend.feedback_store.get(other.json()["feedback_id"])
+        self.assertEqual((kept["answer_id"], kept["question"], kept["note"]),
+                         (None, None, "this list is wrong"))
+        self.assertEqual(kept["context"]["answer_ref"], "not_found")
+        self.assertNotIn("conversation_id", kept["context"])
+
+        # after a restart (nothing held in memory) the writer's own kept turn still names it
+        self.backend._answers.clear()
+        self.backend._kept.clear()
+        again = self.ana.post("/api/feedback/note", json={
+            "kind": "page", "note": "still wrong", "answer_id": answer_id})
+        row = self.backend.feedback_store.get(again.json()["feedback_id"])
+        self.assertEqual((row["answer_id"], row["question"], row["context"]["conversation_id"]),
+                         (answer_id, question, cid))
+
     def test_rating_and_its_record_are_one_write(self):
         answer_id = asked(self.ana)
         with mock.patch.object(self.backend, "feedback", side_effect=LookupError("down")), \
@@ -330,10 +395,11 @@ class FeedbackLoop(unittest.TestCase):
             email="Excluded.Person@plx.example",
             session=mock.Mock(identities=(), principals=())), Guard()))
 
-    def test_a_person_excluded_since_writing_is_withheld_on_every_read(self):
-        """SEC-013: text cleaned when written is cleaned again with today's exclusion for
-        every reader (the owner's whole read included) and in the nightly digest; a writer
-        excluded since is "a colleague"; no list: withheld (fail closed)."""
+    def test_a_writer_excluded_since_is_a_colleague_and_a_mention_is_kept(self):
+        """SEC-013: a writer excluded since writing is "a colleague" on every read (the
+        owner's whole read included). A note that merely names an excluded person is the
+        writer's own words: kept whole for every reader and in the nightly digest, whatever
+        the list says now."""
 
         def Nobody():   # the list names someone else when the notes are written
             return Guard(excluded=(OTHER,))
@@ -349,19 +415,15 @@ class FeedbackLoop(unittest.TestCase):
             with self.subTest(guard=guard), mock.patch.object(fb, "exclusion", guard), \
                     mock.patch.object(fb, "owner_open", lambda session: True):
                 entries = self.owner.get("/api/feedback").json()["entries"]
-                body = json.dumps(entries)
-                self.assertNotIn("excluded.person", body)
-                self.assertNotIn(OID, body)
-                self.assertIn("about PO 90412", body)
+                self.assertIn(said, [e["note"] for e in entries])
                 self.assertEqual(next(e for e in entries if e["note"] == "the list jumps")
                                  ["reader_name"], "a colleague")
                 day = fb.eastern_day(datetime.now(timezone.utc))
                 digest = json.dumps(self.backend.feedback_store.digest(day))
-                self.assertNotIn("excluded.person", digest)
-                self.assertNotIn(OID, digest)
+                self.assertIn("excluded.person@plx.example", digest)
         with mock.patch.object(fb, "exclusion", Guard):
             mine = self.ana.get("/api/feedback").json()["entries"][0]
-        self.assertNotIn("excluded.person", mine["note"])   # their own entry too
+        self.assertEqual(mine["note"], said)   # their own entry too
 
     def test_notes_on_a_record_list_by_type_and_page(self):
         self.ana.post("/api/feedback/note", json={
@@ -376,12 +438,12 @@ class FeedbackLoop(unittest.TestCase):
 
 
 class NeverStored(unittest.TestCase):
-    def test_excluded_people_and_secrets_are_withheld(self):
+    def test_secrets_and_excluded_peoples_mailboxes_are_withheld_mentions_kept(self):
         text = (f"mail from excluded.person@plx.example ({OID}) and ok.person@plx.example; "
                 "password=hunter2 and vendor@supplier.example")
         out = fb.clean(text, Guard())
-        self.assertNotIn("excluded.person", out)
-        self.assertNotIn(OID, out)
+        self.assertIn("excluded.person@plx.example", out)
+        self.assertIn(OID, out)
         self.assertIn("ok.person@plx.example", out)
         self.assertIn("vendor@supplier.example", out)
         self.assertNotIn("hunter2", out)
@@ -392,23 +454,18 @@ class NeverStored(unittest.TestCase):
                          "graph-mail://ok.person@plx.example/m/1")
         self.assertEqual(fb.clean_handle("bc://plx/purchaseOrders/90412", Guard()),
                          "bc://plx/purchaseOrders/90412")
-        # an address of the tenant's domain no directory holds: undecided, withheld
-        self.assertNotIn("new.hire", fb.clean("ask new.hire@plx.example", Guard()))
-        # no usable exclusion: every address and object id is withheld (fail closed)
-        self.assertNotIn("@", fb.clean("ok.person@plx.example", None))
+        # no usable exclusion: a text is kept as written; a handle naming a mailbox is not
+        self.assertEqual(fb.clean(f"ask new.hire@plx.example or {OID}", None),
+                         f"ask new.hire@plx.example or {OID}")
         self.assertIsNone(fb.clean_handle(f"graph-mail://{OID}/messages/AAMk", None))
 
-    def test_the_exclusion_as_the_api_loads_it_withholds_every_address_it_cannot_decide(self):
-        """The guard the API builds (object ids alone) decides no address: an excluded
-        person's address in a note was kept as an outsider's (CT-T-06). Every address is
-        now withheld under it; object ids are decided as before."""
+    def test_the_exclusion_as_the_api_loads_it_withholds_every_mailbox_it_cannot_decide(self):
+        """The guard the API builds (object ids alone) decides no address: a handle naming
+        an excluded person's mailbox by address is withheld (CT-T-06); a text naming them
+        is kept as written."""
         guard = ids_only()
-        out = fb.clean(f"mail excluded.person@plx.example ({OID}), or {OTHER}; "
-                       "vendor@supplier.example", guard)
-        self.assertNotIn("excluded.person", out)
-        self.assertNotIn("supplier.example", out)   # undecidable: withheld too
-        self.assertNotIn(OID, out)
-        self.assertIn(OTHER, out)
+        said = f"mail excluded.person@plx.example ({OID}), or {OTHER}; vendor@supplier.example"
+        self.assertEqual(fb.clean(said, guard), said)
         self.assertIsNone(fb.clean_handle(
             "graph-mail://excluded.person%40plx.example/messages/AAMk", guard))
 

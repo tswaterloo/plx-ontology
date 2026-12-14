@@ -433,7 +433,8 @@ class AssistMattersAndReadingsPgWave27BTests(unittest.TestCase):
                 "INSERT INTO ontology.object_values (object_id, property, value, markings) VALUES (%s, %s, %s, '[]')",
                 ("PlannerTask:p:t1", prop, val),
             )
-        # Task 2: >30d old with no future due_at -> aged out, NOT opened!
+        # Task 2: >30d old with no future due_at, still open in Planner: open work too (audit
+        # 12-08 F2: tasks were closed by age); needs_rank places it among the older ones
         self.pg.execute(
             "INSERT INTO ontology.objects (object_id, object_type, binding_id, audience_key, first_recorded_at) "
             "VALUES ('PlannerTask:p:t-old', 'PlannerTask', 'meetings.planner', 'meetings:p', %s)",
@@ -450,15 +451,24 @@ class AssistMattersAndReadingsPgWave27BTests(unittest.TestCase):
             )
         out = am.cycle(self.pg, now=NOW, environ={})
         self.assertEqual(out["tasks"]["task_fanout_suppressed"], 4)
-        self.assertEqual(out["tasks"]["aged_out_tasks"], 1)
+        self.assertNotIn("aged_out_tasks", out["tasks"])
         rows = self.pg.execute(
-            "SELECT owner_person, subject_key, state, sources FROM assist.matters WHERE kind = 'task'"
+            "SELECT owner_person, subject_key, state, sources FROM assist.matters WHERE kind = 'task' "
+            "ORDER BY subject_key"
         ).fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual((rows[0][0], rows[0][1], rows[0][2]), ("p-1", "PlannerTask:p:t1", "open"))
-        self.assertEqual(rows[0][3]["also_assignees"], ["p-2", "p-3", "p-4", "p-5"])
+        self.assertEqual([(r[0], r[1], r[2]) for r in rows],
+                         [("p-2", "PlannerTask:p:t-old", "open"), ("p-1", "PlannerTask:p:t1", "open")])
+        self.assertEqual(rows[1][3]["also_assignees"], ["p-2", "p-3", "p-4", "p-5"])
+
+    def _finance_roster(self):
+        # Membership comes from the work roster, independent of staff titles.
+        from operating.autopilot_queue import ROLES_ENV
+        roster = Path(self.enterContext(tempfile.TemporaryDirectory())) / "roles.json"
+        roster.write_text(json.dumps({"roles": {"receivables": ["p-ar"]}}), encoding="utf-8")
+        self.enterContext(mock.patch.dict(os.environ, {ROLES_ENV: str(roster)}))
 
     def test_finance_ar_ap_chase_skips_it_cc_when_finance_owner_on_thread(self):
+        self._finance_roster()
         self.pg.execute(
             "INSERT INTO biz.staff VALUES "
             "('p-ar', 'Mia AR', 'ar@ours.example', 'Finance', 'Accounts Receivable Specialist'),"
@@ -496,6 +506,7 @@ class AssistMattersAndReadingsPgWave27BTests(unittest.TestCase):
         self.assertEqual(owners, ["p-ar"])
 
     def test_finance_chase_inverted_staff_addrs_cc_only_and_primary_in_also_persons(self):
+        self._finance_roster()
         self.pg.execute(
             "INSERT INTO biz.staff VALUES "
             "('p-ar', 'Mia AR', 'ar@ours.example', 'Finance', 'Accounts Receivable Specialist'),"
@@ -568,27 +579,6 @@ class AssistMattersAndReadingsPgWave27BTests(unittest.TestCase):
         ).fetchone()
         self.assertEqual((st, reason), ("done", "misrouted_role"))
 
-        # Test retire_aged_out_matters uses greatest(coalesce(touched_at, basis_at), basis_at):
-        # a matter with recent basis_at (5d) but older touched_at (45d) must stay open,
-        # while one with both >30d closes as aged_out.
-        self.pg.execute(
-            "INSERT INTO assist.matters (matter_id, owner_person, kind, subject_key, title, detail, "
-            "state, basis_at, touched_at, sources) VALUES "
-            "('m-recent-basis', 'p-lead', 'conversation', 'th-recent', 'Recent basis', 'd', "
-            "'open', %s, %s, '{}'::jsonb),"
-            "('m-truly-old', 'p-lead', 'conversation', 'th-old', 'Old', 'd', "
-            "'open', %s, %s, '{}'::jsonb)",
-            (
-                NOW - dt.timedelta(days=5), NOW - dt.timedelta(days=45),
-                NOW - dt.timedelta(days=45), NOW - dt.timedelta(days=40),
-            ),
-        )
-        aged = am.retire_aged_out_matters(self.pg, now=NOW)
-        self.assertEqual(aged["retired"], 1)
-        states = dict(self.pg.execute(
-            "SELECT matter_id, state FROM assist.matters WHERE matter_id IN ('m-recent-basis', 'm-truly-old')"
-        ).fetchall())
-        self.assertEqual(states, {"m-recent-basis": "open", "m-truly-old": "done"})
 
     def test_candidates_sql_lateral_matches_min_recorded_at(self):
         t0 = NOW - dt.timedelta(hours=2)

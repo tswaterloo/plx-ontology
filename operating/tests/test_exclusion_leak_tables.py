@@ -61,6 +61,45 @@ class UnreadableTableFailsTheScan(unittest.TestCase):
             c.execute(f"DROP ROLE IF EXISTS {role}")
 
 
+class OwnItemsOutsideTheSet(unittest.TestCase):
+    """Since 2026-12-14 the captures read an excluded person's own calendar: a decided
+    version of it the people set lacks is counted like one of their mailbox; a chat they are
+    in, the transcript of a meeting they organised (read like any, owner 2026-12-13),
+    another person's calendar and an undecided version (past ``covered_ver``) are not.
+    Evidence label: ``isolated-fixture`` (a scratch database, made-up ids)."""
+
+    def test_their_mailbox_and_calendar_are_checked_chats_and_transcripts_are_not(self):
+        import psycopg
+        from operating.tests import pg_testdb
+        name, dsn = pg_testdb.create_db()
+        self.addCleanup(pg_testdb.drop_db, name)
+        them, other = "0e0e0e0e-0000-4000-8000-00000000e0e1", "0000aaaa-0000-4000-8000-0000000000a1"
+        rows = [  # (handle, ver, in the set)
+            (f"graph-mail://{them}/inbox/m1@g-1", 5, False),          # counted: mailbox
+            (f"graph-mail://{them}/inbox/m2@g-2", 5, True),
+            (f"calendar-event://{them}/ev1@g-3", 5, False),           # counted: calendar
+            (f"calendar-event://{them}/ev2@g-4", 9, False),           # undecided (ver > 7)
+            (f"meeting-transcript://{them}/mt/t1@g-5", 5, False),     # not theirs alone
+            (f"meeting-transcript://{them}/mt/t2@g-6", 5, True),
+            (f"calendar-event://{other}/ev3@g-7", 5, False),          # someone else's
+            (f"teams-chat://19:{other}_{them}@unq.gbl.spaces/c1@g-8", 5, False),  # a chat
+        ]
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE SCHEMA IF NOT EXISTS ontology")
+            c.execute("CREATE TABLE ontology.object_versions (l1_handle text, ver int)")
+            c.execute("CREATE TABLE ontology.people_excluded_objects (l1_handle text)")
+            for handle, ver, held in rows:
+                c.execute("INSERT INTO ontology.object_versions VALUES (%s, %s)", (handle, ver))
+                if held:
+                    c.execute("INSERT INTO ontology.people_excluded_objects VALUES (%s)",
+                              (handle,))
+            with c.cursor() as cur:
+                found = exclusion_leak.own_outside_set(cur, [them], 7)
+        self.assertEqual(found, {"mailbox_versions": 1, "calendar_versions": 1})
+        from operating import ops_alarms
+        self.assertEqual({k for k, _label in ops_alarms.LEAK_LABELS} & set(found), set(found))
+
+
 class UndefinedTable(Exception):
     pass
 

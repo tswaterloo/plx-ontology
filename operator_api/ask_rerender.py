@@ -58,10 +58,13 @@ _RESULT = ("result", "columns", "profile", "excluded", "withheld", "partial", "v
 
 
 def _key(key: Sequence[Any]) -> str:
-    """A block reference's key (``ask_refs.BlockRef.key``) as text."""
-    kind, rid, row, sel, columns = key
+    """A block reference's key (``ask_refs.BlockRef.key``) as text; a table's column formats
+    (``| money``, ``| N``) only when it has some, so an answer kept before them keeps its key."""
+    kind, rid, row, sel, columns, *rest = key
+    formats = rest[0] if rest else ()
     return json.dumps([kind, rid, row, [list(p) for p in sel] if sel else None,
-                       list(columns)], ensure_ascii=False)
+                       list(columns), *([[list(f) for f in formats]] if formats else [])],
+                      ensure_ascii=False)
 
 
 def raw(text: str, today: dt.date, shower: ask_show.Blocks,

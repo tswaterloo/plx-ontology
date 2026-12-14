@@ -260,9 +260,12 @@ WALK_ROWS = 4000
 # the cut sits under the mid-frequency band rather than just inside it.
 COMMON_CHUNKS = 30000
 
-# attachment walks cut at 8,000 estimated chunks: planner conjunction estimates run ~3x low
-# on 28M chunk_words (e.g. a 16,507 estimate read 46,215 chunks / 407k buffers = 9.0 s live
-# on "2026 January Petra"), so mid/high-frequency attachment queries use the bounded walk.
+# the attachment pass walks (``attach_walks``) only when the word index's own match of
+# every word holds at least this many text chunks, COUNTED by a probe that stops there, never
+# the planner's estimate: estimates erred both ways (a 16,507 estimate read 46,215 chunks,
+# 9.0 s, on "2026 January Petra"; "950023377" was estimated 10,301 chunks and holds 2, so its
+# walk read every mail with attachments, ~4 s a batch, 15 min live on 12-09). Under it the
+# index's whole match is read at once ("salicylic azelis": 799 chunks, 215 mails, 0.4 s).
 ATTACH_COMMON_CHUNKS = 8000
 # sharepoint_files has no comm_text sidecar, so apply the same conservative chunk threshold
 # to keep multi-token SharePoint body searches from scanning 50k+ chunk_words rows unwalked.
@@ -844,12 +847,33 @@ def search_sql(views: Sequence[str], *, guarded: str, biz: str, query: bool,
 # a full reader's first page with query words also lists the mail whose attachment's own
 # text holds every word (``attachment_sql``): a common word ("invoice payment") walks the
 # attachments of the reader's mails newest first, ``ATTACH_BATCH`` mails at a time, until
-# ``k`` are found or every mail in the dates was read (no cap: the batch is only how much
-# one statement reads; 4,000 mails took 0.2 s live, 11-19 under load ~24 s), a rarer one
-# (``walk_rows`` 1) reads the word index's whole attachment match at once ("QuikPAK orders
+# ``k`` are found, every mail in the dates was read, or ``ATTACH_WALK_BATCHES`` batches
+# were read and the rest is read from the word index's match (no cap: the batch is only how
+# much one statement reads; 4,000 mails took 0.2 s live, 11-19 under load ~24 s), a rarer one
+# (``attach_walks`` false) reads the word index's whole attachment match at once ("QuikPAK orders
 # appearing": 0.06 s), then those mails through the reader's view by handle: joined whole,
 # the planner scanned the reader's 300k mails (live 11-20: past 25 s; by handle 0.07 s).
 ATTACH_BATCH = 4000
+# a walk that has read this many batches without its rows reads the rest from the word
+# index's whole match at once (``attachment_mails_sql``): the same rows, newest first, at
+# the match's cost, where a walk of words common in text but rare together in attachments
+# read every mail with attachments (800k, ~4 s a batch with no hit; "invoice payment",
+# filled in its first batch in 0.7 s, its whole match 83,186 mails in 70 s)
+ATTACH_WALK_BATCHES = 4
+
+
+def attach_walks(pg: Any, q: str) -> bool:
+    """Whether the attachment pass for the tsquery ``q`` walks the reader's mails newest
+    first (``attachment_sql`` ``common``) rather than reading the word index's whole match
+    (``attachment_mails_sql``): the match of every word holds at least
+    ``ATTACH_COMMON_CHUNKS`` chunks, counted (the index reads the words' AND itself: 1-6 ms
+    rare, 0.1-0.5 s common). Either gives the same rows: only the time differs."""
+    if ATTACH_COMMON_CHUNKS <= 0:
+        return True
+    (n,) = pg.execute("SELECT count(*) FROM (SELECT 1 FROM ontology.chunk_words w WHERE "
+                      "w.words @@ %(q)s::tsquery LIMIT %(n)s) x",
+                      {"q": q, "n": ATTACH_COMMON_CHUNKS}).fetchone()
+    return int(n) >= ATTACH_COMMON_CHUNKS
 
 
 def attachment_mails_sql() -> str:
@@ -871,17 +895,84 @@ def _attachment_where(party_kind: str | None, since: bool, until: bool) -> str:
     return " AND ".join(conds)
 
 
+def attachment_dates(pg: Any, guarded: str) -> str | None:
+    """A date-only index for Ask's attachment walk, if readable in this transaction.
+
+    As for search_sql, use the dates view under RLS. A role with only the
+    guarded view can still run the original guarded floor unchanged.
+    """
+    from operating.pg import business_views as bv, rls, sql_views
+
+    if guarded != sql_views.guarded_schema():
+        return None
+    dates = rls.dates_views(pg, bv.SCHEMA).get("emails", f"{bv.SCHEMA}.emails")
+    row = pg.execute(
+        "SELECT has_schema_privilege(n.oid, 'USAGE') AND "
+        "has_column_privilege(c.oid, 'received_at', 'SELECT') "
+        "FROM pg_class c JOIN pg_namespace n ON c.relnamespace = n.oid "
+        "WHERE n.nspname = %s AND c.relname = %s", tuple(dates.split(".", 1))).fetchone()
+    return dates if row and row[0] else None
+
+
 def attachment_floor_sql(*, guarded: str, party_kind: str | None, since: bool, until: bool,
-                         after: bool) -> str:
-    """The ``ATTACH_BATCH``-th mail (received_at, handle, and how many were read) of the
-    walk below ``after``'s cursor (c_at, c_h): the oldest mail of one batch; no row when
-    none is left, fewer than ``walk`` read: the batch is the last."""
+                         after: bool, dates: str | None = None) -> str:
+    """Oldest visible copy and exact size of the next attachment batch.
+
+    The barrier view can sort every eligible copy to pick one batch. Split it
+    by a date from the same index as the plain mail search. Only the guarded
+    view supplies handles, timestamps and counts. Complete the batch from
+    strictly older dates if necessary, keeping timestamp ties together.
+    """
     where = _attachment_where(party_kind, since, until)
     if after:
         where += " AND (e.received_at, e.handle) < (%(c_at)s, %(c_h)s)"
-    return ("SELECT x.at, x.handle, count(*) OVER () AS n FROM (SELECT e.received_at AS at, "
-            f"e.handle FROM {_door(guarded, 'emails')} e WHERE {where} ORDER BY e.received_at DESC, "
-            "e.handle DESC LIMIT %(walk)s) x ORDER BY x.at, x.handle LIMIT 1")
+    read = (f"SELECT e.received_at AS at, e.handle FROM {_door(guarded, 'emails')} e "
+            f"WHERE {where}")
+    newest = " ORDER BY e.received_at DESC, e.handle DESC LIMIT "
+    prefix = ""
+    batch = read + newest + "%(walk)s"
+    if dates:
+        # A date is just a partition point. The guarded branches keep every
+        # original predicate, including the exact (date, handle) cursor.
+        span = ("e.received_at IS NOT NULL"
+                + (" AND e.received_at >= %(since)s" if since else "")
+                + (" AND e.received_at < %(until)s" if until else "")
+                + (" AND e.received_at <= %(c_at)s" if after else ""))
+        # Keep coalesce inside the scalar subquery so the index condition
+        # crosses the security barrier. A short window has no older slice.
+        prefix = (f"WITH edge AS MATERIALIZED (SELECT e.received_at FROM {dates} e "
+                  f"WHERE {span} ORDER BY e.received_at DESC "
+                  f"OFFSET %(walk)s * {PLAIN_FLOOR_MULT} - 1 LIMIT 1), "
+                  f"recent AS MATERIALIZED ({read} AND e.received_at >= "
+                  f"(SELECT coalesce(min(received_at), '-infinity') FROM edge){newest}%(walk)s) ")
+        # LIMIT zero on a full recent batch avoids starting the older scan.
+        batch = (f"SELECT * FROM recent UNION ALL ({read} AND e.received_at < "
+                 f"(SELECT received_at FROM edge){newest}(%(walk)s - (SELECT count(*) FROM recent)))")
+    return (f"{prefix}SELECT x.at, x.handle, count(*) OVER () AS n FROM ({batch}) x "
+            "ORDER BY x.at, x.handle LIMIT 1")
+
+
+def attachment_siblings_sql(*, guarded: str) -> str:
+    """First matching chunk per file on precisely the guarded copies being retried.
+
+    Use the citation index even for a rare word. The inputs are the mail handles
+    from the current page, so no word-index rescan or second page cursor is needed.
+    File permissions and version checks still apply to each returned candidate.
+    """
+    return (f"SELECT {_cols('emails')}, a.* FROM {_door(guarded, 'emails')} e "
+            "CROSS JOIN LATERAL (SELECT DISTINCT ON (fd.citation, fd.version_handle, fd.object_id) "
+            f"{_body('c.body', 'c.chunk_id')}, c.start, fd.sender_class, "
+            "fd.version_handle AS attachment, fd.object_id AS attachment_id "
+            "FROM ontology.text_fields fd JOIN ontology.text_chunks c ON c.field_id = fd.field_id "
+            "WHERE fd.citation >= e.handle || '#attachment=' "
+            "AND fd.citation < e.handle || '#attachment>' "
+            "AND starts_with(fd.citation, e.handle || '#attachment=') "
+            "AND starts_with(fd.version_handle, e.handle || '#attachment=') "
+            "AND fd.document_kind = 'attachment' AND fd.markings = '[]' "
+            "AND (SELECT w.words FROM ontology.chunk_words w WHERE w.chunk_id = c.chunk_id) "
+            "@@ %(q)s::tsquery ORDER BY fd.citation, fd.version_handle, fd.object_id, "
+            "c.start, c.chunk_id) a WHERE e.handle = ANY(%(sibling_mails)s::text[]) "
+            "ORDER BY e.handle, a.attachment, a.attachment_id")
 
 
 def attachment_sql(*, guarded: str, party_kind: str | None, since: bool, until: bool,
@@ -1400,6 +1491,38 @@ def hits(rows: Sequence[Sequence[Any]], *, words: Sequence[str], party_: Party |
     return out
 
 
+def attachment_hits(rows: Sequence[Sequence[Any]], *, words: Sequence[str],
+                    party_: Party | None, depth: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Keep the mail hit and its cursor. Only a verified file version can cite its snippet."""
+    from integrations.graph_evidence import mail_attachment_citation, parse_mail_attachment_citation
+
+    out = hits(rows, words=words, party_=party_)
+    verified = depth.get("verified_attachments") or ()
+    for row, hit in zip(rows, out):
+        if len(row) == 12 and (row[-1], row[-2]) in depth.get("stale_attachments", ()):
+            # Keep the mail and its cursor. Never quote another file version as
+            # the body of this message or evidence about the current attachment.
+            hit["match"] = "indexed attachment version differs from the readable file"
+            hit["snippet"] = None
+            continue
+        hit["match"] = "every word, in an attachment's text"
+        if row[0] != "emails" or not hit["snippet"] or len(row) != 12:
+            continue
+        version, oid = row[-2:]
+        if (not isinstance(version, str) or not isinstance(oid, str)
+                or (oid, version) not in verified):
+            continue
+        try:
+            parsed = parse_mail_attachment_citation(version)
+        except ValueError:
+            continue
+        if (parsed["message_citation"] == hit["citation"]
+                and mail_attachment_citation(hit["citation"], parsed["attachment_id"],
+                                             parsed["sha256"]) == version):
+            hit["snippet"]["origin"] = {"citation": version}
+    return out
+
+
 def attach_cursor(hit_row: Optional[Sequence[Any]]) -> str:
     """The cursor after ``hit_row`` in the stream of mail holding the words only in an
     attachment's text: ``a1:<date>|<handle>`` (the next page lists the ones older); None:
@@ -1678,14 +1801,13 @@ def depth_said(query: str | None, attach: Mapping[str, Any], *, later: bool,
                          "(completeness.continue); matches close in meaning are on the "
                          "first page")
         elif attach.get("unread"):
-            parts.append("attachments' text was not searched this time (that pass ran out "
-                         "of its time): a mail holding the words only in an attachment "
-                         "may be missing")
+            parts.append("attachment text search was incomplete, so mail holding the "
+                         "words only in an attachment may be missing")
     return "; ".join(parts)[:600] or None
 
 
 __all__ = ["Party", "SEARCH_ONLY", "depth_said", "SearchInputError", "VIEWS", "assemble", "stem_tsquery",
-           "attachment_blocked_sql", "attach_cursor", "read_attach_cursor", "attachment_floor_sql", "attachment_mails_sql", "attachment_sql", "listed_sql", "cursor_of", "exists_sql", "file_words_sql",
+           "attachment_blocked_sql", "attachment_dates", "attachment_hits", "attach_cursor", "attach_walks", "read_attach_cursor", "attachment_floor_sql", "attachment_mails_sql", "attachment_siblings_sql", "attachment_sql", "listed_sql", "cursor_of", "exists_sql", "file_words_sql",
            "meaning_cursor", "read_meaning_cursor", "meaning_sql", "tsquery_any", "words_held",
            "hits", "instant", "open_sql", "opened", "party", "present", "read_cursor",
            "search_sql", "searched", "snippet", "teams_members_ready", "terms", "tsquery"]

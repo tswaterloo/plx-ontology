@@ -99,8 +99,8 @@ class OpsHealthTest(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def execute(self, sql):
-                assert "alert_runs" in sql, sql
+            def execute(self, sql, params=None):
+                assert "alert_runs" in sql and params == ("model_alert",), (sql, params)
                 return mock.Mock(fetchone=lambda: (ran[0],))
 
         sql_on = {"PLX_ALERTS_SQL": "1"}
@@ -268,8 +268,7 @@ class SearchLagAndDetectorsTest(unittest.TestCase):
         conn.commit()
         conn.close()
         self.assertEqual(ops_health.detectors_check(self.root, NOW, self.t)["state"], "breach")
-        rules = [("po_late", NOW - timedelta(minutes=10)),
-                 ("lot_on_hold", NOW - timedelta(minutes=20))]
+        rules = [("model_alert", NOW - timedelta(minutes=10))]
 
         class Conn:
             def __enter__(self):
@@ -278,20 +277,19 @@ class SearchLagAndDetectorsTest(unittest.TestCase):
             def __exit__(self, *a):
                 return False
 
-            def execute(self, sql):
-                assert "alert_runs" in sql, sql
+            def execute(self, sql, params=None):
+                # only the model judgement's run is judged (the rules are retired, 12-09)
+                assert "alert_runs" in sql and params == ("model_alert",), (sql, params)
                 return mock.Mock(fetchall=lambda: list(rules))
         sql_on = {"PLX_ALERTS_SQL": "1"}
         dsn = "postgresql:///x"
         with mock.patch("psycopg.connect", lambda *a, **k: Conn()):
             fresh = ops_health.detectors_check(self.root, NOW, self.t, sql_on, dsn)
-            rules.append(("price_below_cost", NOW - timedelta(hours=30)))
-            rules.append(("customer_demand_drop", None))
+            rules[:] = [("model_alert", NOW - timedelta(hours=30))]
             stale = ops_health.detectors_check(self.root, NOW, self.t, sql_on, dsn)
         self.assertEqual((fresh["state"], fresh["value"]), ("ok", 0))
-        self.assertEqual((stale["state"], stale["value"]), ("breach", 2))
-        self.assertIn("price_below_cost 30 h", stale["detail"])
-        self.assertIn("customer_demand_drop never completed", stale["detail"])
+        self.assertEqual((stale["state"], stale["value"]), ("breach", 1))
+        self.assertIn("model_alert 30 h", stale["detail"])
         self.assertNotIn(DETECTORS[0], stale["detail"])
         self.assertEqual(ops_health.detectors_check(self.root, NOW, self.t, sql_on)["state"],
                          "unknown")
@@ -438,8 +436,8 @@ if __name__ == "__main__":
 
 
 class UndecidedListAlarmTest(unittest.TestCase):
-    """``capture_undecided_list``: mail naming an address the capture's purge could not
-    decide is withheld from every reader; an address undecided for more than a day is a
+    """``capture_undecided_list``: an address the capture's purge could not decide (the
+    pictures in mail naming it are not read); an address undecided for more than a day is a
     breach that pages (counts and times only, never the address)."""
 
     def test_an_address_undecided_past_a_day_is_a_breach(self) -> None:
@@ -473,6 +471,9 @@ class UndecidedListAlarmTest(unittest.TestCase):
                            if c["name"] == "capture_undecided_list"]
                 self.assertEqual((check["state"], check["value"]), (expected, value), rows)
                 self.assertNotIn("example-plx.com", json.dumps(report))
+                if rows:   # what it withholds, as it is since 12-08: never "every reader"
+                    self.assertIn("pictures in mail naming them are not read", check["detail"])
+                    self.assertNotIn("every reader", check["detail"])
                 self.assertEqual("capture_undecided_list" in report["breaches"],
                                  expected == "breach")
             conn.close()

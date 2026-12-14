@@ -6,6 +6,7 @@ exclusion. SYNTHETIC fixtures only; evidence label: isolated-fixture."""
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import os
@@ -21,7 +22,6 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from operating import alert_kinds
 from operating import proactive_engine as pe
 from operating import team_activity as ta
 from operator_api import team_view as tv
@@ -62,6 +62,36 @@ def item(i: int, owner: str, kind: str = "reply_owed", days: int = 3, cites=None
 
 
 NAMES_OF = {"Customer:1": "Acme Foods", "Customer:2": "Borealis Naturals"}
+
+
+class AssistPg:
+    """The two relations the Team counts read (290150af96 retired the old inbox's
+    per-person counts; 9ed944470d / migration 0125 reads open matters from
+    ``assist.matter_items`` and closes from ``assist.person_closed``), answered from
+    ``open_`` (owner, kind, next_act, n) and ``closed`` (owner, day, done_reason, n) rows;
+    every other relation is absent."""
+
+    def __init__(self):
+        self.open_, self.closed = [], []
+
+    def __call__(self):   # the backend's ``pg()`` provider
+        return self
+
+    @contextlib.contextmanager
+    def connection(self):
+        yield self
+
+    def execute(self, sql, params=None):
+        if "FROM assist.matter_items" in sql:
+            rows = self.open_
+        elif "FROM assist.person_closed" in sql:
+            rows = self.closed
+        elif "to_regclass(" in sql:
+            rows = [(False,)]
+        else:
+            raise AssertionError(f"unexpected read: {sql[:80]}")
+        return SimpleNamespace(fetchall=lambda: list(rows),
+                               fetchone=lambda: rows[0] if rows else None)
 
 
 class Backend(be.WorkspaceBackend):
@@ -128,6 +158,17 @@ class Owner(unittest.TestCase):
         self.backend = Backend(lambda s: None, data_label="t", store_path=store,
                                data_dir=self.dir)
         self.backend.owner, self.backend.gaps, self.backend.refuse = False, [], set()
+        # the Assist matters behind each person's Team counts, as the inbox rows above say:
+        # one open conversation awaiting a reply each (B also an open task, C an open
+        # promise); B closed one (owner_acted) on a far-future day, C one in 2000
+        self.backend.pg_dsn, self.backend.pg = "fixture", AssistPg()
+        self.backend.pg.open_ = [
+            (ME, "conversation", "reply", 1), (B, "conversation", "reply", 1),
+            (B, "task", "", 1), (C, "promise", "", 1), (EXCLUDED, "conversation", "reply", 1),
+            (OWNER, "conversation", "reply", 1)]
+        self.backend.pg.closed = [
+            (B, date(2999, 1, 1), "owner_acted", 1), (C, date(2000, 1, 1), "answered", 1),
+            (EXCLUDED, date(2999, 1, 1), "owner_acted", 1)]
         self.backend.asked = []
         # the access worker's own queue answers the grant sheet's owner check; the read
         # workers never run here, so a check queued behind them would never be answered
@@ -350,12 +391,10 @@ class Owner(unittest.TestCase):
     # ---- the weekly tracker (AUDIT2-12) -----------------------------------------------------
 
     def _close_today(self, owner: str) -> None:
-        conn = sqlite3.connect(pe.inbox_path(self.dir / "store.sqlite"))
-        conn.execute("INSERT INTO gaps VALUES (?, ?, 'resolved', ?)", (
-            "reply_owed", json.dumps({"owner": owner}),
-            datetime.now(timezone.utc).isoformat(timespec="seconds")))
-        conn.commit()
-        conn.close()
+        """``owner`` answered a matter today; the system also aged one of theirs out today
+        (housekeeping, never the team's close: ``team_view.HOUSEKEEPING_CLOSES``)."""
+        today = datetime.now(timezone.utc).date()
+        self.backend.pg.closed += [(owner, today, "answered", 1), (owner, today, "aged_out", 1)]
 
     def _saved(self, oid: str, n: int) -> None:
         """``n`` accepted autopilot items in ``oid``'s work log (each one entry saved)."""
@@ -550,111 +589,97 @@ class Owner(unittest.TestCase):
 
     # ---- the drill-down: a person's open items ----------------------------------------------
 
-    def bound_guard(self, *excluded: str):
-        """A bound people exclusion: decides every person and address, excludes ``excluded``."""
-        people = mock.MagicMock()
-        people.unavailable = None
-        people.decides.return_value = True
-        people.is_excluded.side_effect = lambda v: v in (EXCLUDED, *excluded)
-        patcher = mock.patch("operating.briefs.env_people", return_value=people)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        bg = mock.patch.object(self.backend, "people_guard", return_value=people)
-        bg.start()
-        self.addCleanup(bg.stop)
-
     def items_of(self, person: str, reader: str = OWNER):
         found = self.client(reader).get(f"/api/team/{tv.key_of(person)}")
         self.assertEqual(found.status_code, 200, found.text)
         return found
 
-    def test_drill_shows_the_items_with_their_fields_and_a_link(self):
+    # Since e22d7a3895 (12-10) the drill-down reads no inbox: a person's open items are the
+    # matters on record read through the READER's own door (``_pg_team_person_items``: MC
+    # tasks and approvals), or said unread when there is no door. Stood in for here at that
+    # boundary; the door read itself is the door's (KNOWN-GAPS 12-11 red-last8).
+
+    def door_items(self, rows):
+        """The reader's door read of a person's open items answers ``rows`` (None: no door);
+        each call's (reader key, person name, match tokens) is kept in ``self.door_asked``."""
+        self.door_asked = []
+
+        def read(_self, reader, *, person_name, match_tokens, today):
+            self.door_asked.append((reader.key, person_name, frozenset(match_tokens)))
+            return None if rows is None else [dict(r) for r in rows]
+        patcher = mock.patch.object(tv.TeamViewMixin, "_pg_team_person_items", read)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def task(i: int, days, kind: str = "MCTask") -> dict:
+        """One open item as the door read returns it (``_pg_team_person_items``)."""
+        return {"id": f"pg-rec:{kind}:mc://task/{i}", "bucket": "tasks",
+                "kind": "mc_approval_pending" if kind == "MCApproval" else "mc_task_stuck",
+                "title": f"Task {i}", "counterpart": "Ops Desk", "age_days": days,
+                "channel": "mission_control", "waiting_on": NAMES[B], "snippet": None,
+                "record_id": f"{kind}:{i}", "record_type": kind}
+
+    def test_drill_shows_the_door_items_with_their_fields_and_a_link(self):
         self.backend.owner = True
-        self.bound_guard()
-        self.backend.gaps = [item(1, B, days=4), item(2, B, kind="mc_task_stuck", days=9),
-                             item(3, B, kind="price_below_cost", days=2), item(4, C, days=7)]
+        self.door_items([self.task(1, 4), self.task(2, 9, "MCApproval"), self.task(3, None)])
         body = self.items_of(B).json()
-        by = {i["bucket"]: i for i in body["items"]}
-        self.assertEqual(len(body["items"]), 3)
-        one = by["awaiting_reply"]
-        self.assertEqual((one["title"], one["counterpart"], one["age_days"], one["waiting_on"]),
-                         ("Sample 1", "Buyer", 4, NAMES[B]))   # an address reads as a name
-        self.assertEqual((one["record_type"], one["record_id"]), ("Email", "Email:1"))
-        self.assertEqual((by["tasks"]["age_days"], by["tasks"]["waiting_on"]), (9, "OPS"))
-        self.assertEqual(by["alerts"]["kind"], "price_below_cost")
-        self.assertEqual(self.backend.asked[-1].get("all_owners"), True)
+        # oldest first, an item of unknown age last; every field as read
+        self.assertEqual([i["id"] for i in body["items"]],
+                         ["pg-rec:MCApproval:mc://task/2", "pg-rec:MCTask:mc://task/1",
+                          "pg-rec:MCTask:mc://task/3"])
+        one = body["items"][1]
+        self.assertEqual((one["title"], one["counterpart"], one["age_days"], one["waiting_on"],
+                          one["record_type"], one["record_id"], one["bucket"]),
+                         ("Task 1", "Ops Desk", 4, NAMES[B], "MCTask", "MCTask:1", "tasks"))
+        self.assertFalse(body["items_unread"])
         self.assertEqual(len(body["timeline"]), 28)
-        self.assertNotIn(B, self.items_of(B).text)
-        # a reader reading their own row reads only their own list
-        self.backend.owner = False
-        self.client(ME).get(f"/api/team/{tv.key_of(ME)}")
-        self.assertEqual(self.backend.asked[-1].get("all_owners"), False)
+        # read for B's own row, as the owner reading it; the old engine's inbox never
+        self.assertEqual([(who, name) for who, name, _t in self.door_asked],
+                         [(f"employee:{OWNER}", NAMES[B])])
+        self.assertIn(B.lower(), self.door_asked[0][2])
+        self.assertEqual(self.backend.asked, [])
 
-    def test_excluded_counterparts_never_appear_and_it_fails_closed(self):
+    def test_without_a_door_the_items_are_said_unread_and_no_inbox_is_read(self):
         self.backend.owner = True
+        # the old engine's inbox holds items for B: none of them is shown or counted as listed
         self.backend.gaps = [item(2, B, counterpart="x@excluded.example"), item(3, B)]
-        # the guard cannot decide a customer address: that item is not shown (fail closed)
-        self.bound_guard("x@excluded.example")
-        found = self.items_of(B)
-        self.assertEqual([i["id"] for i in found.json()["items"]], ["g3"])
-        self.assertNotIn("excluded.example", found.text)
-
-    def test_marked_items_the_reader_cannot_open_stay_withheld(self):
-        self.backend.owner = True
-        self.bound_guard()
-        self.backend.gaps = [item(1, B), item(2, B, cites=["Payroll:9"])]
-        self.backend.refuse = {"Payroll:9"}   # the normal path refuses the pay-marked record
-        conn = sqlite3.connect(pe.inbox_path(self.dir / "store.sqlite"))
-        conn.execute("INSERT INTO gaps VALUES ('reply_owed', ?, 'open', NULL)",
-                     (json.dumps({"owner": B}),))
-        conn.commit()
-        conn.close()
+        self.door_items(None)
         found = self.items_of(B)
         body = found.json()
-        self.assertEqual([i["id"] for i in body["items"]], ["g1"])
-        self.assertEqual(body["withheld"], 2)   # B also owns an open task the list does not hold
-        self.assertNotIn("Payroll", found.text)
-        self.assertNotIn("Sample 2", found.text)
+        self.assertEqual((body["items"], body["items_unread"], body["withheld"]), ([], True, 0))
+        self.assertNotIn("excluded.example", found.text)
+        self.assertEqual(self.backend.asked, [])
 
-    def test_drill_lists_what_the_row_counts(self):
-        # live 11-18: the owner saw "41 waiting" beside an empty list and "41 more not shown:
-        # marked, or not open to you": a whole-inbox read spent its limit on higher-priority
-        # kinds before any reply, and kinds kept off Home were counted but never read
+    def test_withheld_is_what_the_row_counts_and_the_door_does_not_list(self):
         self.backend.owner = True
-        self.bound_guard()
-        conn = sqlite3.connect(pe.inbox_path(self.dir / "store.sqlite"))
-        off = sorted(alert_kinds.off_gap_kinds(()) - {"mc_task_stuck"})[0]
-        conn.execute("INSERT INTO gaps VALUES (?, ?, 'open', NULL)",
-                     (off, json.dumps({"owner": B})))
-        conn.commit()
-        conn.close()
-        self.backend.gaps = [item(1, B), item(2, B, kind="mc_task_stuck"), item(3, B, kind=off)]
         row = next(p for p in self.team(OWNER).json()["people"] if p["name"] == NAMES[B])
+        counted = row["awaiting_reply"] + row["tasks"] + row["alerts"]
+        self.assertEqual(counted, 2)   # AssistPg: a conversation awaiting reply and a task
+        # the reader's door lists one of them: the other is said as not shown, never dropped
+        self.door_items([self.task(1, 3)])
         body = self.items_of(B).json()
-        asked = self.backend.asked[-1]
-        self.assertEqual((asked["kinds"], asked["include_off"]),
-                         (sorted([off, "mc_task_stuck", "reply_owed"]), True))
-        self.assertEqual(len(body["items"]), row["awaiting_reply"] + row["tasks"] + row["alerts"])
-        self.assertEqual(body["withheld"], 0)
-        # a person with nothing open is not read for at all
-        before = len(self.backend.asked)
-        self.snapshot([ME, B, C, OWNER, EXCLUDED, "0f0f0f0f-0000-4000-8000-000000000abc"])
-        body = self.items_of("0f0f0f0f-0000-4000-8000-000000000abc").json()
-        self.assertEqual((body["items"], body["withheld"], len(self.backend.asked)),
-                         ([], 0, before))
+        self.assertEqual(([i["id"] for i in body["items"]], body["withheld"]),
+                         (["pg-rec:MCTask:mc://task/1"], 1))
+        # the door lists all it counts: nothing withheld (and never a negative count)
+        for listed in (2, 5):
+            with self.subTest(listed=listed):
+                self.door_items([self.task(i, i) for i in range(listed)])
+                self.assertEqual(self.items_of(B).json()["withheld"], 0)
 
     def test_drill_cardinality_one_ten_sixty(self):
         self.backend.owner = True
-        self.bound_guard()
-        for n in (1, 10, 60):
+        for n in (1, 10, 60, 201):
             with self.subTest(n=n):
-                self.backend.gaps = [item(i, B, days=i) for i in range(n)]
+                self.door_items([self.task(i, i) for i in range(n)])
                 t0 = time.process_time()   # the route's work, which load does not add to
                 body = self.items_of(B).json()
-                self.assertEqual(len(body["items"]), n)
-                self.assertEqual(len({i["id"] for i in body["items"]}), n)
+                shown = n   # every item the door read, no display cut (761bae66e4)
+                self.assertEqual(len(body["items"]), shown)
+                self.assertEqual(len({i["id"] for i in body["items"]}), shown)
                 self.assertEqual([i["age_days"] for i in body["items"]],
                                  sorted((i["age_days"] for i in body["items"]), reverse=True))
+                self.assertFalse(body["truncated"])
                 self.assertLess(time.process_time() - t0, 20)
 
     def test_removed_r_and_d_and_qc_endpoints_are_gone(self):

@@ -628,7 +628,7 @@ def entry_events(st: Any, registry: Mapping[str, Any], as_of: date,
         history = [e for e in reversed(index["by_vendor"].get(_norm(entry.v("idvend")), []))
                    if e.key < entry.key]
         out.append({"event_id": ap._digest("record.due", HANDLER, entry.oid),
-                    "event_type": "record.due", "object_id": entry.oid,
+                    "event_type": "record.due", "due_for": HANDLER, "object_id": entry.oid,
                     "object_type": HEAD_TYPE, "at": d.isoformat(), "status": HANDLER,
                     "audience": audience, "handles": list(dict.fromkeys(handles))[:3],
                     "fields": {"invoice_number": entry.v("idinvc"),
@@ -638,6 +638,8 @@ def entry_events(st: Any, registry: Mapping[str, Any], as_of: date,
 
 
 def h_ap_invoice_entry(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A supplier invoice: matched to its purchase order and receipt, with the coded entry
+    prepared for the person to check. Nothing is written and nothing is paid."""
     entry = _entries(ctx.st)["by_oid"].get(event["object_id"])
     if entry is None:
         return {"skip": "invoice_unread"}

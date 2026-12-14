@@ -295,7 +295,7 @@ class WorkflowAndDedupeHardeningTests(unittest.TestCase):
             {"event": "sales_order_created", "customer": "Acme"},
         )
 
-    def test_dedupe_preserves_distinct_queue_cards_while_collapsing_duplicate_matters(self) -> None:
+    def test_dedupe_by_keys_keeps_distinct_cards_and_matters(self) -> None:
         ts = "2026-11-28T00:00:00Z"
         items = [
             m.AutopilotPrepared(item_id="a" * 24, kind="todo", channel="mail", subject="PO 100",
@@ -314,8 +314,13 @@ class WorkflowAndDedupeHardeningTests(unittest.TestCase):
             m.AutopilotPrepared(item_id="ap_gate", kind="job", channel="system", subject="Weekly ops",
                                 summary="Tasks agreed", sender="", facts=["Recommended: approve"], created_at=ts),
         ]
+        # keys only (audit 12-08 F5): two matters with one title are two; a queue card goes
+        # only when a listed matter holds its thread
         kept = [i.item_id for i in assist_routes._dedupe_prepared_items(items)]
-        self.assertEqual(kept, ["a" * 24, "ap_job", "ap_brief", "ap_gate"])
+        self.assertEqual(kept, ["a" * 24, "b" * 24, "ap_dup_matter", "ap_job", "ap_brief", "ap_gate"])
+        kept = [i.item_id for i in assist_routes._dedupe_prepared_items(
+            items, item_thread_keys={"a" * 24: {"thread:t1"}, "ap_dup_matter": {"thread:t1"}})]
+        self.assertEqual(kept, ["a" * 24, "b" * 24, "ap_job", "ap_brief", "ap_gate"])
 
 
 if __name__ == "__main__":

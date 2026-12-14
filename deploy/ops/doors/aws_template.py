@@ -28,7 +28,11 @@ from operating.crypto.keys import wrap_context  # noqa: E402
 
 OUT = HERE / "aws" / "plx-doors.cfn.json"
 CONTEXT_KEYS = sorted(wrap_context(DataClass.COMMS, "s", "p", b"\0" * 16))
-SYMMETRIC = [c for c in DataClass if c is not DataClass.BACKUP]
+# The v1 per-class keys. The Restricted class (K2, opened only by the per-grant Restricted role
+# with a grant_id session tag: operating/crypto_service/grants.py) is not in this template: its
+# key policy is written with the v3 K1/K2/K3 policies and needs a named human's approval.
+TEMPLATE_CLASSES = [c for c in DataClass if c is not DataClass.RESTRICTED]
+SYMMETRIC = [c for c in TEMPLATE_CLASSES if c is not DataClass.BACKUP]
 ROLE_NAMES = {"app": "plx-workbench-app", "operator": "plx-operator-door", "restore": "plx-restore"}
 # key administration without any use of the key: administrators manage, never decrypt
 ADMIN_ACTIONS = ["kms:Create*", "kms:Describe*", "kms:Enable*", "kms:List*", "kms:Put*",
@@ -218,7 +222,7 @@ def _issuer(which: str) -> str:
 ISSUER = "$.userIdentity.sessionContext.sessionIssuer.arn"
 KEY_EVENTS = '($.eventSource = "kms.amazonaws.com")'
 ON_OUR_KEYS = "(" + " || ".join(f'$.resources[0].ARN = "${{{key_id(c)}.Arn}}"'
-                                for c in DataClass) + ")"
+                                for c in TEMPLATE_CLASSES) + ")"
 CRYPTO = _filter_or("$.eventName", ["Decrypt", "Encrypt", "GenerateDataKey*", "ReEncrypt*"])
 CHANGES = {
     "KeyOrTrailChanged": ["PutKeyPolicy", "ScheduleKeyDeletion", "DisableKey", "CreateGrant",
@@ -370,12 +374,12 @@ def template() -> dict:
     }
     resources: dict = {key_id(c): symmetric_key(c) for c in SYMMETRIC}
     resources[key_id(DataClass.BACKUP)] = backup_key()
-    for c in DataClass:
+    for c in TEMPLATE_CLASSES:
         resources[f"{key_id(c)}Alias"] = {"Type": "AWS::KMS::Alias", "Properties": {
             "AliasName": f"alias/plx-{c.value}", "TargetKeyId": {"Ref": key_id(c)}}}
     resources.update(roles())
     resources.update(monitoring())
-    outputs = {f"{key_id(c)}Arn": {"Value": {"Fn::GetAtt": [key_id(c), "Arn"]}} for c in DataClass}
+    outputs = {f"{key_id(c)}Arn": {"Value": {"Fn::GetAtt": [key_id(c), "Arn"]}} for c in TEMPLATE_CLASSES}
     outputs["InstanceProfile"] = {"Value": {"Ref": "AppInstanceProfile"}}
     return {"AWSTemplateFormatVersion": "2010-09-09",
             "Description": "PLX Workbench doors: class keys, app/operator/restore roles, alarms",

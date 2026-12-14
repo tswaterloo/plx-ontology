@@ -561,7 +561,7 @@ def _messages(pop: Mapping[str, Any], people: Any, domains: Sequence[str],
         to, cc = _list(_value(row, "to_addresses")), _list(_value(row, "cc_addresses"))
         sender = _addr(_value(row, "sender"))
         cleared = to is not None and cc is not None and "@" in sender and not any(
-            _internal(a, domains) and not people.identity_clear(a)
+            _internal(a, domains) and not people.participant_clear(a)
             for a in [sender, *(to or ()), *(cc or ())])
         subject = _value(row, "subject")
         own = pt._own(_value(row, "body_preview"))
@@ -582,7 +582,7 @@ def _messages(pop: Mapping[str, Any], people: Any, domains: Sequence[str],
         if at is None or len(who) != 2:
             continue
         # every captured member as well as the two people: an unreadable one never clears
-        cleared = all(people.identity_clear(x)
+        cleared = all(people.participant_clear(x)
                       for x in [*who, *(str(m) for m in members.get(chat) or ())])
         owner = next((x for x in who if x != sender_oid), "")
         out.append(_Msg(oid, "teams", owner if sender_oid in who else "", aud, sender_oid,

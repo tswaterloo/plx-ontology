@@ -12,8 +12,9 @@ waits for a census to be found.
   registry's mark: the columns a live reading found so, with the counts it found (rows at 0,
   rows stating a value). Every marked column has a decision in ``ZEROS``:
 
-  - ``BLANK``: the 0 is the source's unset default, NULL by the ``BLANKS`` rules it names
-    (``business_views_contract``), with what is left at 0 said in the evidence;
+  - ``BLANK``: the source's own signal says the 0 is its unset default, with the evidence
+    (the ``UNSET_READINGS`` it names, ``business_views_contract``). The 0 is KEPT as stated
+    and never blanked: the reader judges from this evidence whether it means "unknown";
   - ``REAL``: the 0 is a value (a paid balance, a lot that left its bin), with the evidence;
   - ``AMBIGUOUS``: not decidable from the data at hand, with the counts; never guessed blank.
 
@@ -27,7 +28,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
-from operating.pg.business_views_contract import (AMOUNT, BLANKS, COST, CREDIT_LIMIT, PRICE,
+from operating.pg.business_views_contract import (AMOUNT, UNSET_READINGS, COST, CREDIT_LIMIT, PRICE,
                                                   QUANTITY, Blank)
 
 ZERO_KIND = "zero"
@@ -42,7 +43,7 @@ NUMBER_KINDS = frozenset({"money", "numeric", "double precision", "real"})
 @dataclass(frozen=True)
 class Zero:
     """What a 0 in a column means: ``decision`` (``DECISIONS``), the ``evidence`` (counts and
-    the source's signal) and, for ``BLANK``, the ``BLANKS`` rules that make it NULL."""
+    the source's signal) and, for ``BLANK``, the ``UNSET_READINGS`` that state the evidence (never applied)."""
     decision: str
     evidence: str
     rules: tuple[Blank, ...] = ()
@@ -50,7 +51,7 @@ class Zero:
 
 def _rule(binding: str, kind: str) -> Blank:
     """The ``BLANKS`` rule of ``binding`` and field ``kind`` (one each, by the contract)."""
-    return next(b for b in BLANKS if b.binding == binding and b.kind == kind)
+    return next(b for b in UNSET_READINGS if b.binding == binding and b.kind == kind)
 
 
 def _blank(evidence: str, *rules: tuple[str, str]) -> Zero:
@@ -105,7 +106,10 @@ ZERO_PRONE: dict[str, dict[str, tuple[int, int]]] = {
     "purchase_order_lines": {"ordered_quantity": (6732, 27906),
                              "received_quantity": (7433, 26277),
                              "invoiced_quantity": (1751, 1755), "unit_price": (5232, 15996),
-                             "line_total": (5889, 15996), "stated_line_total": (472, 578)},
+                             "line_total": (5889, 15996),
+                             # 12-14 live reading (release 6c6c32dd5f36): Sage alone states it
+                             "outstanding": (10928, 11077)},
+    "purchase_orders": {"outstanding": (5255, 5333)},
 }
 
 _PAID = Zero(REAL, "an open balance after payments and credits: 0 is a settled document (the "
@@ -166,7 +170,7 @@ ZEROS: dict[str, dict[str, Zero]] = {
                                        "(mostly no-charge item lines; 24,024 of 27,441 shipped "
                                        "and invoiced ones were invoiced at 0, 12-07)")},
     "assembly_orders": {"expected_quantity": _blank(
-        "every order scheduled from 2025-01-01 onward states 0 (3,195 of 3,195, blanked by "
+        "every order scheduled from 2025-01-01 onward states 0 (3,195 of 3,195, kept as stated, evidence only: "
         "scheduled_date >= 2025-01-01); earlier orders routinely stated positive yields "
         "(7,630 positive vs 607 zero before 2025, kept; 12-07)",
         ("portal.fm_assembly_order", QUANTITY), ("portal.app_manufacturing_order", QUANTITY))},
@@ -177,7 +181,7 @@ ZEROS: dict[str, dict[str, Zero]] = {
                       ("gen.public.project", QUANTITY)),
         "case_quantity": _blank("0 only on briefs whose MOQ is 0 (7 of 15, 12-07)",
                                 ("gen.public.project", QUANTITY)),
-        "target_price": _blank("0 on 9 of 10 zero-price briefs whose MOQ is 0 (blanked when "
+        "target_price": _blank("0 on 9 of 10 zero-price briefs whose MOQ is 0 (kept as stated when "
                                "moq = 0; 1 project with no MOQ stays beside 4 positive ones, "
                                "12-07)", ("gen.public.project", PRICE))},
     "bin_stock": {"quantity": Zero(REAL, "a lot that left its bin: of the 5,600 bin rows at 0, "
@@ -217,15 +221,26 @@ ZEROS: dict[str, dict[str, Zero]] = {
                       "zero prices stay)",
                       ("portal.app_purchase_order_line", PRICE)), "unit_price", "line_total"),
         **_all(Zero(AMBIGUOUS, _UNPROBED), "ordered_quantity", "received_quantity",
-               "invoiced_quantity", "stated_line_total")},
+               "invoiced_quantity"),
+        "outstanding": Zero(REAL, "Sage's own amount still outstanding on the line: 0 once its "
+                                  "order is complete (Sage iscomplete 1, a flag of its own): "
+                                  "10,914 of the 10,915 lines on complete orders state 0 (10,293 "
+                                  "fully received, 621 closed with a remainder never received) "
+                                  "and 148 of the 162 lines on orders not complete state an "
+                                  "amount (12-14)")},
+    "purchase_orders": {
+        "outstanding": Zero(REAL, "Sage's document total still outstanding with tax: 0 once the "
+                                  "order is complete (Sage iscomplete 1, a flag of its own): all "
+                                  "5,255 complete Sage orders state 0 and all 78 not complete "
+                                  "state an amount; no other system states it (12-14)")},
 }
 
 
 def valid(z: Zero | None) -> bool:
     """A decision the gate accepts: a known decision, evidence of a sentence, and a ``BLANK``
-    naming at least one rule ``BLANKS`` holds."""
+    naming at least one reading ``UNSET_READINGS`` holds."""
     return (z is not None and z.decision in DECISIONS and len(z.evidence) >= MIN_WHY
-            and (z.decision != BLANK or (bool(z.rules) and all(r in BLANKS for r in z.rules))))
+            and (z.decision != BLANK or (bool(z.rules) and all(r in UNSET_READINGS for r in z.rules))))
 
 
 def decision(view: str, column: str) -> Zero | None:

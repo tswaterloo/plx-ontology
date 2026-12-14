@@ -1,16 +1,13 @@
 """Wave 25 regression tests: typed-figure tracing
-false-positive elimination (without weakening fabrication, performance, or currency guards),
-default pilot-row inclusion policy (scoped strictly to pilot), and concise cross-source /
-grounding / deliverable prompt rules (100% synthetic fixtures)."""
+false-positive elimination without weakening fabrication, performance, or currency guards
+(100% synthetic fixtures). The governed-exclusion notes it also tested left plx.sql on 12-09
+with the measures catalogue (``operating.tests.test_ontology_tools_sql``)."""
 from __future__ import annotations
 
 import unittest
 from decimal import Decimal
-from unittest import mock
 
-from operating import ontology_tools_sql as sqlt
-from operating import ontology_tools_sql_governed as sql_gov
-from operator_api import ask_refs, simple_ask as sa
+from operator_api import ask_refs
 
 
 class SentencePatchFalsePositiveEliminationTests(unittest.TestCase):
@@ -33,58 +30,6 @@ class SentencePatchFalsePositiveEliminationTests(unittest.TestCase):
         # Fabricated amounts, IDs, and dates MUST still be flagged!
         bad_prose = "Bill is USD 99,888.77 on invoice 999111 due 25 Feb 2026."
         self.assertEqual(ask_refs.typed(bad_prose, back), ["25 Feb 2026", "99,888.77", "999111"])
-
-
-class PilotPolicyAndPromptDisciplineTests(unittest.TestCase):
-    def test_p0_2_governed_note_says_each_exclusion_in_the_measures_own_plain_condition(self) -> None:
-        from operating import measures
-        tool = sqlt.SqlTool(None)
-        tool._told.clear()
-        actor = type("Actor", (), {"key": "wave25_test_actor_p02"})()
-        pilot_cond = measures.readable_condition(
-            measures.bc_pilot_sql("sales_invoice_lines"), "sales_invoice_lines")
-
-        # 1. the pilot exclusion is said as the measures leave it out (one default for every
-        # measure), in the plain condition, never a whole-row read
-        pilot_notes = sql_gov.governed(
-            tool,
-            "SELECT currency, SUM(revenue) FROM sales_invoice_lines GROUP BY 1",
-            ["sales_invoice_lines"],
-            actor,
-        )
-        pilot = next(n for n in pilot_notes if n.get("leaves_out") == pilot_cond)
-        self.assertIn("rows of this kind are in this read", pilot["note"])
-        self.assertNotIn("leave them out the same way", pilot["note"])   # a fact, never a rule (owner 12-08)
-        self.assertIn(f"NOT ({pilot_cond})", pilot["note"])
-        self.assertNotIn("to_jsonb", pilot["note"])
-        self.assertNotIn("include them in totals, rankings, and lists by default", pilot["note"])
-
-        # 2. Non-pilot exclusions (sales_orders of_record / copy_of_record, emails is_bulk) are said as facts too
-        so_notes = sql_gov.governed(
-            tool,
-            "SELECT COUNT(*) FROM sales_orders",
-            ["sales_orders"],
-            actor,
-        )
-        non_pilot_so = [n for n in so_notes if n.get("leaves_out")]
-        self.assertTrue(non_pilot_so, "expected non-pilot governed exclusions on sales_orders")
-        for n in non_pilot_so:
-            self.assertIn("rows of this kind are in this read", n["note"], n)
-            self.assertNotIn("the same way", n["note"], n)
-            self.assertNotIn("include them in totals, rankings, and lists by default", n["note"], n)
-
-        mail_notes = sql_gov.governed(
-            tool,
-            "SELECT COUNT(*) FROM emails",
-            ["emails"],
-            actor,
-        )
-        bulk_notes = [n for n in mail_notes if "is_bulk" in str(n.get("leaves_out") or "")]
-        self.assertTrue(bulk_notes, "expected is_bulk governed exclusion on emails")
-        for n in bulk_notes:
-            self.assertIn("rows of this kind are in this read", n["note"], n)
-            self.assertNotIn("the same way", n["note"], n)
-            self.assertNotIn("include them in totals, rankings, and lists by default", n["note"], n)
 
 
 if __name__ == "__main__":

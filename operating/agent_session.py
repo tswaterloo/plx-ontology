@@ -20,6 +20,7 @@ scoreboard's path without importing the evaluation side.
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import copy
 from dataclasses import dataclass, field
 import json
@@ -437,6 +438,16 @@ class LocalTool:
     # returned so far, as events ({type, name, result}) (a tool that prints the answer's
     # references from them: ``ask_refs.rendering``)
     sees_results: bool = False
+    # reached only from the session's Ask workspace through its channel
+    # (``local_channel.SHELL_TOOLS``): never listed to the model, a call of it by the model
+    # refused as any unlisted tool's (``serve_gate``, ``allowed_local``)
+    shell_only: bool = False
+
+
+def allowed_local(local: "Mapping[str, LocalTool]") -> dict[str, "LocalTool"]:
+    """The session's local tools the model is shown and may call (every one but a
+    ``shell_only`` tool)."""
+    return {n: t for n, t in local.items() if not getattr(t, "shell_only", False)}
 
 
 def _valid_mcp_image_block(block: Any) -> dict[str, str] | None:
@@ -456,17 +467,24 @@ def _valid_mcp_image_block(block: Any) -> dict[str, str] | None:
     return {"type": "image", "data": data, "mimeType": mime}
 
 
+def _stripped(content: Any) -> Any:
+    from operating import page_images
+    return page_images.stripped(content) if isinstance(content, list) else content
+
+
 def _local_content(value: Any) -> list[dict[str, Any]]:
     """Format a ``LocalTool`` return value as MCP ``content`` blocks. If ``value`` carries
     an internal ``_image_block``, strip it from the serialized JSON text so base64 never
     duplicates into logs/audit text, and append the validated native MCP ``image`` block."""
-    if isinstance(value, Mapping) and "_image_block" in value:
-        payload = {k: v for k, v in value.items() if k != "_image_block"}
+    if isinstance(value, Mapping) and ("_image_block" in value or "_image_blocks" in value):
+        payload = {k: v for k, v in value.items() if k not in ("_image_block", "_image_blocks")}
         text = json.dumps(payload, ensure_ascii=False, default=str)
         blocks: list[dict[str, Any]] = [{"type": "text", "text": text}]
-        img = _valid_mcp_image_block(value.get("_image_block"))
-        if img is not None:
-            blocks.append(img)
+        many = value.get("_image_blocks") if isinstance(value.get("_image_blocks"), list) else []
+        for raw in [value.get("_image_block"), *many]:
+            img = _valid_mcp_image_block(raw)
+            if img is not None:
+                blocks.append(img)
         return blocks
     return [{"type": "text", "text": json.dumps(value, ensure_ascii=False, default=str)}]
 
@@ -637,7 +655,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                preread_lookup: Callable[[str, Any], "tuple[threading.Event, Callable[[], Any]] | None"] | None = None,
                loop_guard: "ReadLoopGuard | bool | None" = None,
                refs: "dict[str, str] | None" = None,
-               view: "model_view.ModelView | None" = None) -> int:
+               view: "model_view.ModelView | None" = None,
+               taint: "Any | None" = None, breaker: "Any | None" = None) -> int:
     """The tool gate: relay MCP stdio between a client (the agent) and ``server`` (the case
     host), listing only ``allowed`` tools and refusing a ``tools/call`` of any other name
     with a tool error, never forwarded; each refusal appends its tool name to ``log``. A
@@ -691,10 +710,20 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     (``LocalTool``: the app's own per-reader reads, such as the reader's memory): listed
     beside the host's allowed tools, each call answered from its ``call`` in a thread of
     its own (an error is a tool error, never a crash of the gate).
+    ``taint`` (``operating.taint.Taint``): every result that reaches the model (the host's,
+    a local tool's, a cached one, the host's own reads) is observed, and an outbound call of
+    a tainted session whose target was built from data is refused with ``taint.REFUSAL``,
+    never forwarded or run (the refusal is logged as a refused call).
+    ``breaker`` (``operating.session_breaker.Breaker``): told of every call the gate refuses
+    on a rule and every result that reaches the model; once it froze the session, every
+    call is answered with its ``session_frozen`` error and never runs.
     """
     import threading
     from operating import call_limits, host_peers
-    local = dict(local or {})
+    # the workspace's own tools (``shell_only``) reach the channel only, never the model
+    every_local = dict(local or {})
+    local = allowed_local(every_local)
+    allowed = frozenset(allowed) - (frozenset(every_local) - frozenset(local))
     allowed = frozenset(allowed) | frozenset(local)
     local_open: set[str] = set()   # local tool calls not answered yet
     allowed, inbound = frozenset(allowed), stdin or sys.stdin
@@ -727,6 +756,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
     noted: dict[str, Any] = {}   # forwarded call -> the budget note its result carries
     answering: set[str] = set()  # forwarded answer-gate submissions (``Budget.after_answer``)
     asked: dict[str, list[Any]] = {}   # the host's own call -> [event, its reply]
+    asked_names: dict[str, str] = {}   # the host's own call -> its tool's name (``taint``)
     gone = threading.Event()   # the client cannot be written to
     waiting: set[str] = set()  # the client's requests forwarded and not yet answered
     aliased: set[str] = set()  # forwarded tools/call whose result the client reads aliased
@@ -749,6 +779,30 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         loop_guard if isinstance(loop_guard, ReadLoopGuard)
         else ReadLoopGuard() if loop_guard is True else None)
     seen: list[dict[str, Any]] = []    # their results, for a tool that ``sees_results``
+    # the session's app tools its Ask workspace may call from its shell (``local_channel``):
+    # told to the primary with the tool list, closed with the gate
+    from operating import local_channel
+
+    def seen_now() -> list[dict[str, Any]]:
+        with lock:
+            return list(seen)
+    channel = local_channel.LocalChannel.for_session(every_local, seen_now)
+    channel_told: list[bool] = []
+
+    def tell_channel() -> None:
+        """The host is told the channel once, as soon as it is initialized (its session's
+        server exists): at once for a host initialized before the client, else after the
+        client's initialized reaches it (a client that never lists the tools again, as a
+        session made ready before its question, still gets it)."""
+        if channel is None or channel_told:
+            return
+        channel_told.append(True)
+        try:
+            primary.send(channel.notice())
+        except (OSError, ValueError):
+            pass   # the host's workspace then says the notebook is not reachable
+    if early is not None:
+        tell_channel()   # the host answered its initialize before the client connected
 
     def note(entry: Mapping[str, Any]) -> None:
         if timing is None:
@@ -787,7 +841,9 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                     seen.append({"type": "tool_call", "name": name,
                                  "is_error": bool(message["result"].get("isError")),
                                  "arguments": dict(args) if isinstance(args, Mapping) else {},
-                                 "result": message["result"].get("content")})
+                                 # an image's data went to the model; the event
+                                 # keeps that it was there (``page_images.stripped``)
+                                 "result": _stripped(message["result"].get("content"))})
             # where the call's time went, as the host said it (``call_phases``)
             phases = ((message.get("result") or {}).get("_meta") or {}).get("phases") \
                 if isinstance(message.get("result"), Mapping) else None
@@ -874,6 +930,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                   if isinstance(tool, Mapping) and tool.get("name") in allowed
                   and tool.get("name") not in local),
                 *(dict(tool.spec) for tool in local.values())]]
+            tell_channel()
             if question is not None and not told:
                 told.append(True)
                 notice: dict[str, Any] = {"question": question.strip()[:ASKED_QUESTION_CHARS]}
@@ -888,6 +945,9 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
         if reader is not None and key in reader.ids and "method" not in message:
             return    # a late answer to the host's own early request
         if key in asked and "method" not in message:
+            if taint is not None:
+                # the host's own reads are fed to the model too (prefetch, follow reads)
+                taint.observe(str((asked_names.get(key) or "")), result)
             if pool is not None and isinstance(result, dict):
                 for handle in _SET_HANDLE.findall(json.dumps(result)):
                     owners[handle] = peer
@@ -937,6 +997,15 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 nudge = guard_loop.observe(tool_name, tool_arguments, message["result"])
                 if nudge:
                     message = {**message, "result": inject_nudge(message["result"], nudge)}
+        if taint is not None and "method" not in message and key in calls \
+                and "result" in message:
+            with lock:
+                taint_tool = tool_of.get(key, "")
+                taint_args = call_args.get(key)
+            taint.observe(taint_tool, message.get("result"), taint_args)
+        if breaker is not None and "method" not in message and key in calls \
+                and "result" in message:
+            breaker.read(message.get("result"))
         emit(message)
 
     def answer_local(ident: Any, tool: "LocalTool", arguments: Any) -> None:
@@ -951,17 +1020,22 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 if isinstance(raw_hit, dict) and not raw_hit.get("isError"):
                     with lock:
                         open_refs.learn(json.dumps(raw_hit), refs)
+                    if taint is not None:
+                        taint.observe(tool_name, raw_hit, args)
                     emit({"jsonrpc": "2.0", "id": ident, "result": json.loads(json.dumps(raw_hit))})
                     with lock:
                         local_open.discard(json.dumps(ident))
                     return
+        from operating import taint as taint_mod
         try:
-            if getattr(tool, "sees_results", False):
-                with lock:
-                    so_far = list(seen)
-                value = tool.call(args, so_far)
-            else:
-                value = tool.call(args)
+            # what it saves keeps the session's taint mark (``taint.mark``)
+            with taint_mod.acting(taint):
+                if getattr(tool, "sees_results", False):
+                    with lock:
+                        so_far = list(seen)
+                    value = tool.call(args, so_far)
+                else:
+                    value = tool.call(args)
             content, failed = _local_content(value), False
         except Exception as error:  # noqa: BLE001 - its type only, never a value
             content = [{"type": "text", "text": json.dumps(
@@ -985,6 +1059,10 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             nudge = guard_loop.observe(tool_name, args, mcp_result)
             if nudge:
                 mcp_result = inject_nudge(mcp_result, nudge)
+        if taint is not None:
+            taint.observe(tool_name, mcp_result, args)
+        if breaker is not None:
+            breaker.read(mcp_result)
         emit({"jsonrpc": "2.0", "id": ident, "result": mcp_result})
         with lock:
             local_open.discard(json.dumps(ident))
@@ -1002,6 +1080,7 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 ident = f"plx-host-{len(asked) + 1}"
                 key = json.dumps(ident)
                 asked[key] = [threading.Event(), None]
+                asked_names[key] = name
                 target.open[key] = (time.monotonic(), name)
         note({"event": "start", "id": ident, "name": name, "arguments": dict(arguments)})
         msg = {"jsonrpc": "2.0", "id": ident, "method": "tools/call", "params": params}
@@ -1190,8 +1269,10 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             continue
         if not isinstance(message, dict):
             continue
-        if message.get("method") in (host_peers.IMPORT_METHOD, host_peers.QUESTION_METHOD):
-            continue   # only the gate hands the host a helper's evidence or the question
+        if message.get("method") in (host_peers.IMPORT_METHOD, host_peers.QUESTION_METHOD,
+                                     host_peers.LOCAL_METHOD):
+            continue   # only the gate hands the host a helper's evidence, the question or
+            # its own tools' channel
         if early is not None and message.get("method") == "initialize" and "id" in message:
             emit({"jsonrpc": "2.0", "id": message["id"], "result": early.init_result})
             continue
@@ -1232,13 +1313,39 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
                 with lock:
                     names[json.dumps(message["id"])] = str(params.get("name"))
                     call_args[json.dumps(message["id"])] = params.get("arguments")
-        if message.get("method") == "tools/call" and params.get("name") not in allowed:
+        frozen_out = breaker.refusal() if breaker is not None \
+            and message.get("method") == "tools/call" else None
+        if frozen_out is not None:
             with log.open("a", encoding="utf-8") as refused:
                 refused.write(json.dumps(str(params.get("name"))) + "\n")
             if "id" in message:
                 emit({"jsonrpc": "2.0", "id": message["id"], "result": {
+                    "content": [{"type": "text", "text": json.dumps(frozen_out)}],
+                    "isError": True}})
+            continue
+        if message.get("method") == "tools/call" and params.get("name") not in allowed:
+            with log.open("a", encoding="utf-8") as refused:
+                refused.write(json.dumps(str(params.get("name"))) + "\n")
+            if breaker is not None:
+                breaker.blocked(GATE_REFUSAL)
+            if "id" in message:
+                emit({"jsonrpc": "2.0", "id": message["id"], "result": {
                     "content": [{"type": "text", "text": json.dumps(
                         {"ok": False, "error": GATE_REFUSAL})}], "isError": True}})
+            continue
+        held_out = taint.refuse(str(params.get("name") or ""), params.get("arguments")) \
+            if taint is not None and message.get("method") == "tools/call" else None
+        if held_out is not None:
+            with log.open("a", encoding="utf-8") as refused:
+                refused.write(json.dumps(str(params.get("name"))) + "\n")
+            logging.getLogger("operating.agent_session").warning(json.dumps(
+                {"taint_refused": str(params.get("name")), "tainted_by": taint.sources[:5]}))
+            if breaker is not None:
+                breaker.blocked(str(held_out.get("error") or ""))
+            if "id" in message:
+                emit({"jsonrpc": "2.0", "id": message["id"], "result": {
+                    "content": [{"type": "text", "text": json.dumps(held_out)}],
+                    "isError": True}})
             continue
         if message.get("method") == "tools/call" and params.get("name") in local:
             if "id" in message:
@@ -1366,6 +1473,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             primary.open[json.dumps(message.get("id"))] = (time.monotonic(),
                                                            params.get("name"))
             send(message)
+        if message.get("method") == "notifications/initialized":
+            tell_channel()
         if prelude is not None and message.get("method") == "notifications/initialized":
             threading.Thread(target=prelude, args=(ask,), daemon=True).start()
             prelude = None
@@ -1388,6 +1497,8 @@ def serve_gate(allowed: Iterable[str], server: Sequence[str], log: Path, *,
             except OSError:
                 pass
     finished.set()
+    if channel is not None:
+        channel.close()
     for helper in helpers:
         helper.close()
         helper.dead = True
@@ -1878,6 +1989,14 @@ def _client_bound(allowed: Iterable[str]) -> bool:
     return any(name in bound for name in allowed)
 
 
+def _host_fact(host: Any, name: str) -> Any:
+    """``name`` of the session's host (a reader's host or one wrapping it), else None."""
+    try:
+        return getattr(host, name)
+    except AttributeError:
+        return None
+
+
 class HostGate:
     """The tool gate (``serve_gate``) served by the host process itself, in front of the
     host's MCP server, for one agent session: the session's Claude Code reaches it through
@@ -1899,9 +2018,12 @@ class HostGate:
                  quiet: Sequence[tuple[str, Mapping[str, Any]]] = (),
                  entities: Sequence[Mapping[str, Any]] | None = None,
                  ready: bool = False,
-                 local: Mapping[str, LocalTool] | None = None) -> None:
+                 local: Mapping[str, LocalTool] | None = None,
+                 taint: Any = None, breaker: Any = None) -> None:
         import queue
         self.local = dict(local or {})   # tools the gate answers itself (``serve_gate``)
+        self.taint = taint   # the session's ``operating.taint.Taint`` (``serve_gate``)
+        self.breaker = breaker   # the session's ``session_breaker.Breaker`` (``serve_gate``)
         # the things the question names as the app resolved them (``serve_gate``), or None
         self.entities = None if entities is None else list(entities)
         self.pool = pool   # the session's helper hosts (``serve_gate``), or None
@@ -2070,7 +2192,7 @@ class HostGate:
                        entities=self.entities, local=self.local,
                        on_ready=self._set_live_ask,
                        preread_lookup=self._lookup_preread, refs=self.refs,
-                       view=self.view)
+                       view=self.view, taint=self.taint, breaker=self.breaker)
         finally:
             self._set_live_ask(None)
             for stream in (inbound, outbound):
@@ -2147,6 +2269,8 @@ class HostGate:
             if not isinstance(raw, Mapping):
                 job.record_fail(key, "no response from host")
                 return
+            if self.taint is not None:   # a pre-read is shown to the model too
+                self.taint.observe(name, raw, arguments)
             if not raw.get("isError"):
                 with self._preread_lock:
                     open_refs.learn(json.dumps(raw), self.refs)
@@ -2225,6 +2349,8 @@ class HostGate:
         self.prefetch_ms.append((name, round((time.monotonic() - began) * 1000)))
         if not isinstance(raw, Mapping):
             return
+        if self.taint is not None:   # a pre-read is shown to the model too
+            self.taint.observe(name, raw, arguments)
         if not raw.get("isError"):
             with self._preread_lock:
                 open_refs.learn(json.dumps(raw), self.refs)
@@ -2936,6 +3062,12 @@ class ClaudeCodeAgent:
         # built-in Claude Code tools this session may use, by name (``BUILTIN_TOOLS``);
         # none unless a caller names them (the Ask's ``WebSearch``)
         self.builtin_tools: tuple[str, ...] = ()
+        # whether the task's text is the person's own words (the Ask's question): False
+        # taints the session from its start (``operating.taint``; fail closed)
+        self.prompt_trusted = False
+        # the person's own typed words this turn (their question and earlier turns): what a
+        # tainted session may still search for or open (``operating.taint``)
+        self.person_words: list[str] | None = None
 
     def for_question(self, question: str) -> "ClaudeCodeAgent":
         """This agent told ``question`` (its answer gate decides against it) with the reads
@@ -2965,7 +3097,7 @@ class ClaudeCodeAgent:
         return names
 
     def argv(self, prompt: str, config: str, allowed: Sequence[str] = (),
-             refused: Sequence[str] = ()) -> list[str]:
+             refused: Sequence[str] = (), taint_file: "Path | None" = None) -> list[str]:
         """``--setting-sources ""`` ignores user/project settings (hooks, plugins, an
         apiKeyHelper that could route to a paid API); ``--tools ""`` removes the
         built-in tools; only the named host tools are allowed, the others refused."""
@@ -2980,6 +3112,13 @@ class ClaudeCodeAgent:
             [*(mcp_tool_name(name) for name in allowed), *self._builtin()])]
         if refused:
             argv += ["--disallowedTools", ",".join(mcp_tool_name(name) for name in refused)]
+        if self._builtin():
+            # a built-in tool reaching outside is refused once the session read untrusted
+            # content (``operating.taint``): the hook reads the session's taint file; a
+            # session without one refuses them outright (fail closed)
+            from operating import taint as taint_mod
+            argv += ["--settings", taint_mod.hook_settings(
+                taint_file if taint_file is not None else Path(os.devnull, "no-taint-state"))]
         if self.model:
             argv += ["--model", self.model]
         if self.effort:
@@ -3049,7 +3188,8 @@ class ClaudeCodeAgent:
         own clock and budget; a turn that times out, is stopped or whose process ended
         leaves the process dead (``state["process"].dead``): the session is not reused."""
         tools = host.tools()
-        local = dict(getattr(self, "local_tools", None) or {})
+        every_local = dict(getattr(self, "local_tools", None) or {})
+        local = allowed_local(every_local)   # the workspace's own reach the gate only
         catalog = [tool["name"] for tool in tools] + [n for n in local
                                                       if n not in {t["name"] for t in tools}]
         allowed, refused = allowed_tools(tools, case_tools=self.case_tools,
@@ -3126,6 +3266,13 @@ class ClaudeCodeAgent:
             reads = list(self.first_reads) + [
                 read for read in self.quiet_reads if read not in self.first_reads]
             feeds = bool(reads) and (warm or getattr(self.spawn, "feeds", False))
+            from operating import session_breaker, taint as taint_mod
+            taint = taint_mod.Taint(Path(work) / "tainted")
+            # the session's circuit breaker (``operating.session_breaker``): frozen, no call
+            # of it runs; the reason reaches the run (``agent["breaker"]``) and Admin
+            breaker = session_breaker.Breaker(
+                _host_fact(host, "agent"), taint=taint, state=_host_fact(host, "state_dir"),
+                reader=_host_fact(host, "_identity"))
             try:
                 gate = HostGate(allowed, {**server, "env": server_env},
                     Path(work), log=log, timing=timing, budget=budget,
@@ -3137,7 +3284,8 @@ class ClaudeCodeAgent:
                     child=None if spare is None else spare.child, pool=pool,
                     question=self.asked, entities=self.question_entities,
                     # a real session waits for its host before Claude Code starts
-                    ready=warm or bool(getattr(self.spawn, "feeds", False)), local=local)
+                    ready=warm or bool(getattr(self.spawn, "feeds", False)), local=every_local,
+                    taint=taint, breaker=breaker)
             except BaseException:
                 if spare is not None:
                     spare.stop()
@@ -3150,29 +3298,38 @@ class ClaudeCodeAgent:
                 for started in [*held, *taken]:
                     started.stop()
                 raise ToolsUnattached(reason, retry=reason != HOST_NOT_READY)
-            feeds = feeds and bool(gate.prefetch)
-            state["gate"] = gate
-            config.write_text(json.dumps({"mcpServers": {"plx": gate.client()}}),
-                              encoding="utf-8")
-            session = Path(work) / "session"
-            session.mkdir()
-            submission, finished, turn, ran = None, False, 0, None
-            attach = AttachCheck() if allowed else None
-            env = {**agent_environment(os.environ), "MCP_TIMEOUT": str(MCP_STARTUP_MS)}
-            # a tool result reaches the model whole up to the host's own bound
-            # (mcp_server_evidence.MAX_RESULT_BYTES): Claude Code's own cut (25,000 tokens by
-            # default) is set above it unless the environment sets one
-            env.setdefault("MAX_MCP_OUTPUT_TOKENS", str(MCP_OUTPUT_TOKENS))
-            # ``prestart`` (a warm session opened before its question): its host is waited
-            # for and its Claude Code process started now, so the first turn pays neither;
-            # that turn's clock and budget start when its question comes, as a follow-up's
-            prestarted = False
+            # The gate already owns a running host and a thread waiting on the FIFO.
+            # If setup fails, finish it before the temporary directory disappears.
+            with ExitStack() as setup:
+                if spare is not None:
+                    setup.callback(spare.release)
+                setup.callback(breaker.close)
+                setup.callback(gate.finish, None)
+                feeds = feeds and bool(gate.prefetch)
+                state["gate"] = gate
+                config.write_text(json.dumps({"mcpServers": {"plx": gate.client()}}),
+                                  encoding="utf-8")
+                session = Path(work) / "session"
+                session.mkdir()
+                submission, finished, turn, ran = None, False, 0, None
+                attach = AttachCheck() if allowed else None
+                env = {**agent_environment(os.environ), "MCP_TIMEOUT": str(MCP_STARTUP_MS)}
+                # a tool result reaches the model whole up to the host's own bound
+                # (mcp_server_evidence.MAX_RESULT_BYTES): Claude Code's own cut (25,000 tokens by
+                # default) is set above it unless the environment sets one
+                env.setdefault("MAX_MCP_OUTPUT_TOKENS", str(MCP_OUTPUT_TOKENS))
+                # ``prestart`` (a warm session opened before its question): its host is waited
+                # for and its Claude Code process started now, so the first turn pays neither;
+                # that turn's clock and budget start when its question comes, as a follow-up's
+                prestarted = False
+                setup.pop_all()  # the turn loop now owns teardown
             try:
                 if warm and prestart:
                     not_ready = gate.host_ready(HOST_READY_SECONDS)
                     if not_ready is not None:
                         abandon(not_ready)
-                    argv = _prompt_filed(self.argv("", str(config), allowed, refused),
+                    argv = _prompt_filed(self.argv("", str(config), allowed, refused,
+                                                   taint.path),
                                          Path(work))
                     state["process"] = (getattr(self, "warm_spawn", None) or WarmProcess)(
                         [argv[0], "-p", *argv[3:], "--input-format", "stream-json"],
@@ -3184,6 +3341,10 @@ class ClaudeCodeAgent:
                     except GeneratorExit:
                         break
                     turn += 1
+                    # the task's text: the person's own words only where the caller says
+                    # so (``prompt_trusted``); anything else taints the session at once
+                    taint.task(prompt, bool(getattr(self, "prompt_trusted", False)),
+                               getattr(self, "person_words", None))
                     process = state.get("process")
                     if process is not None and process.dead:
                         raise ToolsUnattached(WARM_ENDED)
@@ -3224,7 +3385,8 @@ class ClaudeCodeAgent:
                             started += waited
                     try:
                         argv = _prompt_filed(
-                            self.argv(prompt, str(config), allowed, refused), Path(work))
+                            self.argv(prompt, str(config), allowed, refused, taint.path),
+                            Path(work))
                         options: dict[str, Any] = {}
                         if feeds and turn == 1:
                             # The task goes in on stdin once the host's first reads are in.
@@ -3338,7 +3500,11 @@ class ClaudeCodeAgent:
                                             submission if not warm else None, submitted,
                                             timed_out, warmed, spare, budgeted,
                                             first=turn == 1)
+                    # the session's taint, for the answer's own boundary (``taint.inert_links``)
+                    ran.taint = taint
+                    ran.agent["breaker"] = breaker.summary()
             finally:
+                breaker.close()
                 process = state.get("process")
                 if process is not None:
                     process.close()
@@ -3348,7 +3514,8 @@ class ClaudeCodeAgent:
             spare.release()
         for helper in taken:
             helper.release()
-        if key is not None:
+        # Dropping an unused prestart must not launch another primary and helpers.
+        if key is not None and not (warm and prestart and turn == 0):
             self._start_spare(host)
 
     def _turn_record(self, run: AgentRun, gate: Any, read: list[list[str]], started: float,
@@ -3559,7 +3726,7 @@ class ClaudeCodeAgent:
         server = host.mcp_server()
         command = [server["command"], *server.get("args", [])]
         cwd = None if server.get("cwd") is None else str(server.get("cwd"))
-        env = {**agent_environment(os.environ), **self._server_env(server, None)}
+        env = {**agent_environment(os.environ, require=False), **self._server_env(server, None)}
         key = warm_key(host, command, cwd, env)
         if key is None:
             return
@@ -3582,7 +3749,7 @@ class ClaudeCodeAgent:
         server = host.mcp_server()
         command = [server["command"], *server.get("args", [])]
         cwd = None if server.get("cwd") is None else str(server.get("cwd"))
-        env = {**agent_environment(os.environ), **self._server_env(server, None)}
+        env = {**agent_environment(os.environ, require=False), **self._server_env(server, None)}
         key = spare_key(host, command, cwd, env)
         if key is not None:
             SPARES.start(key, command, env, cwd)
@@ -3598,7 +3765,8 @@ class ClaudeCodeAgent:
             helper = host.mcp_server()   # each helper its own single-use ticket
             SPARES.start(_helper_key(helper_key, n),
                          [helper["command"], *helper.get("args", [])],
-                         {**agent_environment(os.environ), **(helper.get("env") or {}),
+                         {**agent_environment(os.environ, require=False),
+                          **(helper.get("env") or {}),
                           **{name: value for name, value in helper_env.items()
                              if name != getattr(host, "ticket_env", None)}}, cwd)
 
@@ -4158,6 +4326,13 @@ FULL_READERS_ENV = ("PLX_FULL_READERS",)
 # Entra directory.
 GRAPH_ENV = ("MICROSOFT_GRAPH_TENANT_ID", "MICROSOFT_GRAPH_CLIENT_ID",
              "MICROSOFT_GRAPH_CLIENT_SECRET")
+# The sources' own read access an Ask session's host reads them with now (``source_live``:
+# plx.live in the Ask workspace; GET-only clients, the live audience's gates): passed to the
+# Ask's host only (``operator_api.simple_ask``), never to an agent or the sandbox, whose
+# environments are their own.
+LIVE_READ_ENV = (*GRAPH_ENV, "SHAREPOINT_DRIVE_ID", "BC_TENANT_ID", "BC_CLIENT_ID",
+                 "BC_CLIENT_SECRET", "BC_ENVIRONMENT", "PLX_WORKBENCH_API_URL",
+                 "PLX_WORKBENCH_API_KEY")
 # Search settings (no credential: a local DSN, switches and model names): the host reads
 # them as the API's own process does, so PLX_SEARCH=hybrid reaches the agent's tools.
 SEARCH_ENV = ("PLX_SEARCH", "PLX_PG_DSN", "PLX_SEARCH_WEIGHTS", "PLX_SEARCH_OWNERS",

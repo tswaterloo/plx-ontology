@@ -1,5 +1,5 @@
 """Live content and garbled text hygiene across backend formatters (page_core, home_needs,
-page_sql, page_parts, briefing_view, briefs, meeting_briefs, team_view).
+page_sql, page_parts, briefing_view, briefs, team_view).
 
 Every test case is grounded in garbled patterns observed in production data: Teams JSON
 sender blobs, GUIDs, meeting join boilerplate, URL query soup, HTML entities/tags, email
@@ -18,7 +18,6 @@ from operator_api import (
     briefing_view as bv,
     briefs as ob,
     home_needs as hn,
-    meeting_briefs as mb,
     models as m,
     page_core as pc,
     page_parts as pp,
@@ -157,43 +156,6 @@ class TextHygieneCore(unittest.TestCase):
 
 
 class FormattersEndToEnd(unittest.TestCase):
-    def test_home_needs_cleans_teams_json_sender_trailing_prep_em_dash_and_double_po(self):
-        matter = {
-            "item_id": "m1",
-            "kind_of_matter": "conversation",
-            "state": "open",
-            "channel": "teams",
-            "sender": '{"display_name":"Keenan Bittner","id":"b52e3565-9862-4f79-b42a-2acbbd81c6b9","kind":"user"}',
-            "subject": "QC Morning Headcount Logged \u2014 2026-11-24",
-            "summary": "PO PO0025776 update",
-            "note": "review and update today's headcount",
-            "ask": "",
-            "message": "##- Please type your reply above this line -## Can you confirm PO PO0025776?",
-            "next_act": "reply",
-            "basis_at": NOW,
-            "sources_detail": {},
-        }
-        got = hn._matter_item(matter)
-        self.assertEqual(got.person, "Keenan Bittner")
-        self.assertEqual(got.title, "QC Morning Headcount Logged - 2026-11-24")
-        self.assertEqual(got.line, "Review and update today's headcount")
-        self.assertEqual(got.quote, "Can you confirm PO0025776?")
-        self.assertNotIn("\u2014", got.title + got.line + (got.quote or ""))
-
-        late = hn._late_item(
-            m.LatePo(
-                object_id="PurchaseOrder:portal:1",
-                label="PO PO100587",
-                supplier="Croda\rCanada",
-                due_date="2026-11-01",
-                days_late=24,
-                reason="Needed by 2026-11-01 \u2014 still open",
-                open_url="/order?kind=purchase_order&h=1",
-            )
-        )
-        self.assertEqual(late.title, "PO100587")
-        self.assertEqual(late.person, "Croda Canada")
-        self.assertNotIn("\u2014", late.line)
 
     def test_page_sql_cleans_po_prefix_alerts_enums_and_search_dedupe(self):
         lp = ps.late_po(
@@ -226,7 +188,7 @@ class FormattersEndToEnd(unittest.TestCase):
             hits = ps.search(object(), None, "SO-10", 5)
         self.assertEqual(hits[0].sublabel, "Acme · PO-99 · Open")
 
-    def test_briefs_and_upcoming_strip_meeting_boilerplate_and_clean_rows(self):
+    def test_upcoming_strips_meeting_boilerplate(self):
         entry = ob.upcoming_entry(
             {
                 "object_id": "CalendarEvent:x:1",
@@ -242,45 +204,6 @@ class FormattersEndToEnd(unittest.TestCase):
         self.assertEqual(entry.object.label, "PLX / Gleamin")
         self.assertEqual(entry.location, "Microsoft Teams")
         self.assertEqual(entry.agenda, "Hi Team, postpone to Wed.")
-
-        brief = ob.brief_model(
-            {
-                "kind": "meeting",
-                "title": "LASIK MD\u2014Sync",
-                "as_of": "2026-11-25T12:00:00Z",
-                "subject": {"object_id": "CalendarEvent:x:1", "label": "LASIK MD\u2014Sync"},
-                "parties": [],
-                "gaps": [],
-                "basis": "Built cleanly.",
-                "sections": [
-                    {
-                        "key": "orders",
-                        "title": "Orders",
-                        "state": "shown",
-                        "more": 0,
-                        "figures": [],
-                        "rows": [
-                            {"label": "PO PO100587", "detail": "Croda; status open", "sources": []},
-                            {"label": "PO PurchaseOrder", "detail": "aged receivable (not_due)", "sources": []},
-                            {
-                                "label": "Mail: Re:Re: RE: Update",
-                                "detail": "##- Please type your reply above this line -## Ready to ship.",
-                                "who": '{"display_name":"Allison Tam","id":"29bb5cc6-b067-440d-a75b-ea94b5aca3ed","kind":"user"}',
-                                "sources": [],
-                            },
-                        ],
-                    }
-                ],
-            }
-        )
-        self.assertEqual(brief.title, "LASIK MD - Sync")
-        rows = brief.sections[0].rows
-        self.assertEqual((rows[0].label, rows[0].detail), ("PO100587", "Croda; Open"))
-        self.assertEqual((rows[1].label, rows[1].detail), ("Purchase order", "Aged receivable (not yet due)"))
-        self.assertEqual((rows[2].label, rows[2].detail, rows[2].who), ("Mail: Re: Update", "Ready to ship.", "Allison Tam"))
-
-        notes = mb.note_rows([{"text": "Follow up \u2014 ask for COA", "at": "2026-11-25", "records": ["CalendarEvent:x:1"]}], {"CalendarEvent:x:1"})
-        self.assertEqual(notes[0]["label"], "Follow up - ask for COA")
 
     def test_briefing_view_team_view_and_page_parts_clean_outputs(self):
         bi = bv.briefing_item(

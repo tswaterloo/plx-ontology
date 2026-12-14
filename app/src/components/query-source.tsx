@@ -11,6 +11,7 @@ import { useAuth } from "@/components/auth";
 import { isOpsReader } from "@/components/shell-access";
 import { getSource } from "@/lib/api";
 import { plainError } from "@/lib/errors";
+import { isSavedRowHandle } from "@/lib/saved-row";
 import { formatDateTime, safeHref } from "@/lib/format";
 import { colLabel, formatCellValue } from "./answer-format";
 import type { SourceView } from "@/lib/types";
@@ -49,6 +50,31 @@ export function shownColumns(columns: readonly string[]): { name: string; at: nu
   return columns.map((name, at) => ({ name, at })).filter((c) => !HIDDEN.has(c.name) && !c.name.endsWith("_handle") && !currencyOf(c.name, columns));
 }
 
+/** One verified row has no aggregate, formula or inferred record history. */
+export function SavedRowFields({ query }: { query: Query }) {
+  const cols = shownColumns(query.columns);
+  const row = query.rows[0];
+  if (!cols.length || query.rows.length !== 1 || !row || row.length !== query.columns.length) {
+    return <p role="status">The saved row isn’t available.</p>;
+  }
+  return (
+    <div className="mt-5 text-[16px] leading-6 text-fg" data-testid="saved-row-fields">
+      <dl className="border-y border-border">
+        {cols.map((c) => (
+          <div key={c.at} className="grid gap-1 border-b border-border py-3 last:border-b-0 sm:grid-cols-[minmax(10rem,35%)_1fr] sm:gap-5">
+            <dt className="[overflow-wrap:anywhere]">{colLabel(c.name)}</dt>
+            <dd className="font-medium tabular-nums [overflow-wrap:anywhere]">
+              {shownCell(row[c.at], c.name, row, query.columns) || <span aria-label="Empty">—</span>}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      <p className="mt-5 text-[15px] leading-6">Saved with the answer on {formatDateTime(query.answered_at)}</p>
+      {query.rows_note && <p className="mt-1 text-[15px] leading-6">{query.rows_note}</p>}
+    </div>
+  );
+}
+
 export function QuerySource({ view, headingLevel = 1, titleId, below }: { view: SourceView; headingLevel?: 1 | 2; titleId?: string; below?: React.ReactNode }) {
   const q = view.query as Query;
   const { state } = useAuth();
@@ -65,6 +91,16 @@ export function QuerySource({ view, headingLevel = 1, titleId, below }: { view: 
   const recordCols = shown.records_columns ?? [];
   const byLine = shown.records_by_line === true;
   const group = shown.records_group ?? null;
+
+  if (isSavedRowHandle(view.handle)) {
+    return (
+      <article className="mx-auto w-full max-w-[840px] px-5 pt-9 pb-10 sm:px-10" data-testid="query-source">
+        <H id={titleId} className="text-[26px] font-semibold tracking-[-0.02em] text-fg">{q.about}</H>
+        <SavedRowFields query={q} />
+        {below}
+      </article>
+    );
+  }
 
   async function more() {
     if (next === null) return;

@@ -8,7 +8,8 @@ share, date, code or record fact is ever typed by the model. The grammar:
   at least 6 (no per-process counter: a cold follow-up is a new MCP process);
 - a row of it: ``#row=3`` (its row number in the whole result) or by key,
   ``[po_number=PO1]``, ``[po_number=PO1, line=2]``, ``[po_number=PO1, system=bc]``: every
-  pair must match (case and spacing ignored; as numbers only in a column of numbers, so a
+  pair must match. A SQL NULL key uses ``[col IS NULL]``; ``[col=NULL]`` still matches text.
+  Equality matches (case and spacing ignored; as numbers only in a column of numbers, so a
   text code "0100" is never 100; a list cell matches when one of its items does); a value
   holding ``, [ ] & = "`` is quoted (``[customer="A, B & C"]``, ``\\"`` inside). Zero or
   several matching rows among the rows shown is an error, never a guess; so is a key of a
@@ -64,12 +65,13 @@ from typing import Any, Collection, Iterable, Mapping, Optional, Sequence
 from operating import display_numbers, figure_sums
 
 from .ask_dates import dated
-from .presentation import SPACED_PERCENT, counted_words, shown_words
+from .presentation import (SPACED_PERCENT, authored_words, counted_words, shown_words,
+                           without_float_noise)
 from .ask_refs_figures import (  # noqa: F401 - re-exported: the reference API is one module
     EVIDENCE_TOOLS, MONTHS, TZ, Backing, _NUMBER, _SKIP_BLOCKS, _as_date, _number, _numbers_in,
     _parsed, _plain, backing, signs, typed)
 from .ask_refs_cells import (  # noqa: F401 - re-exported: the reference API is one module
-    MAYBE_WITHHELD, NO_UNIT_COLUMN, NOT_RECORDED, UNIT_NOT_KNOWN, UNIT_NOT_RECORDED, WITHHELD,
+    CURRENCY_PLACES, MAYBE_WITHHELD, NO_UNIT_COLUMN, NOT_RECORDED, UNIT_NOT_KNOWN, UNIT_NOT_RECORDED, WITHHELD,
     RefError, UnitsMixed, Value, _ISO_CURRENCY_CODES, _cell_currency, _cell_value, _infer_col_currency,
     _infer_col_unit, _money_col, _profile_single_currency, _profile_unit, _unquote_col,
     cell_value, empty_words, is_quantity, row_currency, unit_column, view_empty)
@@ -143,7 +145,7 @@ _UNQUOTED_COL_PREFIX = re.compile(rf"(?P<rid>{_RID})(?:#row=[0-9]{{1,5}}|{_SEL})
 _COL_DELIM = frozenset(" \t\r\n),|+-*/")
 _SIMPLE_COL = re.compile(r"^[A-Za-z0-9_?]+$")
 # what an unresolved reference reads in the answer (it is listed under it, ``untraced``)
-UNRESOLVED = "(not traced)"
+UNRESOLVED = "(value not in the reads)"
 # what a stream flush prints for a block the final render prints whole (``ask_show``)
 STREAM_HOLD = {"table": "[table]", "record": "[record card]"}
 # what the words read where a block was referenced inside a sentence: the block itself is
@@ -277,6 +279,9 @@ class Result:
     withheld: frozenset[str] = frozenset()
     partial: bool = False
     view_columns: Optional[Mapping[str, frozenset[str]]] = None
+    # The SQL host reports the names separately. view_columns is keyed by
+    # column, and may be absent even when the host supplied source names.
+    reported_views: Optional[frozenset[str]] = None
 
     @property
     def total(self) -> Optional[int]:
@@ -304,10 +309,23 @@ class Result:
         keys = self.keys(sel)
         return [n for n, cells in sorted(self.rows.items()) if row_matches(cells, keys)]
 
-    def keys(self, sel: "Selector") -> list[tuple[int, str, bool]]:
+    def keys(self, sel: "Selector") -> list[tuple[int, Optional[str], bool]]:
         """(column index, value, compared as a number) of each pair of ``sel``: as a number
         only in a column of numbers (its profile sums it), so ``item_no=100`` never names
         the text code "0100"."""
+        if any(v is None for _, v in sel):
+            # A blank in a document, or a cell hidden by access controls,
+            # cannot be identified as a SQL NULL. Only use the typed rows.
+            if not self.rid.startswith("sql://") or self.partial or self.withheld \
+                    or self.profile.get("nulls_include_withheld") or not self.held_all():
+                raise RefError("IS NULL needs a complete SQL result without withheld cells")
+            if len(self.rows) != self.total or any(len(row) != len(self.columns)
+                                                    for row in self.rows.values()):
+                raise RefError("IS NULL needs complete rows")
+            names = [name.casefold() for name in self.columns]
+            for k, _ in sel:
+                if names.count(_unquote_col(k).casefold()) > 1:
+                    raise RefError(f"ambiguous key column {k}")
         return [(self.col(k), v, self._summed(k)) for k, v in sel]
 
     def _summed(self, name: str) -> bool:
@@ -319,7 +337,7 @@ class Result:
     def one(self, sel: "Selector", rid: str) -> int:
         """The one row shown that ``sel`` names: none or several is an error, never a guess."""
         hits = self.matching(sel, rid)
-        said = ", ".join(f"{_unquote_col(k)}={v}" for k, v in sel)
+        said = _selector_text(sel)
         if not hits:
             more = "" if self.held_all() else (
                 f" (you were shown {len(self.rows)} of its "
@@ -399,15 +417,20 @@ class Result:
         return got
 
 
-Selector = tuple[tuple[str, str], ...]
-_SEL_PAIR = re.compile(rf'\s*(?P<key>{_COL})\s*=\s*(?:"(?P<q>(?:[^"\\]|\\.)*)"'
-                       r'|(?P<bare>[^,\]\["&=]*))\s*(?:,|$)')
+Selector = tuple[tuple[str, Optional[str]], ...]
+_SEL_PAIR = re.compile(rf'\s*(?P<key>{_COL})(?:(?P<null>\s+(?i:IS\s+NULL))'
+                       r'|\s*=\s*(?:"(?P<q>(?:[^"\\]|\\.)*)"|(?P<bare>[^,\]\["&=]*)))\s*(?:,|$)')
+
+
+def _selector_text(sel: Selector) -> str:
+    return ", ".join(f"{_unquote_col(k)} IS NULL" if v is None else f"{_unquote_col(k)}={v}"
+                     for k, v in sel)
 
 
 def selector(text: str) -> Selector:
     """``[col=value, col="a, b"]`` as its (column, value) pairs (module doc)."""
     inner = text[1:-1] if text.startswith("[") and text.endswith("]") else text
-    out: list[tuple[str, str]] = []
+    out: list[tuple[str, Optional[str]]] = []
     pos = 0
     while pos < len(inner):
         if not inner[pos:].strip():
@@ -416,12 +439,15 @@ def selector(text: str) -> Selector:
         if m is None or m.end() == pos:
             raise RefError("a row is named [<column>=<value>, ...]; a value holding , [ ] & = "
                            'or " is quoted ([<column>="a, b"])')
+        pos = m.end()
+        if m.group("null"):
+            out.append((m.group("key"), None))
+            continue
         value = re.sub(r"\\(.)", r"\1", m.group("q")) if m.group("q") is not None \
             else m.group("bare").strip()
         if not value.strip():
             raise RefError(f"{_unquote_col(m.group('key'))}= names no value")
         out.append((m.group("key"), value))
-        pos = m.end()
     if not out:
         raise RefError("a row is named [<column>=<value>, ...]")
     return tuple(out)
@@ -452,10 +478,11 @@ def _cell_matches(cell: Any, want: str, numbers: bool = False) -> bool:
     return _norm(str(plain)) == _norm(want)
 
 
-def row_matches(cells: Sequence[Any], keys: Sequence[tuple[int, str, bool]]) -> bool:
+def row_matches(cells: Sequence[Any], keys: Sequence[tuple[int, Optional[str], bool]]) -> bool:
     """Whether a row's ``cells`` hold every (column index, value, as a number) of ``keys``
     (``Result.keys``)."""
-    return all(i < len(cells) and _cell_matches(cells[i], v, n) for i, v, n in keys)
+    return all(i < len(cells) and (cells[i] is None if v is None else _cell_matches(cells[i], v, n))
+               for i, v, n in keys)
 
 
 def resolve(rid: str, found: Mapping[str, "Result"]) -> str:
@@ -562,9 +589,12 @@ def results(events: Sequence[Mapping[str, Any]]) -> dict[str, Result]:
                 kept.withheld = kept.withheld | frozenset(
                     str(c).casefold() for cols in withheld.values() if isinstance(cols, Mapping)
                     for c in cols)
-            kept.partial = kept.partial or bool(got.get("partial")) or bool(kept.withheld) \
-                or bool(kept.profile.get("nulls_include_withheld"))
-            views = [str(v) for v in got.get("views") or () if isinstance(v, str)]
+            kept.partial = kept.partial or bool(got.get("partial")) or bool(withheld) \
+                or bool(got.get("hidden")) or bool(kept.profile.get("nulls_include_withheld"))
+            raw_views = got.get("views")
+            views = [v for v in raw_views if isinstance(v, str)] if isinstance(raw_views, list) else []
+            if isinstance(raw_views, list) and len(views) == len(raw_views):
+                kept.reported_views = (kept.reported_views or frozenset()) | frozenset(views)
             if views and kept.view_columns is None:
                 kept.view_columns = _view_columns(views)
             for row in got.get("rows") or ():
@@ -816,8 +846,7 @@ class _Parser:
     def _rows(self, res: Result, rid: str, sel: Selector) -> list[int]:
         rows = res.matching(sel, rid, whole=True)
         if not rows:
-            raise RefError(f"no row of {rid} has " + ", ".join(
-                f"{_unquote_col(k)}={v}" for k, v in sel))
+            raise RefError(f"no row of {rid} has {_selector_text(sel)}")
         return rows
 
     def _over_rows(self, name: str, res: Result, rid: str, sel: Selector, col: str,
@@ -1102,6 +1131,11 @@ def show(value: Value, places: Optional[int]) -> str:
         n = value.number
         if places is not None:
             n = n.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+        elif value.money and value.said:
+            # the writer said it is an amount (``| money``): its currency's cents, never the
+            # stored fraction (8,687.0784 is 8,687.08); unsaid, a declared money column keeps
+            # its stored digits (a unit price's 4.1213 is a price, not noise)
+            n = n.quantize(Decimal(1).scaleb(-CURRENCY_PLACES), rounding=ROUND_HALF_UP)
         elif value.exact:
             n = stored(n, value.money)
         elif value.money or n != n.to_integral_value():
@@ -1119,12 +1153,47 @@ def show(value: Value, places: Optional[int]) -> str:
 # from, written by the session right after the statement ({{graph-mail://r.abcdefghij}},
 # {{<ref>, <ref>}}, {{sql://<id>#row=3}}). The host prints nothing for it; the answer's
 # evidence lists each one as the source of that statement (``ask_evidence``).
-_MARK_ONE = (r"(?:(?:%s)://[A-Za-z0-9_.:/@+=!,%%~#-]{4,}?|%s#row=[0-9]{1,5})"
+_MARK_ONE = (r"(?:(?:%s)://[A-Za-z0-9_.:/@+=!,%%~#-]{4,}?|%s(?:#row=[0-9]{1,5})?)"
              % ("|".join(("graph-mail", "teams-chat", "teams-channel", "calendar-event",
                           "meeting-transcript", "sharepoint-list", "sharepoint", "original",
                           "planner-task", "mission-control", "mc", "bc", "api", "portal")), _RID))
 _MARK = re.compile(rf"^\s*{_MARK_ONE}(?:\s*[,;]\s*{_MARK_ONE})*\s*$")
 _MARK_ITEM = re.compile(rf"{_MARK_ONE}(?=\s*(?:[,;]|$))")
+
+
+_SCHEMES = re.match(r"\(\?:\(\?:([^)]*)\)://", _MARK_ONE).group(1)   # the mark's own schemes, one list
+_TOKEN_CH = r"[A-Za-z0-9_.:/@+=!%~#-]"
+_SESSION_REF = rf"(?:(?:{_SCHEMES})://{_TOKEN_CH}{{4,}}|(?:sql|doc)://[0-9a-f]{{6,20}}(?:#row=[0-9]{{1,5}})?)"
+_WRITTEN_REF = re.compile(
+    rf"\[(?P<label>[^\]\n]*)\]\(\s*(?P<target>{_SESSION_REF})\s*\)|(?P<lead>[ \t]?)(?<![\w/{{])(?P<bare>{_SESSION_REF})")
+_PLAIN_PARTS = re.compile(r"(```+.*?(?:```+|$)|`[^`\n]*`|\{\{.*?\}\}|\{\{.*$)", re.S)
+
+
+def marked(text: str) -> str:
+    """``text`` with each session ref written outside a ``{{...}}`` as a source mark: a
+    Markdown link ``[label](ref)`` is its label followed by the mark of its ref, a bare ref
+    is its mark (live 12-09: the model wrote the refs its tools returned as links and
+    prose, and the person saw the raw Markdown). A result's id without a row
+    (``sql://<id>``) marks the whole result (``ask_evidence``: its rows are the statement's
+    sources); one that names nothing the session read is left out there. Fenced and inline
+    code and existing marks are left as written."""
+    if "://" not in text:
+        return text
+
+    def one(m: "re.Match[str]") -> str:
+        ref = m.group("target") or m.group("bare")
+        trail = ""
+        while ref and ref[-1] in ".,;:!":   # punctuation after a bare ref is the sentence's
+            trail, ref = ref[-1] + trail, ref[:-1]
+        lead = m.group("lead") or ""
+        if source_mark(ref) is None:   # not a ref a mark can hold: a link keeps its label, a bare ref goes
+            return (m.group("label") or "") + trail
+        return (m.group("label") or "") + lead + "{{" + ref + "}}" + trail
+
+    parts = _PLAIN_PARTS.split(text)
+    for i in range(0, len(parts), 2):
+        parts[i] = _WRITTEN_REF.sub(one, parts[i])
+    return "".join(parts)
 
 
 def source_mark(body: str) -> Optional[list[str]]:
@@ -1266,7 +1335,7 @@ def read_ref(body: str, found: Mapping[str, Result], today: dt.date) -> Read:
             raise RefError("| money needs the amount's currency and its row states none: "
                            "select its currency column beside it, or write | money <CODE> "
                            "with the currency the records you read hold")
-        value = replace(value, money=True, currency=ccy)
+        value = replace(value, money=True, currency=ccy, said=True)
     elif fmt == "id":
         if value.number is None or value.number != value.number.to_integral_value():
             raise RefError("| id goes with a whole number (a code or a year)")
@@ -1309,7 +1378,9 @@ def results_named(body: str) -> list[str]:
 _BLOCK_START = re.compile(r"^\s*(?:table|record)\s*\(")
 _BLOCK = re.compile(rf"^\s*(?P<kind>table|record)\s*\(\s*{_REF_TOKEN}\s*(?:;(?P<cols>.*))?\)\s*$",
                     re.S)
-_COL_ITEM = re.compile(rf"\s*(?P<c>{_COL})\s*(?:,|$)")
+# a table column, optionally with its format as a reference's (``| money``, ``| N``)
+_COL_ITEM = re.compile(rf"\s*(?P<c>{_COL})\s*(?:\\?\|\s*(?:(?P<places>[0-9])|(?P<money>money))\s*)?"
+                       rf"(?:,|$)", re.I)
 BLOCK_FORMS = ("a table is {{table(sql://<id>; <column>, <column>)}} and a record "
                "{{record(sql://<id>[<key>=<value>])}}")
 
@@ -1322,10 +1393,13 @@ class BlockRef:
     row: Optional[int]            # a record's row (resolved)
     sel: Optional[Selector]       # a table's filter (the rows a key names)
     columns: tuple[str, ...]      # a table's columns, as the result names them (none: all)
+    # each column's format the writer said (``| money``: its currency's cents; ``| N``: N
+    # decimals), the rest printed as stored
+    formats: tuple[tuple[str, Any], ...] = ()
 
     @property
     def key(self) -> tuple:
-        return (self.kind, self.rid, self.row, self.sel, self.columns)
+        return (self.kind, self.rid, self.row, self.sel, self.columns, self.formats)
 
 
 def block(body: str, found: Mapping[str, Result]) -> Optional[BlockRef]:
@@ -1353,27 +1427,32 @@ def block(body: str, found: Mapping[str, Result]) -> Optional[BlockRef]:
     if row is not None:
         raise RefError("a table prints a result or the rows a key names, never #row=N")
     if sel is not None:
-        for k, _v in sel:
-            res.col(k)
+        res.keys(sel)
     cols: list[str] = []
+    formats: dict[str, Any] = {}
     text = (m.group("cols") or "").strip()
     pos = 0
     while pos < len(text):
         c = _COL_ITEM.match(text, pos)
         if c is None or c.end() == pos:
             raise RefError(f"cannot read the columns {text!r}: name each as the result does, "
-                           "separated by commas")
+                           "separated by commas (a format after it: | money or | N)")
         name = res.columns[res.col(c.group("c"))]
         if name not in cols:
             cols.append(name)
+        if c.group("money"):
+            formats[name] = "money"
+        elif c.group("places") is not None:
+            formats[name] = int(c.group("places"))
         pos = c.end()
-    return BlockRef("table", rid, res, None, sel, tuple(cols))
+    return BlockRef("table", rid, res, None, sel, tuple(cols), tuple(formats.items()))
 
 
 def canonical(text: str, events: Sequence[Mapping[str, Any]]) -> str:
     """``text`` (the answer as the model wrote it) with every reference to a result written
     the long way: its whole id, and a row named by key as the ``#row=N`` it names, so a
     reader of references by row (``ask_evidence``) finds the rows the answer stands on."""
+    text = marked(text)
     found = results(events)
     if not found or "{{" not in text:
         return text
@@ -1416,6 +1495,7 @@ def render(text: str, events: Sequence[Mapping[str, Any]], asked: Sequence[str] 
     (``ask_show.Blocks``), given at the final render; a ``stream`` flush prints each one's
     short ``STREAM_HOLD`` instead."""
     today = today or dt.datetime.now(TZ).date()
+    text = marked(text)
     sums: list[str] = []
     shown: list[dict[str, Any]] = []
     printed, bad = print_refs(text, events, today, partial=partial, working=sums,
@@ -1487,7 +1567,7 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
     and the block is printed after the paragraph, several in the order referenced; one
     referenced at a sentence's or a line's end stands where it is. ``answer`` (the Ask's
     answer: markdown the app renders and the next turn reads back): the model's own words are polished first, piece by piece (``own``: the app's
-    date style, ``presentation.shown_words``), and only then are the host's values put
+    date style, ``presentation.authored_words``), and only then are the host's values put
     between them, each ``inert``: no pass over the whole answer ever runs after a value is
     in it, so no value, alone or with the words around it, is rewritten or decoded into
     markup, a table cell, a link or a reference. ``polish`` (a tool argument a person reads:
@@ -1497,6 +1577,8 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
     text that is no result's reference stays exactly as written."""
     today = today or dt.datetime.now(TZ).date()
     found = results(events) if found is None else found   # ``found``: read once by the caller
+    if answer:
+        text = marked(text)
     if partial:
         text = _OPEN_TAIL.sub("", text)
     bad: list[str] = []
@@ -1512,14 +1594,26 @@ def print_refs(text: str, events: Sequence[Mapping[str, Any]],
         nonlocal value
         before, value = value, None
         if fenced:
-            return shown_words(words) if answer else words
-        words = display_numbers.display_text(words)
-        if not (answer or polish):
-            return words
-        words = _after_value(before, words) if before else words
-        if answer:   # a table rule of the model's is never the host's block mark
-            words = not_host_rule(words)
-        return shown_words(dated(words) if answer else words)
+            # a fence (a chart's spec) keeps its own words and markup; in an answer only a
+            # float's noise reads as the figure it is, as everywhere else in the answer (the
+            # 12-12 glossary change, 9d55c6a164, dropped this with the glossary)
+            return without_float_noise(words) if answer else words
+        if not answer:
+            # The proposal and document tools also serve Assist. Their argument
+            # formatting is independent of how Ask renders an answer.
+            words = display_numbers.display_text(words)
+            if not polish:
+                return words
+            return shown_words(_after_value(before, words) if before else words)
+
+        def normalize(prose: str) -> str:
+            nonlocal before
+            prose = display_numbers.display_text(prose)
+            if before:
+                prose, before = _after_value(before, prose), None
+            return dated(not_host_rule(prose))
+
+        return authored_words(words, normalize=normalize)
 
     def put(chunk: str) -> None:
         """Add printed text; the first words after a block start a paragraph of their own."""
@@ -1685,7 +1779,8 @@ def patches(text: str, rendered: Rendered, events: Sequence[Mapping[str, Any]]
             at = _sentence_with(outside, fig)
         if at:
             reasons.setdefault(at, []).append(
-                f"{fig} is typed and no result you got holds it exactly")
+                f"{fig} is typed and no result you got holds it, as stored or rounded to "
+                "2-4 decimals")
     return [Patch(a, b, text[a:b], "; ".join(r)) for (a, b), r in sorted(reasons.items())]
 
 
@@ -1748,8 +1843,15 @@ def rendering(tool: Any) -> Any:
     refuses the call with each one named and why (no file or change with a hole); the tool
     itself is never called then."""
     from operating.agent_session import LocalTool
+    if getattr(tool, "shell_only", False):
+        return tool   # the workspace's own (files it gives): no model words in it to print
 
     def call(arguments: dict[str, Any], seen: Sequence[Mapping[str, Any]] = ()) -> Any:
+        if str((getattr(tool, "spec", None) or {}).get("name") or "") == "plx.build_file":
+            # a program is run as written (its own braces are code, never references): it
+            # reads the session's results itself, as data the host writes for it
+            given = {k: v for k, v in (arguments or {}).items() if k != SESSION_RESULTS}
+            return tool.call({**given, SESSION_RESULTS: list(seen)})
         bad: list[str] = []
         found = results(seen)   # the results read once
         if isinstance(arguments, Mapping) and any(k in arguments for k in REPORT_ARGS):

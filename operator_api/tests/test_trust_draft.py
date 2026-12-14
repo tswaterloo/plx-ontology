@@ -57,6 +57,11 @@ class People:
     def identity_clear(self, oid):
         return oid not in self.excluded
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
 
 class DraftConfig(unittest.TestCase):
     def write(self, doc) -> dict:
@@ -486,6 +491,23 @@ class TrustAndDraft(unittest.TestCase):
                          (86.1, 90.0, 40, "2026-11-10T15:00:00Z"))
         self.assertEqual((held["accuracy"], held["items"]), (90.0, 12))
 
+    def test_the_plaintext_meter_is_served_as_progress_and_a_bad_file_says_failed(self):
+        from operating.crypto import plaintext_meter
+        from operating.value import Value
+        page = self.client(OWNER).get("/api/trust").json()
+        self.assertEqual((page["plaintext"]["status"], page["plaintext"]["values"]), ("not_run", None))
+        plaintext_meter.write(self.backend.state_dir, Value(
+            {"plaintext_values": 12, "by_class": {"comms": 7, "identity": 5, "search": 0},
+             "copies_by_host": {"box": 2, "s7d3d": 1}}, "partial", 12, "2026-12-10T05:00:00Z",
+            "1 content column not counted.", plaintext_meter.SOURCE_JOB))
+        got = self.client(TEAM).get("/api/trust").json()["plaintext"]
+        self.assertEqual((got["status"], got["values"], got["target"], got["copies"]), ("partial", 12, 0, 3))
+        self.assertEqual({c["data_class"]: c["values"] for c in got["by_class"]},
+                         {"comms": 7, "identity": 5, "search": 0})
+        (self.backend.state_dir / plaintext_meter.RELATIVE).write_text('{"value": 1, "status": "fine"}')
+        got = self.client(OWNER).get("/api/trust").json()["plaintext"]
+        self.assertEqual((got["status"], got["values"]), ("failed", None))
+
     def test_draft_rows_and_the_fresh_day_countdown(self):
         rules = aw.load_rules()
         # nothing admitted yet: no countdown, never a number
@@ -703,6 +725,12 @@ class Scorecard(unittest.TestCase):
         self.guard = Guard(unavailable=True)
         self.assertEqual(ana.get("/api/work-log/autopilot-days").json(),
                          {"available": False, "days": []})
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

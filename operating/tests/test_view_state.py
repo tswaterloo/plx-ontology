@@ -96,6 +96,16 @@ class RefreshIsolation(unittest.TestCase):
             self.assertEqual(alarms["view_behind:products"]["state"], "breach")
             self.assertIn("held", alarms["view_behind:products"]["detail"])
             self.assertEqual(alarms["view_behind:customers"]["state"], "ok")
+            # the hold's time passed and the view has not built since: failing, not "held"
+            # (12-10 live: records said held a day after its hold ended)
+            import psycopg
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute("UPDATE biz.view_state SET quarantined_until = now() - interval "
+                          "'1 minute' WHERE view = 'products'")
+            got = {c["name"]: c for c in vs.alarm_checks(self.dsn)}["view_behind:products"]
+            self.assertEqual(got["state"], "breach")
+            self.assertIn("failing since", got["detail"])
+            self.assertNotIn("held", got["detail"])
         # a new release (the fix bumps the view's declared version, so its print moves):
         # released at once and built
         fixed = dataclasses.replace(original, version=original.version + 1)
@@ -212,9 +222,11 @@ class RefreshIsolation(unittest.TestCase):
             got = ch.measure(c, "biz", names, [])
             self.assertTrue(all(got[n] > 0 for n in names), got)
             rows = ch.read(c, "biz")
-            # the unit, link and zero readings (C4, C6, C5) are rows beside the columns
+            # the unit, link and zero readings (C4, C6, C5) and the copies counts (a row named
+            # "(copies) <property>", from biz.state) are rows beside the columns
             by = {(r["view"], r["column"]): r for r in rows
-                  if r["kind"] not in ("unit", "link", "zero")}
+                  if r["kind"] not in ("unit", "link", "zero", "copies")
+                  and not r["column"].startswith("(copies) ")}
             # every column of every view, NULLs counted (fill a share)
             for n in names:
                 cols = {r[0] for r in c.execute(
@@ -366,11 +378,13 @@ if __name__ == "__main__":
 
 
 class WatchdogProgress(unittest.TestCase):
-    """``PROGRESS_SQL`` on a real server: a statement that keeps working moves the run (the
-    watchdog must not stop a long INSERT mid-way: its rollback was shipped WAL for nothing,
-    12-05); one waiting on a lock, or none, does not (a stuck run is still stopped)."""
+    """``view_state.RunProgress`` on a real server and real processes: work that computes moves
+    the run (the watchdog must not stop a long INSERT mid-way: its rollback was shipped WAL for
+    nothing, 12-05; nor a view worker computing in Python between statements: nine runs in a
+    row lost their views in progress, 12-09/10); a statement waiting on a lock or a sleep, a
+    worker blocked, or nothing, does not (a stuck run is still stopped)."""
 
-    def test_a_working_statement_moves_the_run_a_lock_wait_does_not(self):
+    def test_a_working_statement_moves_the_run_a_waiting_one_does_not(self):
         import threading
         import time
         from operating.tests import pg_testdb
@@ -382,25 +396,35 @@ class WatchdogProgress(unittest.TestCase):
                 psycopg.connect(dsn, autocommit=True, application_name=app) as run, \
                 psycopg.connect(dsn, autocommit=True) as other:
             other.execute("CREATE TABLE t (a int)")
+            moved = vs.RunProgress(lambda sql, params: probe.execute(sql, params).fetchone(),
+                                   app)
 
-            def progress():
-                return probe.execute(vs.PROGRESS_SQL, (app,)).fetchone()[0]
+            def sql_side():   # the statements and their server processes' CPU
+                return moved()[:2]
 
             def two_reads():
-                a = progress()
+                a = sql_side()
                 time.sleep(1.2)
-                return a, progress()
+                return a, sql_side()
 
             run.execute("SELECT 1")
             a, b = two_reads()
             self.assertEqual(a, b)                 # idle: nothing moves
 
-            work = threading.Thread(target=lambda: run.execute("SELECT pg_sleep(4)"))
+            work = threading.Thread(target=lambda: run.execute(
+                "SELECT count(*) FROM generate_series(1, 80000000)"))
             work.start()
             time.sleep(0.5)
             a, b = two_reads()
             work.join()
-            self.assertLess(a, b)                  # one statement, working: the clock moves
+            self.assertNotEqual(a, b)              # one statement, computing: it moves
+
+            hung = threading.Thread(target=lambda: run.execute("SELECT pg_sleep(4)"))
+            hung.start()
+            time.sleep(0.5)
+            a, b = two_reads()
+            hung.join()
+            self.assertEqual(a, b)                 # active but using no CPU: not moving
 
             with other.transaction():
                 other.execute("LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
@@ -410,3 +434,50 @@ class WatchdogProgress(unittest.TestCase):
                 a, b = two_reads()
             blocked.join()
             self.assertEqual(a, b)                 # waiting on a lock: not moving, stopped
+
+    def test_a_worker_process_computing_moves_the_run_a_blocked_one_does_not(self):
+        import subprocess
+        import sys
+        import time
+        # the run's process, and below it a worker that waits for a line then computes; the
+        # run's own other thread burns CPU all along and must not count (only main threads:
+        # a worker's parent watch and pool reaper poll forever)
+        worker_code = "import sys\nsys.stdin.readline()\nwhile True:\n    pass\n"
+        code = ("import subprocess, sys, threading\n"
+                "def burn():\n"
+                "    while True:\n"
+                "        pass\n"
+                "threading.Thread(target=burn, daemon=True).start()\n"
+                f"w = subprocess.Popen([sys.executable, '-c', {worker_code!r}], "
+                "stdin=subprocess.PIPE)\n"
+                "print(w.pid, flush=True)\n"
+                "sys.stdin.readline(); w.stdin.write(b'go\\n'); w.stdin.flush()\n"
+                "sys.stdin.readline(); w.kill()\n")
+        run = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE,
+                               stdout=subprocess.PIPE, text=True)
+        self.addCleanup(run.stdin.close)
+        self.addCleanup(run.stdout.close)
+        self.addCleanup(run.kill)
+        worker = int(run.stdout.readline())
+
+        def end_worker():
+            try:
+                os.kill(worker, 9)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(end_worker)
+        moved = vs.RunProgress(lambda sql, params: ("epoch", [], True), "none",
+                               pid=run.pid, main_tid=run.pid)
+        self.assertIn(worker, dict(moved()[2]))
+        a = moved()
+        time.sleep(1.2)
+        self.assertEqual(a, moved())               # worker blocked, main asleep: no move
+        run.stdin.write("go\n")
+        run.stdin.flush()
+        time.sleep(0.3)
+        a = moved()
+        time.sleep(1.2)
+        self.assertNotEqual(a, moved())            # the worker computes: it moves
+        run.stdin.write("end\n")
+        run.stdin.flush()
+        run.wait(10)

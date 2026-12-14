@@ -3,7 +3,6 @@
 import Link from "next/link";
 import { useEffect } from "react";
 import { AlertTriangle, RotateCw } from "@/lib/icons";
-import { Button } from "@/components/ui/button";
 
 /** Route-level error boundary inside the (w) shell slot so a render error never tears down WShell navigation. */
 export default function WorkspaceRouteError({
@@ -39,13 +38,22 @@ export default function WorkspaceRouteError({
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Button size="sm" type="button" onClick={reset} data-testid="workspace-route-error-retry">
+          <button
+            type="button"
+            onClick={reset}
+            data-testid="workspace-route-error-retry"
+            className="inline-flex h-7 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-accent px-2.5 text-[12.5px] font-medium text-accent-fg shadow-[inset_0_1px_0_rgba(255,255,255,0.14),0_1px_2px_rgba(0,0,0,0.16)] transition-[color,background-color,border-color,transform,opacity] duration-[130ms] hover:brightness-[1.08] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.972]"
+          >
             <RotateCw className="size-3.5" strokeWidth={2} aria-hidden />
             Try again
-          </Button>
-          <Button size="sm" variant="secondary" asChild>
-            <Link href="/">Back to Home</Link>
-          </Button>
+          </button>
+          <Link
+            href="/"
+            prefetch={false}
+            className="inline-flex h-7 cursor-pointer select-none items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-border bg-surface px-2.5 text-[12.5px] font-medium text-fg transition-[color,background-color,border-color,transform,opacity] duration-[130ms] hover:border-border-strong hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50 active:scale-[0.972]"
+          >
+            Back to Home
+          </Link>
         </div>
       </div>
     </div>

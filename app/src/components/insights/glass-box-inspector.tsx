@@ -54,6 +54,7 @@ import {
 import { sendNoteFeedback } from "@/lib/api";
 import { insightTilePortPayload, portToAsk } from "@/lib/ask-port";
 import { cn } from "@/lib/cn";
+import { useLater } from "@/lib/use-later";
 import { ago, formatDate } from "@/lib/format";
 import type { InsightInfo, InsightResult } from "@/lib/types";
 
@@ -630,10 +631,8 @@ export function GlassBoxInspector({
   onDownloadCsv?: (csv: string, filename: string) => void;
   refreshing?: boolean;
 }) {
-  const [copiedSql, setCopiedSql] = useState(false);
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
   const [downloadedCsv, setDownloadedCsv] = useState(false);
-  const [sqlVisible, setSqlVisible] = useState(true);
   const [windowFilter, setWindowFilter] = useState<InlineWindowFilter>("all");
   const [currencyDisplay, setCurrencyDisplay] = useState<InlineCurrencyDisplay>("both");
 
@@ -743,16 +742,7 @@ export function GlassBoxInspector({
     }
   };
 
-  const copySql = async () => {
-    if (!data.sql) return;
-    try {
-      await navigator.clipboard.writeText(data.sql);
-      setCopiedSql(true);
-      window.setTimeout(() => setCopiedSql(false), 1800);
-    } catch {
-      // clipboard unavailable
-    }
-  };
+  const later = useLater();   // the "copied" flags reset a moment later, cleared on close
 
   const downloadRecordsCsv = () => {
     if (exportData.columns.length === 0 || exportData.rows.length === 0) return;
@@ -772,7 +762,7 @@ export function GlassBoxInspector({
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     }
     setDownloadedCsv(true);
-    window.setTimeout(() => setDownloadedCsv(false), 1800);
+    later(() => setDownloadedCsv(false), 1800);
   };
 
   const copyRecordsMarkdown = async () => {
@@ -781,7 +771,7 @@ export function GlassBoxInspector({
     try {
       await navigator.clipboard.writeText(md);
       setCopiedMarkdown(true);
-      window.setTimeout(() => setCopiedMarkdown(false), 1800);
+      later(() => setCopiedMarkdown(false), 1800);
     } catch {
       // clipboard unavailable
     }
@@ -1082,46 +1072,7 @@ export function GlassBoxInspector({
               </span>
             )}
           </div>
-
-          {data.sql && (
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setSqlVisible((v) => !v)}
-                className="text-[11.5px] font-medium text-accent hover:underline cursor-pointer"
-              >
-                {sqlVisible ? "Hide SQL" : "Show SQL"}
-              </button>
-              <button
-                type="button"
-                onClick={() => void copySql()}
-                data-testid={`glass-box-copy-sql-${item.id}`}
-                className="inline-flex h-6 items-center gap-1 rounded-md border border-border bg-surface px-2 text-[11px] font-medium text-muted hover:border-border-strong hover:text-fg cursor-pointer"
-              >
-                {copiedSql ? (
-                  <>
-                    <Check className="size-3 text-ok" strokeWidth={2.2} aria-hidden />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="size-3" strokeWidth={2} aria-hidden />
-                    Copy SQL
-                  </>
-                )}
-              </button>
-            </div>
-          )}
         </div>
-
-        {data.sql && sqlVisible && (
-          <pre
-            data-testid={`glass-box-sql-${item.id}`}
-            className="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-border/80 bg-surface p-2 font-mono text-[11px] leading-relaxed text-fg"
-          >
-            {data.sql}
-          </pre>
-        )}
       </div>}
       {children}
 

@@ -48,6 +48,14 @@ def _read(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _has_held_out_item(value):
+    if isinstance(value, dict):
+        return value.get("split") == "held_out" or any(map(_has_held_out_item, value.values()))
+    if isinstance(value, list):
+        return any(map(_has_held_out_item, value))
+    return False
+
+
 def _exposed():
     return (runner.load_items(EXPOSED, split="dev"), _read(EXPOSED / "manifest.json"),
             _read(EXPOSED / "sources.json"))
@@ -209,8 +217,13 @@ class ExposedItemsTest(unittest.TestCase):
         self.assertEqual({score.partition_of(item) for item in self.items}, {"exposed"})
         self.assertEqual({score.partition_of(item) for item in dev}, {"dev"})
         for path in (ROOT / "evals").rglob("*.json"):
-            self.assertNotEqual(_read(path).get("split") if path.name != "item.schema.json"
-                                else None, "held_out", path)
+            self.assertFalse(_has_held_out_item(_read(path)), path)
+
+    def test_partition_check_catches_held_out_items_inside_json_arrays(self):
+        held = {"split": "held_out"}
+        self.assertTrue(_has_held_out_item(held))
+        self.assertTrue(_has_held_out_item([{"split": "dev"}, {"items": [held]}]))
+        self.assertFalse(_has_held_out_item([{"split": "dev"}, "held_out", None]))
 
 
 class EvalDirectoryLoaderTest(unittest.TestCase):

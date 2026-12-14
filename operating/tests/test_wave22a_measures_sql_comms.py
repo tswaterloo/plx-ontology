@@ -46,12 +46,11 @@ class MeasuresNullArTrendAndCategoryTests(unittest.TestCase):
         self.assertEqual(m.get("tile_by"), "day")
         self.assertTrue(m.get("point_in_time"))
 
-        # Insights measure tile uses day breakdown, never summing 30 days into a month
-        tiles = {s.id: s for s in ins.declared()}
-        ar_tile = tiles["measure_ar_trend"]
-        self.assertIn("date_trunc('day', snapshot_date)", ar_tile.sql)
-        self.assertNotIn("date_trunc('month'", ar_tile.sql)
-        sql_check.check(ar_tile.sql)
+        # by day (its own breakdown), never summing 30 days into a month
+        sql_day, _ = ms.statement("ar_trend", by="day", unchecked=True)
+        self.assertIn("date_trunc('day', snapshot_date)", sql_day)
+        self.assertNotIn("date_trunc('month'", sql_day)
+        sql_check.check(sql_day)
 
         # Even if someone explicitly asks for ar_trend by month/week/aging_bucket/ungrouped,
         # point_in_time filters to the latest snapshot_date per bucket/window (never ~30x sum!)
@@ -81,23 +80,27 @@ class MeasuresNullArTrendAndCategoryTests(unittest.TestCase):
         self.assertIn("po_status IS DISTINCT FROM 'draft'", m["where"])
         params = {p["id"]: p for p in ms.parameters_of(m)}
         self.assertIn("bc_pilot", params)
-        self.assertFalse(params["bc_pilot"]["default"])
+        self.assertTrue(params["bc_pilot"]["default"])
 
         sql_default, _ = ms.statement("purchases_by_category", unchecked=True)
         sql_check.check(sql_default)
-        self.assertIn("PurchaseOrderLine.line_of", sql_default)
-        # the order's record class through the line's link, never its raw pilot flag
-        self.assertIn("min(t.record_class) AS record_class", sql_default)
+        # 281854b513: the lines come from the curated purchase_order_lines view, which
+        # carries the order's record class itself, never a raw pilot flag
+        self.assertIn("FROM purchase_order_lines r", sql_default)
+        self.assertIn("r.record_class AS record_class", sql_default)
         self.assertNotIn("t.pilot", sql_default)
         self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_default)
-        self.assertIn("(coalesce(record_class, '') = 'pilot') IS NOT TRUE", sql_default)
+        # a1867b7c62 (owner: never hide, the model or the person decides): nothing is left out by
+        # default, a pilot order's lines and test records alike; bc_pilot=False leaves pilot out
+        self.assertNotIn("'pilot'", sql_default)
+        self.assertNotIn("'test'", sql_default)
 
-        sql_with_pilot, _ = ms.statement(
-            "purchases_by_category", parameters={"bc_pilot": True}, unchecked=True
+        sql_without_pilot, _ = ms.statement(
+            "purchases_by_category", parameters={"bc_pilot": False}, unchecked=True
         )
-        sql_check.check(sql_with_pilot)
-        self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_with_pilot)
-        self.assertNotIn("IS NOT TRUE", sql_with_pilot)
+        sql_check.check(sql_without_pilot)
+        self.assertIn("po_status IS DISTINCT FROM 'draft'", sql_without_pilot)
+        self.assertIn("(coalesce(record_class, '') = 'pilot') IS NOT TRUE", sql_without_pilot)
 
 
 class SqlValidatorTests(unittest.TestCase):

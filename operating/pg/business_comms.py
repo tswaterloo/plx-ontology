@@ -1373,8 +1373,7 @@ def fill(spec: Spec, write: Any, table: str, *, connect: Any = None) -> dict[str
         # the parties a message's addresses and words name, before the indexes (no index
         # to keep up with the rows it sets)
         from operating.pg import message_parties
-        got["dropped"] = sorted(
-            message_parties.apply(write, spec.view, t).get("names_dropped", {}))
+        got["unjudged"] = message_parties.apply(write, spec.view, t).get("unjudged", [])
         got["links"] = links_rule(spec)
     if spec.view == "sharepoint_files":
         from operating.pg import business_views_links
@@ -1558,15 +1557,15 @@ def refresh_changed(write: Any, view: str, since: Mapping[str, Any], *,
             if since.get("links") != stamp:
                 # the links' rule moved since the table's rows were written: every row's
                 # links are decided again (a refresh alone reads only the changed records)
-                got["dropped"] = sorted(
-                    message_parties.redo(write, spec.view).get("names_dropped", {}))
+                got["unjudged"] = message_parties.redo(write, spec.view).get("unjudged", [])
             else:
                 scope_where = (teams_scope if spec.view == "teams_messages"
                                else "object_ids[1] IN (SELECT object_id FROM cm_changed)")
-                message_parties.apply(write, spec.view, f"{bv.SCHEMA}.{view}",
-                                      scope_where,
-                                      drop_names=since.get("dropped") or ())
-                got["dropped"] = since.get("dropped") or []
+                # the keys still waiting for the model: those this pass found, and the
+                # earlier ones until ``link_judge apply`` reads them (it clears the marks)
+                got["unjudged"] = sorted(set(since.get("unjudged") or ()) | set(
+                    message_parties.apply(write, spec.view, f"{bv.SCHEMA}.{view}",
+                                          scope_where).get("unjudged", [])))
             got["links"] = stamp
         if spec.view == "attachments":
             from operating.pg import business_views_links

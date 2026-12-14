@@ -256,6 +256,9 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual([c["conversation_id"] for c in got], ["mixed-1"])
         self.assertEqual(got[0]["title"], "Internal company culture score")
         self.assertEqual(got[0]["questions"], 1)
+        # the whole latest question as asked (Insights offers it again; the title is shortened)
+        self.assertEqual(got[0]["question"], "Can you figure out internal company culture score "
+                                             "(create one) and figure o")
 
     def test_a_resumed_trail_only_answer_rechecks_the_trail_sources(self):
         """A partial answer with no facts and only a trail quoting
@@ -292,9 +295,10 @@ class WorkLogApi(unittest.TestCase):
         def refuse(refused):
             def withheld(_reader, handles, **_kw):
                 asked.append(sorted(handles))
-                return "withheld" if set(handles) & refused else None
+                return ar.SOURCE_CLOSED if set(handles) & refused else None
             return withheld
 
+        from operator_api import ask_reopen as ar
         with mock.patch.object(self.backend, "ask", trail_only):
             first = ask(self.ana, "where is PO 4501")
         self.assertEqual(first["facts"], [])
@@ -314,7 +318,10 @@ class WorkLogApi(unittest.TestCase):
             raise TimeoutError("read policy busy")
         with mock.patch.object(self.backend, "ask_withheld", undecidable):
             turn = self.ana.get(thread).json()["resume"]["turns"][0]
-        self.assertIsNone(turn["answer"])
+        # 12-09 (81807b4259): a person's OWN chat is withheld only on a proven loss; an
+        # undecidable re-read shows the answer with the quiet as-of note
+        self.assertIsNotNone(turn["answer"])
+        self.assertTrue(turn["rechecked"])
         # a source-shaped part with no handle cannot be decided: withheld
         from operator_api.ask_drafts import cited_handles
         with self.assertRaises(ValueError):
@@ -344,8 +351,8 @@ class WorkLogApi(unittest.TestCase):
         self.assertEqual(turn["rechecked"], ar.RECHECKED)
         self.assertEqual(turn["answer"]["answer_id"], first["answer_id"])
         self.assertNotIn("_door_mark", turn["answer"])
-        for said, shown in ((ar.MOVED, ar.MOVED), (ar.NOT_KEPT, ar.NOT_KEPT),
-                            ("withheld", ar.SOURCE_CLOSED)):
+        for said, shown in ((ar.MOVED, ar.MOVED), (ar.REFUSED, ar.REFUSED),
+                            (ar.SOURCE_CLOSED, ar.SOURCE_CLOSED)):
             with mock.patch.object(self.backend, "ask_withheld", lambda *a, **k: said):
                 turn = self.ana.get(thread).json()["resume"]["turns"][0]
             self.assertEqual((turn["answer"], turn["withheld"], turn["rechecked"]),
@@ -355,7 +362,9 @@ class WorkLogApi(unittest.TestCase):
             raise TimeoutError("read policy busy")
         with mock.patch.object(self.backend, "ask_withheld", broken):
             turn = self.ana.get(thread).json()["resume"]["turns"][0]
-        self.assertEqual((turn["answer"], turn["withheld"]), (None, ar.UNDECIDED))
+        # own chat: undecided is shown with the as-of note (81807b4259), never withheld
+        self.assertEqual((turn["answer"] is None, turn["withheld"]), (False, None))
+        self.assertTrue(turn["rechecked"])
 
     def test_a_service_session_is_nobodys_work_in_any_log_or_related_list(self):
         # the Ask canary and the page measure (session.canary: a service session) sign in as
@@ -1341,6 +1350,12 @@ class UsageReview(unittest.TestCase):
         self.assertEqual(self.review()["people"].get("X"), {"note": 1})
         self.guard = Guard(also=[later])
         self.assertEqual(self.review()["people"].get("X"), None)
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

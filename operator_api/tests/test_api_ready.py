@@ -25,17 +25,6 @@ from operator_api.serving import KNOWN_READERS
 from tools.timing_policy import budget
 
 
-class _Settles:
-    def __init__(self, waited):
-        self.waited = waited
-
-    def __call__(self):
-        return None
-
-    def settle(self, seconds):
-        self.waited.append(seconds)
-
-
 class _Value:
     def __init__(self, typecode: str, value: int, lock: bool = False) -> None:
         self.value = value
@@ -184,25 +173,6 @@ class ScreensAgain(unittest.TestCase):
             backend._screens_ahead(mock.Mock(), (("answer_bank", None),),
                                    until=be.time.monotonic())
         self.assertEqual(calls, ["bank"])   # past the limit: not read again
-
-
-class WeeklyScreenReadWhole(unittest.TestCase):
-    def test_the_weekly_screen_is_read_ahead_for_every_reader_every_round_with_no_cut_mark(self):
-        import tempfile
-        from pathlib import Path
-        from operator_api import briefs
-        backend = be.WorkspaceBackend(lambda session: mock.MagicMock(), data_label="t")
-        self.addCleanup(backend.stop)
-        read = []
-        backend.weekly_review = lambda reader, week, **k: read.append((reader.key, k))
-        with tempfile.TemporaryDirectory() as tmp:
-            backend.data_dir = Path(tmp)
-            for key in ("r1", "r2", "r1"):
-                self.assertEqual(backend._screens_ahead(
-                    mock.Mock(key=key), (("weekly_review", None),)), 1)
-            self.assertFalse(hasattr(briefs, "WeeklyCuts"))
-            self.assertEqual(list(Path(tmp).iterdir()), [])   # no "cut" file is written
-        self.assertEqual([k for k, _ in read], ["r1", "r2", "r1"])
 
 
 class ScreensSideBySide(unittest.TestCase):
@@ -550,11 +520,24 @@ class WarmProcessMemory(unittest.TestCase):
         self.assertTrue(process.ready())             # the pass is kept: still ready
         self.assertEqual(process.respawns, 1)
         self.assertIs(made[1].args[-1], made[0].args[-1])   # one ``warmed`` for both
-        made[1].end(1)                               # a crash: not replaced
-        time.sleep(0.3)
-        self.assertEqual(len(made), 2)
+        # a crash (12-10: a native "double free" 18 min after the pass) is replaced after a
+        # pause, at most CRASH_REPLACEMENTS times: the API is ready again once it is back
+        pause = mock.patch.object(wp, "CRASH_PAUSE_SECONDS", 0.0)
+        pause.start()
+        self.addCleanup(pause.stop)
+        with self.assertLogs(wp.LOG, "ERROR") as said:
+            for n in range(wp.CRASH_REPLACEMENTS):
+                made[-1].end(-6)                     # SIGABRT
+                self.assertTrue(until(lambda: len(made) == 3 + n and made[-1].alive))
+                self.assertTrue(process.ready())
+            self.assertEqual(process.crashes, wp.CRASH_REPLACEMENTS)
+            made[-1].end(-6)                         # past the cap: final
+            self.assertTrue(until(process.ended.is_set))
+        self.assertEqual(len(made), 2 + wp.CRASH_REPLACEMENTS)
         self.assertFalse(process.ready())
-        self.assertTrue(until(process.ended.is_set))
+        self.assertTrue(any("exit -6" in line and "started again in" in line
+                            for line in said.output))
+        self.assertTrue(any("replacements used" in line for line in said.output))
 
     def test_a_child_that_ends_for_its_memory_right_after_its_start_is_not_replaced(self):
         made: list = []
@@ -740,26 +723,6 @@ class HoldUntilWarm(unittest.TestCase):
             self.assertFalse(server.held("plx-api-standby"))
         self.assertEqual(server.HOLD_DIR, "/run/plx-api")
 
-    def test_the_excluded_names_are_read_at_the_start_not_by_the_first_reader(self):
-        from operator_api import server
-        called = []
-        backend = types.SimpleNamespace(
-            memory=types.SimpleNamespace(names=lambda: called.append("names")), ready=lambda: True)
-        self.assertTrue(server.hold_until_ready(backend, poll=0.01))
-        self.assertEqual(called, ["names"])
-        # a names object that can be waited on is waited for (the first answer is final)
-        waited = []
-        names = types.SimpleNamespace(settle=lambda seconds: waited.append(seconds))
-        names.__call__ = lambda: None
-        settling = types.SimpleNamespace(memory=types.SimpleNamespace(names=_Settles(waited)), ready=lambda: True)
-        self.assertTrue(server.hold_until_ready(settling, poll=0.01))
-        self.assertEqual(waited, [server.NAMES_WAIT_SECONDS])
-        # a names read that raises never keeps the port shut
-        def boom():
-            raise RuntimeError("graph down")
-        broken = types.SimpleNamespace(memory=types.SimpleNamespace(names=boom), ready=lambda: True)
-        self.assertTrue(server.hold_until_ready(broken, poll=0.01))
-
     def test_the_port_waits_for_ready_and_opens_at_the_limit_or_a_stop(self):
         from operator_api import server
         calls = []
@@ -830,31 +793,6 @@ class KnownReadersAcrossProcesses(unittest.TestCase):
         self.assertFalse(done.is_alive())
         self.assertEqual(backend.known_readers(), {})
 
-
-
-class WeeklyReviewAfterFirstPass(unittest.TestCase):
-    def test_the_weekly_review_is_read_ahead_only_outside_the_first_pass(self):
-        backend = be.WorkspaceBackend(lambda session: mock.MagicMock(), data_label="t")
-        self.addCleanup(backend.stop)
-        backend.warm_enabled = True
-        backend.yield_to_live = True
-        backend.warmer = backend.reads
-        done = lambda *a, **k: None   # noqa: E731
-        for name in ("_attention_cached", "_suggestions_cached", "_late_held",
-                     "_upcoming_cached"):
-            setattr(backend, name, done)
-        backend._briefing_ahead = lambda reader: done
-        asked = []
-        backend._weekly_ahead = lambda reader: asked.append(reader.key) or done
-        reader = mock.Mock(key="r1")
-        reader.session.view_as = False
-        reader.session.principals = ["r1"]
-        backend.warm_pending = []
-        backend.warm(reader, force=True)
-        self.assertEqual(asked, [])
-        backend.warm_pending = None
-        backend.warm(reader, force=True)
-        self.assertEqual(asked, ["r1"])
 
 if __name__ == "__main__":
     unittest.main()

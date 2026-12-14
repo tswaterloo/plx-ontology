@@ -79,9 +79,8 @@ SPEC = {
         "what moved and the margin before and after: tell them that. "
         "action get (id) and list. "
         "THE CUSTOMER'S DOCUMENT is a page you design with plx.make_document (kind pdf, "
-        "purpose quote) in the company's own quotation layout (its Sage quotation: "
-        "letterhead, Sold To and Ship To, a row of Customer No., Salesperson, Terms, the "
-        "lines, then the tax summary and the subtotal, tax and total), never a fixed "
+        "purpose quote) in the layout plx.make_document layout_from house reads from the "
+        "company's own sent quotations (or the one the person chose), never a fixed "
         "template. Every answer about a priced draft carries results (results[]: each "
         "part's result id sql://<id>): header (customer, customer_no, salesperson, terms, "
         "currency, sold_to_* and ship_to_* name, street_1, street_2, city, province, "
@@ -356,22 +355,73 @@ class QuoteMixin:
         from operating.page_reads import pool_for
         from operating.pg import row_reads
         from psycopg.rows import dict_row
+        raw = self._quote_raw_door(reader)
+        extra = {**(comms if isinstance(comms, Mapping) else {}), **raw["settings"]}
 
         def run(pg: Any) -> Any:
             def q(sql: str, params: Mapping[str, Any]) -> list:
                 with pg.cursor(row_factory=dict_row) as cur:
                     cur.execute(row_reads.resolve_on(pg, sql), params)
                     return cur.fetchall()
+            q.raw_masked = raw["masked"]   # type: ignore[attr-defined]
             return work(q)
         try:
             with pool_for(dsn).connection() as pg:
-                # ``quote_evidence``'s fixed statements read the raw records and links
+                # ``quote_evidence``'s fixed statements read the raw records and links, and the
+                # source systems' copies it names through the reader's raw door
                 return scoped_read(pg, Door(door_obj.grant), run, READ_SECONDS, person=False,
-                                   extra=comms if isinstance(comms, Mapping) else None, raw=True)
+                                   extra=extra or None, raw=True)
         except ToolError as exc:
             LOG.warning("quote read failed: %s", exc.code)
             raise qd.QuoteRefused("read_failed", "The records could not be read right now "
                                                  f"({exc.code}); nothing was changed.") from None
+
+    def _quote_raw_door(self, reader: Any) -> dict[str, Any]:
+        """The reader's raw door over the relations the quote reads (``qe.RAW_RELATIONS``),
+        decided as ``plx.sql`` decides it (``SqlTool.raw_door``, on the reader's own workspace
+        policy): ``{"settings": the transaction settings, "masked": {relation: columns masked for
+        this reader}}``. A relation the reader may not read has no row read (its setting is
+        absent); nothing else is guessed. No decision: refused (fail closed)."""
+        from operating import page_reads
+        worker = getattr(self, "access_worker", None) or getattr(self, "reads", None)
+        if worker is None:
+            raise qd.QuoteRefused("not_ready", "Your access to the source records is not "
+                                               "decided yet; try again in a moment.")
+
+        def job(view: Any) -> Any:
+            return page_reads.raw_door_ahead(view, qe.RAW_RELATIONS)
+        try:
+            got = (worker.submit(reader, job).result() if hasattr(worker, "submit")
+                   else worker.run(reader, job))
+        except Exception as exc:  # noqa: BLE001 - said to the person, logged; never read open
+            LOG.warning("quote raw door not decided: %s", type(exc).__name__)
+            raise qd.QuoteRefused("read_failed", "Your access to the source records could "
+                                                 "not be decided; nothing was changed.") from None
+        read: set[str] = set()
+        units: set[str] = set()
+        settings: dict[str, str] = {}
+        masked: dict[str, list[str]] = {}
+        for rel in qe.RAW_RELATIONS:
+            entry = got.get(rel) or {"refused": "no decision"}
+            if "refused" in entry:
+                LOG.info("quote: %s not readable by this reader: %s", rel, entry["refused"])
+                if rel == qe.FM_PRODUCTS_RELATION:   # no product to price from: said, not "none"
+                    raise qd.QuoteRefused("not_readable", "Your access does not include "
+                                          "FileMaker's finished products, so a quote cannot be "
+                                          "built for you.")
+                continue   # the rate table: the quote goes on with Sage's posted rate, as before
+            for k, v in entry["settings"].items():
+                if k == "plx.raw_read":
+                    read.update(json.loads(v))
+                elif k == "plx.raw_units":
+                    units.update(json.loads(v))
+                else:
+                    settings[k] = v
+            masked[rel] = list(entry.get("masked") or [])
+        if read:
+            settings["plx.raw_read"] = json.dumps(sorted(read))
+            settings["plx.raw_units"] = json.dumps(sorted(units))
+        return {"settings": settings, "masked": masked}
 
     # -- actions -------------------------------------------------------------------------
 

@@ -2017,7 +2017,7 @@ class SharePointCaptureStore:
 
     def resolve(self, handle: Any, actor: Actor, audience: LiveSourceAudience, *,
                 text: bool = True, ahead: "ReadAhead | None" = None,
-                people: Any = None, _whole: bool = True) -> dict[str, Any] | None:
+                people: Any = None) -> dict[str, Any] | None:
         """The captured version a handle names, offline, for a reader who may see the
         item (path keys and item permissions recorded at capture); ``None`` when not
         visible or never captured (indistinguishable). ``#sha256=<hex>`` must name the
@@ -2032,12 +2032,8 @@ class SharePointCaptureStore:
         against the text. A member of a captured zip/.msg/.eml file
         (``&member=<path>&member_sha256=<hex>``, ``integrations.captured_text``) resolves
         for a reader who may see its container, as that member (``text``: its text, or a
-        page's). DOC-008: a file carrying mail the people exclusion does not clear now
-        (an excluded person's, one it cannot decide, or any while the list cannot be read;
-        ``people``, else the store's guard, else the environment's) resolves for nobody,
-        so neither a citation nor a search hit (the item gate resolves it) serves it; a
-        member resolves unless it is such a mail or under one (``_whole=False``: the
-        container gate of a member, or the capture's own integrity check, internal).
+        page's). A file carrying someone's mail (a saved .msg or .eml) resolves as any other:
+        whose mail it carries decides nothing (DOC-008's withholding retired 2026-12-08).
         Machine-only: values are raw."""
         if isinstance(handle, str):
             base, page = cited_page(handle)
@@ -2061,8 +2057,6 @@ class SharePointCaptureStore:
         if "sha256" in extra and extra["sha256"] != row["content_sha256"]:
             return None
         record = json.loads(row["record"])
-        if _whole and self._carried_withheld(row, record, people):
-            return None   # DOC-008: it carries mail the exclusion does not clear now
         found = None if not text else captured_text(self.blobs, {
             **record, **{key: row[key] for key in _CONTENT_COLUMNS}})
         content_text = None if found is None else found.text
@@ -2104,44 +2098,15 @@ class SharePointCaptureStore:
             out["page"] = page
         return out
 
-    def _guard(self, people: Any) -> Any:
-        """The people guard carried mail is decided with: ``people``, else the store's,
-        else the process environment's."""
-        if people is not None:
-            return people
-        if self.people is not None:
-            return self.people
-        from .capture_mail import _env_people
-        return _env_people()
-
-    def _carried_withheld(self, row: Any, record: Mapping[str, Any], people: Any) -> bool:
-        """Whether a captured version is withheld from every reader for the mail its
-        stored bytes carry (``carried_mail.stored_verdict``; any failure withholds)."""
-        from . import carried_mail
-        try:
-            meta = {**record, **{key: row[key] for key in _CONTENT_COLUMNS}}
-            return bool(carried_mail.stored_verdict(self.blobs, meta, self._guard(people),
-                                                    self.root.parent).withheld)
-        except MemoryError:
-            raise
-        except Exception:  # noqa: BLE001 - not decided: withheld
-            return True
-
     def _resolve_member(self, handle: str, member: tuple[str, str, str | None],
                         page: int | None, actor: Actor, audience: LiveSourceAudience,
                         text: bool, people: Any = None) -> dict[str, Any] | None:
         """:meth:`resolve` of a container member: the container's gate (its pinned bytes),
-        the people exclusion's on the mail it carries (a carried mail not cleared and
-        everything under it resolves for nobody), then the member (``text=False``: no
-        text read)."""
+        then the member (``text=False``: no text read)."""
         container, path, digest = member
-        view = self.resolve(container, actor, audience, text=False, _whole=False)
+        view = self.resolve(container, actor, audience, text=False)
         if view is None or view.get("page") is not None or "#sha256=" not in container:
             return None
-        from . import carried_mail
-        if carried_mail.member_withheld(self.blobs, view["row"], path, self._guard(people),
-                                        self.root.parent):
-            return None   # DOC-008: carried mail the people exclusion does not clear
         row = {"container": container, "path": path, "content_sha256": digest,
                "content_text": None}
         if text:
@@ -2170,7 +2135,7 @@ class SharePointCaptureStore:
         """Whether a visible version's original verifies: its held bytes hash to the pin
         (``blob_digest_mismatch`` raises), or the store dropped it and its ``.dropped``
         record is whole."""
-        resolved = self.resolve(handle, actor, audience, text=False, _whole=False)
+        resolved = self.resolve(handle, actor, audience, text=False)
         if resolved is None or resolved["row"]["content_sha256"] is None:
             return False
         digest = resolved["row"]["content_sha256"]
@@ -5054,8 +5019,7 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         if (cut := drained()) is not None:
             return cut
         resolved = sum(1 for item in checked
-                       if store.resolve(item["l1_handle"], actor, audience,
-                                        _whole=False) is not None)
+                       if store.resolve(item["l1_handle"], actor, audience) is not None)
         if (cut := drained()) is not None:
             return cut
         pinned = [i for i in checked if i["content_sha256"]]

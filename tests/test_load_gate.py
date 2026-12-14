@@ -97,6 +97,44 @@ class LoadGate(unittest.TestCase):
         self.assertEqual(code, 0, said)
         self.assertIn("run anyway:", said)
 
+    def started(self, every):
+        """The clock moves ``every`` minutes to the timer's next start: both stamps age."""
+        for name in ("plx-business-views", "plx-business-views.checked"):
+            stamp = self.dir / "s" / name
+            if stamp.exists():
+                then = stamp.stat().st_mtime - every * 60
+                os.utime(stamp, (then, then))
+
+    def test_the_bound_holds_at_the_timers_own_starts(self):
+        """12-13: a 30-min timer with a 45-min bound skipped at 30 min and ran at 60, saying
+        "runs at the latest in 15 min"; the views it refreshes went past their 60-min alarm on
+        every loaded hour. A skip now never carries the unit past the bound to its next start."""
+        for every, runs in ((30, [True, True, True, True, True]),
+                            (15, [True, False, False, True, False, False, True])):
+            with self.subTest(every=every):
+                for f in (self.dir / "s").glob("*"):
+                    f.unlink()
+                got = []
+                for i in range(len(runs)):
+                    if i:
+                        self.started(every)
+                    code, said = self.run_gate(15.0)
+                    got.append(code == 0)
+                    if i == 1 and every == 15:
+                        self.assertIn("runs at the latest in 30 min (next start in about 15 min)",
+                                      said)
+                self.assertEqual(got, runs)
+                if every == 30:
+                    self.assertIn("next start is about 30 min away, past the bound of 45 min", said)
+
+    def test_with_no_earlier_start_on_record_the_bound_alone_decides(self):
+        self.assertEqual(self.run_gate(15.0)[0], 0)
+        (self.dir / "s" / "plx-business-views.checked").unlink()
+        self.age(30)
+        code, said = self.run_gate(15.0)
+        self.assertEqual(code, 1)
+        self.assertIn("no earlier start on record, so at the bound", said)
+
     def test_what_it_cannot_read_or_write_runs_and_is_said(self):
         code, said = self.run_gate(None)
         self.assertEqual(code, 0)
@@ -147,7 +185,9 @@ class EveryLoadGateIsBounded(unittest.TestCase):
                 bound_h = float(row.get("skip_h", row["late_h"]))
                 self.assertLess(float(m.group(2)), bound_h * 60, f"{path}: {line}")
                 gates += 1
-        self.assertGreaterEqual(gates, 12)
+        # 11: plx-alerts' gate left with the unit (rule alerts retired 12-09, 8a37c267ee); the
+        # floor proves the scan found the gates, it is no count to keep up
+        self.assertGreaterEqual(gates, 11)
 
 
 if __name__ == "__main__":

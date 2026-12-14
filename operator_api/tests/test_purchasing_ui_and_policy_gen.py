@@ -719,9 +719,15 @@ class ProductionPolicyGeneratorTests(unittest.TestCase):
             self.assertIn("FINANCE", fin_ent.file_clearance)
             self.assertNotIn("staff:executive", fin_ent.actor.principals)
 
-            # 5. Excluded person: fails closed on job-title / department gated principal!
+            # 5. Excluded person: holds what their Portal membership gives (QUALITY, L3:
+            # staff:quality): the exclusion bars only tuning, eval and learning on their
+            # own mail (the job-title path it once barred is
+            # gone, c76b13b24b); no full-read grant and no finance.
             excl_ent = resolver.resolve(ep.EmployeePrincipal(TENANT_OID, USER_EXCLUDED_OID))
-            self.assertNotIn("staff:quality", excl_ent.actor.principals)
+            self.assertIn("staff:quality", excl_ent.actor.principals)
+            self.assertIsNone(excl_ent.full_read)
+            self.assertNotIn("staff:finance", excl_ent.actor.principals)
+            self.assertNotIn("FINANCE", excl_ent.file_clearance)
 
     def test_refuses_excluded_full_read_grantee_and_synthetic_departments(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -741,6 +747,18 @@ class ProductionPolicyGeneratorTests(unittest.TestCase):
                     portal_access_path=paths["portal_access"],
                     departments_path=bad_depts,
                 )
+
+
+def setUpModule():
+    # the Portal's department catalogue (operating.portal_departments) as test data: the
+    # product reads app_department from the host's source mirror
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.install()
+
+
+def tearDownModule():
+    from operating.tests import portal_departments_fixture
+    portal_departments_fixture.uninstall()
 
 
 if __name__ == "__main__":

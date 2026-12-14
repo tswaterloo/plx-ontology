@@ -323,7 +323,7 @@ def _cleared(row: Any, etype: str, addresses: list[str], exclusion: Any,
     if exclusion is None or exclusion.unavailable or not addresses:
         counts.skip("people_exclusion:person_undecided")
         return False
-    if not all(exclusion.identity_clear(a) for a in addresses):
+    if not all(exclusion.participant_clear(a) for a in addresses):
         counts.skip("people_exclusion:person")
         return False
     return True
@@ -498,7 +498,7 @@ def _scan_participant_rows(conn: Any, object_type: str, props: Sequence[str], wh
         people: list[tuple[str, str | None, str]] = []   # (who, name, value marks)
         if object_type == "Email":
             sender = _addresses((got.get("sender") or ("", ""))[0])
-            if not sender or not all(exclusion.identity_clear(a) for a in sender):
+            if not sender or not all(exclusion.participant_clear(a) for a in sender):
                 counts.skip("people_exclusion:participant_message")
                 continue
             for prop in _MAIL_PEOPLE:
@@ -512,12 +512,12 @@ def _scan_participant_rows(conn: Any, object_type: str, props: Sequence[str], wh
                 who = {}
             if not isinstance(who, dict) or not who.get("id"):
                 continue
-            if not exclusion.identity_clear(who["id"]):
+            if not exclusion.participant_clear(who["id"]):
                 counts.skip("people_exclusion:participant_message")
                 continue
             people.append((str(who["id"]).lower(), who.get("display_name"), marks))
         for who, name, marks in people:
-            if not exclusion.identity_clear(who):
+            if not exclusion.participant_clear(who):
                 counts.skip("people_exclusion:participant")
                 continue
             if "@" in who and role_mailbox(who):
@@ -559,7 +559,6 @@ def participants(conn: Any, counts: Counts | None = None, exclusion: Any = None,
         return
     if objects is not None and not objects:
         return
-    orgs = organisations(conn)
     internal = getattr(exclusion, "internal", frozenset())
     # (unit, who) -> [newest time, message id, markings, name]
     seen: dict[tuple[str, str], list[Any]] = {}
@@ -598,6 +597,10 @@ def participants(conn: Any, counts: Counts | None = None, exclusion: Any = None,
                 after = rows[-1]["object_id"]
                 _scan_participant_rows(conn, object_type, props, when, rows, exclusion,
                                        counts, seen)
+    # A record-only layer, or a message with no eligible external participant,
+    # needs no organisation aliases. Avoid a full domain scan in those cases.
+    orgs = (organisations(conn) if any("@" in who and who.rsplit("@", 1)[1] not in internal
+                                       for _, who in seen) else {})
     produced = 0
     for (unit, who), (_stamp, oid, marks, name) in sorted(seen.items()):
         if "@" in who:

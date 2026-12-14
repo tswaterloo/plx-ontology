@@ -62,27 +62,35 @@ class ReencryptBatch:
 def reencrypt(envelope: Envelope, fld: Field, items: Iterable[tuple[str, bytes, str]],
               batch_size: int = 500, only_dek_ids: Optional[set[bytes]] = None
               ) -> Iterator[ReencryptBatch]:
-    """``items`` are (row key, envelope, period). Each row not already under the active DEK of
-    its (class, scope, period) (and, with ``only_dek_ids``, sealed under one of those) is
-    opened and sealed again; a row that fails to open raises (never skipped silently)."""
+    """``items`` are (row key, envelope, period) or (row key, envelope, period, access label).
+    Each row not already under the active DEK of its (class, scope, period) (and, with
+    ``only_dek_ids``, sealed under one of those) is opened and sealed again, keeping its
+    binding: a label-bound (v2) value opens and is sealed again with the row's current label,
+    which it must be given (``envelope.binding`` refuses otherwise); a row that fails to open
+    raises (never skipped silently)."""
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
     keyring = envelope.keyring
-    pending: list[tuple[str, bytes, str]] = []
+    pending: list[tuple] = []
 
     def flush() -> ReencryptBatch:
         out = ReencryptBatch()
         todo = []
-        for row_key, blob, period in pending:
+        for item in pending:
+            if len(item) not in (3, 4):
+                raise ValueError("an item is (row key, envelope, period[, access label])")
+            row_key, blob, period = item[:3]
+            label = item[3] if len(item) == 4 else None
             dek_id = parse_header(blob).dek_id
             current = keyring.write_key(fld.data_class, fld.scope, period)
             if dek_id == current.dek_id or (only_dek_ids is not None and dek_id not in only_dek_ids):
                 out.already_current += 1
             else:
-                todo.append((row_key, blob, current))
-        opened = envelope.open_many(fld, [(r, b) for r, b, _ in todo], strict=True)
-        for (row_key, _blob, current), plain in zip(todo, opened):
-            out.rows.append((row_key, seal_with(current, fld, row_key, plain)))  # type: ignore[arg-type]
+                todo.append((row_key, blob, current, label))
+        opened = envelope.open_many(fld, [(r, b) for r, b, _, _ in todo], strict=True,
+                                    labels=[lb for _, _, _, lb in todo])
+        for (row_key, _blob, current, label), plain in zip(todo, opened):
+            out.rows.append((row_key, seal_with(current, fld, row_key, plain, label)))  # type: ignore[arg-type]
         pending.clear()
         return out
 

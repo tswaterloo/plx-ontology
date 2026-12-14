@@ -29,7 +29,7 @@ import re
 LOG = logging.getLogger(__name__)
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from operating.measures import bc_pilot_sql, pilot_or_test_sql
+from operating.measures import bc_pilot_sql, test_record_sql
 from operating.pg import row_reads
 from operating.po_status import business_today
 
@@ -1841,12 +1841,12 @@ def load_purchasing_loop_from_pg(
     # its message: no mail is shown on a card because its subject carries a like number
     receipt_rows = _rows_as_dicts(pg.execute(row_reads.resolve_on(pg,
         f"SELECT handle, receipt_number, received_date, po_number, po_handle, supplier, "
-        f"total_received_qty, {pilot_or_test_sql('receipts')} AS pilot FROM {schema}.receipts WHERE po_handle = ANY(%s) OR "
+        f"total_received_qty, {test_record_sql('receipts')} AS pilot FROM {schema}.receipts WHERE po_handle = ANY(%s) OR "
         "po_number = ANY(%s)"), (po_handles, po_numbers))) if po_handles else []
     invoice_rows = _rows_as_dicts(pg.execute(row_reads.resolve_on(pg,
         f"SELECT handle, supplier, document_number, document_type, document_date, "
         f"due_date, original_amount, original_amount_currency, amount_due, "
-        f"amount_due_currency, paid, po_number, {pilot_or_test_sql('supplier_invoices')} AS pilot FROM {schema}.supplier_invoices WHERE "
+        f"amount_due_currency, paid, po_number, {test_record_sql('supplier_invoices')} AS pilot FROM {schema}.supplier_invoices WHERE "
         "po_number = ANY(%s)"), (po_numbers,))) if po_numbers else []
     event_rows, events_status = read_events(pg, schema, po_handles)
     return build_purchasing_loop(
@@ -1997,7 +1997,7 @@ def load_lifecycle_all(pg: Any, *, as_of: Optional[date] = None) -> PurchasingLo
             return [], "not_built: the steps read from mail are not built on this server yet"
         return _rows_as_dicts(pg.execute(pe.events_all_sql(), {"po": list(handles)})), "ok"
 
-    return _load_lifecycle(pg, SYSTEM_SCHEMA, events, as_of=as_of, po_number=None, include_pilot=False)
+    return _load_lifecycle(pg, SYSTEM_SCHEMA, events, as_of=as_of, po_number=None, include_pilot=True)
 
 
 def _load_lifecycle(
@@ -2087,12 +2087,12 @@ def _load_lifecycle(
     spelled = sorted(set(numbers) | set(digit_keys))
     receipts = _rows_as_dicts(pg.execute(
         f"SELECT handle, receipt_number, received_date, po_number, po_handle, supplier, "
-        f"total_received_qty, {pilot_or_test_sql('receipts')} AS pilot FROM {schema}.receipts WHERE po_handle = ANY(%(h)s) OR "
+        f"total_received_qty, {test_record_sql('receipts')} AS pilot FROM {schema}.receipts WHERE po_handle = ANY(%(h)s) OR "
         "po_number = ANY(%(n)s)", {"h": handles, "n": spelled})) if handles else []
     invoices = _rows_as_dicts(pg.execute(
         f"SELECT handle, supplier, supplier_handle, document_number, document_type, "
         f"document_date, due_date, original_amount, original_amount_currency, "
-        f"amount_due, amount_due_currency, paid, po_number, {pilot_or_test_sql('supplier_invoices')} AS pilot FROM {schema}.supplier_invoices "
+        f"amount_due, amount_due_currency, paid, po_number, {test_record_sql('supplier_invoices')} AS pilot FROM {schema}.supplier_invoices "
         "WHERE po_number = ANY(%(n)s) OR document_number = ANY(%(m)s)",
         {"n": spelled, "m": mailed})) if spelled or mailed else []
     return build_purchasing_loop(

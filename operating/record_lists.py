@@ -18,10 +18,13 @@ What a list shows of a view, by rule over its columns and never by its name:
   numbers and one yes/no column;
 - filters: the view's status columns (``business_views.STATUS_COLS``) and its yes/no columns,
   each as the choices the data holds with how many each has;
-- scope: a list shows the real records only, by the one record class the measures read
-  (``measures.record_class_sql``: pilot and test out) and, for sales orders, the booked
-  measure's own row definition (quotes out); the count says what it leaves out beside it, and
-  the "scope" filter brings them back;
+- scope: a list shows the real records only, by the one record class the data states
+  (``measures.record_class_sql``: pilot and test out) and, for sales orders, quotes out (the
+  booked orders' row definition); the count says what it leaves out beside it, and the "scope"
+  filter brings them back;
+- cells: each column as the view stores it (a fact); no measure re-reads a column into a
+  verdict (12-09: whether an order is really late or a batch really held is the model's
+  judgement, asked);
 - text search: the kept text columns, matched by position, never as a pattern;
 - default order: the newest date column first, else the first column;
 - a kept status column with a ``<column>_reason`` beside it in the view (a purchase order's
@@ -202,29 +205,6 @@ def param(filter_name: str) -> str:
     return f"f_{filter_name}"
 
 
-# A yes/no filter that IS a measured fact selects with the measure's own definition (one
-# definition for the page's count, the list, Insights, alerts and Ask): the batches' "on hold"
-# is not the raw flag, which was true for 2,069 of 2,613 cancelled batches on 11-22.
-_AS_MEASURE = {("batches", "on_hold"): "batches_on_hold"}
-# A status choice that IS a measured fact reads the measure's own definition too: the late
-# purchase orders' verdict is "late" for a BC-only order the measure, Home and the alerts leave
-# out (a BC pilot order), so the list's own late (2 on 11-23) disagreed with Home's 1. A row
-# the measure leaves out reads "<value> (not counted)" in the list, its filter and its count.
-_CHOICE_AS_MEASURE = {("purchase_orders", "verdict", "late"): "late_purchase_orders"}
-
-
-def measured_filters() -> list[tuple[str, str, str, str]]:
-    """(view, filter column, filter value, measure) for each filter that IS a measured fact (a
-    yes/no filter selects with value ``yes``): the list's count for it is that measure's count."""
-    return ([(v, c, "yes", m) for (v, c), m in _AS_MEASURE.items()]
-            + [(v, c, value, m) for (v, c, value), m in _CHOICE_AS_MEASURE.items()])
-# The days a row is late, as the list reads and sorts them: only the days of a row the late
-# measure counts (live: open, not stale, not a copy, not a quote), never the raw column, so a
-# sort by lateness puts the live rows first however many dead rows are older.
-_LIVE_DAYS = {("sales_orders", "days_late"): "late_orders",
-              ("purchase_orders", "days_late"): "late_purchase_orders"}
-
-
 # A lot's state is stored without the date (``business_views_stock.lot_status``): a released
 # lot whose expiry has passed is "expired" from that day, judged when it is read (the
 # company's day), so a lot never reads "released" for the days between two rebuilds. The one
@@ -242,32 +222,51 @@ LOT_STATE_SQL = lot_state_sql()
 
 
 # A yes/no column a row may leave empty (NULL: not recorded) offers a third choice, never
-# dropping those rows from "yes" and "no" silently; a measured fact (above) has no empty.
+# dropping those rows from "yes" and "no" silently; the pilot flag (``po_pilot``) has no empty.
 UNKNOWN = "unknown"
 UNKNOWN_LABEL = "Not recorded"
 
 
+# A yes/no flag whose "yes" leaves out the rows the record's OWN status column states as ended,
+# by the source's exact status value (a plain fact, never a meaning rule). Live 12-10: every one
+# of Sage's 2,073 Cancelled batches carries on_hold = true (2,632 flagged in all), so "On hold:
+# yes" listed cancelled runs; the status values on record are Realized, Cancelled, Allocated,
+# Committed, Generated (no other ended word). Those rows are a choice of their own, said.
+YES_LEAVES_OUT: dict[tuple[str, str], tuple[str, tuple[str, ...]]] = {
+    ("batches", "on_hold"): ("status", ("Cancelled",)),
+}
+ENDED = "ended"
+
+
 def boolean_values(view: str, name: str) -> tuple[tuple[str, str], ...]:
-    """The choices of a yes/no filter: yes, no and, for a stored column, not recorded."""
+    """The choices of a yes/no filter: yes, no and, for a stored column, not recorded; a flag
+    whose "yes" leaves out ended records (``YES_LEAVES_OUT``) says so and offers them apart."""
+    out = YES_LEAVES_OUT.get((view, name))
+    if out is not None:
+        words = " or ".join(out[1])
+        return (("yes", f"Yes (not {words})"), ("no", "No"),
+                (ENDED, f"Yes, but {words}"), (UNKNOWN, UNKNOWN_LABEL))
     base = (("yes", "Yes"), ("no", "No"))
-    return base if (view, name) in _AS_MEASURE or name == PILOT else base + (
-        (UNKNOWN, UNKNOWN_LABEL),)
+    return base if name == PILOT else base + ((UNKNOWN, UNKNOWN_LABEL),)
+
+
+def _ended_sql(view: str, name: str) -> str | None:
+    """SQL: the row's own status is one of the ended values its flag's "yes" leaves out."""
+    out = YES_LEAVES_OUT.get((view, name))
+    if out is None:
+        return None
+    col, values = out
+    listed = ", ".join("'" + v.replace("'", "''") + "'" for v in values)
+    return f'coalesce("{col}" IN ({listed}), false)'
 
 
 def shown_sql(view: str, column: str) -> str:
-    """The SQL for a column as the list reads it: the stored column, or its measured value."""
-    from operating import measures
+    """The SQL for a column as the list reads it: the stored column as the view holds it (a
+    fact); a lot's state is the stored one aged to today (``LIVE_STATE``). No measure re-reads
+    a column (12-09: whether an order is really late or a batch really held is the model's
+    judgement, asked, never a definition here)."""
     if (view, column) in LIVE_STATE:
         return LOT_STATE_SQL
-    live = _LIVE_DAYS.get((view, column))
-    if live is not None:
-        return (f"(CASE WHEN coalesce({measures.where_sql(live)}, false) "
-                f"THEN \"{column}\" END)")
-    for (v, c, value), measure in _CHOICE_AS_MEASURE.items():
-        if (v, c) == (view, column):
-            return (f"(CASE WHEN \"{c}\" = '{value}' AND NOT coalesce("
-                    f"{measures.where_sql(measure)}, false) THEN '{value} (not counted)' "
-                    f"ELSE \"{c}\" END)")
     return f'"{column}"'
 
 
@@ -302,7 +301,6 @@ def _scope_term(spec: ListSpec) -> str:
 
 
 def _where(spec: ListSpec, scoped: bool = True) -> str:
-    from operating import measures
     terms = []
     if spec.search:
         hay = " || ' ' || ".join("coalesce(\"%s\", '')" % c for c in spec.search)
@@ -316,10 +314,12 @@ def _where(spec: ListSpec, scoped: bool = True) -> str:
         if f.name == PILOT and spec.pilot:
             terms.append(f"(%({p})s = '' OR {_pilot_sql(spec.view)} = (%({p})s = 'yes'))")
             continue
-        measure = _AS_MEASURE.get((spec.view, f.name))
-        if measure is not None and f.kind == "boolean":
-            terms.append(f"(%({p})s = '' OR coalesce({measures.where_sql(measure)}, false) = "
-                         f"(%({p})s = 'yes'))")
+        ended = _ended_sql(spec.view, f.name) if f.kind == "boolean" else None
+        if ended is not None:
+            terms.append(f"(%({p})s = '' OR (%({p})s = '{UNKNOWN}' AND \"{f.name}\" IS NULL) OR "
+                         f"(%({p})s = 'yes' AND \"{f.name}\" AND NOT {ended}) OR "
+                         f"(%({p})s = '{ENDED}' AND \"{f.name}\" AND {ended}) OR "
+                         f"(%({p})s = 'no' AND NOT \"{f.name}\"))")
             continue
         terms.append(f"(%({p})s = '' OR {shown_sql(spec.view, f.name)} = %({p})s)"
                      if f.kind == "choice" else
@@ -345,6 +345,7 @@ def queries() -> dict[str, Any]:
     """The named page reads every list takes: its rows (per sort column and direction), its
     count and the choices of its filters."""
     from operating.page_reads import MAX_ROWS, Query
+    from operating.pg.copies_sql import disputes_select   # an empty cell's copies, said
     out: dict[str, Any] = {}
     for spec in specs().values():
         shown = {c.name: shown_sql(spec.view, c.name) for c in spec.columns}
@@ -363,7 +364,8 @@ def queries() -> dict[str, Any]:
                     else f'"{c.name}" {direction.upper()} NULLS LAST, handle'
                 )
                 out[list_name(spec.view, c.name, direction)] = Query(
-                    f"SELECT {select}, handle, withheld FROM {spec.view} WHERE {where} ORDER BY "
+                    f"SELECT {select}, handle, withheld, {disputes_select(spec.view)} "
+                    f"FROM {spec.view} WHERE {where} ORDER BY "
                     f"{order_by} LIMIT %(limit)s OFFSET "
                     "%(offset)s", params_of(spec, "limit", "offset"), MAX_ROWS)
         out[f"list__{spec.view}__count"] = Query(

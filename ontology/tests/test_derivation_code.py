@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 # Derive both relations of a mail capture in a fresh interpreter and report the repository
 # modules it holds and the repository files it opened (an audit hook), beyond source.
 _PROBE = r"""
-import json, os, sys
+import json, os, sys, threading
 root = os.path.realpath(sys.argv[1])
 opened = set()
 
@@ -38,10 +38,22 @@ packages = {p for p in os.listdir(root) if os.path.isfile(os.path.join(root, p, 
 ours = lambda: {m for m in sys.modules if m.split(".")[0] in packages}
 with MailCaptures(sys.argv[2]) as mail:
     source = ours()   # opening the source: its records are fingerprinted, not derived
+    # source_mirror imports drain for stopping capture between pages. Check
+    # that this already-loaded code never runs when deriving the two relations.
+    calls = set()
+    def track(frame, event, arg):
+        if event == "call":
+            module = frame.f_globals.get("__name__")
+            if module in ("integrations.drain", "ontology.project"):
+                calls.add(module)
+    threading.setprofile(track)
+    sys.setprofile(track)
     records = mail.records(["documentFields", "containerMembers"])
     counts = {name: len(list(records[name])) for name in ("documentFields",
                                                           "containerMembers")}
-print(json.dumps({"counts": counts, "opened": sorted(opened), "source": sorted(source),
+    sys.setprofile(None)
+    threading.setprofile(None)
+print(json.dumps({"calls": sorted(calls), "counts": counts, "opened": sorted(opened), "source": sorted(source),
                   "modules": sorted(ours() - source)}))
 """
 
@@ -106,8 +118,13 @@ class DerivationCodeTests(unittest.TestCase):
         # The source opened reads its capture file (through the mirror's scope views:
         # source_mirror and the modules it imports, its record counts and its schema):
         # input records, fingerprinted as such.
+        self.assertIn("ontology.project", found["calls"])  # the probe saw records() run
+        self.assertNotIn("integrations.drain", found["calls"])
         self.assertLessEqual(set(found["source"]) - set(covered),
-                             {"integrations.source_mirror", "integrations.source_mirror_values",
+                             {"integrations.drain",  # capture shutdown only (f2e3b472e3), checked above
+                              "integrations.source_mirror", "integrations.source_mirror_values",
+                              # split out of source_mirror unchanged (ff72c4ca3f, a mixin)
+                              "integrations.source_mirror_absence",
                               "integrations.source_mirror_rules", "integrations.source_mirror_query",
                               "integrations.http",
                               "integrations.workbench_read_api", "integrations.mirror_records",

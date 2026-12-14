@@ -97,7 +97,7 @@ INVOICE_AMOUNTS = (
        ("unit", "text", "the item's Sage stocking unit (Sage item master stockunit, matching "
         "stock.on_hand_unit; NULL when the item has no Sage stocking unit or copies disagree)"),
        *((c, "money", d) for c, _p, d in SALES_AMOUNTS)],
-      reads=(SALES_HISTORY, "Customer", "Product"), memos=("customers", "products"), version=3,
+      reads=(SALES_HISTORY, "Customer", "Product"), memos=("customers", "products"), version=5,
       classed=True, grain=RECORD_GRAIN)
 def _sales_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg.business_views_stock import fill_item_unit
@@ -161,7 +161,7 @@ def _sales_history(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("description", "text", "the invoice's description"),
        ("reference", "text", "the invoice's reference"),
        *((c, "money", d) for c, _p, d in INVOICE_AMOUNTS)],
-      reads=(PURCHASE_INVOICE,), version=2, classed=True, grain=("vendor_code", "invoice_number"))
+      reads=(PURCHASE_INVOICE,), version=3, classed=True, grain=("vendor_code", "invoice_number"))
 def _purchase_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     text = (("invoice_number", "invnumber"), ("fiscal_year", "fiscyear"),
             ("fiscal_period", "fiscperiod"), ("vendor", "vdname"), ("vendor_code", "vdcode"),
@@ -205,7 +205,7 @@ def _purchase_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("unit_cost", "numeric", "the component's unit cost as the BOM states it (no currency "
         "stated)"),
        ("component_bom", "text", "the component's own BOM number, when it is built too")],
-      reads=(BOM_LINE, BOM, "Product"), memos=("products",), version=2,
+      reads=(BOM_LINE, BOM, "Product"), memos=("products",), version=4,
       grain=("bom_number", "item_code", "component_code"))
 def _bom_components(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     lines = rd.records(BOM_LINE, ("bomno", "qty", "unit", "unitcost", "compbomno"),
@@ -261,7 +261,7 @@ def _bom_components(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         "negative (finance-marked)"),
        ("source_amount", "money", "the amount in the source document's currency "
         "(finance-marked)")],
-      reads=(GL_LINE, GL_ACCOUNT), version=1, classed=True,
+      reads=(GL_LINE, GL_ACCOUNT), version=2, classed=True,
       grain=RECORD_GRAIN)
 def _gl_postings(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(GL_LINE, ("jrnldate", "docdate", "transamt", "hcurncode", "scurnamt",
@@ -303,7 +303,7 @@ def _gl_postings(rd: Reader, as_of: dt.date) -> Iterator[Row]:
        ("item", "text", "the item (the linked product)"),
        ("item_code", "text", "its item code"),
        ("product_handle", "text", "the item (join products on handle)")],
-      reads=(UNIT, "Product"), memos=("products",), version=1, classed=True,
+      reads=(UNIT, "Product"), memos=("products",), version=3, classed=True,
       grain=("item_number", "unit"))
 def _unit_conversions(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records(UNIT, ("item_number", "unit", "conversion"), include_empty=True)

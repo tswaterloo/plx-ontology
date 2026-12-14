@@ -10,6 +10,7 @@ evidence label: isolated-fixture.
 from __future__ import annotations
 
 import contextlib
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 import io
 import json
@@ -101,12 +102,14 @@ class FastFeed(tct.CaptureCase):
         self.assertEqual(len(got), 1)
         self.assertEqual([e["event_id"] for e in got], [e["event_id"] for e in want])
         self.assertEqual((got[0]["mailbox"], got[0]["sender"]), (tct.U_OTHER, tct.U_COS))
-        # a chat whose members the exclusion does not clear (one excluded, or none
-        # recorded) is never projected, nor anything of it read
-        for chats in ({tct.CHAT: [tct.U_COS, EXCLUDED]}, {}):
-            keys, _, counts = af.take(self.state, marks, people(chats),
-                                      horizon=self.now - timedelta(days=3))
-            self.assertEqual((keys["teams"], counts["not_cleared"]), ([], 1))
+        # a chat whose members are not recorded is never projected, nor anything of it read;
+        # one an excluded person is a member of is (who is in a chat decides nothing)
+        keys, _, counts = af.take(self.state, marks, people({}),
+                                  horizon=self.now - timedelta(days=3))
+        self.assertEqual((keys["teams"], counts["not_cleared"]), ([], 1))
+        keys, _, counts = af.take(self.state, marks, people({tct.CHAT: [tct.U_COS, EXCLUDED]}),
+                                  horizon=self.now - timedelta(days=3))
+        self.assertEqual((len(keys["teams"]), counts["not_cleared"]), (1, 0))
 
     def test_a_cycle_prepares_once_and_the_regular_feed_does_not_again(self) -> None:
         with self.queue.conn:
@@ -130,6 +133,40 @@ class FastFeed(tct.CaptureCase):
         self.assertEqual(again["events_new"], 0)
         self.assertEqual(af.cycle(self.state, whole, self.queue, people(), ap.load_registry(),
                                   gate=gate, now=self.now, environ=AHEAD)["taken"]["teams"], 0)
+
+    def test_a_fast_event_carries_the_messages_own_words_from_the_capture(self) -> None:
+        """12-09 live: 489 of 525 fast-feed Teams events reached the model with no text (the
+        scratch store has no text index). The event now carries the captured words of the
+        version its handle names; another message's version is never read for it, and an
+        unreadable capture is counted, never an empty success."""
+        with self.queue.conn:
+            self.queue.set_meta(af.MARKS, self.marks())
+        self.post("3003")
+        whole = self.projected("whole")
+        gate = lambda *a, **k: True   # noqa: E731
+        out = af.cycle(self.state, whole, self.queue, people(), ap.load_registry(), gate=gate,
+                       now=self.now, environ=AHEAD)
+        self.assertEqual((out["status"], out["events_new"]), ("complete", 1), out)
+        (body,) = [json.loads(r[0]) for r in self.queue.conn.execute("SELECT body FROM events")]
+        # the words, with the file the message carries (``autopilot_chat._with_links``)
+        self.assertTrue(body["text"].startswith("Can you send the COA for lot 3003? "),
+                        body["text"])
+        self.assertIn("attachment quote.pdf <https://", body["text"])
+        self.assertNotIn("teams_text_unread", out.get("skipped") or {})
+        # the handle's capture id must name this message's own version (kind and path)
+        handle = body["handles"][0]
+        prefix, version = handle.rsplit("-", 1)
+        other = next(r[0] for r in sqlite3.connect(self.store.path).execute(
+            "SELECT capture_id FROM versions WHERE capture_id != ? AND kind = 'teams_chat' "
+            "ORDER BY capture_id", (int(version),)))
+        skipped = Counter()
+        forged = f"{prefix}-{other}"
+        self.assertEqual(autopilot_events.capture_texts(self.store.path, [forged], skipped), {})
+        self.assertEqual(autopilot_events.capture_texts(self.store.path, [handle], skipped),
+                         {handle: body["text"]})
+        self.assertEqual(autopilot_events.capture_texts(
+            self.state / "missing.db", [handle], skipped), {})
+        self.assertEqual(skipped["teams_capture_unreadable"], 1)
 
     def test_n_messages_are_each_handled_once_and_timed_from_capture_to_ready(self) -> None:
         """AUDIT3-04 on fixtures: 1, 10 and 60 messages, each one event, one latency sample,
@@ -834,6 +871,12 @@ class Serve(unittest.TestCase):
             ap.main(["follow", "--serve", "--store", "s", "--queue", "q"])
 
 
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -990,15 +1033,12 @@ class FastFeedApprovals(unittest.TestCase):
         self.assertEqual((keys["mission_control"], counts["before_horizon"]), ([], 1))
         self.assertEqual(moved["mission_control"][1], self.marks()["mission_control"][1])
 
-    def test_an_approval_naming_an_excluded_or_undecided_person_is_never_taken(self) -> None:
+    def test_an_approval_is_not_taken_for_an_excluded_owner_or_an_unreadable_requester(self) -> None:
         marks = self.marks()
-        cases = {"requester excluded": dict(by=GATE_EXCLUDED),
-                 "requester unknown of ours": dict(by="nobody@petrasoap.com"),
-                 "requester missing": dict(by=""),
-                 "requester an @handle": dict(by="@ex"),
-                 "requester a handle at a dotless host": dict(by="ex@petrasoap"),
+        # the task's own people (assignee, owner) are the data's owners: an excluded one, or
+        # a handle no one has, keeps the approval out; a missing or bare requester names no one
+        cases = {"requester missing": dict(by=""),
                  "requester a bare @": dict(by="@"),
-                 "address in its text": dict(note=f"cc {GATE_EXCLUDED.upper()}"),
                  "task assignee excluded": "ex",
                  "task owner a handle no one has": "nobody"}
         for name, case in cases.items():
@@ -1012,6 +1052,20 @@ class FastFeedApprovals(unittest.TestCase):
                 keys, moved, counts = self.take(marks)
                 self.assertEqual((keys["mission_control"], counts["not_cleared"]), ([], 1))
                 marks = moved                                  # read past, never again
+        # who merely took part (the requester, an address in its text) decides nothing, even
+        # an excluded or an unknown person (business rule 2026-11-21)
+        for name, case in {"requester excluded": dict(by=GATE_EXCLUDED),
+                           "requester unknown of ours": dict(by="nobody@petrasoap.com"),
+                           "requester an @handle": dict(by="@ex"),
+                           "requester a handle at a dotless host": dict(by="ex@petrasoap"),
+                           "address in its text": dict(note=f"cc {GATE_EXCLUDED.upper()}")
+                           }.items():
+            with self.subTest(name):
+                self.task(assignee="vince")
+                self.gate("apg_case", **case)
+                keys, moved, counts = self.take(marks)
+                self.assertEqual(len(keys["mission_control"]), 1)
+                marks = moved
         # the same gate once every person clears is read
         self.task(assignee="vince", coassignees=[tct.COS])
         self.gate("apg_case", note="cleared")
@@ -1183,14 +1237,14 @@ class FastFeedApprovals(unittest.TestCase):
                       json.loads(want[0]["body"])["prepared"]["reasons"][0])
         self.assertEqual(fast, want)
 
-    def test_a_gate_whose_other_gate_names_an_excluded_person_is_left_to_follow(self) -> None:
+    def test_a_gate_whose_other_gate_names_an_excluded_person_is_taken(self) -> None:
+        # who requested the task's other gate only took part: nothing is left to follow
         self.gate("apg_other", by=GATE_EXCLUDED, ago=timedelta(hours=1))
         marks = self.marks()
         self.gate("apg_new")
         keys, moved, counts = self.take(marks)
-        self.assertEqual((keys["mission_control"], counts["left_to_follow"]), ([], 1))
-        self.assertNotIn(af.CLOSURE, keys)                 # nothing of it projected
-        self.assertGreater(moved["mission_control"][1], marks["mission_control"][1])
+        self.assertEqual(counts["left_to_follow"], 0)
+        self.assertEqual(len(keys["mission_control"]), 1)
 
     def question(self, qid: str, *, addressee: str = "vince", answered: bool = False,
                  ago: timedelta = timedelta(minutes=5), text: str = "Which label run first?",
@@ -1245,13 +1299,16 @@ class FastFeedApprovals(unittest.TestCase):
                          [("mc_question", tct.U_VINCE)])
         # answered already, asked before the horizon, or naming an uncleared person
         marks = moved
+        # (an excluded addressee is the data's owner; an address in its text only took part)
         for n, kw in enumerate(({"answered": True}, {"ago": timedelta(days=5)},
-                                {"addressee": "ex"}, {"text": f"ask {GATE_EXCLUDED}"},
-                                {"addressee": ""}), start=2):
+                                {"addressee": "ex"}, {"addressee": ""}), start=2):
             with self.subTest(kw):
                 self.question(f"q{n}", n=n, **kw)
                 keys, marks, counts = self.take(marks)
                 self.assertEqual(keys["mission_control"], [], counts)
+        self.question("q6", n=6, text=f"ask {GATE_EXCLUDED}")
+        keys, marks, counts = self.take(marks)
+        self.assertEqual(len(keys["mission_control"]), 1, counts)
 
     def test_a_question_is_prepared_for_whoever_usually_answers_its_addressee(self) -> None:
         """Vince answered 54 of his 102 answers of a week to questions addressed to others.
@@ -1337,7 +1394,8 @@ class FastFeedApprovals(unittest.TestCase):
         return ({e["fields"].get("gate_id") for e in events
                  if e["object_type"] == "MCApproval"}, skipped)
 
-    def test_follow_never_makes_an_event_of_an_approval_naming_an_excluded_person(self) -> None:
+    def test_follow_makes_no_event_of_an_approval_whose_own_person_is_excluded_or_unknown(
+            self) -> None:
         at = self.now.isoformat().replace("+00:00", "Z")
         gate_cases = {"requester excluded": dict(by=GATE_EXCLUDED),
                       "requester excluded, a bare handle": dict(by="ex"),
@@ -1355,7 +1413,11 @@ class FastFeedApprovals(unittest.TestCase):
                       "task reporter excluded": dict(reporter="ex"),
                       "task reporter unknown of ours": dict(reporter="nobody@petrasoap.com"),
                       "address in the task's text": dict(description=f"ask {GATE_EXCLUDED}")}
-        for i, (name, case) in enumerate({**gate_cases, **task_cases}.items()):
+        own_cases = ("requester missing", "task assignee excluded",
+                     "task assignee a handle no one has", "task accountable owner excluded")
+        # (the served ones first: a withheld gate stays on the task and holds back later ones)
+        every = sorted({**gate_cases, **task_cases}.items(), key=lambda kv: kv[0] in own_cases)
+        for i, (name, case) in enumerate(every):
             with self.subTest(name):
                 gate_id = f"apg_case{i}"
                 if name in task_cases:
@@ -1365,8 +1427,11 @@ class FastFeedApprovals(unittest.TestCase):
                     self.task(assignee="vince")
                     self.gate(gate_id, **case)
                 got, skipped = self.follow(f"case{i}")    # (a save is the unit's whole run:
-                self.assertEqual(got, set())                # the store holds this gate only)
-                self.assertEqual(skipped["approval_not_cleared"], 1, skipped)
+                # the task's own people (assignee, accountable owner) and a missing requester
+                # withhold it; who else is named only took part (business rule 2026-11-21)
+                own = name in own_cases
+                self.assertEqual(got, set() if own else {gate_id})   # (the store holds this gate only)
+                self.assertEqual(skipped["approval_not_cleared"], 1 if own else 0, skipped)
         # every person clears (a bare handle the directory holds is its address): the
         # event is made (a task of its own: the cases' gates are TASK-2's other gates)
         self.save("tasks", "TASK-3", {"id": "TASK-3", "title": "Pack the lot", "stage":
@@ -1380,10 +1445,12 @@ class FastFeedApprovals(unittest.TestCase):
     def test_both_feeds_read_the_people_only_the_capture_rows_hold(self) -> None:
         """Review c99babe87d: a task's co-assignees, its activity and comments and a gate's
         proposal are not projected; follow reads them from the capture rows as the fast
-        feed does, and both withhold the approval."""
+        feed does, and both treat who is named alike: a co-assignee is the task's own person
+        (an excluded one withholds the approval); an address in a comment, the activity or the
+        proposal only took part (business rule 2026-11-21)."""
         marks = self.marks()
-        cases = {"task co-assignee excluded": ("task", dict(coassignees=[GATE_EXCLUDED])),
-                 "excluded address in a task comment": ("task", dict(comments=[
+        cases = {"task co-assignee excluded": ("task", dict(coassignees=[GATE_EXCLUDED]))}
+        served = {"excluded address in a task comment": ("task", dict(comments=[
                      {"author": "cos", "body": f"ask {GATE_EXCLUDED} first"}])),
                  "excluded address in the task's activity": ("task", dict(activity=[
                      {"actor": tct.COS, "text": f"handed to {GATE_EXCLUDED}"}])),
@@ -1398,6 +1465,15 @@ class FastFeedApprovals(unittest.TestCase):
                 self.assertEqual((got, skipped["approval_not_cleared"]), (set(), 1), skipped)
                 keys, marks, counts = self.take(marks)
                 self.assertEqual((keys["mission_control"], counts["not_cleared"]), ([], 1))
+        for i, (name, (where, case)) in enumerate(served.items()):
+            with self.subTest(name):
+                gate_id = f"apg_rawserved{i}"
+                self.task(assignee="vince", **(case if where == "task" else {}))
+                self.gate(gate_id, **(case if where == "gate" else {}))
+                got, skipped = self.follow(f"rawserved{i}")
+                self.assertEqual((got, skipped["approval_not_cleared"]), ({gate_id}, 0), skipped)
+                keys, marks, counts = self.take(marks)
+                self.assertEqual((len(keys["mission_control"]), counts["not_cleared"]), (1, 0))
         # every person clears: the event is made (a task of its own: the cases' gates are
         # the other gates of TASK-2, and one naming an excluded person leaves it to follow)
         self.save("tasks", "TASK-3", {"id": "TASK-3", "title": "Pack the lot", "stage":
@@ -1407,12 +1483,11 @@ class FastFeedApprovals(unittest.TestCase):
         self.assertEqual(self.follow("raw_clear")[0], {"apg_raw_clear"})
         self.assertEqual(len(self.take(marks)[0]["mission_control"]), 1)
 
-    def test_neither_feed_prepares_an_approval_whose_other_gate_names_an_excluded_person(
+    def test_both_feeds_prepare_an_approval_whose_other_gate_names_an_excluded_person(
             self) -> None:
-        """The sibling-gate rule holds on both
-        feeds, fail closed. Another gate of the same task naming an excluded person: the
-        fast feed makes no event, and follow (with the MC capture reader live follow opens,
-        and over the projected store alone) stores and prepares nothing."""
+        """Another gate of the same task naming an excluded person (who only took
+        part) holds nothing back: the fast feed and follow (with the MC capture reader live
+        follow opens, and over the projected store alone) make their events."""
         from operating import autopilot_work as aw
         gate = lambda *a, **k: True   # noqa: E731 - every workflow passed (gate tested apart)
         served = self.projected("served")
@@ -1425,7 +1500,8 @@ class FastFeedApprovals(unittest.TestCase):
                                                                     **case)})
                 out = af.cycle(self.state, served, self.queue, mc_people(),
                                ap.load_registry(), gate=gate, now=self.now, environ=AHEAD)
-                self.assertEqual(out["events_new"], 0, out)
+                # who the sibling gate names only took part: nothing is held back
+                self.assertGreater(out["events_new"], 0, out)
                 for reader in (True, False):
                     st = self.projected(f"follow{i}{reader}")
                     if reader:
@@ -1435,11 +1511,7 @@ class FastFeedApprovals(unittest.TestCase):
                     self.addCleanup(queue.close)
                     got = ap.run_cycle(st, queue, af.message_ids(st.path), people=mc_people(),
                                        gate=gate, now=self.now, environ=AHEAD, due=False)
-                    self.assertEqual(got["events_new"], 0, (reader, got))
-                    self.assertEqual(queue.conn.execute("SELECT COUNT(*) FROM items"
-                                                        ).fetchone()[0], 0)
-                self.assertEqual(self.queue.conn.execute("SELECT COUNT(*) FROM items"
-                                                         ).fetchone()[0], 0)
+                    self.assertGreater(got["events_new"], 0, (reader, got))
         # every gate of the task clears (a task of its own: the cases' gates stay TASK-2's
         # in both stores): follow makes both events, with and without the capture reader
         self.save("tasks", "TASK-3", {"id": "TASK-3", "title": "Pack the lot", "stage":

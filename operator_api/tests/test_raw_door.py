@@ -9,7 +9,6 @@ Evidence label: isolated-fixture (no store, no network).
 """
 from __future__ import annotations
 
-import json
 import unittest
 
 from operating import measures as M
@@ -18,7 +17,6 @@ from operating import ontology_tools_sql as ts
 from operating import ontology_tools_sql_catalog as cat
 from operating.pg import generic_views as gv
 from operating.pg import sql_views
-from operator_api import insights as ins
 
 
 class _Write:
@@ -45,14 +43,8 @@ def _refused(sql: str) -> bool:
 
 
 class RawRelationsStayInternal(unittest.TestCase):
-    def test_every_builtin_tile_reads_no_raw_relation(self):
-        tiles = json.loads(ins.BUILTIN_FILE.read_text(encoding="utf-8"))["insights"]
-        with_sql = [t for t in tiles if t.get("sql")]
-        self.assertTrue(with_sql)
-        for tile in with_sql:
-            sql = M.fill(str(tile["sql"]))
-            self.assertFalse(sql_views.reads_raw(sql), tile["id"])
-            self.assertFalse(_refused(sql), tile["id"])
+    # (the built-in tiles' statements: insights_builtin.json was deleted 12-09, 91c2e7ce0b;
+    # a tile is now a question the model answers through the door, no stored SQL)
 
     def test_every_measure_reads_no_raw_relation(self):
         measures = M.measures()

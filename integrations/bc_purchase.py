@@ -39,7 +39,7 @@ Field mapping mirrors Portal (plx-customer-portal staging @5724575):
 
 Nothing here decides identity or arithmetic: every document is a cited source
 record (``bc://`` citation, etag, content hash) found by a number match, which
-is a reference, not identity (``bc_case_evidence``); ``operating.bc_purchase_case``
+is a reference, not identity; ``operating.bc_purchase_case``
 builds the case view. Every read is reported with its status (``read``,
 ``not_permitted`` before any I/O, ``unavailable`` on a source error) and
 completeness, so silence is never read as absence. Quantities and money stay
@@ -115,30 +115,6 @@ KIND = {"purchaseOrders": "purchase_order", "purchaseReceipts": "purchase_receip
         "purchaseInvoices": "purchase_invoice", "items": "item"}
 # find_by_number statuses of a filtered read that returned every match
 _READ_IN_FULL = frozenset({"none_found", "single_candidate", "ambiguous"})
-
-CAVEATS: dict[str, str] = {
-    "number_match_is_reference": (
-        "Documents were found by number equality: a reference, not identity. Portal's "
-        "app_bc_entity_map is the identity link between a Portal PO and a BC document."),
-    "your_reference_not_exposed": (
-        "BC 'Your Reference' often holds the FM PO number (a map reading of codeunit "
-        "50115, not a rule); API v2.0 purchaseOrders does not expose it; it is on ODataV4 "
-        "Page 50 (PurchaseOrder), which only the BC capture reads (projected as a Portal-BC "
-        "link, firm only when unique and corroborated, else a lead); an FM number cannot "
-        "be checked here."),
-    "external_document_no_not_customer_po": (
-        "BC External Document No. is never read as a customer PO: the ship-only bridge "
-        "overwrites the sales header's External Document No. with the shipment No. "
-        "(REC-10)."),
-    "invoice_order_number_often_blank": (
-        "Purchase invoices on this tenant often lack orderNumber (Portal "
-        "document-finance-queries.ts:290); invoices are also searched by the vendor "
-        "invoice Nos. the case supplies."),
-    "orders_deleted_when_complete": (
-        "BC deletes a purchase order once it is fully received and invoiced; a missing "
-        "order is not a missing purchase."),
-}
-
 
 def date_value(value: Any) -> str | None:
     """BC sends ``0001-01-01`` for an empty date: absent, not a date."""
@@ -223,7 +199,6 @@ def read_purchase_evidence(reader: BusinessCentralReader, actor: Actor, po_numbe
                               "read_at": started.strftime("%Y-%m-%dT%H:%M:%SZ"),
                               "scoped_completeness": bool(scoped_completeness),
                               "evidence_role": "reference", "identity_asserted": False,
-                              "caveats": [CAVEATS[k] for k in CAVEATS],
                               "vendor_invoice_numbers": [], "companies": []}
     vins: list[str] = []
     for vin in dict.fromkeys(vendor_invoice_numbers):
@@ -642,7 +617,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     return 0
 
 
-__all__ = ["CAVEATS", "QUANTITY_FIELDS", "SCHEMA", "SELECT", "date_value", "main", "probe",
+__all__ = ["QUANTITY_FIELDS", "SCHEMA", "SELECT", "date_value", "main", "probe",
            "read_purchase_evidence", "scope_claims"]
 
 

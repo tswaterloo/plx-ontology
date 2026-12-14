@@ -208,11 +208,14 @@ class SageViews(unittest.TestCase):
     def test_the_ledger_measure_reads_the_ledger_view_through_the_door(self):
         """ledger_posted (C9: it read the generic records) is the gl_postings rows: the debit
         and credit net to zero, the closing line only when counted in, the line with no
-        currency counted as unread, never as a number."""
+        currency counted as unread, never as a number. Its statement (the pages' plumbing
+        since 12-09, no longer a plx.sql argument) is read through the door as written."""
+        from operating import measures
         tool = sqlt.SqlTool(tbv.BusinessViews.base(self))
 
         def figure(**kw):
-            out = tool.call("plx.sql", {"measure": "ledger_posted", "days": 30, **kw}, FULL)
+            made, _entry = measures.statement("ledger_posted", days=30, **kw)
+            out = tool.call("plx.sql", {"sql": made}, FULL)
             self.assertNotIn("error", out, out)
             cols = out["columns"]
             rows = [dict(zip(cols, [v["untrusted_text"] if isinstance(v, dict) else v

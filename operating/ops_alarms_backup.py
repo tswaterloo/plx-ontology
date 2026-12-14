@@ -13,8 +13,10 @@ still pages:
   (``last-run.json``) did not exit 0 (refused, skipped pieces, an error: the reason named),
   its manifest lists skipped pieces, or a piece is not confirmed current within
   ``backup_store_hours`` (26: every store backed up in the last 26 h).
-* ``backup_offbox``: the off-box copy (``deploy/backup/offbox_copy.py``, ``status.json``) is
-  not green or older than ``backup_store_hours``.
+* ``backup_offbox``: the off-box copy (``deploy/backup/offbox_restic.py``): the newest set it
+  holds complete (``held.json``) is older than ``HELD_SET_MAX_HOURS`` or unknown, the running
+  copy stopped reporting progress, the last run failed, or the off-box restore test failed;
+  the line names the held set and its age, the newest local set, and the running copy.
 * ``backup_physical``: the physical backup (``deploy/backup/physical_backup.py``,
   ``status.json``): its hourly guard has not reported within ``backup_store_hours`` or
   reports a problem (no verified base, a gap or a second timeline in the WAL kept, a prune
@@ -24,8 +26,9 @@ still pages:
 * ``backup_physical_restore``: the last restore test of a base failed, had no room, or
   errored, or the newest verified base has no passed restore test ``backup_store_hours``
   after it was taken.
-* ``disk_used:<host>:<mount>`` (critical, never paused): any local filesystem of the box or
-  a Spark over ``host_disk_used_pct`` (85) used; a host whose reading is older than
+* ``disk_used:<host>:<mount>`` (never paused): a box filesystem by the box's one disk rule
+  (``ops_health.box_disk_check``: critical at its floor, a warning above it), a Spark's
+  over ``host_disk_used_pct`` (85) used (critical); a host whose reading is older than
   ``host_disk_reading_hours`` pages as unread. Read from the physical guard's status.
 
 Each reads only the backups' own small JSON files (never content). A missing or unreadable
@@ -41,7 +44,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping, Optional
 
-from .ops_health import Check, _check
+from .ops_health import Check, _check, box_disk_check, mount_floor_bytes
 from .prose_style import some_of
 
 CAPTURE_DIR_ENV = "PLX_CAPTURE_BACKUP_DIR"
@@ -150,31 +153,192 @@ def capture_check(now: datetime, bound: float, environ: Mapping[str, str]) -> li
     return [_check("backup_capture", worst, bound, bool(reasons), "h", "; ".join(reasons))]
 
 
-def offbox_check(now: datetime, bound: float, environ: Mapping[str, str]) -> list[Check]:
+# The off-box restore test (plx-offbox-restore-test.timer, daily 12:30 PM ET, TimeoutStartSec
+# 3 h) writes restore-status.json every run, failed or green: 24 h + 3 h run + 1 h slack = 28 h
+# without a new result is a missing test, never a pass.
+RESTORE_STATUS_MAX_HOURS = 28.0
+# How old the set the copy HOLDS may be (judged at the restore test's own finish time for its
+# verdict, and at now for the copy's line). One copy run carries one set to completion
+# (deploy/backup/offbox_restic.py): sets are made 3:15 AM ET, the copy starts 6:45 AM ET
+# (+3.5 h) and sends what the repository lacks at its egress-budget rate, 439 KiB/s = 1.62
+# GB/h. The heaviest day it is sized for is the measured 12-13 set, ~30 GB new, ~18.5 h: that
+# set is complete ~22 h after it was made and the next one ~24 h later, so the held set is at
+# most 22 + 24 = 46 h old -> 48 h (an ordinary day, ~9 GB, ~5.5 h, peaks at ~33 h). A copy
+# that stopped carrying sets holds an older one every day (72 h, 96 h ...): an alarm.
+HELD_SET_MAX_HOURS = 48.0
+# The running copy records its progress every 10 minutes (PROGRESS_EVERY); three missed
+# records means it stopped reporting. Once uploaded it records "finishing" and publishes and
+# prunes, which may wait for a restore test (its unit's 3 h limit) first: 3.5 h.
+PROGRESS_MAX_HOURS = 0.5
+FINISHING_MAX_HOURS = 3.5
+_SET_STAMP = "%Y%m%dT%H%M%SZ"
+
+
+def _set_time(stamp: Any) -> Optional[datetime]:
+    try:
+        return datetime.strptime(str(stamp), _SET_STAMP).replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def restore_verdict(now: datetime, state: Path) -> tuple[Optional[bool], str]:
+    """(breach, words) of the off-box restore test (``restore-status.json``): a failed test,
+    no result, a result older than ``RESTORE_STATUS_MAX_HOURS`` and a copy whose held set was
+    older than ``HELD_SET_MAX_HOURS`` when tested are breaches; a copy one set behind that
+    restores, inside that bound, is "waiting for the next copy" (no breach)."""
+    try:
+        rt = _read(state / "restore-status.json")
+    except (OSError, ValueError):
+        return True, "no off-box restore test recorded"
+    if not isinstance(rt, dict):
+        return True, "the off-box restore test's status is unreadable"
+    age = _age(now, _parse(rt.get("finished_at")))
+    if rt.get("status") != "green":
+        problems = rt.get("problems") or rt.get("error") or rt.get("status")
+        return True, ("restore test FAILED: "
+                      + (_short(problems) if isinstance(problems, list) else str(problems)))
+    if age is None or age > RESTORE_STATUS_MAX_HOURS:
+        return True, (f"no off-box restore test for {age if age is not None else '?'} h "
+                      f"(bound {RESTORE_STATUS_MAX_HOURS:g} h)")
+    if rt.get("behind"):
+        tested = _parse(rt.get("finished_at"))
+        held = _set_time(rt.get("holds"))
+        lag = None if tested is None or held is None else _age(tested, held)
+        if lag is None or lag > HELD_SET_MAX_HOURS:
+            return True, (f"the off-box copy holds set {rt.get('holds')}, "
+                          f"{lag if lag is not None else '?'} h old when tested (bound "
+                          f"{HELD_SET_MAX_HOURS:g} h): the newest set {rt.get('newest')} "
+                          "is not being copied")
+        return False, (f"restore test: the off-box copy restores (it holds set {rt.get('holds')}); "
+                       f"the newest set {rt.get('newest')} is waiting for the next copy")
+    return False, f"restore test: the off-box copy of set {rt.get('holds')} restores"
+
+
+def offbox_check(now: datetime, bound: float, environ: Mapping[str, str],
+                 root: Optional[Path] = None) -> list[Check]:
+    """``backup_offbox``: what the Spark holds and what is behind, said exactly (the newest
+    complete set off-box and its age, the newest local set, the copy now running and how far
+    it is, the last run's failure) plus the off-box restore test's verdict
+    (``restore_verdict``): either one failing is a breach, and the line says both."""
+    out = _offbox_copy(now, bound, environ, root)
+    state = Path(os.path.expanduser(environ.get(OFFBOX_STATE_ENV) or OFFBOX_STATE))
+    if not state.is_dir():
+        return out
+    breach, said = restore_verdict(now, state)
+    merged = []
+    for check in out:
+        detail = "; ".join(x for x in (check.get("detail") or "", said) if x)
+        was = {"breach": True, "ok": False}.get(check.get("state"))
+        merged.append(_check("backup_offbox", check.get("value"), check.get("target", bound),
+                             True if (was or breach) else (False if was is False else None),
+                             "h", detail))
+    return merged
+
+
+def _et(when: Optional[datetime]) -> str:
+    """A time as the owner reads it (US Eastern), e.g. "12-13 6:51 AM ET"."""
+    if when is None:
+        return "?"
+    try:
+        from zoneinfo import ZoneInfo
+        local = when.astimezone(ZoneInfo("America/New_York"))
+    except (ImportError, KeyError, ValueError):   # no tz database: say UTC, never a wrong local time
+        return when.astimezone(timezone.utc).strftime("%m-%d %H:%M UTC")
+    return local.strftime("%m-%d ") + local.strftime("%I:%M %p").lstrip("0") + " ET"
+
+
+def _newest_local_set(root: Optional[Path]) -> Optional[str]:
+    if root is None:
+        return None
+    try:
+        return max((m.group(1) for n in os.listdir(root / "daily")
+                    if (m := _MANIFEST.match(n))), default=None)
+    except OSError:
+        return None
+
+
+def _gb(n: Any) -> str:
+    return f"{n / 1e9:.1f} GB" if type(n) is int else "? GB"
+
+
+def _offbox_copy(now: datetime, bound: float, environ: Mapping[str, str],
+                 root: Optional[Path] = None) -> list[Check]:
     state = Path(os.path.expanduser(environ.get(OFFBOX_STATE_ENV) or OFFBOX_STATE))
     if not state.is_dir():
         return [_check("backup_offbox", None, bound, None, "h", "off-box copy not set up")]
-    try:
-        status = _read(state / "status.json")
-    except (OSError, ValueError):
-        return [_check("backup_offbox", None, bound, True, "h", "no off-box copy recorded")]
-    age = _age(now, _parse(status.get("finished_at")))
-    if status.get("status") != "green":
+
+    def rec(name: str) -> Optional[dict]:
+        try:
+            got = _read(state / name)
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) else None
+    status, progress, held, tested = (rec("status.json"), rec("progress.json"),
+                                      rec("held.json"), rec("restore-status.json"))
+    if status is None and progress is None:
+        return [_check("backup_offbox", None, HELD_SET_MAX_HOURS, True, "h",
+                       "no off-box copy recorded")]
+    # What the Spark holds: the newest set the copy published complete (held.json), else (a
+    # copy from before held.json was written) the set of a green last run, else the set the
+    # restore test found there.
+    held_set = ((held or {}).get("pg_set")
+                or ((status or {}).get("pg_set") if (status or {}).get("status") == "green" else None)
+                or (tested or {}).get("holds"))
+    held_at = _set_time(held_set)
+    held_age = _age(now, held_at)
+    newest = _newest_local_set(root) or (progress or {}).get("pg_set") or (status or {}).get("pg_set")
+    reasons, breach = [], False
+    if held_set is None:
+        breach = True
+        reasons.append("no complete set is known to be off-box")
+    elif held_age is None or held_age > HELD_SET_MAX_HOURS:
+        breach = True
+        reasons.append(f"BEHIND: the newest complete set off-box is {held_set} (made "
+                       f"{_et(held_at)}, {held_age if held_age is not None else '?'} h old, "
+                       f"bound {HELD_SET_MAX_HOURS:g} h)"
+                       + (f", copied complete {_et(_parse(held.get('completed_at')))}"
+                          if held and held.get("completed_at") else ""))
+    else:
+        reasons.append(f"off-box holds set {held_set} ({held_age} h old)")
+    if newest and held_set and newest > held_set:
+        reasons.append(f"newest local set {newest} (made {_et(_set_time(newest))}) is not "
+                       "off-box yet")
+    finished = _parse((status or {}).get("finished_at"))
+    started = _parse((progress or {}).get("started_at"))
+    if progress and progress.get("status") in ("running", "finishing") and started and (
+            finished is None or started > finished):
+        updated = _parse(progress.get("updated_at"))
+        quiet = _age(now, updated)
+        done, total = progress.get("bytes_processed"), progress.get("source_bytes")
+        share = (f" ({100 * done / total:.0f}%)" if type(done) is int and type(total) is int
+                 and total > 0 else "")
+        finishing = progress.get("status") == "finishing"
+        reasons.append(f"copying set {progress.get('pg_set')} since {_et(started)}: "
+                       f"{_gb(done) if done is not None else '0.0 GB'} of {_gb(total)} read{share}"
+                       + (", uploaded, publishing" if finishing else ""))
+        if quiet is None or quiet > (FINISHING_MAX_HOURS if finishing else PROGRESS_MAX_HOURS):
+            breach = True
+            reasons.append(f"the copy stopped reporting progress {quiet if quiet is not None else '?'}"
+                           f" h ago (last {_et(updated)})")
+    elif status is not None and status.get("status") not in ("green", "seeding"):
+        breach = True
         problems = status.get("problems") or status.get("error") or status.get("status")
-        return [_check("backup_offbox", age, bound, True, "h",
-                       f"last off-box copy not green: {_short(problems) if isinstance(problems, list) else problems}")]
-    if age is None or age > bound:
-        return [_check("backup_offbox", age, bound, True, "h",
-                       f"newest off-box copy is {age if age is not None else '?'} h old"
-                       f" (to {status.get('host')})")]
-    return [_check("backup_offbox", age, bound, False, "h", "")]
+        reasons.append(f"last off-box copy of set {status.get('pg_set')} FAILED at "
+                       f"{_et(finished)}: "
+                       + (_short(problems) if isinstance(problems, list) else str(problems)))
+    elif status is not None and status.get("status") == "seeding":
+        reasons.append(f"last run stopped at its time limit {_et(finished)} with set "
+                       f"{status.get('pg_set')} part-sent ({_gb(status.get('bytes_processed'))} "
+                       f"of {_gb(status.get('source_bytes'))} read); the next run resumes")
+    return [_check("backup_offbox", held_age, HELD_SET_MAX_HOURS, breach, "h",
+                   "; ".join(reasons))]
 
 
 def backup_store_checks(now: datetime, t: Mapping[str, float], root: Optional[Path],
                         environ: Mapping[str, str] = os.environ) -> list[Check]:
     bound = float(t.get("backup_store_hours", 26))
     return (set_partial_check(root) + capture_check(now, bound, environ)
-            + offbox_check(now, bound, environ))
+            + offbox_check(now, bound, environ, root))
 
 
 def physical_checks(now: datetime, t: Mapping[str, float],
@@ -269,9 +433,10 @@ def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> 
             c["level"] = "critical"
             found.append(c)
             continue
-        # Early 75% warning tier applies to the primary box; backup Sparks intentionally
-        # fill up to the 85% retention pruning line (physical_backup.py).
-        apply_warn = host == "box"
+        # The box: its one disk rule against each mount's floor (ops_health.box_disk_check).
+        # Backup Sparks intentionally fill up to the 85% retention pruning line
+        # (physical_backup.py), so there the percentage is the line.
+        on_box = host == "box"
         for m in reading.get("mounts") or []:
             pct = m.get("used_pct")
             mount = m.get("mount")
@@ -279,12 +444,28 @@ def _disks(status: Mapping[str, Any], now: datetime, t: Mapping[str, float]) -> 
             if pct is None:
                 c = _check(f"{DISK_PREFIX}{host}:{mount}", None, limit, None, "%", "")
                 c["tier"] = "unknown"
+            elif on_box and m.get("avail") is not None and isinstance(m.get("size"), int) \
+                    and m["size"] > 0 and mount_floor_bytes(str(mount)) >= m["size"]:
+                # a floor at or above the disk's whole size is no line any job stops at: the
+                # mount has no floor of its own (12-13: /boot, 881 MiB, read against the root
+                # disk's 10 GiB paged critical at 25% used). Said as that, never as full.
+                c = _check(f"{DISK_PREFIX}{host}:{mount}", float(pct), limit, True, "%",
+                           f"{host} {mount} {pct:g}% used, {avail_gb:.1f} GB free: no disk floor "
+                           f"fits it (the {mount_floor_bytes(str(mount)) / 1024 ** 3:g} GiB it "
+                           f"inherits is above its {m['size'] / 1e9:.1f} GB size); give it its "
+                           f"own line in operating/disk_floor.py")
+                c["level"] = "warning"
+                c["tier"] = "warn"
+            elif on_box and m.get("avail") is not None:
+                c = box_disk_check(f"{DISK_PREFIX}{host}:{mount}", str(mount), float(pct),
+                                   int(m["avail"]), t)
+                c["detail"] = f"{host} {c['detail']}"
             elif pct >= limit:
                 c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, limit, True, "%",
                            f"{host} {mount} {pct}% used, {avail_gb:.0f} GB free")
                 c["level"] = "critical"
                 c["tier"] = "critical"
-            elif apply_warn and pct >= warn:
+            elif on_box and pct >= warn:
                 c = _check(f"{DISK_PREFIX}{host}:{mount}", pct, warn, True, "%",
                            f"{host} {mount} {pct}% used (warning >= {warn:g}%), {avail_gb:.0f} GB free")
                 c["level"] = "warning"

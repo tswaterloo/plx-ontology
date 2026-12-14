@@ -172,7 +172,7 @@ class MultimodalImageViewingTests(unittest.TestCase):
         self.assertEqual(got["error"]["code"], "unreadable")
         self.assertNotIn("_image_block", got)
 
-    def test_acl_and_people_exclusion_fail_closed_for_images(self):
+    def test_acl_fails_closed_and_a_person_named_withholds_no_image(self):
         photo = _jpeg_bytes(200, 200)
         self.b.prepared_mail_attachment = lambda r, c: (
             ("product.jpg", photo, None) if r.key == self.owner.key and c == MAIL_ATT else None
@@ -183,26 +183,26 @@ class MultimodalImageViewingTests(unittest.TestCase):
             self.assertEqual(denied["error"]["code"], "not_readable")
             self.assertNotIn("_image_block", denied)
 
-            # 2. Excluded person in filename (even glued to .jpg extension) -> egress_withheld
+            # 2. Excluded person in the file name: the reader sees the image (owner 2026-11-21)
             self.b.prepared_mail_attachment = lambda r, c: (
                 (f"photo_from_{EXCLUDED[0]}.jpg", photo, None)
                 if r.key == self.owner.key and c == MAIL_ATT else None
             )
             by_name = drt.call(self.b, self.owner, {"citation": MAIL_ATT})
-            self.assertEqual(by_name["error"]["code"], "egress_withheld")
-            self.assertNotIn("_image_block", by_name)
+            self.assertNotIn("error", by_name, by_name)
+            self.assertIn("_image_block", by_name)
 
-            # 3. Excluded person in embedded PNG text metadata -> egress_withheld, no image block
+            # 3. Excluded person in embedded PNG text metadata: the same
             meta_png = _png_bytes(160, 120, meta={"Author": EXCLUDED[0]})
             self.b.prepared_mail_attachment = lambda r, c: (
                 ("clean-name.png", meta_png, None)
                 if r.key == self.owner.key and c == MAIL_ATT else None
             )
             by_meta = drt.call(self.b, self.owner, {"citation": MAIL_ATT})
-            self.assertEqual(by_meta["error"]["code"], "egress_withheld")
-            self.assertNotIn("_image_block", by_meta)
+            self.assertNotIn("error", by_meta, by_meta)
+            self.assertIn("_image_block", by_meta)
 
-        # 4. Excluded person in OCR text -> egress_withheld, no image block
+        # 4. Excluded person in OCR text: read, the text given
         ocr_photo = _jpeg_bytes(210, 210)
         self.b.prepared_mail_attachment = lambda r, c: (
             ("clean.jpg", ocr_photo, None) if r.key == self.owner.key and c == MAIL_ATT else None
@@ -212,15 +212,15 @@ class MultimodalImageViewingTests(unittest.TestCase):
             return_value=doc_read.Reading("image", f"Contact {EXCLUDED[0]}", parts=1, ocr_pages=1),
         ):
             by_ocr = drt.call(self.b, self.owner, {"citation": MAIL_ATT})
-        self.assertEqual(by_ocr["error"]["code"], "egress_withheld")
-        self.assertNotIn("_image_block", by_ocr)
+        self.assertNotIn("error", by_ocr, by_ocr)
+        self.assertIn(EXCLUDED[0], json.dumps(by_ocr))
 
-        # 5. Exclusion guard unavailable -> not_ready, no image block
+        # 5. Exclusion guard unavailable: the list decides nothing about an image
         self.guard = PeopleExclusion(unavailable="excluded_people_oids_absent")
         with mock.patch.object(doc_read, "read", side_effect=doc_read.Unread("OCR found no words in it.")):
             no_guard = drt.call(self.b, self.owner, {"citation": MAIL_ATT})
-        self.assertEqual(no_guard["error"]["code"], "not_ready")
-        self.assertNotIn("_image_block", no_guard)
+        self.assertNotIn("error", no_guard, no_guard)
+        self.assertIn("_image_block", no_guard)
 
     def test_serve_gate_answer_local_emits_mcp_image_block_without_base64_in_json_text(self):
         photo = _jpeg_bytes(240, 180)

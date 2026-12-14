@@ -6,7 +6,7 @@ size cap); the file kinds' own writers stay there. Evidence: isolated-fixture.""
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping, Optional, Sequence
 
 from operating import instruct_files as files
 
@@ -16,7 +16,7 @@ def _clean_words(text: str) -> str:
     return files._XML_ILLEGAL_RE.sub("", files._no_em_dash(without_doubt_marks(files.mask_served(str(text)))))
 
 
-def _md_parts(segment: str, cap: int, title: str = ""
+def _md_parts(segment: str, cap: Optional[int], title: str = ""
               ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """A Markdown stretch as (tables, notes): each table a section (its heading its title,
     the lines above it its note), every other line a note (a heading a bold note)."""
@@ -55,7 +55,7 @@ def _md_parts(segment: str, cap: int, title: str = ""
         header, body = rows[first_multi], rows[first_multi + 1:end]
         sections.append(rm.section_from_text(
             str(sec.get("name") or ""), str(title), " ".join(note_lines + tail),
-            [dr.plain(str(h)).strip() for h in header], body, totals=True))
+            [dr.plain(str(h)).strip() for h in header], body))
     return sections, notes
 
 
@@ -71,15 +71,14 @@ def _statement_section(t: Mapping[str, Any]) -> dict[str, Any]:
     else:
         lines = [ln for ln in str(t.get("lines") or "").split("\n") if ln.strip()]
         cells = [files._parse_pipe_row(_clean_words(ln)) for ln in lines]
-        sec = rm.section_from_text("", "", "", cells[0] if cells else [], cells[1:],
-                                   totals=True)
+        sec = rm.section_from_text("", "", "", cells[0] if cells else [], cells[1:])
     sec["title"] = _clean_words(t.get("title") or "")
     if t.get("partial"):
         sec["note"] = (str(sec.get("note") or "") + " " + files.PARTIAL_NOTE).strip()
     return sec
 
 
-def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = files.MAX_ROWS,
+def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: Optional[int] = None,
          tables: Sequence[Mapping[str, Any]] = (),
          citations: Sequence[Mapping[str, Any]] = (),
          structured_sheets: Sequence[Mapping[str, Any]] = (), *, title: str = "",
@@ -149,7 +148,7 @@ def book(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = file
                     clean=_clean_words)
 
 
-def _xlsx(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = files.MAX_ROWS,
+def _xlsx(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: Optional[int] = None,
           tables: Sequence[Mapping[str, Any]] = (),
           citations: Sequence[Mapping[str, Any]] = (),
           structured_sheets: Sequence[Mapping[str, Any]] = (), *, title: str = "",
@@ -342,8 +341,7 @@ def cleaned_inputs(sheets: Sequence[Any], figures: Sequence[Any], clean_text: An
                "subtitle": clean_text(sh.get("subtitle"), 500),
                "headers": [clean_text(h, 200) for h in (sh.get("headers") or ())],
                "rows": [[cell(c) for c in r] for r in (sh.get("rows") or ())
-                        if isinstance(r, (list, tuple))],
-               "totals": bool(sh.get("totals", True))}
+                        if isinstance(r, (list, tuple))]}
         if isinstance(sh.get("columns"), list):
             one["columns"] = [{k: (clean_text(v, 200) if isinstance(v, str) else v)
                                for k, v in c.items()

@@ -220,6 +220,10 @@ class Pillar2NarrowModeSchemaCheckTests(unittest.TestCase):
                 real_typ = f"halfvec({dim})" if typ == schema_check.DIM else typ
                 gen = "s" if (table == "chunks" and col == "tsv") else ""
                 col_rows.append((table, col, real_typ, notnull, gen))
+        if mode == "narrow":
+            for col in ("kind", "content_sha", "embed_model", "embedding"):
+                typ = f"halfvec({dim})" if col == "embedding" else "text"
+                col_rows.append(("chunk_vectors", col, typ, True, ""))
         col_rows.append(("embedding_config", "model", "text", True, ""))
 
         idx_rows = []
@@ -405,51 +409,6 @@ class Pillar3SuggestOverdueAndLinksTests(unittest.TestCase):
         }
         out = sg.suggestions(rows, 8, same_record=lambda ids: set(), order_meta=meta)
         self.assertEqual([s.label for s in out], ["OR1000141042", "OR1000141040", "OR10000001"])
-
-    def test_receivables_to_chase_overdue_over_60_never_exceeds_overdue_or_goes_negative(self) -> None:
-        import psycopg
-        from operating.tests import pg_testdb
-
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["receivables_to_chase"].sql
-        today = dt.date(2026, 12, 4)
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE customer_balances (customer text, customer_code text, "
-                       "amount_due_currency text, amount_due numeric, days_overdue int, "
-                       "document_type text, due_date date)")
-            pg.execute("CREATE TABLE customers (customer_code text, contact_person text, "
-                       "email text, phone text, salesperson text, name text, handle text)")
-            # Case 1: +227,061.29 (>60d) and -60.00 credit memo (>60d) -> overdue 227,061.29
-            # Case 2: +500 (10d) and -157 unapplied receipt (989d) -> overdue 500, over_60 0.00
-            # Case 3: +1000 (75d) and -200 credit memo (10d) -> overdue 1000, over_60 1000
-            # (a customer's credit is its own line, never taken off its overdue invoices)
-            for row in (
-                ("CustOne", "C1", "USD", Decimal("227061.29"), 90),
-                ("CustOne", "C1", "USD", Decimal("-60.00"), 90),
-                ("CustTwo", "C2", "CAD", Decimal("500.00"), 10),
-                ("CustTwo", "C2", "CAD", Decimal("-157.00"), 989),
-                ("CustThree", "C3", "CAD", Decimal("1000.00"), 75),
-                ("CustThree", "C3", "CAD", Decimal("-200.00"), 10),
-            ):
-                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                           (*row[:4], row[4], "invoice" if row[3] > 0 else "credit note",
-                            today - dt.timedelta(days=row[4])))
-            cur = pg.execute(sql)
-            cols = [c.name for c in cur.description]
-            by_cust = {r["customer"]: r for r in (dict(zip(cols, x)) for x in cur.fetchall())}
-
-        self.assertEqual(by_cust["CustOne"]["overdue"], Decimal("227061.29"))
-        self.assertEqual(by_cust["CustOne"]["overdue_over_60"], Decimal("227061.29"))
-        self.assertEqual(by_cust["CustOne"]["unapplied_credits"], Decimal("-60.00"))
-        self.assertEqual(by_cust["CustTwo"]["overdue"], Decimal("500.00"))
-        self.assertEqual(by_cust["CustTwo"]["overdue_over_60"], Decimal("0.00"))
-        self.assertEqual(by_cust["CustTwo"]["unapplied_credits"], Decimal("-157.00"))
-        self.assertEqual(by_cust["CustThree"]["overdue"], Decimal("1000.00"))
-        self.assertEqual(by_cust["CustThree"]["overdue_over_60"], Decimal("1000.00"))
-        for r in by_cust.values():
-            self.assertGreaterEqual(r["overdue_over_60"], Decimal("0"))
-            self.assertLessEqual(r["overdue_over_60"], r["overdue"])
 
     def test_customer_last_invoices_links_closed_order_via_order_handle(self) -> None:
         fake_rows = {

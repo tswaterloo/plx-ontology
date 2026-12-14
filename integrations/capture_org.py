@@ -9,7 +9,12 @@ the mail application ``MICROSOFT_GRAPH`` by default, which holds ``User.Read.All
   userPrincipalName,mail,jobTitle,department,officeLocation,employeeType&$top=999``, every
   page (the listing the mail capture's directory scope also reads);
 * ``graph.user_manager`` ``GET /users/{oid}/manager?$select=id`` once per kept user (a
-  404 is "no manager"; any other failure leaves that user's manager unread).
+  404 is "no manager"; any other failure leaves that user's manager unread, its cause
+  in the row's ``manager_read_error`` and the report's ``managers_unread_by``).
+
+Every GET goes through the guarded client's bounded retry (429/502/503/504 and transport
+failures, ``Retry-After`` honoured): on 2026-12-08 one transient failure of one of 166
+manager reads left the run partial and the unit failed, with no cause recorded.
 
 Kept users: members (no guests) with a mail address whose object id and addresses the
 people exclusion decides are not an excluded person's, and whom the mail capture's HR /
@@ -57,7 +62,8 @@ from .capture_mail_scope import assert_outside_git
 from .capture_mail_standing import graph_block
 from .capture_store import (CaptureError, CaptureStore, CapturedRecord, SourceKind, keep_store_dir_mode,
                             register_source_kind)
-from .live_source_guard import LiveSourceAudience, SourceUnavailable
+from .live_source_guard import (BoundedBackoff, LiveSourceAudience, SourceUnavailable,
+                                failure_diagnostics)
 
 STORE_DIR, DB_FILE, ORG_KIND_NAME = "org-capture", "capture.db", "org_user"
 LINEAGE = "mail"
@@ -71,6 +77,7 @@ USER_SELECT = ("id,userType,accountEnabled,displayName,userPrincipalName,mail,jo
                "department,officeLocation,employeeType,proxyAddresses")
 MAX_PAGES, MAX_ITEMS = 50, 5000
 WORKERS = 4
+RETRY_BUDGET_SECONDS = 60   # the bounded GET retry's total wait per call (as the mail capture)
 MAX_TEXT = 200
 MANAGER_STATES = ("listed", "none", "withheld", "unread")
 
@@ -108,11 +115,14 @@ def _addresses(user: Mapping[str, Any]) -> list[str]:
     return sorted({a.strip().lower() for a in out if isinstance(a, str) and "@" in a})
 
 
-def user_row(user: Mapping[str, Any], manager: str | None, state: str) -> dict[str, Any]:
-    """One kept user's row (no proxy addresses: the Person keeps the mail capture's)."""
+def user_row(user: Mapping[str, Any], manager: str | None, state: str,
+             read_error: str | None = None) -> dict[str, Any]:
+    """One kept user's row (no proxy addresses: the Person keeps the mail capture's);
+    ``read_error``: why an ``unread`` manager was not read (a failure token)."""
     if state not in MANAGER_STATES:
         raise ValueError("manager_state")
-    return {"object_id": _oid(user.get("id")),
+    error = {"manager_read_error": read_error} if state == "unread" else {}
+    return {**error, "object_id": _oid(user.get("id")),
             "upn": (_text(user.get("userPrincipalName")) or "").lower() or None,
             "display_name": _text(user.get("displayName")),
             "job_title": _text(user.get("jobTitle")),
@@ -146,7 +156,8 @@ class OrgCapture:
                                  "users_excluded", "users_denied", "users_kept",
                                  "managers_listed", "managers_none", "managers_withheld",
                                  "managers_unread", "versions_new")}
-        report: dict[str, Any] = {"counts": counts, "blocked_upstream": [], "reasons": []}
+        report: dict[str, Any] = {"counts": counts, "blocked_upstream": [], "reasons": [],
+                                  "managers_unread_by": {}}
         try:
             self.people.require()        # no I/O: refuse before any request
             self.people.bind(self.api)
@@ -200,27 +211,33 @@ class OrgCapture:
             kept[oid] = user
         counts["users_kept"] = len(kept)
 
-        def manager(oid: str) -> tuple[str | None, str]:
+        def manager(oid: str) -> tuple[str | None, str, str | None]:
             try:
                 found = self.api.get_json(grammar.url("graph.user_manager", {"$select": "id"},
                                                       user=oid))
             except SourceUnavailable as exc:
-                return None, ("none" if getattr(exc, "http_status", None) == 404 else "unread")
+                if getattr(exc, "http_status", None) == 404:
+                    return None, "none", None
+                return None, "unread", _failure_token(exc)
             boss = str((found or {}).get("id") or "").strip().lower()
             if not boss:
-                return None, "none"
+                return None, "none", None
             # only a kept user of this listing: anyone else (excluded, undecided, denied,
             # guest, unlisted) is withheld, never named
-            return (boss, "listed") if boss in kept and boss != oid else (None, "withheld")
+            return ((boss, "listed", None) if boss in kept and boss != oid
+                    else (None, "withheld", None))
 
         order = sorted(kept)
         with ThreadPoolExecutor(max_workers=self.workers) as pool:
             found = dict(zip(order, pool.map(manager, order)))
         records = []
         for oid in order:
-            boss, state = found[oid]
+            boss, state, error = found[oid]
             counts["managers_" + state] += 1
-            row = user_row(kept[oid], boss, state)
+            if error is not None:
+                by = report["managers_unread_by"]
+                by[error] = by.get(error, 0) + 1
+            row = user_row(kept[oid], boss, state, error)
             digest = sha256(json.dumps(row, sort_keys=True).encode("utf-8")).hexdigest()
             records.append(CapturedRecord((oid,), {"row": row, "meta": {
                 "source_api": "graph.users", "manager_api": "graph.user_manager"}},
@@ -236,6 +253,15 @@ class OrgCapture:
         report["reasons"] = sorted(reasons)
         report["status"] = "complete" if not reasons else "incomplete"
         return report
+
+
+def _failure_token(exc: BaseException) -> str:
+    """One token for a failed read: ``http_<status>`` or the guard's detail token (never a
+    message, URL or id)."""
+    diagnostics = failure_diagnostics(exc)
+    if diagnostics["http_status"] is not None:
+        return f"http_{diagnostics['http_status']}"
+    return str(diagnostics["detail"] or diagnostics["error_class"])
 
 
 def current_rows(path: str | Path) -> dict[str, dict[str, Any]]:
@@ -282,7 +308,8 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     audience = LiveSourceAudience.from_file(args.live_audience)
     store = open_store(args.state_dir, audience)
     try:
-        api, transport = build_graph(env, sender=sender)
+        api, transport = build_graph(env, sender=sender, retry=BoundedBackoff(
+            budget_seconds=RETRY_BUDGET_SECONDS))
         result = OrgCapture(store, api, workers=args.workers).run()
         actor = Actor(audience.tenant, frozenset({args.principal}), "restricted")
         withheld = Actor(audience.tenant, frozenset({args.withheld_principal}), "restricted")
@@ -306,6 +333,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
                   "graph_permissions_required": list(GRAPH_PERMISSIONS),
                   "status": result["status"], "reasons": result["reasons"],
                   "blocked_upstream": result["blocked_upstream"], "counts": result["counts"],
+                  "managers_unread_by": result.get("managers_unread_by") or {},
                   "capture_actor_rows": visible(actor), "withheld_actor_rows": visible(withheld),
                   "gets_sent": transport.gets_sent,
                   "operations_read": sorted(transport.operations_read)}

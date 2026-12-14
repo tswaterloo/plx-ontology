@@ -154,10 +154,11 @@ class LivePgEnrichment(unittest.TestCase):
                         ("v", "sharepoint", "sharepoint_edit", date(2026, 11, 24), 3),
                         ("w", "teams", "teams_sent", date(2026, 11, 25), 5),
                     ])
-                if "to_regclass('assist.matters')" in sql:
-                    return FakeCur([(True,)])
-                if "FROM assist.matters" in sql:
-                    return FakeCur([("v", 6, 11), ("w", 2, 3)])
+                if "FROM assist.matter_items" in sql:
+                    return FakeCur([("v", "task", "", 6), ("w", "task", "", 2)])
+                if "FROM assist.person_closed" in sql:
+                    return FakeCur([("v", date(2026, 11, 25), "owner_acted", 11),
+                                    ("w", date(2026, 11, 24), "answered", 3)])
                 if "to_regclass('biz.meetings')" in sql:
                     return FakeCur([(True,)])
                 if "FROM biz.meetings" in sql:

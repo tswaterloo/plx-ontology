@@ -22,14 +22,20 @@ Permissions are the door's: every statement is read as ``plx.sql`` reads a state
 check, ceiling, scoped transaction and withheld counts), so a record or link the reader may
 not read is not in the result. No bound is placed on the walk: the ids of a frontier go to
 Postgres in batches (``BATCH``: the size of one statement, not a limit), every batch is read,
-and a hub (a supplier's thousands of purchase orders) is walked when the read asks for it."""
+and a hub (a supplier's thousands of purchase orders) is walked when the read asks for it.
+
+The raw relational records (``Rel*``: one per row of a source system's relation) and their
+declared foreign-key links are read from the source systems' own rows through the same door
+(``operating.rel_rows``: the reader's raw views), never from their mirror rows in
+``records`` / ``record_links``; a start by number finds the records ``records`` holds (a raw
+row is reached by its links or its handle)."""
 from __future__ import annotations
 
 import json
 import time
 from typing import Any, Mapping, Sequence
 
-from operating import result_profile
+from operating import rel_rows, result_profile
 from operating.ontology_tools_identity import ToolError
 from operating.pg import generic_views as gv
 from operating.pg.sql_views import _literal
@@ -50,6 +56,9 @@ COLUMNS = ["hop", "direction", "link_type", "tier", "via", "type", "handle", "la
 FACT_KINDS = frozenset(gv.NUMERIC_KINDS) | frozenset(gv.DATE_KINDS) | {"enum", "boolean",
                                                                         "identifier"}
 VIEWS = ["records", "record_links"]
+# the Rel* records and links read from the raw rows (``rel_rows``); False only in the
+# rehearsal's baseline arm (``tools/rel_rows_rehearsal.py``), never in product
+RAW_ROWS = True
 
 
 def _ids(ids: Sequence[str]) -> str:
@@ -66,6 +75,15 @@ def _like(text: str) -> str:
     return _literal(_pattern(text))
 
 
+def _rid(ref: tuple[Any, str]) -> str | None:
+    """The record id of a Rel* row (``rel_rows`` binding, raw ``_key``)."""
+    from ontology.project import object_id_of
+    try:
+        return object_id_of(ref[0].type, ref[0].id, json.loads(ref[1]))
+    except (TypeError, ValueError):
+        return None
+
+
 def _batches(ids: Sequence[str]) -> list[list[str]]:
     return [list(ids[i:i + BATCH]) for i in range(0, len(ids), BATCH)]
 
@@ -77,6 +95,54 @@ class _Walk:
     def __init__(self, tool: Any, conn: Any, scope: Any, actor: Any) -> None:
         self.tool, self.conn, self.scope, self.actor = tool, conn, scope, actor
         self.reads: list[dict[str, Any]] = []
+        self.raw = rel_rows.Hops(self.read, self.refused, self.entries,
+                                 columns=self.columns) if RAW_ROWS else None
+        self._entries: dict[str, dict[str, Any] | None] = {}
+        self._seen: dict[str, dict[str, Any]] = {}     # records read this walk, by id
+        self._read_ids: set[str] = set()               # ids asked of records this walk
+
+    def refused(self, views: Sequence[str]) -> dict[str, str]:
+        """The raw views of ``views`` this reader may not read, with why (the door
+        ``plx.sql`` reads them by: a statement naming one would be refused whole)."""
+        from operating.pg import raw_sources
+        try:
+            known = self.tool._raw_catalog(self.conn)
+        except raw_sources.SyncError as exc:
+            # said in the chain's note (``rel_rows.Hops.withheld``), never an empty chain
+            return {v: f"the source copies cannot be read ({exc})" for v in views}
+        out = {v: "not copied from its source" for v in views if v not in known}
+        wanted = {v: known[v] for v in views if v in known}
+        if wanted:
+            door = self.tool._raw_door(self.actor, known)
+            _settings, refused = raw_sources.reader_settings(door, wanted,
+                                                             self.tool.raw_state_dirs)
+            out.update(refused)
+        return out
+
+    def columns(self, view: str) -> list[str] | None:
+        """The columns the copy of the source view ``view`` holds (the raw catalog), None
+        when it cannot be read (the whole row is read then)."""
+        from operating.pg import raw_sources
+        try:
+            known = self.tool._raw_catalog(self.conn)
+        except raw_sources.SyncError:
+            return None
+        entry = known.get(view)
+        return list(entry["columns"]) if entry else None
+
+    def entries(self, types: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """``record_types``' rows of ``types`` (fields and kinds: the facts; label and date
+        fields: a raw row's label and day), each read once per walk."""
+        todo = sorted(set(types) - set(self._entries))
+        if todo:
+            for t in todo:   # a type the catalog holds no row of is asked once
+                self._entries[t] = None
+            for r in self.read("SELECT type, fields, kinds, label_fields, date_fields FROM "
+                               f"record_types WHERE type = ANY({_ids(todo)})", "chain.catalog"):
+                self._entries[r["type"]] = {
+                    **r, **{k: _obj(r[k]) if isinstance(r[k], str) else r[k]
+                            for k in ("label_fields", "date_fields")}}
+        return {t: e for t in types if (e := self._entries.get(t)) is not None}
 
     def read(self, sql: str, step: str = "chain.read") -> list[dict[str, Any]]:
         from operating.call_phases import phase
@@ -95,6 +161,12 @@ class _Walk:
         """The records the handle or number names (``records``), else the records the links
         name by that handle (a record the store holds no row of)."""
         kind = f" AND type = {_literal(type_)}" if type_ else ""
+        if self.raw is not None and "://" in key:
+            ref = self.raw.cat.ref_of_handle(key)
+            if ref is not None:
+                rid = _rid(ref)
+                got = self.raw.records([rid], reach=True) if rid else {}
+                return [r for r in got.values() if not type_ or r["type"] == type_]
         # Keep handle equality and label ILIKE in separate index-friendly predicates:
         # combining them with OR across the guarded records view prevents B-tree handle
         # lookups and triggers 60s+ scans on large record tables.
@@ -123,6 +195,10 @@ class _Walk:
                         "SELECT record_id, type, handle, label, record_date, system, fields "
                         f"FROM records WHERE handle = ANY({_ids(chunk)}) AND label ILIKE "
                         f"{_like(key)}{kind}", "chain.starts")
+        if self.raw is not None:
+            # the Rel* types whose mirror rows go (``rel_rows``): never a start, before or after
+            rel = self.raw.cat.removable()
+            found = [r for r in found if r["type"] not in rel]
         if found:
             return found
         out: dict[str, dict[str, Any]] = {}
@@ -138,31 +214,60 @@ class _Walk:
     # -- one hop -------------------------------------------------------------------------
 
     def edges(self, ids: Sequence[str]) -> list[dict[str, Any]]:
+        """Every link of ``ids`` both ways: the stored links (``record_links``) and the
+        Rel* links read from the raw rows (``rel_rows``: their link types are never read
+        from ``record_links``)."""
         out: list[dict[str, Any]] = []
-        for chunk in _batches(ids):
+        # a removable Rel* record's links are all computed (``rel_rows.Catalog.removable``:
+        # no stored link type ends at its type): no stored read for it; a stored link of a
+        # computed type (its mirror rows, until they go) is never shown
+        gone = self.raw.cat.removable() if self.raw is not None else frozenset()
+        computed = self.raw.cat.link_types if self.raw is not None else frozenset()
+        stored = [i for i in ids if str(i).split(":", 1)[0] not in gone]
+        for chunk in _batches(stored):
             literal = _ids(chunk)
-            out += self.read(
+            out += [e for e in self.read(
                 "SELECT handle, link_type, tier, from_id, from_type, from_handle, to_id, "
                 f"to_type, to_handle FROM record_links WHERE from_id = ANY({literal}) "
                 "UNION ALL SELECT handle, link_type, tier, from_id, from_type, from_handle, "
                 f"to_id, to_type, to_handle FROM record_links WHERE to_id = ANY({literal})")
+                if e["link_type"] not in computed]
+        if self.raw is not None:
+            for chunk in _batches(list(ids)):
+                out += self.raw.edges(chunk, self.business)
         return out
 
+    def business(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """The records of ``ids`` this reader's ``records`` shows (a computed link's
+        business end), with their handles."""
+        return self._records(ids, "chain.link_ends")
+
     def details(self, ids: Sequence[str]) -> dict[str, dict[str, Any]]:
+        """The records of ``ids`` this reader reads: a Rel* record from its raw row
+        (``rel_rows``), any other from ``records``."""
         out: dict[str, dict[str, Any]] = {}
-        for chunk in _batches(ids):
+        raw = [i for i in ids if self.raw is not None and self.raw.cat.ref(i) is not None]
+        if raw:
+            out.update(self.raw.records(raw))
+        out.update(self._records([i for i in ids if i not in set(raw)], "chain.details"))
+        return out
+
+    def _records(self, ids: Sequence[str], step: str) -> dict[str, dict[str, Any]]:
+        """The records of ``ids`` this reader's ``records`` shows, each read once a walk (a
+        link's business end read for the link is its detail too)."""
+        todo = [i for i in dict.fromkeys(ids) if i not in self._read_ids]
+        for chunk in _batches(todo):
             for r in self.read(
                     "SELECT record_id, type, handle, label, record_date, system, fields "
-                    f"FROM records WHERE record_id = ANY({_ids(chunk)})", "chain.details"):
-                out[r["record_id"]] = r
-        return out
+                    f"FROM records WHERE record_id = ANY({_ids(chunk)})", step):
+                self._seen[r["record_id"]] = r
+            self._read_ids.update(chunk)
+        return {i: self._seen[i] for i in ids if i in self._seen}
 
     def catalog(self, types: Sequence[str]) -> dict[str, dict[str, Any]]:
         if not types:
             return {}
-        rows = self.read("SELECT type, fields, kinds FROM record_types WHERE type = ANY("
-                         f"{_ids(sorted(types))})", "chain.catalog")
-        return {r["type"]: r for r in rows}
+        return self.entries(sorted(types))
 
 
 def _obj(value: Any) -> Any:
@@ -353,6 +458,11 @@ def walk(tool: Any, conn: Any, scope: Any, actor: Any, args: Mapping[str, Any]
                    "holds the link, in = the far record holds it; facts = the type's "
                    "declared amounts, quantities, dates and states; known false = a record "
                    "this reader's records view shows no row of (the link names it)"}
+    if w.raw is not None and w.raw.withheld:
+        # said, never silent: the source tables this reader's door does not open
+        note = ((note + "; ") if note else "") + (
+            "rows of " + ", ".join(sorted(w.raw.withheld)) + " are not this reader's to "
+            "read: their records and links are not shown")
     if note:
         out["note"] = (out.get("note", "") + " " + note).strip()
     return out

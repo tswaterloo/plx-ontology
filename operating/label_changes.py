@@ -349,7 +349,7 @@ def label_changes(st: Any, as_of: date, *, gap: Callable, cites: Callable, resul
         at = _instant(row["created_at"]["value"])
         key = chat
         thread_ok.setdefault(key, True)
-        if not people.identity_clear(sender):
+        if not people.participant_clear(sender):
             thread_ok[key] = False
         thread_aud[key].add(chat)
         threads[key].append((at, oid, sender, pt._own(row["_text"]["value"]), "teams", ""))

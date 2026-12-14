@@ -151,6 +151,7 @@ from ontology import mentions as mn
 from ontology.json_contract import validate
 from operating import audience_names as _audience_names
 from operating import ontology_tools as ot
+from operating.call_phases import document_phase
 from operating import ontology_tools_policy
 from operating.capture_age import MAX_CAPTURE_AGE, capture_decides
 from operating.cases import CitationUnresolvable
@@ -740,7 +741,9 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
             self.label_reserve = LABEL_RESERVE_BYTES
             if warm:
                 warm_sharepoint(self.sharepoint_capture_dir)
-        self._sharepoint_store: Any = None
+        # A search leg can run on a different thread from the next call or
+        # from session teardown. No two such reads share a SQLite connection.
+        self._sharepoint_readers = threading.local()
         # The store a documents search's SharePoint lookup reads on its own thread, beside
         # the projected search (``_search_ahead``); handed back to the call's thread after.
         self._lookup_store: Any = None
@@ -759,10 +762,13 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
         self._lookup: _IdentifierLookup | None = None
 
     def close(self) -> None:
-        for opened in (self._sharepoint_store, self._lookup_store):
-            if opened is not None:
-                opened.close()
-        self._sharepoint_store = self._lookup_store = None
+        # Drop this generation's references. A leg still holding a reader can
+        # finish before its connection closes, even if the session has ended.
+        self._sharepoint_readers = threading.local()
+        self.__dict__.get("_grant_stamps_kept", {}).pop("sharepoint", None)
+        if self._lookup_store is not None:
+            self._lookup_store.close()
+            self._lookup_store = None
         self._lookup = None
         super().close()
 
@@ -989,7 +995,8 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
             # thread below rather than queue behind them.
             if ahead is not None and not ahead.cancel():
                 try:
-                    searched = ahead.result()
+                    with document_phase("ahead_wait"):
+                        searched = ahead.result()
                 except Exception:  # noqa: BLE001 - read on this thread below, as before
                     searched = _UNPREPARED
         prepared: Any = _UNPREPARED
@@ -1006,19 +1013,23 @@ class CaptureCaseHostTools(_GatesMixin, _LabelsMixin, _DocumentsMixin, _CallsMix
                     and "error" not in result:
                 # The reader's SharePoint lookup the capture search below reads is read
                 # while the early mail scan still runs, not after it.
-                prepared = self._captured_search(arguments, actor)
-            result = self._newer_mail(arguments, actor, result, early)
+                with document_phase("lookup"):
+                    prepared = self._captured_search(arguments, actor)
+            with document_phase("mail_topup"):
+                result = self._newer_mail(arguments, actor, result, early)
         if self.sharepoint_capture_dir is None:
             return self._bounded(name, result) \
                 if "use_case" in result or name in SEARCH_TOOLS else result
         if name == "plx.documents" and isinstance(arguments, dict):
             hits = len(result.get("documents") or [])
-            result = self._captured_documents(
-                arguments, actor, result,
-                *(() if prepared is _UNPREPARED else (prepared,)))   # read early
+            with document_phase("capture_merge"):
+                result = self._captured_documents(
+                    arguments, actor, result,
+                    *(() if prepared is _UNPREPARED else (prepared,)))   # read early
             token = _SEARCH_HITS.set(hits)
             try:
-                return self._label(name, result, actor)
+                with document_phase("labels"):
+                    return self._label(name, result, actor)
             finally:
                 _SEARCH_HITS.reset(token)
         return self._label(name, result, actor)

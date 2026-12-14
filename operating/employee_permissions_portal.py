@@ -20,6 +20,12 @@ plx-customer-portal@8da33e4571171acbb23f8f63b7a99cee89be955e:
   legacy predicate of ``api-auth.ts:requireMrpModule``.
 * ``portal/src/lib/auth/data-key-registry.ts`` -- ``RBAC_DATA_KEYS``.
 
+``rbac-policy.ts`` and ``data-key-registry.ts`` were re-read at ``PORTAL_REREAD`` (12-10:
+c31dc3070 TASK-1094 adds the KH_* capabilities, the knowledge.hub data keys and policy v2;
+pure additions, so no existing decision moves). The Portal keeps all of this in code, not in
+a table: ``operating.ops_alarms_portal_copies`` compares every value here with the Portal
+checkout's newest commit and alarms on any difference.
+
 The Portal chooses legacy or canonical per ``PLX_RBAC_MODE``
 (``rbac-mode.ts:selectRbacAccess``). The Workbench cannot see that switch, so
 callers require **both** (``portal_allows``): never wider than either mode.
@@ -32,6 +38,11 @@ from dataclasses import dataclass, field
 from typing import Iterable
 
 PORTAL_SOURCE = "plx-customer-portal@8da33e4571171acbb23f8f63b7a99cee89be955e"
+# files read again at a later commit than PORTAL_SOURCE (path -> commit)
+PORTAL_REREAD = {
+    "portal/src/lib/auth/rbac-policy.ts": "beec37238d1678a620f2838822595c900afdac03",
+    "portal/src/lib/auth/data-key-registry.ts": "beec37238d1678a620f2838822595c900afdac03",
+}
 
 # roles.ts ROLE_LEVEL
 ROLE_LEVEL = {"CUSTOMER": 0, "SUPPLIER": 0, "STAFF": 1, "MANAGER": 2, "ADMIN": 3,
@@ -78,7 +89,7 @@ ROLE_PERMISSIONS = {
 
 # rbac-policy.ts
 ACCESS_LEVELS = ("L1", "L2", "L3", "L4", "L5")
-POLICY_VERSION = "portal-rbac-2026-08-06.v1"
+POLICY_VERSION = "portal-rbac-2026-10-14.v2"
 EXTERNAL_COMPANY_KEY = "petra-hygienic-plx"
 LEGACY_ROLE_BOOTSTRAP = {"CUSTOMER": "L1", "SUPPLIER": "L1", "STAFF": "L2", "MANAGER": "L3",
                          "ADMIN": "L4", "SUPER_ADMIN": "L5"}
@@ -124,8 +135,10 @@ CAPABILITY_REGISTRY = {
     "REVIEW_CREDIT_APPLICATION": _cap("L2", _SCOPED),
     "VIEW_PROVISIONING": _cap("L2", _SCOPED),
     "VIEW_OPERATIONS": _cap("L2", _SCOPED),
+    "KH_VIEW": _cap("L2", _SCOPED),
     "MANAGE_PROVISIONING": _cap("L3", _SCOPED),
     "MANAGE_ONBOARDING": _cap("L3", _SCOPED),
+    "KH_MANAGE_GAPS": _cap("L3", _SCOPED),
     "BULK_ACTION_DOCUMENTS": _cap("L4", _SCOPED),
     "EDIT_CUSTOMER": _cap("L4", _SCOPED),
     "CREATE_CUSTOMER": _cap("L4", _SCOPED),
@@ -134,6 +147,7 @@ CAPABILITY_REGISTRY = {
     "EDIT_USER_ROLE": _cap("L4", _SCOPED),
     "DISABLE_USER": _cap("L4", _SCOPED),
     "MANAGE_OPERATIONS": _cap("L4", _SCOPED),
+    "KH_MANAGE_CONTENT": _cap("L4", _SCOPED),
     "VIEW_AUDIT_LOG": _cap("L5", _GLOBAL, False),
     "EXPORT_AUDIT_LOG": _cap("L5", _GLOBAL, False),
     "VIEW_SETTINGS": _cap("L5", _GLOBAL, False),
@@ -141,6 +155,7 @@ CAPABILITY_REGISTRY = {
     "MANAGE_GLOBAL_POLICY": _cap("L5", _GLOBAL, False),
     "MANAGE_ENTRA": _cap("L5", _GLOBAL, False),
     "MANAGE_TEMPORARY_ELEVATION": _cap("L5", _GLOBAL, False),
+    "KH_MANAGE_ACCESS": _cap("L5", _GLOBAL, False),
 }
 
 # data-key-registry.ts RBAC_DATA_KEYS (identity.user-administration from rbac-policy.ts)
@@ -149,7 +164,8 @@ RBAC_DATA_KEYS = frozenset({
     "operations.manufacturing", "operations.rnd", "operations.procurement",
     "operations.finance", "operations.sales", "operations.project-development",
     "operations.quality", "platform.governance", "platform.preferences", "crm.customers",
-    "documents.controlled", "customer.form-requests"})
+    "documents.controlled", "customer.form-requests", "knowledge.hub.public",
+    "knowledge.hub.gaps"})
 
 MRP_MODULES = ("warehouse", "production", "rnd")  # mrp-access.ts MrpModule
 
@@ -328,7 +344,7 @@ def resolve_effective_access(actor_id: str, capability: str, resource: Resource,
 
 __all__ = ["ACCESS_LEVELS", "AccessState", "CAPABILITY_REGISTRY", "CapabilityDefinition",
            "Decision", "EMPLOYEE_ROLES", "EXTERNAL_COMPANY_KEY", "LEGACY_ROLE_BOOTSTRAP",
-           "MRP_MODULES", "PERMISSIONS", "POLICY_VERSION", "PORTAL_SOURCE", "PolicyDeny",
+           "MRP_MODULES", "PERMISSIONS", "POLICY_VERSION", "PORTAL_REREAD", "PORTAL_SOURCE", "PolicyDeny",
            "RBAC_DATA_KEYS", "ROLES", "ROLE_LEVEL", "ROLE_PERMISSIONS", "Resource",
            "ScopeRule", "ScopeRequirements", "can", "can_access_mrp_module", "has_role",
            "is_admin", "legacy_capability_allowed", "legacy_mrp_allowed",

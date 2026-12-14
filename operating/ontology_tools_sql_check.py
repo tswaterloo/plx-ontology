@@ -49,10 +49,16 @@ json_build_object json_build_array json_object_agg json_strip_nulls
 int4range daterange numrange lower_inc upper_inc isempty
 corr covar_pop covar_samp regr_slope regr_intercept regr_r2 regr_count regr_avgx regr_avgy
 grouping
-record_keys
+record_keys source_key link_key link_candidates
 """.split())
 # record_keys (12-06, migration 0111, ``plx_ops`` on the door's path): a link array's records
-# at any data version (``operating.record_handles``), IMMUTABLE and LEAKPROOF, index-served
+# at any data version (``operating.record_handles``), IMMUTABLE and LEAKPROOF, index-served;
+# source_key (migration 0131, the same path): a source row's record key in that form
+# (``raw_sources.source_key``), its table named by a literal (``_source_key_call``);
+# link_key (migration 0134, the same path, LEAKPROOF by 0135): a cell's loose link key, the
+# expression the raw copies' link-key indexes are over (``operating.rel_rows``);
+# link_candidates (0136): a copy's row keys by those indexes, executable by the internal read
+# roles only (a model's statement naming it is refused by Postgres)
 # words a "(" may follow that are SQL syntax, never a call
 SYNTAX = frozenset("""
 in exists any all some over filter within as on and or not from join using by where
@@ -191,6 +197,20 @@ def _tokens(sql: str) -> list[tuple[str, str]]:
             out.append(("punct", ch))
             i += 1
     return out
+
+
+def qualified_schemas(sql: str, among: "Iterable[str]") -> frozenset[str]:
+    """The schemas of ``among`` the statement qualifies a name with (``schema.relation``),
+    lower-cased, as ``check`` reads its tokens (a quoted name included); none for a
+    statement that cannot be read (``check`` refuses it by name)."""
+    wanted = {str(s).lower() for s in among}
+    try:
+        tokens = _tokens(sql)
+    except ToolError:
+        return frozenset()
+    return frozenset(tok.lower() for i, (kind, tok) in enumerate(tokens[:-1])
+                     if kind in ("word", "qident") and tok.lower() in wanted
+                     and tokens[i + 1] == ("punct", "."))
 
 
 def _column_list(tokens: list[tuple[str, str]], idx: int) -> bool:
@@ -400,4 +420,20 @@ def check(sql: Any, *, schemas: frozenset[str] = frozenset(),
                 raise _bad(f"function '{tok}' is not allowed",
                            "allowed: plain aggregate, arithmetic, text, date, window and "
                            "full-text functions")
+            if low == "source_key":
+                _source_key_call(tokens, idx)
     return text
+
+
+def _source_key_call(tokens: list[tuple[str, str]], idx: int) -> None:
+    """``source_key('<schema>.<table>', <key>)`` names a source system's table by a literal:
+    any other first argument would make the key of no record and match nothing, said
+    nowhere, so it is refused before the statement runs (fail closed, loudly)."""
+    from operating.pg import raw_sources
+    arg = tokens[idx + 2] if idx + 2 < len(tokens) else ("", "")
+    after = tokens[idx + 3] if idx + 3 < len(tokens) else ("", "")
+    schema, dot, table = arg[1].partition(".") if arg[0] == "string" else ("", "", "")
+    if not (dot and table and schema in raw_sources.VIEW_SCHEMAS and after == ("punct", ",")):
+        raise _bad("source_key takes a source table as a literal and the row's _key: "
+                   "source_key('<system>.<table>', _key)",
+                   "systems: " + ", ".join(raw_sources.VIEW_SCHEMAS))

@@ -25,14 +25,13 @@ class LoadDistributionTest(unittest.TestCase):
             DEPLOY / "systemd/plx-assist-readings.timer",
             DEPLOY / "systemd/plx-autopilot-follow.timer",
             DEPLOY / "systemd/plx-comm-text.timer",
-            DEPLOY / "systemd/plx-own-issued.timer",
+            DEPLOY / "systemd/plx-document-readings.timer",
             DEPLOY / "systemd/plx-reply-drafts.timer",
             DEPLOY / "systemd/plx-truth-check.timer",
             DEPLOY / "systemd/plx-proactive-whole.timer",
             DEPLOY / "systemd/plx-proactive-nightly.timer",
             DEPLOY / "systemd/plx-search-dedup.timer",
             DEPLOY / "systemd/plx-qbank-refresh.timer",
-            DEPLOY / "systemd/plx-assist-nightly.timer",
             DEPLOY / "systemd/plx-assist-routines.timer",
             DEPLOY / "systemd/plx-doc-style.timer",
             DEPLOY / "systemd/plx-labour.timer",
@@ -72,13 +71,13 @@ class LoadDistributionTest(unittest.TestCase):
     def test_background_vm_services_carry_nice_io_cpu_and_memory_caps(self) -> None:
         """Heavy VM background services yield CPU, IO, and swap to interactive serving."""
         bounded = [
-            "plx-assist-routines", "plx-assist-nightly", "plx-qbank-refresh",
+            "plx-assist-routines", "plx-qbank-refresh",
             "plx-comms-indexes", "plx-daily-changes", "plx-comm-text",
             "plx-assist-readings", "plx-assist-readings-fresh", "plx-assist-workflows",
             "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
             "plx-rag-backfill", "plx-search-generation", "plx-search-follow",
-            "plx-history-pull", "plx-plan-pull", "plx-doc-style", "plx-labour",
-            "plx-learning", "plx-precedence-measure",
+            "plx-plan-pull", "plx-doc-style", "plx-labour",
+            "plx-learning",
         ]
         for name in bounded:
             text = (DEPLOY / "systemd" / f"{name}.service").read_text()
@@ -101,7 +100,7 @@ class LoadDistributionTest(unittest.TestCase):
         defaults = {}
         for name in ("search_follow.sh", "proactive_inc.sh", "assist_nightly.sh",
                      "qbank_refresh.sh", "precedence_measure.sh", "doc_style.sh",
-                     "proactive_whole.sh", "comm_text.sh", "own_issued.sh", "work_graph.sh"):
+                     "proactive_whole.sh", "comm_text.sh", "work_graph.sh"):
             text = (DEPLOY / "spark" / name).read_text()
             self.assertIn("SPARK_MEM_CAP_GB", text, name)
             self.assertIn("SPARK_CPU_WEIGHT", text, name)
@@ -115,7 +114,6 @@ class LoadDistributionTest(unittest.TestCase):
         self.assertEqual(defaults["doc_style.sh"], "s7d3d")
         self.assertEqual(defaults["proactive_whole.sh"], "sb4ec")
         self.assertEqual(defaults["comm_text.sh"], "sb4ec")
-        self.assertEqual(defaults["own_issued.sh"], "sb4ec")
         self.assertEqual(defaults["work_graph.sh"], "sb4ec")
 
         spark_run = (DEPLOY / "spark/spark_run.sh").read_text()

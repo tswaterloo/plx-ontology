@@ -394,90 +394,43 @@ class PoNeededByConsistencyTests(unittest.TestCase):
         self.assertEqual(ev.trails[0].due.date, "2026-06-24")
 
 
-class PlannerOpenAndSlowEndpointsTests(unittest.TestCase):
-    def test_planner_open_is_first_in_ahead_refs_and_returns_200_on_fast_background_fill(self) -> None:
-        refs = ins.ahead_refs(ins.declared())
-        self.assertEqual(refs[0], "builtin:planner_open")
-        self.assertIn("builtin:receivables_to_chase", refs[:len(ins.PRIORITY_TILES)])
-        by_id = {s.id: s for s in ins.builtin()}
-        self.assertTrue(by_id["receivables_to_chase"].fast)
-        self.assertIn("customer_handle", by_id["receivables_to_chase"].sql)
-        self.assertIn("customer_handle", by_id["customers_waiting"].sql)
+class RetiredBuiltinsOnScreens(unittest.TestCase):
+    """Owner 12-09: no fixed engine behind a screen. The declared built-ins are gone with their
+    catalogue: an id a saved layout may still name (Team's old planner, team_output, org_span)
+    is one the reader has no tile of (404 not_found), nothing read; Home's list ids are the
+    model's panels; nothing warms a built-in ahead."""
 
+    def test_a_retired_built_in_is_not_found_and_nothing_is_read_or_warmed(self) -> None:
+        self.assertFalse(hasattr(ins, "declared") or hasattr(ins, "builtin"))
         b = ti.Backend(
             ti.sql_out([["Dana", "Ops", 4, 1, 0, "p1"]],
                        ("person", "department", "open_tasks", "overdue", "overdue_90_days", "person_id")),
             everyone=True,
         )
         b.me = MockBackend().me
-        b._insight_keep = ic.Keeper(
-            ic.Kept(lambda: 7, fresh=300.0),
-            lambda r, sql: b._insight_read(r, sql),
-        )
-        self.addCleanup(lambda: b._insight_keep.pool().shutdown(wait=True))
-
         session = fixture_session("plx", ["staff:demo"], channel=CHANNEL_CONSOLE)
         app = create_app(b, DevAuth(lambda: session, mode="mock"), secure_cookie=False)
         client = TestClient(app, base_url="http://testserver")
         self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
+        for iid in ("team_output", "org_span"):
+            with self.subTest(iid=iid):
+                res = client.get(f"/api/insights/{iid}")
+                self.assertEqual(res.status_code, 404, res.text)
+                self.assertEqual(res.json()["error"]["code"], "not_found")
+                self.assertEqual(client.post(f"/api/insights/{iid}/filtered", json={"edits": [{"index": 0, "text": None}]}).status_code, 404)
+        self.assertEqual(b.reads.sql, [])
 
-        # First call triggers urgent read, waits briefly for fast completion, and returns 200 (not 425)
-        res = client.get("/api/insights/planner_open")
-        self.assertEqual(res.status_code, 200, res.text)
-        self.assertEqual(res.json()["id"], "planner_open")
-        self.assertEqual(res.json()["row_count"], 1)
-
-        # A tile whose background read does not finish within the brief wait still returns 425
-        slow = threading.Event()
-        b._insight_keep.read = lambda r, sql: (slow.wait(5.0), b._insight_read(r, sql))[1]
-        self.addCleanup(slow.set)
-        with mock.patch.object(ins, "FILL_WAIT_SECONDS", 0.05):
-            real_wait = b.wait_filling
-            b.wait_filling = lambda r, iid, timeout=0.05: real_wait(r, iid, timeout=0.05)
-            res_slow = client.get("/api/insights/team_output")
-        self.assertEqual(res_slow.status_code, 425, res_slow.text)
-        self.assertEqual(res_slow.json()["error"]["code"], "insight_filling")
-
-    def test_home_needs_warms_receivables_to_chase_and_customers_waiting_urgently(self) -> None:
+    def test_home_warms_no_built_in(self) -> None:
         from operator_api.backend_screens import ScreensMixin
-        warmed: list[tuple[list[str], bool]] = []
-
-        class _Keeper:
-            def ahead(self, reader, refs, urgent=False):
-                warmed.append((list(refs), bool(urgent)))
-
-        class _Host(ScreensMixin):
-            def _insight_keeper(self):
-                return _Keeper()
-
-        _Host()._warm_home_list_tiles(object())
-        self.assertEqual(
-            warmed,
-            [(["builtin:receivables_to_chase", "builtin:customers_waiting"], True)],
-        )
+        self.assertFalse(hasattr(ScreensMixin, "_warm_home_list_tiles"))
 
 
 class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
-    def test_automated_it_alerts_filtered_and_vince_promise_conversation_deduped_in_assist(self) -> None:
-        from operating import assist_readings as ar
+    def test_promise_and_conversation_are_one_only_on_one_thread(self) -> None:
         from operator_api import home_needs as hn
 
-        for sender, subject, summary in (
-            ("cos@petrasoap.com", "Automated alert: the email-relay job failed on staging", ""),
-            ("", "Automated alert: the UAT Business Central sync has not run", ""),
-            ("", "UAT BC sync has not run for two days", ""),
-            ("", "Portal-to-BC sync has not run for two days", ""),
-            ("cos@petrasoap.com", "Automated daily health alert: eight Workbench API staging relations", ""),
-            ("", "Daily health check flags eight unavailable Workbench API relations", ""),
-            ("", "Daily Workbench API health alert reporting degraded views", ""),
-            ("cos@petrasoap.com", "Mission Control PR merge-class gate failed", ""),
-        ):
-            self.assertTrue(
-                ar.is_automated_system_alert(sender=sender, subject=subject, summary=summary),
-                f"Expected automated system alert to be filtered: {subject!r}",
-            )
-
-        # Vince's same-second promise + conversation raw matters collapse in favor of planned conversation
+        # a same-second promise and conversation are one item only on one thread (keys); the
+        # same words on two threads are two items (audit 12-08 F5)
         t = dt.datetime(2026, 11, 25, 15, 18, 33, tzinfo=dt.timezone.utc)
         promise = {
             "owner": "vince-oid",
@@ -497,6 +450,8 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
             "plan_status": "planned",
             "body": "Sending the 8oz template now.",
         }
+        self.assertFalse(hn.are_same_event_raw_matters(promise, conv))
+        promise["subject_key"] = conv["subject_key"] = "thread-1"
         self.assertTrue(hn.are_same_event_raw_matters(promise, conv))
         self.assertGreater(hn.raw_matter_richness(conv), hn.raw_matter_richness(promise))
 
@@ -570,26 +525,6 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
         self.assertLess(order.index("builtin:measure_target"), order.index("builtin:a"))
         self.assertLess(order.index("builtin:measure_target"), order.index("builtin:b"))
 
-    def test_weekly_review_route_runs_under_first_partial(self) -> None:
-        seen_partial: list[bool] = []
-        backend = MockBackend()
-        real_weekly = backend.weekly_review
-
-        def spy_weekly(reader, week):
-            from operator_api.serving import FIRST_PARTIAL
-            seen_partial.append(bool(FIRST_PARTIAL.get()))
-            return real_weekly(reader, week)
-
-        backend.weekly_review = spy_weekly  # type: ignore[method-assign]
-        session = fixture_session("plx", ["staff:demo"], channel=CHANNEL_CONSOLE)
-        client = TestClient(
-            create_app(backend, DevAuth(lambda: session, mode="mock"), secure_cookie=False),
-            base_url="http://testserver",
-        )
-        self.assertEqual(client.post("/api/auth/dev-login", json={}).status_code, 200)
-        res = client.get("/api/brief/weekly")
-        self.assertEqual(res.status_code, 200, res.text)
-        self.assertEqual(seen_partial, [True])
 
     def test_meeting_followup_people_for_caches_and_invalidates_on_env_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -661,7 +596,7 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
         self.assertEqual(got.view, "customers")
         self.assertEqual(serving_called, [])
 
-    def test_team_view_warms_planner_open_urgently(self) -> None:
+    def test_team_view_warms_no_retired_built_in(self) -> None:
         queued: list[tuple] = []
 
         class FakeKeeper:
@@ -683,7 +618,8 @@ class AssistMonitoringFilterAndDedupeTests(unittest.TestCase):
                                   state="ready", note="")
 
         TeamHost().team_view(SimpleNamespace(key="r"))
-        self.assertEqual(queued, [(["builtin:planner_open"], True)])
+        # Team's planner is the model's panel (asked by the person), never a fixed statement read ahead
+        self.assertEqual(queued, [])
 
 
 if __name__ == "__main__":

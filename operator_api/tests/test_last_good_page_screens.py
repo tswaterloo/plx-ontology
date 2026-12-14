@@ -1,7 +1,6 @@
 """Kept pages of the other screens (``OtherScreens``), split from ``test_last_good_page``."""
 from __future__ import annotations
 
-from operator_api.backend_screens import weekly_key
 import contextlib
 from collections import namedtuple
 import os
@@ -18,6 +17,7 @@ from urllib.parse import quote
 from operator_api import backend as be
 from operator_api import errors
 from operator_api import models as m
+from operator_api import panel_answers
 from operating import autopilot as ap
 from operator_api.tests.test_last_good_page import (  # noqa: F401
     Reads, busy, page, reader)
@@ -119,9 +119,13 @@ class OtherScreens(unittest.TestCase):
         who = reader("grp-a")
         warmed = []
         self.backend.warm = lambda r, **kw: warmed.append(r.key)
-        kept = object()
+        self.backend._recent = {}
+        kept = m.Home(greeting_name="Kept", examples=[], recent_questions=[],
+                      needs_attention=m.NeedsAttention(status="read"), freshness=m.Freshness(),
+                      stale_since="2026-12-09T10:00:00+00:00")
         self.backend._serving = lambda r, key, read, *a, **kw: kept   # a kept page, no read
-        self.assertIs(self.backend.home(who), kept)
+        with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
+            self.assertEqual(self.backend.home(who).greeting_name, "Kept")
         for _ in range(250):   # the read-ahead runs off the request thread
             if warmed:
                 break
@@ -273,21 +277,13 @@ class OtherScreens(unittest.TestCase):
         self.backend.yield_to_live, self.backend.warm_enabled = False, True
         self.backend.warm_process = self.backend.warmer = None
         self.backend._warmed, self.backend._pages_seen = {}, {}
-        qc = m.Brief(kind="weekly", title="Weekly review", as_of="2026-11-11", sections=[],
-                     basis="the reader's calls")
-        packs = []
-        with mock.patch.object(be, "SCREENS_AHEAD", ("my_work", ("weekly_review", None))), \
-                mock.patch.object(be.BriefsMixin, "weekly_review",
-                                  lambda backend, w, week, **k: packs.append(week) or qc):
+        with mock.patch.object(be, "SCREENS_AHEAD", ("my_work",)):
             self.assertTrue(self.backend.warm(who, force=True))
             for _ in range(200):
-                if (who.key, who.mode, ("weekly", weekly_key(None))) in self.backend._good:
+                if (who.key, who.mode, ("my_work",)) in self.backend._good:
                     break
                 time.sleep(0.05)
         self.assertIn((who.key, who.mode, ("my_work",)), self.backend._good)
-        # the weekly review, under the key the page's own request (last week's Monday) finds
-        self.assertIn((who.key, who.mode, ("weekly", weekly_key(None))), self.backend._good)
-        self.assertEqual(packs, [None])
         self.backend._snap_inputs().clear()      # the live process: found as kept, not current
         self.titles = ["fresh"]
         got, _ = self.visit(who)
@@ -352,7 +348,9 @@ class OtherScreens(unittest.TestCase):
         named = {"_home_served", "briefing", "suggestions", "late_list", "team_view"}
         today = [k for k in be.SCREENS_AHEAD if (k if isinstance(k, str) else k[0]) in named]
         self.assertEqual(len(today), 5)
-        wanted = [("home",), ("briefing", False), ("suggestions",), ("late", 0, 100), ("team",)]
+        # Home's late purchase orders and the late view are the model's pinned answer, read on
+        # each look (``panel_answers``): no kept Home or late page without the SQL alerts
+        wanted = [("briefing", False), ("suggestions",), ("team",)]
         with mock.patch.object(be, "SCREENS_AHEAD", tuple(today)), \
                 mock.patch.object(be.TeamViewMixin, "team_view",
                                   lambda backend, w: read.append("team") or team):
@@ -364,8 +362,7 @@ class OtherScreens(unittest.TestCase):
         for k in wanted:
             self.assertIn((who.key, who.mode, k), self.backend._good, k)
             self.assertNotIn((other.key, other.mode, k), self.backend._good, k)
-        self.assertEqual(read.count("home"), 1)      # once: the warm-up's own Home read
-        self.assertIn(("late", 0, 100), read)
+        self.assertNotIn("home", read)        # the old engine's Home is never read
 
     def test_with_the_sql_alerts_the_warm_up_never_reads_the_old_engines_today(self):
         """Home 11-18 (50-90 s cold): with PLX_ALERTS_SQL=1 Home, the briefing and the late
@@ -380,20 +377,24 @@ class OtherScreens(unittest.TestCase):
         self.backend._attention_cached = lambda view: old.append("home") or ({}, {}, {})
         self.backend._briefing_cached = lambda view, w, since_visit: old.append("briefing")
         self.backend._late_held = lambda view: old.append("late") or ({}, [], {}, {})
-        self.backend._home_served = lambda w: old.append("home served")
         # the suggestion cards are made from the SQL alerts: read ahead as the screen
         # (``suggestions``), never as the old engine's job (``_suggestions_cached``)
         self.backend._suggestions_cached = lambda view, *a: old.append("suggestions")
         self.backend.suggestions = lambda w: (
             read.append("suggestions") or m.Suggestions.model_construct())
         self.backend._upcoming_cached = lambda view, w: read.append("meetings")
-        self.backend._home_alerts = lambda w: read.append("sql home") or m.Home.model_construct()
+        self.backend._home_alerts = lambda w: read.append("sql home") or m.Home(
+            greeting_name="", examples=[], recent_questions=[],
+            needs_attention=m.NeedsAttention(status="read"), freshness=m.Freshness())
         today = tuple(k for k in be.SCREENS_AHEAD
                       if (k if isinstance(k, str) else k[0]) in ("_home_served",
                                                                  "suggestions"))
         with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}), \
                 mock.patch.object(be, "SCREENS_AHEAD", today), \
-                mock.patch("operator_api.simple_ask.ready", lambda *a: False):
+                mock.patch("operator_api.simple_ask.ready", lambda *a: False), \
+                mock.patch("operator_api.panel_answers.late_count",
+                           lambda *a: read.append("late answer") or panel_answers.LateCount(
+                               "not_asked", None, [], None, None, False)):
             self.assertTrue(self.backend.warm(who, force=True))
             for _ in range(200):
                 if "sql home" in read and "suggestions" in read:

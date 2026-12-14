@@ -12,9 +12,10 @@ A matter is opened only from data that says someone owes an act:
   (``autopilot.owners_of('approvers')``) names.
 * ``task``: an open Mission Control or Planner task assigned to a person, and an open
   Mission Control question asked of one (the MC capture holds the questions).
-* ``record``: an open alert (``biz.alerts``) of a kind named in ``PLX_ASSIST_ALERT_KINDS``
-  (default none) that names its person; and the open items of the six queue triggers that
-  stay until their replacements land (``REMAINING``), each by its ``legacy_item_id``.
+* ``record``: the record checks (``assist_record_checks``) and the open items of the queue
+  triggers that stay until their replacements land (``REMAINING``), each by its
+  ``legacy_item_id``. No alert opens a matter: the fixed-threshold alert rules are retired
+  (12-09) and the model's alerts are private to their person (Home's Needs you).
 
 Every cycle re-checks every open matter against its source (``reverify``): a later message
 of the owner in the thread, a colleague answering the asker in the thread, an approval
@@ -139,7 +140,6 @@ def mc_approval_autopilots() -> frozenset[str]:
 KINDS = ("conversation", "approval", "task", "record", "routine", "meeting", "promise", "wait")
 LIST_DAYS = 14            # a list's default window by basis; the rest is counted and reachable
 LOCK = 41049              # one matters cycle at a time
-ALERT_KINDS_ENV = "PLX_ASSIST_ALERT_KINDS"
 QUEUE_ENV = "PLX_AUTOPILOT_QUEUE"
 # The registry entries that keep running until their replacements land (specs section 5):
 # their open queue items are listed through matters (``open_from_queue``).
@@ -162,10 +162,8 @@ ACT_WORDS = {  # guard-ok: the person's words for a typed next_act (display), de
 UNVERIFIED_WORDS = "could not be re-checked"  # guard-ok: the line shown for state unverified, decides nothing
 DRAFT_FAILED_NOTE = "Could not prepare a draft for this item. Ask for it again, or handle it directly."  # guard-ok: shown only when a failed item has no words of its own, decides nothing
 OPT_IN_UNREADABLE = "opt_in_unreadable"
-STALE_AGED_OUT_DAYS = 30        # auto-retire inactive conversation/wait/promise matters >30d old
 INGEST_RECENCY_DAYS = 30        # recency cutoff on initial ingestion of historical mail/tasks
 INGEST_RECENCY_ENV = "PLX_ASSIST_INGEST_RECENCY_DAYS"
-STALE_AGED_OUT_ENV = "PLX_ASSIST_AGED_OUT_DAYS"
 
 
 def _configured_days(env_name: str, default: int, override: Optional[int] = None) -> int:
@@ -241,71 +239,6 @@ def prepare_keys(pg: Any, owners: Iterable[str] = ()) -> int:
     return app_seal.prepare(_MT, [*have, *more])
 
 
-def _noise_readings_sql() -> str:
-    return f"""
-SELECT r.source, r.message_key, {_rd('r', 'summary')}, {_rd('r', 'act')}, {_rd('r', 'quote')},
-       e_info.sender, e_info.subject, t_info.sender, t_info.subject
-FROM {SCHEMA}.readings r
-LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject
-    FROM unnest(r.handles) AS u(h)
-    JOIN {_comms_rel('emails')} e ON e.handle = u.h
-    WHERE r.source = 'emails' LIMIT 1
-) e_info ON true
-LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject
-    FROM unnest(r.handles) AS u(h)
-    JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
-    WHERE r.source = 'teams_messages' LIMIT 1
-) t_info ON true
-WHERE r.status = 'ok' AND r.needs_act AND r.actor_person IS NOT NULL"""
-
-def _open_for_noise_sql() -> str:
-    return f"""
-SELECT m.matter_id, m.title, m.detail, m.counterpart,
-       b.source, {_rd('b', 'summary')}, {_rd('b', 'act')}, {_rd('b', 'quote')},
-       e_info.sender, e_info.subject, t_info.sender, t_info.subject
-FROM {_mrel()} m
-LEFT JOIN {SCHEMA}.readings b
-  ON jsonb_typeof(m.sources->'readings') = 'array'
- AND b.source = m.sources->'readings'->-1->>0
- AND b.message_key = m.sources->'readings'->-1->>1
-LEFT JOIN LATERAL (
-    SELECT e.sender, e.subject
-    FROM unnest(b.handles) AS u(h)
-    JOIN {_comms_rel('emails')} e ON e.handle = u.h
-    WHERE b.source = 'emails' LIMIT 1
-) e_info ON true
-LEFT JOIN LATERAL (
-    SELECT t.sender, t.subject
-    FROM unnest(b.handles) AS u(h)
-    JOIN {_comms_rel('teams_messages')} t ON t.handle = u.h
-    WHERE b.source = 'teams_messages' LIMIT 1
-) t_info ON true
-WHERE m.state IN ('open', 'unverified')"""
-
-
-def _system_noise_reading_keys(pg: Any) -> list[str]:
-    """Identify ``source|message_key`` pairs among candidate readings that are automated IT
-    or system monitoring alerts, so ``open_from_readings`` never opens employee matters for
-    them."""
-    from operating.assist_readings import is_automated_system_alert
-    rows = pg.execute(_noise_readings_sql()).fetchall()
-    noise: list[str] = []
-    for source, message_key, summary, act, quote, e_sender, e_subject, t_sender, t_subject in rows:
-        sender = e_sender if source == "emails" else t_sender
-        subject = e_subject if source == "emails" else t_subject
-        if is_automated_system_alert(
-            sender=sender,
-            subject=subject,
-            summary=summary,
-            note=act,
-            message=quote,
-        ):
-            noise.append(f"{source}|{message_key}")
-    return noise
-
-
 def clear_unstated_conversation_dues(pg: Any) -> int:
     """Take off a conversation matter a due date no reading of it states. Only a stated date
     (``readings.due``, due by the end of that business day) is a due date; the rows made before
@@ -323,48 +256,6 @@ WHERE m.kind = 'conversation' AND m.due_at IS NOT NULL AND m.state IN ('open', '
       AND ((r.due + 1)::timestamp AT TIME ZONE %(tz)s) >= r.said_at - interval '1 day')""",
                      {"tz": _tz()})
     return cur.rowcount or 0
-
-
-def retire_system_noise_matters(pg: Any) -> dict[str, int]:
-    """Safely and idempotently auto-close existing open or unverified matters that came from
-    automated IT monitoring alerts, staging/UAT sync bot notifications, quarantine digests,
-    or system health checks (``done_reason = 'system_noise'``)."""
-    from operating.assist_readings import is_automated_system_alert
-    rows = pg.execute(_open_for_noise_sql()).fetchall()
-    verdicts: list[dict[str, str]] = []
-    for (matter_id, title, detail, counterpart, source, summary, act, quote,
-         e_sender, e_subject, t_sender, t_subject) in rows:
-        sender = e_sender if source == "emails" else (t_sender or counterpart)
-        subject = e_subject if source == "emails" else (t_subject or "")
-        if is_automated_system_alert(
-            sender=sender,
-            subject=subject,
-            summary=title or summary,
-            note=detail or act,
-            message=quote,
-        ):
-            verdicts.append({"matter": matter_id, "state": "done", "reason": "system_noise"})
-    if not verdicts:
-        return {"retired": 0}
-    got = set_states(pg, verdicts)
-    return {"retired": int(got.get("done", 0))}
-
-
-_FINANCE_POOLS = frozenset({"pool:finance", "pool:receivables", "pool:payables"})
-_FINANCE_AR_AP_RE = re.compile(
-    r"\b(?:overdue\s+invoice|past[\s-]+due\s+invoice|invoice\s+(?:payment|status|balance|"
-    r"overdue|past[\s-]+due|remittance|settlement|collection|aging)|payment\s+(?:chase|"
-    r"follow[\s-]?up|status|remittance|overdue|past[\s-]+due|confirmation|wire|ach|eft)|"
-    r"accounts?\s+(?:receivable|payable)|statement\s+of\s+account|remittance\s+advice|"
-    r"outstanding\s+(?:invoice|balance)|credit\s+memo|aging\s+report|wire\s+transfer|"
-    r"eft\s+payment|ach\s+payment|unpaid\s+invoice|billing\s+(?:inquiry|dispute|statement))\b",
-    re.IGNORECASE,
-)
-_FINANCE_TECH_EXCLUSION_RE = re.compile(
-    r"\b(?:api\s+error|sync\s+(?:bug|error|fail)|webhook|staging\s+db|server\s+(?:error|down)|"
-    r"deployment|pull\s+request|migration|stack\s+trace|sql\s+error|code\s+fix)\b",
-    re.IGNORECASE,
-)
 
 
 def is_finance_ar_ap_chase(
@@ -521,55 +412,6 @@ def retire_misrouted_finance_matters(pg: Any) -> dict[str, int]:
     return {"retired": int(got.get("done", 0))}
 
 
-def retire_aged_out_matters(
-    pg: Any,
-    *,
-    now: Optional[dt.datetime] = None,
-    max_age_days: Optional[int] = None,
-) -> dict[str, int]:
-    """Auto-close inactive ``conversation``, ``wait``, and ``promise`` matters older than
-    ``max_age_days`` (default ``STALE_AGED_OUT_DAYS = 30``) with no recent movement
-    (``greatest(coalesce(touched_at, basis_at), basis_at) < cutoff``) and no future due date
-    (``done_reason = 'aged_out'``)."""
-    days = _configured_days(STALE_AGED_OUT_ENV, STALE_AGED_OUT_DAYS, max_age_days)
-    if days <= 0:
-        return {"retired": 0}
-    ref = now or dt.datetime.now(dt.timezone.utc)
-    if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=dt.timezone.utc)
-    cutoff = ref - dt.timedelta(days=days)
-    cur = pg.execute(
-        f"""
-WITH stale AS (
-  SELECT m.matter_id
-  FROM {SCHEMA}.matters m
-  WHERE m.kind IN ('conversation', 'wait', 'promise')
-    AND m.state IN ('open', 'unverified')
-    AND greatest(coalesce(m.touched_at, m.basis_at), m.basis_at) < %(cutoff)s
-    AND (m.due_at IS NULL OR m.due_at < %(now)s)
-),
-upd AS (
-  UPDATE {SCHEMA}.matters m
-  SET state = 'done',
-      done_reason = 'aged_out',
-      done_at = now(),
-      verify_note = ''
-  FROM stale s
-  WHERE m.matter_id = s.matter_id
-  RETURNING m.matter_id
-),
-lg AS (
-  INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail)
-  SELECT matter_id, 'closed', jsonb_build_object('reason', 'aged_out')
-  FROM upd
-  RETURNING 1
-)
-SELECT count(*) FROM upd""",
-        {"cutoff": cutoff, "now": ref},
-    )
-    return {"retired": int(cur.fetchone()[0] or 0)}
-
-
 def _readings_sql() -> str:
     acts = " ".join(f"WHEN '{k}' THEN '{v}'" for k, v in NEXT_ACT.items())
     mid = _ID_SQL.format(o="b.owner", k="'conversation'", s="b.tk")
@@ -587,7 +429,6 @@ WITH r AS MATERIALIZED (
   CROSS JOIN LATERAL unnest(array_prepend(r.actor_person, r.also_persons)) AS o(owner)
   WHERE r.status = 'ok' AND r.needs_act AND o.owner IS NOT NULL
     AND (%(recency_cutoff)s::timestamptz IS NULL OR r.said_at >= %(recency_cutoff)s::timestamptz)
-    AND NOT ((r.source || '|' || r.message_key) = ANY(%(noise_keys)s::text[]))
     AND NOT ((r.source || '|' || r.message_key || '|' || o.owner) = ANY(%(skip_owner_keys)s::text[]))
     ),
 b AS (SELECT DISTINCT ON (owner, tk) * FROM r ORDER BY owner, tk, said_at DESC, message_key DESC),
@@ -780,9 +621,9 @@ def open_from_readings(
     automated IT/system monitoring alerts, ancient readings past ``INGEST_RECENCY_DAYS``, and
     non-finance/IT CC recipients on AR/AP finance chases when a finance owner is on the thread;
     returns ``changed``, ``opened``, ``basis_moved``, ``actor_unresolved``,
-    ``teams_1on1_resolved``, ``system_noise_skipped``, and ``finance_role_skipped``."""
+    ``teams_1on1_resolved`` and ``finance_role_skipped``. What a message is (an automated notice
+    or an ask) is the reading model's call: no sender or keyword rule skips one (audit 12-08 F4)."""
     resolved_teams = _backfill_one_on_one_teams_actors(pg)
-    noise_keys = _system_noise_reading_keys(pg)
     days = _configured_days(INGEST_RECENCY_ENV, INGEST_RECENCY_DAYS, recency_days)
     ref = now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)
     recency_cutoff = (ref - dt.timedelta(days=days)) if days > 0 else None
@@ -795,7 +636,6 @@ def open_from_readings(
         _readings_sql(),
         {
             "tz": _tz(),
-            "noise_keys": noise_keys,
             "skip_owner_keys": skip_owner_keys,
             "recency_cutoff": recency_cutoff,
         },
@@ -803,7 +643,6 @@ def open_from_readings(
     out = dict(zip(("changed", "opened", "basis_moved", "actor_unresolved"),
                    (int(v or 0) for v in row)))
     out["teams_1on1_resolved"] = resolved_teams
-    out["system_noise_skipped"] = len(noise_keys)
     out["finance_role_skipped"] = len(skip_owner_keys)
     return out
 
@@ -980,41 +819,6 @@ def _assignees(otype: str, props: Mapping[str, Any]) -> list[str]:
     return [str(a) for a in got if a] if isinstance(got, list) else []
 
 
-LEGACY_ZOMBIE_TASK_DAYS = 180      # undated Planner tasks older than 180 days
-LEGACY_ZOMBIE_MAX_TASK_DAYS = 365  # any unupdated task older than 365 days without a future due_at
-LEGACY_ZOMBIE_WAIT_DAYS = 120      # ancient undated waits/promises older than 120 days
-
-
-def is_zombie_task(
-    otype: str,
-    props: Mapping[str, Any],
-    basis_at: Optional[dt.datetime],
-    *,
-    now: Optional[dt.datetime] = None,
-) -> bool:
-    """True for stale legacy tasks (2021-2025 Planner zombies and >365d unupdated tasks
-    with no upcoming due date) that should be closed rather than cluttering active work."""
-    ref = now or dt.datetime.now(dt.timezone.utc)
-    if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=dt.timezone.utc)
-    due_at = _instant(props.get("due_at") or props.get("due_date"))
-    if due_at is not None and due_at >= ref:
-        return False
-    updated_at = (
-        _instant(props.get("updated_at") or props.get("modified_at") or props.get("last_modified_at"))
-        or basis_at
-    )
-    if updated_at is None:
-        return False
-    if otype == "PlannerTask" and due_at is None:
-        if updated_at < ref - dt.timedelta(days=LEGACY_ZOMBIE_TASK_DAYS):
-            return True
-    max_cutoff = ref - dt.timedelta(days=LEGACY_ZOMBIE_MAX_TASK_DAYS)
-    if updated_at < max_cutoff and (due_at is None or due_at < max_cutoff):
-        return True
-    return False
-
-
 def _is_explicitly_co_owned(props: Mapping[str, Any]) -> bool:
     raw = props.get("co_owned")
     if isinstance(raw, bool):
@@ -1024,31 +828,6 @@ def _is_explicitly_co_owned(props: Mapping[str, Any]) -> bool:
     return bool(props.get("explicit_co_owners"))
 
 
-def _is_aged_out_task(
-    props: Mapping[str, Any],
-    basis_at: Optional[dt.datetime],
-    *,
-    now: dt.datetime,
-    recency_days: int,
-) -> bool:
-    """True when an open task has no upcoming due date and has had no update or creation
-    within ``recency_days`` (prevents re-opening ancient >30d historical tasks)."""
-    if recency_days <= 0:
-        return False
-    ref = now if now.tzinfo else now.replace(tzinfo=dt.timezone.utc)
-    due_at = _instant(props.get("due_at") or props.get("due_date"))
-    if due_at is not None and due_at >= ref:
-        return False
-    updated_at = (
-        _instant(props.get("updated_at") or props.get("modified_at") or props.get("last_modified_at"))
-        or basis_at
-    )
-    if updated_at is None:
-        return False
-    cutoff = ref - dt.timedelta(days=recency_days)
-    return updated_at < cutoff and (due_at is None or due_at < cutoff)
-
-
 def tasks(pg: Any, people: People, questions: Optional[Callable[[], list[dict]]] = None, *,
           now: Optional[dt.datetime] = None,
           recency_days: Optional[int] = None,
@@ -1056,20 +835,15 @@ def tasks(pg: Any, people: People, questions: Optional[Callable[[], list[dict]]]
     """(matters to open, verdicts, counts) of the open MC and Planner tasks assigned to a
     person and the open MC questions asked of one (``questions()``: rows of the MC
     capture, see ``mc_questions``). An assignee no staff id resolves is counted
-    ``assignee_unresolved``, never guessed. Stale legacy Planner/unupdated zombie tasks
-    are closed as ``stale_legacy_task``; inactive tasks past ``INGEST_RECENCY_DAYS`` without
-    an upcoming due date are closed as ``aged_out``. Each task is assigned to ONE primary
+    ``assignee_unresolved``, never guessed. A task stays open while its system holds it
+    open, however old (audit 12-08 F2: tasks were closed by age; ``needs_rank`` places an
+    old one in "Older, maybe done" and the person closes it). Each task is assigned to ONE primary
     owner unless explicitly co-owned (preventing multi-assignee fan-out)."""
     from operating.autopilot_queue import TASK_DONE
-    ref = now or dt.datetime.now(dt.timezone.utc)
-    if ref.tzinfo is None:
-        ref = ref.replace(tzinfo=dt.timezone.utc)
-    days = _configured_days(INGEST_RECENCY_ENV, INGEST_RECENCY_DAYS, recency_days)
+    del now, recency_days   # kept in the signature for callers: no task is closed by age
     opened, verdicts, counts = [], [], {
         "assignee_unresolved": 0,
         "questions_unreadable": 0,
-        "zombie_tasks_closed": 0,
-        "aged_out_tasks": 0,
         "task_fanout_suppressed": 0,
     }
     for otype in ("MCTask", "PlannerTask"):
@@ -1080,14 +854,6 @@ def tasks(pg: Any, people: People, questions: Optional[Callable[[], list[dict]]]
                 verdicts.append({"subject": oid, "state": "done", "reason": "task_closed"})
                 continue
             basis_at = _instant(p.get("created_at")) or _instant(r["first"])
-            if is_zombie_task(otype, p, basis_at, now=ref):
-                counts["zombie_tasks_closed"] += 1
-                verdicts.append({"subject": oid, "state": "done", "reason": "stale_legacy_task"})
-                continue
-            if _is_aged_out_task(p, basis_at, now=ref, recency_days=days):
-                counts["aged_out_tasks"] += 1
-                verdicts.append({"subject": oid, "state": "done", "reason": "aged_out"})
-                continue
             names = [a for a in _assignees(otype, p) if a]
             resolved_owners = [people.person(a) for a in names]
             counts["assignee_unresolved"] += sum(1 for o in resolved_owners if o is None)
@@ -1203,34 +969,6 @@ def mc_questions(state: Path) -> Callable[[], list[dict]]:
                         "domains": domains})
         return out
     return read
-
-
-def alerts(pg: Any, kinds: Sequence[str]) -> tuple[list[dict], list[dict]]:
-    """Open alerts of the shown kinds that name their person (``mailbox``): a record matter
-    each; a closed one is ``alert_closed``. Automated IT/system monitoring alerts are skipped
-    as ``system_noise``. No kinds named: nothing (the default)."""
-    if not kinds:
-        return [], []
-    from operating.assist_readings import is_automated_system_alert
-    rows = pg.execute(
-        "SELECT rule, handle, topic, concerns, mailbox, why, since, state, kind FROM biz.alerts "
-        "WHERE kind = ANY(%s) AND mailbox IS NOT NULL", (list(kinds),)).fetchall()
-    opened, verdicts = [], []
-    for rule, handle, topic, concerns, mailbox, why, since, state, kind in rows:
-        subject = "|".join((rule, handle, topic, concerns))
-        if state != "open":
-            verdicts.append({"subject": subject, "state": "done", "reason": "alert_closed"})
-            continue
-        if is_automated_system_alert(subject=topic, summary=why):
-            verdicts.append({"subject": subject, "state": "done", "reason": "system_noise"})
-            continue
-        verdicts.append({"subject": subject, "state": "open", "reason": ""})
-        opened.append({"owner": mailbox, "kind": "record", "subject": subject,
-                       "sources": {"alert": subject, "records": record_group([handle])},
-                       "basis_at": since, "title": why, "detail": kind,
-                       # no audience of its own: the door decides it by its cited record
-                       "next_act": "ask_person", "audiences": [], "markings": []})
-    return opened, verdicts
 
 
 def queue_items(path: Path, autopilots: Optional[Sequence[str]]) -> list[dict]:
@@ -1383,17 +1121,9 @@ def from_queue(pg: Any, items: Sequence[Mapping[str, Any]]) -> list[dict]:
     non_op_ids: set[str] = set()
     if any(i["autopilot"] in QC_HOLD_AUTOPILOTS for i in items):
         qa_ids, non_op_ids, _pools = _staff_role_sets(pg)
-    from operating.assist_readings import is_automated_system_alert
     out = []
     for i in items:
         happened = i["body"].get("happened") or {}
-        if is_automated_system_alert(
-            sender=happened.get("sender") or (happened.get("fields") or {}).get("sender") or "",
-            subject=happened.get("subject") or (happened.get("fields") or {}).get("subject") or "",
-            summary=i["title"],
-            note=i["body"].get("label") or "",
-        ):
-            continue
         oid = str(happened.get("object_id") or "")
         kind = QUEUE_KIND.get(i["autopilot"])
         if kind is None:
@@ -1480,14 +1210,6 @@ j AS (
             ON r.source = x->>0 AND r.message_key = x->>1
             WHERE r.status = 'ok' AND r.needs_act AND (r.actor_person = m.owner_person
                   OR m.owner_person = ANY(r.also_persons))) AS asked,
-    -- a later message of the thread, not the owner's, read as answering or closing what was
-    -- asked earlier and itself asking nobody anything (12-02: done later in the thread stayed
-    -- open: DHL's thanks for the HS code, Crown's thanks for the fill update; the 12-02 pilot
-    -- read 3 messages that answer one thing and ask another as answering: those never close)
-    EXISTS (SELECT 1 FROM {SCHEMA}.readings o WHERE o.source = m.src AND o.thread_key = m.subject_key
-            AND o.said_at > m.basis_at AND o.status = 'ok' AND o.answers_earlier
-            AND NOT coalesce(o.needs_act, true)
-            AND o.sender_person IS DISTINCT FROM m.owner_person) AS answered_later,
     -- when a reading of its messages last landed, and when one first said it asks nothing
     (SELECT max(r.read_at) FROM jsonb_array_elements(m.readings) x JOIN {SCHEMA}.readings r
             ON r.source = x->>0 AND r.message_key = x->>1) AS last_read,
@@ -1509,46 +1231,16 @@ j AS (
          ) THEN 'its message is no longer in the mail store'
          WHEN m.src = 'teams_messages' AND NOT EXISTS (SELECT 1 FROM {_comms_rel('teams_messages')} t
               WHERE t.handle = br.handles[1]) THEN 'its message is no longer in the Teams store'
-    END AS missing,
-    (SELECT lower(e.sender) FROM unnest(br.handles) AS u(h)
-       JOIN {_comms_rel('emails')} e ON e.handle = u.h
-       WHERE m.src = 'emails' LIMIT 1) AS asker,
-    coalesce((SELECT o.addrs FROM biz.mailbox_owners o WHERE o.mailbox = m.owner_person),
-             '{{}}') AS mine
+    END AS missing
   FROM m LEFT JOIN {SCHEMA}.readings br ON br.source = m.src AND br.message_key = m.mkey),
 v AS (
   SELECT j.matter_id, j.state AS was,
     CASE WHEN j.missing IS NOT NULL THEN 'unverified'
-         WHEN j.src = 'emails' AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
-              WHERE e.thread = j.subject_key AND e.mailbox = j.owner_person
-                AND e.received_at > j.basis_at AND lower(e.sender) = ANY(j.mine))
-           THEN 'done:owner_acted'
-         WHEN j.src = 'teams_messages' AND EXISTS (SELECT 1 FROM {_comms_rel('teams_messages')} t
-              WHERE t.chat = j.subject_key AND t.created_at > j.basis_at
-                AND ((t.sender LIKE '{{%%' AND lower(coalesce(t.sender::jsonb->>'id', '')) = lower(j.owner_person))
-                     OR lower(coalesce(t.sender, '')) = lower(j.owner_person)))
-           THEN 'done:owner_acted'
-         -- the owner's own message or logged act on the thread after the basis, wherever it
-         -- is stored (the thread's other mailbox copies, the readings, the actions log)
-         WHEN EXISTS (SELECT 1 FROM {SCHEMA}.readings o WHERE o.source = j.src
-              AND o.thread_key = j.subject_key AND o.sender_person = j.owner_person
-              AND o.said_at > j.basis_at)
-           OR EXISTS (SELECT 1 FROM {SCHEMA}.actions a WHERE a.person = j.owner_person
-              AND a.thread_key = j.subject_key AND a.at > j.basis_at AND a.not_human = '')
-           THEN 'done:owner_acted'
-         -- a colleague (one of our mailboxes' or staff addresses, not the owner's) wrote in
-         -- the thread after the basis, to the person who asked: answered for the owner.
-         -- Teams messages carry no recipients, so a chat is never closed this way.
-         WHEN j.src = 'emails' AND j.asker IS NOT NULL AND EXISTS (SELECT 1 FROM {_comms_rel('emails')} e
-              WHERE e.thread = j.subject_key AND e.received_at > j.basis_at
-                AND NOT (lower(e.sender) = ANY(j.mine))
-                AND (EXISTS (SELECT 1 FROM biz.mailbox_owners o2 WHERE lower(e.sender) = ANY(o2.addrs))
-                     OR EXISTS (SELECT 1 FROM biz.staff s WHERE lower(s.email) = lower(e.sender)))
-                AND j.asker IN (SELECT lower(x) FROM unnest(coalesce(e.to_addresses, '{{}}')
-                                || coalesce(e.cc_addresses, '{{}}')) x))
-           THEN 'done:answered_in_thread'
-         WHEN j.answered_later THEN 'done:answered_later'
-         -- none of its messages asks the owner any more (12-02: the rubric leaves out cold
+         -- a later message in the thread (the owner's, a colleague's, the asker's own) or
+         -- the owner's message on the other channel settles it only when the settle judge
+         -- reads it so (``assist_settle``, audit 12-08 F3: any later message closed it,
+         -- an out-of-office or a "thanks, noted" included); it closes the matter itself.
+         -- None of its messages asks the owner any more (12-02: the rubric leaves out cold
          -- pitches, invitations and personal mail): closed only when TWO readings agree, a
          -- second one made after the first said so (one model reading can name another
          -- person or miss an ask: 12-02, 10 of 44 genuine asks on one re-read); the first
@@ -1601,20 +1293,6 @@ def reverify_conversations(pg: Any) -> dict[str, int]:
             for v, n in pg.execute(_conversations_sql(), {"read_ver": READ_VER}).fetchall()}
 
 
-_TOPIC_STOPWORDS = frozenset({
-    "the", "and", "for", "that", "with", "this", "from", "have", "your", "about", "please",
-    "thanks", "thank", "hello", "good", "morning", "afternoon", "just", "quick", "need",
-    "needs", "want", "will", "would", "could", "should", "can", "reply", "sent", "mail",
-    "email", "message", "chat", "call", "today", "tomorrow", "yesterday", "still", "here",
-    "there", "some", "more", "also", "been", "were", "what", "when", "where", "which",
-    "their", "them", "they", "into", "onto", "over", "under", "only", "very", "much",
-    "make", "made", "done", "sure", "okay", "not", "but", "are", "was", "has", "had",
-    "you", "our", "his", "her", "its", "all", "any", "one", "two", "see", "let", "know",
-    "get", "got", "out", "off", "back", "now", "new", "check", "following", "follow",
-    "hey", "dear", "regards", "best", "cheers", "fwd", "answer", "asked", "asking",
-})
-_TOPIC_WORD_RE = re.compile(r"[a-z]{3,}", re.IGNORECASE)
-_CODE_TOKEN_RE = re.compile(r"\b[a-z]{2,8}[-_#\s]?\d{3,}\b", re.IGNORECASE)
 def _cross_channel_open_sql() -> str:
     return f"""
 SELECT m.matter_id, m.owner_person, m.subject_key, m.basis_at,
@@ -1650,60 +1328,14 @@ WHERE m.kind = 'conversation' AND m.state IN ('open', 'unverified')
   AND b.source IN ('emails', 'teams_messages')"""
 
 
-def _stem_topic_word(word: str) -> str:
-    w = word.lower()
-    if len(w) >= 5 and w.endswith("s") and not w.endswith(("ss", "us", "is")):
-        return w[:-1]
-    return w
-
-
-def _extract_topic_tokens(texts: Sequence[Any], ignore: set[str]) -> tuple[set[str], set[str]]:
-    words: set[str] = set()
-    codes: set[str] = set()
-    for raw in texts:
-        text = str(raw or "")
-        if not text:
-            continue
-        for match in _CODE_TOKEN_RE.findall(text):
-            norm = re.sub(r"[^a-z0-9]", "", match.lower())
-            if len(norm) >= 4:
-                codes.add(norm)
-        for match in _TOPIC_WORD_RE.findall(text):
-            low = match.lower()
-            if low in _TOPIC_STOPWORDS or low in ignore:
-                continue
-            stemmed = _stem_topic_word(low)
-            if stemmed in _TOPIC_STOPWORDS or stemmed in ignore:
-                continue
-            words.add(stemmed)
-    return words, codes
-
-
-def cross_channel_topic_overlap(
-    matter_texts: Sequence[Any],
-    reply_texts: Sequence[Any],
-    *,
-    ignore_names: Iterable[str] = (),
-) -> bool:
-    """Whether a direct cross-channel message overlaps the open matter's topic (at least
-    1 shared record code such as ``PO-90412`` or ``TASK-3601``, or at least 2 shared
-    content words excluding stopwords and participant names)."""
-    ignore: set[str] = set()
-    for name in ignore_names:
-        for part in _TOPIC_WORD_RE.findall(str(name or "")):
-            ignore.add(part.lower())
-            ignore.add(_stem_topic_word(part.lower()))
-    m_words, m_codes = _extract_topic_tokens(matter_texts, ignore)
-    r_words, r_codes = _extract_topic_tokens(reply_texts, ignore)
-    if m_codes & r_codes:
-        return True
-    return len(m_words & r_words) >= 2
-
-
-def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> dict[str, int]:
-    """Close open conversation matters when the owner answered the same counterpart after
+def cross_channel_evidence(pg: Any, people: Optional[People] = None
+                           ) -> dict[str, list[tuple[str, str]]]:
+    """Per open conversation matter, the owner's messages to the same counterpart after
     ``basis_at`` on the other direct channel (email -> 1:1 Teams chat, or 1:1 Teams chat ->
-    direct email) with overlapping topic tokens (``done_reason = 'replied_cross_channel'``)."""
+    direct email), as reading keys ``(source, message_key)``: evidence the settle judge
+    (``assist_settle``) reads with the thread's own later messages. Paired by who (keys and
+    addresses), never by shared words (audit 12-08 F3: two shared words closed "send the Q3
+    lavender soap pricing" on "lavender soap batch on hold today"); nothing is closed here."""
     from operating import assist_readings as ar
     rows = pg.execute(_cross_channel_open_sql()).fetchall()
     if not rows:
@@ -1752,9 +1384,6 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                 "basis_at": basis_at,
                 "cp_pids": cp_pids,
                 "cp_addrs": cp_addrs,
-                "texts": [e_subject, title, summary, quote, detail, " ".join(records or ())],
-                "names": [counterpart, (staff.by_id.get(owner_person) or ("", ""))[0]]
-                + [(staff.by_id.get(staff.lookup_id(p) or "") or ("", ""))[0] for p in cp_pids],
             })
         else:
             tid, shown, _kind = ar.teams_sender(t_sender)
@@ -1779,12 +1408,9 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                 "basis_at": basis_at,
                 "cp_pids": cp_pids,
                 "cp_addrs": cp_addrs,
-                "texts": [t_subject, t_said, title, summary, quote, detail, " ".join(records or ())],
-                "names": [shown, counterpart, (staff.by_id.get(owner_person) or ("", ""))[0]]
-                + [(staff.by_id.get(staff.lookup_id(p) or "") or ("", ""))[0] for p in cp_pids],
             })
 
-    verdicts: list[dict[str, str]] = []
+    found: dict[str, list[tuple[str, str]]] = {}
     # Direction A: open email matter -> owner sent a 1:1 Teams message to the counterpart
     if email_matters:
         owners = sorted({m["owner_l"] for m in email_matters})
@@ -1829,7 +1455,7 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                 "at": created_at,
                 "mids": set(mids),
                 "addrs": addr_set,
-                "texts": [subject, said, r_summary, r_quote],
+                "key": ("teams_messages", handle),
             })
         for m in email_matters:
             for msg in by_owner_teams.get(m["owner_l"], ()):
@@ -1837,13 +1463,7 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                     continue
                 if not ((msg["mids"] & m["cp_pids"]) or (msg["addrs"] & m["cp_addrs"])):
                     continue
-                if cross_channel_topic_overlap(m["texts"], msg["texts"], ignore_names=m["names"]):
-                    verdicts.append({
-                        "matter": m["matter_id"],
-                        "state": "done",
-                        "reason": "replied_cross_channel",
-                    })
-                    break
+                found.setdefault(m["matter_id"], []).append(msg["key"])
 
     # Direction B: open Teams matter -> owner sent a direct email to the counterpart
     if teams_matters:
@@ -1852,8 +1472,7 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
         if owner_addrs:
             since = min(m["basis_at"] for m in teams_matters)
             e_rows = pg.execute(
-                f"SELECT e.sender, e.to_addresses, e.subject, e.received_at, {_rd('r', 'summary')}, "
-                f"{_rd('r', 'quote')} "
+                "SELECT e.sender, e.to_addresses, e.received_at, coalesce(e.message_id, e.handle) "
                 f"FROM {_comms_rel('emails')} e "
                 f"LEFT JOIN {SCHEMA}.readings r "
                 "  ON r.source = 'emails' AND r.message_key = coalesce(e.message_id, e.handle) "
@@ -1865,10 +1484,10 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                 for a in owner_addrs_map.get(o, ()):
                     addr_to_owner.setdefault(a, set()).add(o)
             by_owner_mail: dict[str, list[dict[str, Any]]] = {}
-            for sender, to_addrs, subject, received_at, r_summary, r_quote in e_rows:
+            for sender, to_addrs, received_at, key in e_rows:
                 sl = ar._bare_email(sender)
                 to_set = {ar._bare_email(a) for a in (to_addrs or ()) if a}
-                entry = {"at": received_at, "to": to_set, "texts": [subject, r_summary, r_quote]}
+                entry = {"at": received_at, "to": to_set, "key": ("emails", key)}
                 for o in addr_to_owner.get(sl, ()):
                     by_owner_mail.setdefault(o, []).append(entry)
             for m in teams_matters:
@@ -1877,18 +1496,8 @@ def reverify_cross_channel_replies(pg: Any, people: Optional[People] = None) -> 
                         continue
                     if not (msg["to"] & m["cp_addrs"]):
                         continue
-                    if cross_channel_topic_overlap(m["texts"], msg["texts"], ignore_names=m["names"]):
-                        verdicts.append({
-                            "matter": m["matter_id"],
-                            "state": "done",
-                            "reason": "replied_cross_channel",
-                        })
-                        break
-
-    if not verdicts:
-        return {}
-    got = set_states(pg, verdicts)
-    return {"replied_cross_channel": int(got.get("done", 0))}
+                    found.setdefault(m["matter_id"], []).append(msg["key"])
+    return {k: list(dict.fromkeys(v)) for k, v in found.items()}
 
 
 STILL_OPS = {"in": "= ANY(%s)", "eq": "= %s", "is_null": "IS NULL", "not_null": "IS NOT NULL"}
@@ -2159,6 +1768,35 @@ def _items_sql(sql: str) -> str:
                    for c in _ITEM_SEALED)
     return sql.replace(f"SELECT * FROM {ITEMS_VIEW} WHERE",
                        f"SELECT v.*, {got} AS {_OPENED}{more} FROM {ITEMS_VIEW} v WHERE", 1)
+
+
+CLOSED_VIEW = f"{SCHEMA}.matter_closed"   # migration 0119: what the settle judge closed, and why
+_CLOSED = (f"SELECT * FROM {CLOSED_VIEW} WHERE (%(everyone)s OR owner_person = ANY(%(owners)s)) "
+           "AND (%(all_ages)s OR done_at >= %(since)s) ORDER BY done_at DESC, matter_id")
+
+
+def _closed_sql() -> str:
+    """``_CLOSED`` with the sealed columns opened as ``_items_sql`` opens them."""
+    return _items_sql(_CLOSED.replace(CLOSED_VIEW, ITEMS_VIEW, 1)).replace(
+        f"FROM {ITEMS_VIEW}", f"FROM {CLOSED_VIEW}", 1)
+
+
+def closed_rows(pg: Any, owners: Sequence[str], *, everyone: bool, all_ages: bool,
+                since: dt.datetime) -> list[dict[str, Any]]:
+    """The matters Assist closed for these owners because the settle judge read a later
+    message as settling them, newest first, the list's own window unless ``all_ages``, the
+    sealed columns opened. No view (0119 not applied): none."""
+    found = pg.execute(f"SELECT to_regclass('{CLOSED_VIEW}') IS NOT NULL").fetchone()
+    if not found or not found[0]:
+        return []
+    cur = pg.execute(_closed_sql(), {"everyone": everyone, "owners": list(owners),
+                                     "all_ages": all_ages, "since": since})
+    cols = [d.name for d in cur.description]
+    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+    for r in rows:
+        for k in [k for k in r if k.endswith(_SUFFIX)]:
+            r[k[:-len(_SUFFIX)]] = r.pop(k)
+    return rows
 
 
 _ITEM_ONE = (f"SELECT * FROM {ITEMS_VIEW} WHERE matter_id = %(matter_id)s "
@@ -2861,6 +2499,11 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
                 if kl and kl not in names and v:
                     names[kl] = str(v)
     last = pg.execute(f"SELECT last_cycle_at FROM {HEARTBEAT_VIEW}").fetchone()[0]
+    since = now - dt.timedelta(days=LIST_DAYS)
+    shut = closed_rows(pg, owner_list, everyone=everyone, all_ages=all_ages, since=since) \
+        if matter_id is None else []
+    if shut and not names:
+        names, addresses = _staff_names(pg), _staff_addresses(pg)
     if pg_release is not None:
         pg_release()
     candidates = [item_of(r, mark_unshown=owner_view and not shown,
@@ -2868,7 +2511,6 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
                           names=names, addresses=addresses, now=now)
                   for r in rows]
     allowed = door(candidates) if candidates else set()
-    since = now - dt.timedelta(days=LIST_DAYS)
     items, older = [], 0
     for row, item in zip(rows, candidates):
         if item["item_id"] not in allowed:
@@ -2877,11 +2519,19 @@ def as_items(pg: Any, owners: Iterable[str], *, shown: Optional[bool], owner_vie
             older += 1
             continue
         items.append(item)
-    if matter_id is None:
-        from operating.assist_plan_hygiene import dedupe_list_items
-        items = dedupe_list_items(items)
     stale = last is None or last < now - dt.timedelta(minutes=STALE_MINUTES)
+    # what Assist closed for them because a later message settled it, and why (shown, never
+    # silent: audit 12-08), through the same door as the open items
+    closed = []
+    for r in shut:
+        item = item_of(r, names=names, addresses=addresses, now=now)
+        item.update(closed_at=r["done_at"], closed_reason=r["done_reason"],
+                    closed_why=str(r.get("verify_note") or ""))
+        closed.append(item)
+    allowed_closed = door(closed) if closed else set()
+    closed = [i for i in closed if i["item_id"] in allowed_closed]
     return {"items": items, "total": len(items) + older, "next": None, "older": older,
+            "closed": closed,
             "status": "stale" if stale else "ok", "as_of": last,
             "reason": ("the matters were last re-checked " + (last.isoformat() if last else
                        "never")) if stale else ""}
@@ -2917,10 +2567,6 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
             verdicts = [v for v in verdicts if not v["subject"].startswith("mc-question:")]
         out["tasks"] = {**counts, **upsert(pg, opened),
                         **apply(pg, "task", verdicts, only="m.legacy_item_id IS NULL")}
-        kinds = [k for k in str(env.get(ALERT_KINDS_ENV) or "").split(",") if k.strip()]
-        opened, verdicts = alerts(pg, [k.strip() for k in kinds])
-        out["alerts"] = {**upsert(pg, opened), **(apply(
-            pg, "record", verdicts, only="m.sources ? 'alert'") if kinds else {})}
         if queue is not None and queue.exists():
             items = queue_items(queue, REMAINING)
             out["queue"] = upsert(pg, from_queue(pg, items))
@@ -2932,32 +2578,18 @@ def cycle(pg: Any, *, now: Optional[dt.datetime] = None, queue: Optional[Path] =
         from operating import assist_waits
         out["waits"] = assist_waits.open_from_readings(pg, _tz())
         out["waits_deduped"] = assist_waits.reconcile_duplicate_promises(pg)
-        out["system_noise"] = retire_system_noise_matters(pg)
         out["finance_misrouted"] = retire_misrouted_finance_matters(pg)
         out["unstated_dues_cleared"] = clear_unstated_conversation_dues(pg)
         from operating import assist_routines
         out["routines"] = {**assist_routines.open_from_routines(pg, now), **assist_routines.reverify(pg)}
         out["persons"] = apply_persons(pg)
         out["conversations"] = reverify_conversations(pg)
-        out["cross_channel"] = reverify_cross_channel_replies(pg, people=people)
         from operating import assist_activity
         out["activity"] = assist_activity.cycle(pg)
         out["waits_closed"] = assist_waits.reverify(pg, now=now)
-        out["aged_out"] = retire_aged_out_matters(pg, now=now)
         out["still_true"] = reverify_still_true(pg)
         pg.execute(f"INSERT INTO {SCHEMA}.matter_log (matter_id, what, detail) VALUES "
                    "('_cycle', 'verified', %s)", (json.dumps({"cycle": out}, default=str),))
-    # where each open matter sits on its owner's Needs you, kept for the API (which may not read
-    # what placement reads); after the cycle's transaction, so its locks are not held for it
-    from operating import needs_rank
-    if pg.execute("SELECT to_regclass('assist.matter_places') IS NOT NULL").fetchone()[0]:
-        try:
-            out["places"] = needs_rank.store(pg, now=now)
-        except Exception as exc:  # noqa: BLE001 - said in the cycle's result; Home says it too
-            LOG.warning("matters cycle: placements not stored (%s)", type(exc).__name__, exc_info=True)
-            out["places"] = {"status": "failed", "reason": type(exc).__name__}
-    else:
-        out["places"] = {"status": "not_run", "reason": "assist.matter_places not migrated yet (0101)"}
     # each person's work by record type, kept for Home's starting cards (the API may not read
     # the actions it is counted from)
     from operating import person_work

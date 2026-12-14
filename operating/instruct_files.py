@@ -52,10 +52,12 @@ MEDIA = {"docx": "application/vnd.openxmlformats-officedocument.wordprocessingml
          "pdf": "application/pdf",
          "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
          "csv": "text/csv; charset=utf-8"}
-MAX_DOC_CHARTS = 8
 _CHART_AT = re.compile(r"^\s*\[chart\s+([1-9][0-9]?)\]\s*$", re.I)
-MAX_CONTENT = 60_000
-MAX_ROWS, MAX_COLS = 2000, 40
+
+
+def _lines(content: str) -> int:
+    """Every line of the content: a file holds all of it (owner 12-08: no row cap)."""
+    return len(content.split("\n"))
 # a table read from a statement (``make`` ``tables``): the rows a file KIND itself can hold
 # (Excel's own sheet limit; None: the kind has none, a long table runs over continued slides
 # or pages). No limit of the Workbench's own (owner 11-23).
@@ -431,8 +433,6 @@ _BAD_SHEET_CHARS = re.compile(r"[\[\]:*?/\\]+")
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 _XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _RESERVED_SHEET_NAMES = frozenset({"history"})
-MAX_STRUCTURED_SHEETS = 20
-MAX_STRUCTURED_CELLS = 100_000
 
 
 def _parse_pipe_row(line: str) -> list[str]:
@@ -477,7 +477,7 @@ def _section_is_leading_banner(sec: Mapping[str, Any]) -> bool:
     return len(rows) <= 2 and body_count <= 1
 
 
-def _split_xlsx_sections(content: str, cap: int) -> list[dict[str, Any]]:
+def _split_xlsx_sections(content: str, cap: Optional[int]) -> list[dict[str, Any]]:
     """Split Markdown content into one worksheet section per heading/table block so
     multi-table workbooks get separate named tabs instead of stacking onto Sheet1.
     Title-only introductory headings with no bullets or tables are carried onto the first
@@ -819,7 +819,7 @@ def make(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
     """The file of ``kind`` holding ``content`` (lines; a docx reads its Markdown headings,
     bullets, bold and tables; an xlsx splits Markdown sections/tables onto separate named
     tabs or reads structured ``sheets`` directly; a pptx a slide per heading), ``charts``
-    (drawn charts, ``models.AskChart`` dicts, at most ``MAX_DOC_CHARTS``) where "[chart N]"
+    (drawn charts, ``models.AskChart`` dicts, every one) where "[chart N]"
     lines place them, ``tables`` (``table``: every row of a statement read as the person)
     where "[table N]" lines place them (the rest at the end), and ``citations`` (statements
     behind prose figures). Content of more rows than an Excel or CSV file takes is refused,
@@ -839,25 +839,14 @@ def _make(kind: str, content: str, charts: Sequence[Mapping[str, Any]],
           next_steps: Sequence[Any], placed: Optional[Placement]) -> bytes:
     if kind not in KINDS:
         raise FileRefused("kind_unknown")
-    if len(content) > MAX_CONTENT or not (content.strip() or charts or tables
-                                           or (kind in ("xlsx", "pptx") and sheets)):
+    if not (content.strip() or charts or tables or (kind in ("xlsx", "pptx") and sheets)):
         raise FileRefused("content_size")
     if kind == "csv" and charts:
         raise FileRefused("charts_not_held")   # a CSV is rows only: never a dropped chart
-    if kind in ("xlsx", "csv") and data_rows(content) > MAX_ROWS:
-        raise FileRefused("content_size")
     if kind in ("xlsx", "pptx") and sheets:
-        if len(sheets) > MAX_STRUCTURED_SHEETS:
-            raise FileRefused("content_size")
-        total_cells = 0
         for sh in sheets:
-            if not isinstance(sh, Mapping):
-                raise FileRefused("content_size")
-            s_rows = sh.get("rows") or ()
-            if not isinstance(s_rows, (list, tuple)) or len(s_rows) > MAX_ROWS:
-                raise FileRefused("content_size")
-            total_cells += sum(len(r) for r in s_rows if isinstance(r, (list, tuple)))
-            if total_cells > MAX_STRUCTURED_CELLS:
+            if not isinstance(sh, Mapping) or not isinstance(sh.get("rows") or (),
+                                                             (list, tuple)):
                 raise FileRefused("content_size")
     held = MAX_TABLE_ROWS[kind]
     if held is not None and any((_int_count(t.get("count")) or 0) > held for t in tables):
@@ -866,24 +855,22 @@ def _make(kind: str, content: str, charts: Sequence[Mapping[str, Any]],
     clean_cites = [_masked_citation(c) for c in citations]
     if placed is not None:
         placed.expect([_masked(c) for c in charts], clean_tables)
-        for n in range(MAX_DOC_CHARTS, len(charts)):
-            placed.chart(n, drawn=False, why=f"a file holds at most {MAX_DOC_CHARTS} charts")
     if kind == "xlsx":
-        cap = MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
-        return _xlsx(content, [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]], cap,
+        cap = _lines(content) + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
+        return _xlsx(content, [_masked(c) for c in list(charts)], cap,
                      clean_tables, clean_cites, structured_sheets=sheets, title=title,
                      figures=figures, summary=summary, next_steps=next_steps, placed=placed)
     if kind == "pptx" and (figures or summary or next_steps or sheets or tables):
         # a deck of figures and tables the writer handed over: designed from the model; a
         # narrative deck (headings and lines only) keeps a slide per heading (``_pptx``)
-        cap = MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
-        return _deck(book(content, [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]], cap,
+        cap = _lines(content) + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
+        return _deck(book(content, [_masked(c) for c in list(charts)], cap,
                           clean_tables, clean_cites, sheets, title=title, figures=figures,
                           summary=summary, next_steps=next_steps, placed=placed), placed)
     checked: list[dict[str, Any]] = []
     if kind in ("docx", "pdf") and figures:
         # the figures as the model checks them against the document's own tables
-        checked = book(content, [], MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3
+        checked = book(content, [], _lines(content) + sum((_int_count(t.get("count")) or 0) + 3
                                                      for t in clean_tables),
                        clean_tables, clean_cites, figures=figures)["figures"]
     table_notes = {i: n for i, t in enumerate(clean_tables) if (n := _table_notes(t))}
@@ -894,7 +881,7 @@ def _make(kind: str, content: str, charts: Sequence[Mapping[str, Any]],
     content = mask_served(content)   # an exported file never holds a card or a secret
     from operating.doc_render import without_doubt_marks
     content = _no_em_dash(without_doubt_marks(content))   # "(unverified)" and em dashes never enter files
-    charts = [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]]
+    charts = [_masked(c) for c in list(charts)]
     if kind == "csv":
         return _csv(content, charts, cap)
     return {"docx": _docx, "pdf": _pdf, "pptx": _pptx}[kind](
@@ -912,8 +899,8 @@ def report_of(kind: str, content: str, charts: Sequence[Mapping[str, Any]] = (),
     for a Word, PDF, PowerPoint or CSV file)."""
     clean_tables = [_masked_citation(t) for t in tables]
     clean_cites = [_masked_citation(c) for c in citations]
-    cap = MAX_ROWS + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
-    return book(content, [_masked(c) for c in list(charts)[:MAX_DOC_CHARTS]], cap,
+    cap = _lines(content) + sum((_int_count(t.get("count")) or 0) + 3 for t in clean_tables)
+    return book(content, [_masked(c) for c in list(charts)], cap,
                 clean_tables, clean_cites, sheets, title=title, figures=figures,
                 summary=summary, next_steps=next_steps)
 
@@ -1191,11 +1178,13 @@ def _format_preview_number(raw: str, fmt_kind: str) -> str:
 
 
 def parse_xlsx_preview(data: bytes, name: str, *, kind: str = "", max_rows: int = 200,
-                       max_cols: int = 30) -> dict[str, Any]:
+                       max_cols: int = 30, ragged: bool = False) -> dict[str, Any]:
     """Parse an ``.xlsx`` (or ``.csv``) workbook using stdlib only into a clean JSON preview
     shape ``{name, sheets: [{name, title, subtitle, headers, rows, total_rows, truncated}]}``.
     Enforces strict member/total decompressed byte caps, sheet caps, row/col bounds, and
-    bounded sparse formula evaluation."""
+    bounded sparse formula evaluation. ``ragged``: a row ends at its last non-empty cell
+    (not padded to the widest row), so one far-right cell costs one row, not a full row of
+    empties."""
     import csv as _csv
     from decimal import Decimal, InvalidOperation
     import posixpath
@@ -1487,7 +1476,10 @@ def parse_xlsx_preview(data: bytes, name: str, *, kind: str = "", max_rows: int 
             preview_rows: list[list[str]] = []
             for rn in data_r_nums[:max_rows]:
                 rm = grid[rn]
-                preview_rows.append([rm.get(c, ("", "", None, 0))[0] for c in range(width)])
+                cells = [rm.get(c, ("", "", None, 0))[0] for c in range(width)] if not ragged \
+                    else [rm.get(c, ("", "", None, 0))[0]
+                          for c in range(min(max(rm, default=-1) + 1, width))]
+                preview_rows.append(cells)
 
             out_sheets.append({
                 "name": sname,
@@ -1512,14 +1504,14 @@ def table(title: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]],
     statement citation (``sql``, ``as_of``, ``measure``)."""
     def cell(value: Any) -> str:
         return re.sub(r"\s*[\r\n]+\s*", " ", str(value)).replace("|", "/").strip()
-    lines = ["| " + " | ".join(cell(c) for c in columns[:MAX_COLS]) + " |"]
-    lines += ["| " + " | ".join(cell(c) for c in list(r)[:MAX_COLS]) + " |" for r in rows]
+    lines = ["| " + " | ".join(cell(c) for c in columns) + " |"]
+    lines += ["| " + " | ".join(cell(c) for c in list(r)) + " |" for r in rows]
     out: dict[str, Any] = {"title": str(title or "").strip(), "lines": "\n".join(lines),
                            "count": len(rows),
-                           "columns": [str(c) for c in columns[:MAX_COLS]],
+                           "columns": [str(c) for c in columns],
                            "rows": [[v if isinstance(v, (int, float)) and not isinstance(v, bool)
                                      else re.sub(r"\s*[\r\n]+\s*", " ", str(v)).strip()
-                                     if v is not None else None for v in list(r)[:MAX_COLS]]
+                                     if v is not None else None for v in list(r)]
                                     for r in rows]}
     if isinstance(profile, Mapping):
         out["profile"] = {"columns": [dict(e) for e in profile.get("columns") or ()
@@ -1545,7 +1537,7 @@ def _with_tables(kind: str, content: str, tables: Sequence[Mapping[str, Any]],
     a table with statement provenance emits a ``[table-cite i]`` marker right below it.
     ``placed`` is told each table placed with its rows (every row: never cut here)."""
     if not tables:
-        return content, MAX_ROWS
+        return content, _lines(content)
     own = [ln for ln in content.split("\n") if ln.strip() and not _TABLE_AT.match(ln)]
     mark_cite = kind in ("docx", "pdf", "pptx")
 
@@ -1577,7 +1569,7 @@ def _with_tables(kind: str, content: str, tables: Sequence[Mapping[str, Any]],
         if n not in used:
             out += block(n, t)
     held = sum((_int_count(t.get("count")) or 0) + 3 for t in tables)
-    return "\n".join(out), MAX_ROWS + held
+    return "\n".join(out), _lines("\n".join(out)) + held
 
 
 # a table row's rule line ("|---|:--:|"): a Markdown table's, never data
@@ -1587,7 +1579,7 @@ _FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
 _NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)*(?:\.\d+)?%?")
 
 
-def _csv(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = MAX_ROWS
+def _csv(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: Optional[int] = None
          ) -> bytes:
     """One CSV row per line, cells split on "|" as an xlsx's (a Markdown table's outer
     pipes and rule row dropped), quoted as the csv module does, UTF-8 with a byte-order
@@ -1603,7 +1595,7 @@ def _csv(content: str, charts: Sequence[Mapping[str, Any]] = (), cap: int = MAX_
         row = line.strip()
         if row.startswith("|") and row.endswith("|") and len(row) > 1:
             row = row[1:-1]
-        cells = [c.strip() for c in row.split("|")][:MAX_COLS]
+        cells = [c.strip() for c in row.split("|")]
         writer.writerow([f"'{c}" if c.startswith(_FORMULA_START) and not _NUMBER.fullmatch(c)
                          else c for c in cells])
     return ("\ufeff" + out.getvalue()).encode("utf-8")
@@ -1694,12 +1686,32 @@ def acl_current(acl: Mapping[str, Any], now: Optional[datetime] = None) -> bool:
     return now - ACL_MAX_AGE <= read <= now + ACL_FUTURE_SKEW
 
 
+# SharePoint's claims for every member of the organisation ("Everyone except external users",
+# "Everyone"): a grant to one of them reaches every staff member (``source_links`` reads
+# links by the same claims)
+SP_EVERYONE = ("spo-grid-all-users/", "c:0(.s|true", "c:0-.f|rolemanager|spo-grid-all-users")
+# a grant holder that stands for people the capture does not list (a Microsoft 365 group, a
+# SharePoint site group, a group claim, a sharing link): whether the person is among them is
+# not known here
+_THROUGH_GROUP = ("group:", "sitegroup:", "link-scope:", "c:0o.c|", "c:0t.c|")
+
+
+def own_claims(identities: Any) -> frozenset[str]:
+    """``identities`` as a permission list names a person: lower case, with SharePoint's
+    one-user claim (``i:0#.f|membership|<address>``) read as the address."""
+    named = {str(i).strip().lower() for i in identities or () if isinstance(i, str)
+             and str(i).strip()}
+    return frozenset(named | {i.rsplit("|", 1)[-1] for i in named
+                              if i.startswith("i:0#.f|membership|")})
+
+
 def _grants_held(acl: Any, identities: frozenset[str], *, inherited_only: bool,
-                 now: Optional[datetime] = None) -> Optional[tuple[bool, int]]:
-    """(whether a grant naming one of ``identities`` holds a write role, how many grants
-    counted) from a recorded permission list (``graph_read.permission_acl``); None when
-    it cannot say: not read in full, read too long ago (``acl_current``), or a grant
-    without its roles (or, for ``inherited_only``, without whether it is inherited)."""
+                 now: Optional[datetime] = None) -> Optional[tuple[bool, int, bool]]:
+    """(whether a grant naming one of ``identities`` or every staff member holds a write
+    role, how many grants counted, whether a write grant goes to a group the person may be
+    in) from a recorded permission list (``graph_read.permission_acl``); None when it
+    cannot say: not read in full, read too long ago (``acl_current``), or a grant without
+    its roles (or, for ``inherited_only``, without whether it is inherited)."""
     if isinstance(acl, str):
         try:
             acl = json.loads(acl)
@@ -1711,7 +1723,7 @@ def _grants_held(acl: Any, identities: frozenset[str], *, inherited_only: bool,
     grants = acl.get("grants")
     if not isinstance(grants, list):
         return None
-    counted, held = 0, False
+    counted, held, through_group = 0, False, False
     for grant in grants:
         if not isinstance(grant, Mapping) or not isinstance(grant.get("roles"), list) \
                 or not isinstance(grant.get("identities"), list):
@@ -1721,10 +1733,14 @@ def _grants_held(acl: Any, identities: frozenset[str], *, inherited_only: bool,
         if inherited_only and not grant["inherited"]:
             continue        # the file's own grant: not the folder's
         counted += 1
-        names = {str(i).strip().lower() for i in grant["identities"]}
-        if names & identities and {str(r).lower() for r in grant["roles"]} & WRITE_ROLES:
+        if not {str(r).lower() for r in grant["roles"]} & WRITE_ROLES:
+            continue
+        names = own_claims(grant["identities"])
+        if names & identities or any(any(e in n for e in SP_EVERYONE) for n in names):
             held = True
-    return held, counted
+        elif any(n.startswith(_THROUGH_GROUP) for n in names):
+            through_group = True
+    return held, counted, through_group
 
 
 def folder_writable(folder_acl: Any, anchor_acl: Any, identities: Any, *,
@@ -1732,19 +1748,21 @@ def folder_writable(folder_acl: Any, anchor_acl: Any, identities: Any, *,
     """Whether a person holds a write or owner role on a SharePoint folder: from the
     folder's own recorded grants, else from the grants its file (the anchor) inherits from
     it. None: not known (no list read in full or read within ``ACL_MAX_AGE``, a grant
-    without its roles, a file with no inherited grants to read). Only grants naming the person's own identities count
-    (their object id and addresses; a group or a sharing link never does)."""
-    ids = frozenset(str(i).strip().lower() for i in identities or () if isinstance(i, str)
-                    and i.strip() and not str(i).startswith(("group:", "link-scope:")))
+    without its roles, a file with no inherited grants to read, or write held only by a
+    group or site group, whose members the capture does not read). Only grants naming the
+    person's own identities or every staff member count; a group or a sharing link never
+    proves it, and never disproves it either."""
+    ids = own_claims(i for i in identities or () if isinstance(i, str)
+                     and not str(i).startswith(("group:", "link-scope:")))
     if not ids:
         return None
-    folder = _grants_held(folder_acl, ids, inherited_only=False, now=now)
-    if folder is not None:
-        return folder[0]
-    anchor = _grants_held(anchor_acl, ids, inherited_only=True, now=now)
-    if anchor is None or (not anchor[0] and anchor[1] == 0):
-        return None     # the file's permissions are its own: the folder's are not shown
-    return anchor[0]
+    for acl, inherited_only in ((folder_acl, False), (anchor_acl, True)):
+        found = _grants_held(acl, ids, inherited_only=inherited_only, now=now)
+        if found is None or (inherited_only and found[1] == 0):
+            continue    # not known here (a file's own grants do not show the folder's)
+        held, _counted, through_group = found
+        return True if held else (None if through_group else False)
+    return None
 
 
 class UploadDesk:

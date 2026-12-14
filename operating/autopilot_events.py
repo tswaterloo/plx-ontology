@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import sqlite3
+import logging
 from typing import Any, Iterable, Mapping, Sequence
 
 from .autopilot_records import (
@@ -34,6 +35,8 @@ from .autopilot_queue import (
     TEXT_CHARS,
     intents_of,
 )
+
+LOG = logging.getLogger("operating.autopilot_events")
 
 
 # ----------------------------------------------------------------------------- events
@@ -218,14 +221,14 @@ def _mail_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, st
             continue
         subject, text = _v(row, "subject"), pt._own(raw_body)
         to, cc = _addresses(_v(row, "to_addresses")), _addresses(_v(row, "cc_addresses"))
-        from .assist_readings import is_automated_system_alert
-        if machine(sender, text, subject) or is_automated_system_alert(
-            sender=sender, subject=subject, message=text[:2000], recipients=[*to, *cc]
-        ):
+        from .assist_readings import is_own_alarm
+        # triage's one machine-mail test, and our own alarm mailer's stamped mail (its own
+        # provenance mark, never a guess at what a message is: audit 12-08 F4)
+        if machine(sender, text, subject) or is_own_alarm(subject):
             skipped["automated"] += 1
             continue
         participants = [a for a in [sender, *to, *cc] if _internal(a, domains)]
-        cleared = all(people.identity_clear(a) for a in participants)
+        cleared = all(people.participant_clear(a) for a in participants)
         links = _linked(st, oid)
         side = next((SIDE_LINKS[t] for t, _o in links if t in SIDE_LINKS), None)
         known_party = side is not None
@@ -250,7 +253,7 @@ def _mail_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, st
             "intents": intents_of(subject, text), "side": side, "records": records[:MAX_RECORDS],
             # the cheap rules' certain asks; a mail put to the reader that they find none
             # in (a request without a question form, a chase, a problem waiting on the
-            # reader) is the model's to read (``ask_check``: ``autopilot._judge_asks``):
+            # reader) is the model's to read (``ask_check``: ``autopilot_propose``):
             # replayed on 2026-07 mail, 40 of 41 replies that no rule noticed were to mail
             # the phrase rules read as asking nothing
             **_mail_ask(it, text, subject, to_me=bool(mine & set(to))),
@@ -337,8 +340,13 @@ def _teams_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, s
         p for ps in declared_sources()["ask_text"].values() for p in ps))
     rows = _read(st, oids, ("created_at", "from", "deleted_at", "mentions", "reply_to_id")
                  + text_props)
-    bodies = teams_bodies(st, [h for r in rows.values() for h in _handles_of(r)[:1]]) \
-        if words else {}
+    handles = [h for r in rows.values() for h in _handles_of(r)[:1]]
+    bodies = teams_bodies(st, handles, skipped) if words else {}
+    if words and getattr(st, "teams_capture", None):
+        # a store with no text index of its own (the fast feed's scratch projection): the
+        # words come from the capture version the handle names (``capture_texts``)
+        bodies.update(capture_texts(st.teams_capture, [h for h in handles if h not in bodies],
+                                    skipped))
     # a sender's address (the directory maps each address to its person): the name shown
     # when the message states none
     address_of: dict[str, str] = {}
@@ -381,7 +389,7 @@ def _teams_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, s
                              "to": [] if group else [x for x in who if x != sender],
                              "at": _v(row, "created_at")})
         owners = sorted(named & set(who)) if group else [x for x in who if x != sender]
-        cleared = all(people.identity_clear(x) for x in who)
+        cleared = all(people.participant_clear(x) for x in who)
         # a chat holding someone the exclusion bars: never an event for a member no one
         # addressed (an addressed one is kept and skipped as not cleared, as before)
         others = sorted(set(who) - set(owners) - {sender}) \
@@ -392,6 +400,8 @@ def _teams_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, s
         handle = (_handles_of(row) or [""])[0]
         text = pt._own(bodies.get(handle) or next(
             (_v(row, p) for p in text_props if _v(row, p)), ""))
+        if words and not text.strip():
+            skipped["teams_text_unread"] += 1      # counted; the cycle that reads it names it
         records = sorted({o for _t, o in _linked(st, oid) if o.split(":", 1)[0] in BUSINESS}
                          ) if words else []
         from . import inbox_triage as it
@@ -413,7 +423,7 @@ def _teams_events(st: Any, oids: Sequence[str], typed: Mapping[str, tuple[str, s
                 # reads the text later closes its item when it asks nothing
                 # (``autopilot.name_teams_items``)
                 "asks": chat_ask(text, mentioned=owner in named) if text.strip() else True,
-                # the model reads whether it asks (``autopilot._judge_asks``)
+                # the model reads whether it asks (``autopilot_propose``)
                 **({"ask_check": "model"} if text.strip() and
                    chat_ask(text, mentioned=owner in named) else {}),
                 "mentioned": owner in named, "mentions": sorted(named & set(who)),
@@ -426,7 +436,7 @@ def _mail_ask(it: Any, text: str, subject: str, *, to_me: bool) -> dict[str, Any
     model keeps; and for every mail with words (two or more) ``ask_check`` "model": the
     triage model reads what it is to its reader (``chat_ask_model``: reply, fyi, automated,
     notice) whatever the phrase rules found, for a mail sent to the reader (in To)
-    (``autopilot._ask_wanted``), so an automated or
+    (``autopilot_propose``), so an automated or
     FYI mail the rules read as asking makes no reply item, and a real ask they missed does."""
     from .chat_ask_model import certain_no
     asks = bool(it.reply_ask(text) or it.direct_question(text))
@@ -457,9 +467,11 @@ def teams_thread(audience: str, oid: str, reply_to: str) -> str:
     return f"{audience}#{found.group(1) if found else oid}"
 
 
-def teams_bodies(st: Any, handles: Sequence[str]) -> dict[str, str]:
+def teams_bodies(st: Any, handles: Sequence[str], skipped: Counter | None = None
+                 ) -> dict[str, str]:
     """handle -> the message's body text held by the store's text index (one read for a
-    batch); a handle without one, or an unreadable index, is left out (never a guess)."""
+    batch); a handle without one is left out (never a guess); an unreadable index is logged
+    and counted (``teams_text_index_unreadable``), its handles left out."""
     from .mail_text import joined_chunks
     rows: dict[str, list[tuple[int, bytes]]] = {}
     handles = sorted(set(h for h in handles if h))
@@ -474,7 +486,55 @@ def teams_bodies(st: Any, handles: Sequence[str]) -> dict[str, str]:
                 rows.setdefault(handle, []).append((at, body))
         # chunks overlap (``text_index.CHUNK_OVERLAP``): each one laid at its offset
         out = {handle: joined_chunks(parts) for handle, parts in rows.items()}
-    except (sqlite3.Error, ValueError, TypeError):
+    except (sqlite3.Error, ValueError, TypeError) as exc:
+        LOG.warning("autopilot: the Teams text index is unreadable: %s", type(exc).__name__)
+        if skipped is not None:
+            skipped["teams_text_index_unreadable"] += 1
+        return {}
+    return out
+
+
+_TEAMS_HANDLE = re.compile(r"^teams-(chat|channel)://(.+)@[0-9a-f]+-(\d+)$")
+
+
+def capture_texts(capture: Any, handles: Sequence[str], skipped: Counter | None = None
+                  ) -> dict[str, str]:
+    """handle -> a Teams message's words read from the capture store (``capture``: its path)
+    at the version the handle names (``teams-chat://<chat>/<id>@<generation>-<capture id>``):
+    the message's ``body_text`` with the links and files it carries, as the chat thread reads
+    it (``autopilot_chat._message``, one definition). The handle's kind and path must match
+    the version's (never another message's words). Read only for messages the caller's door
+    already cleared (``_teams_events``: the unit and every member). A handle not held, or a
+    message with no words (a system event, deleted), is left out; an unreadable store is
+    logged and counted (``teams_capture_unreadable``)."""
+    from .autopilot_chat import _message
+    want: dict[int, tuple[str, str, str]] = {}
+    for h in handles:
+        m = _TEAMS_HANDLE.match(str(h or ""))
+        if m:
+            want[int(m.group(3))] = (h, f"teams_{m.group(1)}", m.group(2))
+    if not want or not capture:
+        return {}
+    out: dict[str, str] = {}
+    try:
+        with contextlib.closing(sqlite3.connect(
+                f"file:{capture}?mode=ro", uri=True, timeout=10)) as conn:
+            ids = sorted(want)
+            for start in range(0, len(ids), 500):
+                for cid, kind, path, payload in conn.execute(
+                        "SELECT capture_id, kind, path, payload FROM versions WHERE capture_id "
+                        "IN (SELECT value FROM json_each(?))",
+                        (json.dumps(ids[start:start + 500]),)):
+                    handle, want_kind, want_path = want[int(cid)]
+                    if kind != want_kind or path != want_path:
+                        continue
+                    msg = _message(payload)
+                    if msg and msg["text"].strip():
+                        out[handle] = msg["text"]
+    except sqlite3.Error as exc:
+        LOG.warning("autopilot: the Teams capture is unreadable: %s", type(exc).__name__)
+        if skipped is not None:
+            skipped["teams_capture_unreadable"] += 1
         return {}
     return out
 

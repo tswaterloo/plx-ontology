@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
@@ -381,6 +381,112 @@ describe("Ask sidebar chat-open deterministic switching (Wave 17A)", () => {
 
     replaceSpy.mockRestore();
   });
+  it("shows the saved desktop title and keyboard controls without duplicating rail actions", async () => {
+    const original = window.matchMedia;
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...original(query), matches: query === "(min-width: 1024px)",
+    }));
+    try {
+      getWorkThreadMock.mockImplementation(async () => makeWorkThreadResponse("chat-1"));
+      setUrl("/ask?c=chat-1");
+      const user = userEvent.setup();
+      render(<AskPage />);
+      await screen.findByText("Unique answer body for chat-1.");
+      const header = within(screen.getByTestId("ask-desktop-header"));
+      expect(header.getByRole("heading")).toHaveTextContent("Topic 1 summary");
+      expect(header.getByTestId("pin-ask-thread")).toHaveAccessibleName(/sidebar/);
+      const toggle = header.getByRole("button", { name: "Show chats" });
+      toggle.focus();
+      await user.keyboard("{Enter}");
+      expect(header.getByRole("button", { name: "Hide chats" })).toHaveAttribute("aria-expanded", "true");
+      expect(header.queryByRole("button", { name: "New chat" })).toBeNull();
+      await user.keyboard("{Enter}");
+      const compose = header.getByRole("button", { name: "New chat" });
+      expect(compose.title).toContain("New chat");
+      await user.click(compose);
+      await waitFor(() => expect(header.getByRole("heading")).toHaveTextContent(/^Ask$/));
+      expect(header.queryByTestId("pin-ask-thread")).toBeNull();
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it("opens numbered sources directly from the answer and returns to the source count", async () => {
+    const original = window.matchMedia;
+    const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+      ...original(query), matches: query === "(min-width: 1024px)",
+    }));
+    try {
+      const response = makeWorkThreadResponse("chat-1");
+      Object.assign(response.resume.turns[0].answer, {
+        extras: { why: ["Checked the original record."] },
+        evidence: [{ handle: "record://lot/12", system: "File", kind: "Record", title: "Lot 12", opened: true }],
+      });
+      getWorkThreadMock.mockResolvedValue(response);
+      setUrl("/ask?c=chat-1");
+      const user = userEvent.setup();
+      render(<AskPage />);
+      const trigger = await screen.findByRole("button", { name: "1 source" });
+      await user.click(trigger);
+      const reader = await screen.findByTestId("ask-reader");
+      expect(await within(reader).findByRole("tab", { name: /Sources/, selected: true })).toBeVisible();
+      await user.keyboard("{Escape}");
+      await waitFor(() => expect(trigger).toHaveFocus());
+    } finally {
+      media.mockRestore();
+    }
+  });
+
+  it.each(["Back to answer", "Escape"])(
+    "opens How I got this in the desktop reader and restores the thread on %s",
+    async (closeWith) => {
+      const original = window.matchMedia;
+      const media = vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
+        ...original(query), matches: query === "(min-width: 1024px)",
+      }));
+      try {
+        const response = makeWorkThreadResponse("chat-1");
+        const reason = "Both invoices are still open.";
+        Object.assign(response.resume.turns[0].answer, { extras: { why: [reason] } });
+        getWorkThreadMock.mockResolvedValue(response);
+        setUrl("/ask?c=chat-1");
+        const user = userEvent.setup();
+        render(<AskPage />);
+        const answer = await screen.findByText("Unique answer body for chat-1.");
+        const thread = screen.getByTestId("ask-thread-workspace");
+        const trigger = within(thread).getByTestId("answer-how-open");
+        expect(within(screen.getByTestId("ask-desktop-header")).getByRole("heading"))
+          .toHaveTextContent("Topic 1 summary");
+        expect(thread).not.toHaveAttribute("inert");
+
+        await user.click(trigger);
+        const reader = await screen.findByTestId("ask-reader");
+        expect(await within(reader).findByTestId("how-why")).toHaveTextContent(reason);
+        expect(reader.closest("[inert]")).toBeNull();
+        expect(thread).toHaveAttribute("inert");
+        expect(thread).toContainElement(answer);
+        expect(answer).toBeInTheDocument();
+        expect(screen.queryByTestId("ask-side-panel")).toBeNull();
+        expect(screen.queryByTestId("side-panel-resize-handle")).toBeNull();
+
+        const back = within(reader).getByRole("button", { name: "Back to answer" });
+        if (closeWith === "Escape") {
+          back.focus();
+          expect(back).toHaveFocus();
+          await user.keyboard("{Escape}");
+        } else {
+          await user.click(back);
+        }
+        await waitFor(() => expect(screen.queryByTestId("ask-reader")).toBeNull());
+        expect(thread).not.toHaveAttribute("inert");
+        expect(within(thread).getByText("Unique answer body for chat-1.")).toBe(answer);
+        await waitFor(() => expect(trigger).toHaveFocus());
+      } finally {
+        media.mockRestore();
+      }
+    },
+  );
+
   it("an open chat offers New chat with the rail folded, by button and by Ctrl+Shift+O (12-05 walk)", async () => {
     getWorkThreadMock.mockImplementation(async (thread: string) => makeWorkThreadResponse(thread.replace(/^ask:/, "")));
     setUrl("/ask?c=chat-1");

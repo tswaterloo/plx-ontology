@@ -12,9 +12,32 @@ Python::
     plx.sql(describe=True)          # the views and their columns (plx.sql's describe)
     plx.search("words", sources=["graph_mail"]);  plx.open("<handle>")
 
+What each source system holds, as captured (``plx.source``: every captured table and column,
+each row with its capture times, through the person's door)::
+
+    plx.sources()                                  # every relation, its columns and access
+    df = plx.source("sage.ic_adjd", where=[["fmtitemno", "prefix", "FG"]])   # every row
+    plx.load_source("/work/src.db", "sage.ic_adjd")  # into SQLite, for any SQL
+
+A source system itself, read now when its capture lags (``plx.live``: GET-only, the source's
+own read credentials stay on the host, through the same door)::
+
+    plx.live("portal", relation="sage.ic_adjd", where=[["fmtitemno", "prefix", "FG"]])
+    plx.live("bc", company_id="...", entity_set="purchaseOrders")   # mail, sharepoint, bc
+    plx.live(read="<handle>")                    # one record as the source holds it now
+
+The data notebook (``plx.notes``, the same rules as the session's tool)::
+
+    plx.notes()  /  plx.notes(query="words")
+    plx.notes("add", text="<fact>", evidence=["sql://<id>"])
+    plx.notes("check", id="nb-...", holds=True, evidence=["sql://<id>"], said="...")
+
 Shell: ``psql -c "SELECT ..."`` / ``plx-sql`` (``--csv``, ``--json``, ``-A``, ``-t``, ``-F``,
 ``-f file``, stdin; ``\\d`` and ``\\d <view>`` describe), ``plx-search "words"``,
-``plx-read <handle>``."""
+``plx-read <handle>``, ``plx-source --list | <relation> [--where JSON] [--csv|--json] |
+--load <file.db> <relation>...``, ``plx-live portal <relation> [--where JSON] | mail|sharepoint|bc
+[--args JSON] | read <handle>``, ``plx-notes read [words] | add "<fact>" <evidence>... |
+check <id> true|false <evidence>... [--said "..."]``."""
 from __future__ import annotations
 
 import base64
@@ -28,7 +51,8 @@ import sys
 import warnings
 from typing import Any, Iterator
 
-__all__ = ["sql", "search", "open", "describe", "Rows", "BrokerError"]
+__all__ = ["sql", "search", "open", "describe", "source", "sources", "load_source", "live",
+           "notes", "Rows", "BrokerError"]
 
 
 class BrokerError(RuntimeError):
@@ -113,7 +137,7 @@ def _attrs(head: dict) -> dict:
 
 def sql(statement: str | None = None, **args: Any) -> Any:
     """One plx.sql call as the person: ``statement`` is its ``sql``; other plx.sql arguments
-    (``over``, ``describe``, ``names``, ``measure``, ...) by name. A result's every row comes
+    (``over``, ``describe``, ``names``, ...) by name. A result's every row comes
     back: a pandas DataFrame (``attrs``: result, withheld, read_from, complete) when pandas is
     installed, else ``Rows``. A mode with no rows returns plx.sql's answer as a dict."""
     if statement is not None:
@@ -152,6 +176,248 @@ def open(citation: Any = None, **args: Any) -> Any:  # noqa: A001 - plx.open's o
     if citation is not None:
         args = {"citation": citation, **args}
     return _decode(_ask({"op": "call", "tool": "plx.open", "args": args})["result"])
+
+
+def live(source: str | None = None, **args: Any) -> Any:
+    """``plx.live`` as the person: a source read now (``source`` portal, mail, sharepoint or
+    bc and its options; ``read="<handle>"`` for one record). A refusal raises ``BrokerError``
+    saying why (a source this host has no read access to, a relation this person may not
+    read)."""
+    if source is not None:
+        args = {"source": source, **args}
+    got = _decode(_ask({"op": "call", "tool": "plx.live", "args": args})["result"])
+    if isinstance(got, dict) and "error" in got:
+        raise BrokerError(json.dumps(got["error"], ensure_ascii=False))
+    return got
+
+
+def notes(action: str = "read", **args: Any) -> Any:
+    """``plx.notes`` as the session's own tool (read, add, check; the same arguments and
+    rules: evidence names this session's sql://<id> results or record handles)."""
+    got = _decode(_ask({"op": "call", "tool": "plx.notes",
+                        "args": {"action": action, **args}})["result"])
+    if isinstance(got, dict) and got.get("ok") is False:
+        raise BrokerError(f"{got.get('error')}: {got.get('message') or ''}".rstrip(": "))
+    return got
+
+
+def _notes_main(argv: list) -> int:
+    action = argv[0] if argv else "read"
+    rest = argv[1:]
+    said = None
+    if "--said" in rest:
+        i = rest.index("--said")
+        said, rest = rest[i + 1] if i + 1 < len(rest) else "", rest[:i] + rest[i + 2:]
+    if action == "read":
+        args = {"query": " ".join(rest)} if rest else {}
+    elif action == "add" and rest:
+        args = {"text": rest[0], "evidence": rest[1:]}
+    elif action == "check" and len(rest) >= 2 and rest[1] in ("true", "false"):
+        args = {"id": rest[0], "holds": rest[1] == "true", "evidence": rest[2:],
+                **({"said": said} if said is not None else {})}
+    else:
+        sys.stderr.write("usage: plx-notes read [words] | add \"<fact>\" <evidence>... | "
+                         "check <id> true|false <evidence>... [--said \"...\"]\n")
+        return 2
+    try:
+        got = notes(action, **args)
+    except BrokerError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+    sys.stdout.write(json.dumps(got, ensure_ascii=False, indent=1, default=str) + "\n")
+    return 0
+
+
+def _live_main(argv: list) -> int:
+    try:
+        if len(argv) == 2 and argv[0] == "read":
+            got = live(read=argv[1])
+        elif len(argv) >= 2 and argv[0] == "portal":
+            where = json.loads(argv[argv.index("--where") + 1]) if "--where" in argv else None
+            got = live("portal", relation=argv[1], **({"where": where} if where else {}))
+        elif argv and argv[0] in ("mail", "sharepoint", "bc", "mc"):
+            extra = json.loads(argv[argv.index("--args") + 1]) if "--args" in argv else {}
+            got = live(argv[0], **extra)
+        else:
+            sys.stderr.write("usage: plx-live portal <relation> [--where JSON] | "
+                             "mail|sharepoint|bc [--args JSON] | read <handle>\n")
+            return 2
+    except (BrokerError, ValueError) as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+    sys.stdout.write(json.dumps(got, ensure_ascii=False, indent=1, default=str) + "\n")
+    return 0
+
+
+def _source_call(args: dict) -> dict:
+    got = _decode(_ask({"op": "call", "tool": "plx.source", "args": args})["result"])
+    if isinstance(got, dict) and "error" in got:
+        raise BrokerError(json.dumps(got["error"], ensure_ascii=False))
+    return got
+
+
+def sources() -> Any:
+    """Every captured relation: its system, rows, columns, capture time and what this person
+    may read of it (``access``: open, open_with_withheld_columns or refused, with ``why``)."""
+    return _source_call({"list": True})
+
+
+def _source_pages(relation: str, where: Any = None, columns: Any = None,
+                  include_missing: bool = False) -> Iterator[dict]:
+    """Every page of one relation (``next`` followed to the end)."""
+    args: dict = {"relation": relation}
+    if where:
+        args["where"] = where
+    if columns:
+        args["columns"] = list(columns)
+    if include_missing:
+        args["include_missing"] = True
+    while True:
+        page = _source_call(args)
+        yield page
+        if not page.get("next"):
+            return
+        args["after"] = page["next"]
+
+
+def _source_rows(relation: str, where: Any = None, columns: Any = None,
+                 include_missing: bool = False) -> Iterator[tuple[dict, dict]]:
+    for page in _source_pages(relation, where, columns, include_missing):
+        for row in page.get("rows") or []:
+            yield row, page
+
+
+def source(relation: str, where: Any = None, columns: Any = None,
+           include_missing: bool = False) -> Any:
+    """Every row of one captured relation (``where``: [[column, op, value], ...], op eq, in,
+    prefix, gte, lte, is_null) as this person may see it: each source column, then ``@key``,
+    ``@first_captured``, ``@last_captured``, ``@missing_from_source_since``, ... and
+    ``@withheld`` (the columns left out for this person). A pandas DataFrame when pandas is
+    installed (``attrs``: relation, rows_withheld, columns_withheld, captured_at), else
+    ``Rows``."""
+    rows: list = []
+    head: dict = {}
+    withheld_rows, withheld_cols = 0, set()
+    for page in _source_pages(relation, where, columns, include_missing):
+        head = head or page
+        rows += page.get("rows") or []
+        withheld_rows += int(page.get("rows_withheld") or 0)
+        withheld_cols |= set(page.get("columns_withheld") or [])
+    attrs = {"relation": relation, "rows_withheld": withheld_rows,
+             "columns_withheld": sorted(withheld_cols), "captured_at": head.get("captured_at"),
+             "system": head.get("system")}
+    columns_seen: list = []
+    for row in rows:
+        for k in row:
+            if k not in columns_seen:
+                columns_seen.append(k)
+    try:
+        import pandas
+    except ImportError:
+        out = Rows(rows)
+        out.columns, out.attrs = columns_seen, attrs
+        return out
+    frame = pandas.DataFrame(rows, columns=columns_seen)
+    frame.attrs.update(attrs)
+    return frame
+
+
+def load_source(path: str, *relations: str, where: Any = None) -> dict:
+    """Write every row of each relation this person may read into the SQLite file ``path``
+    (a table per relation, named as the relation; JSON values as text), for any SQL with
+    ``sqlite3``. Returns rows written per relation."""
+    import sqlite3
+    out = {}
+    with sqlite3.connect(path) as db:
+        for relation in relations:
+            cols: list = []
+            n = 0
+            db.execute(f'DROP TABLE IF EXISTS "{relation}"')
+            batch: list = []
+
+            def flush() -> None:
+                if batch:
+                    db.executemany(f'INSERT INTO "{relation}" ({", ".join(chr(34) + c + chr(34) for c in cols)}) '
+                                   f'VALUES ({", ".join("?" for _ in cols)})',
+                                   [[_sqlvalue(r.get(c)) for c in cols] for r in batch])
+                    batch.clear()
+            for row, _page in _source_rows(relation, where):
+                if not cols:
+                    cols = list(row)
+                    db.execute(f'CREATE TABLE "{relation}" ({", ".join(chr(34) + c + chr(34) for c in cols)})')
+                new = [k for k in row if k not in cols]
+                if new:
+                    flush()
+                    for k in new:
+                        db.execute(f'ALTER TABLE "{relation}" ADD COLUMN "{k}"')
+                        cols.append(k)
+                batch.append(row)
+                n += 1
+                if len(batch) >= 2000:
+                    flush()
+            flush()
+            out[relation] = n
+    return out
+
+
+def _sqlvalue(value: Any) -> Any:
+    if value is None or isinstance(value, (int, float, str, bytes)):
+        return value
+    if isinstance(value, _decimal.Decimal):
+        return str(value)
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def _source_main(argv: list) -> int:
+    fmt, where, rel, load = "aligned", None, [], None
+    i = 0
+    try:
+        while i < len(argv):
+            a = argv[i]
+            if a == "--list":
+                got = sources()
+                for r in got["relations"]:
+                    sys.stdout.write(f"{r['relation']}\t{r.get('rows')}\t{r['access']}\t"
+                                     f"{r.get('captured_at') or ''}\t{r.get('why') or ''}\n")
+                sys.stderr.write(f"-- {got['count']} relations, {got['refused_count']} refused "
+                                 f"for this person; columns: plx.sources() in python\n")
+                return 0
+            if a == "--where":
+                i += 1
+                where = json.loads(argv[i])
+            elif a == "--csv":
+                fmt = "csv"
+            elif a == "--json":
+                fmt = "json"
+            elif a == "--load":
+                i += 1
+                load = argv[i]
+            elif a.startswith("-"):
+                sys.stderr.write(f"plx-source: unknown option {a}\n")
+                return 2
+            else:
+                rel.append(a)
+            i += 1
+        if not rel:
+            sys.stderr.write("usage: plx-source --list | <relation> [--where JSON] [--csv|--json]"
+                             " | --load <file.db> <relation>...\n")
+            return 2
+        if load:
+            got = load_source(load, *rel, where=where)
+            sys.stdout.write(json.dumps(got) + "\n")
+            return 0
+        out_rows = [row for row, _page in _source_rows(rel[0], where)]
+    except BrokerError as exc:
+        sys.stderr.write(f"ERROR: {exc}\n")
+        return 1
+    cols: list = []
+    for r in out_rows:
+        for k in r:
+            if k not in cols:
+                cols.append(k)
+    head = {"columns": cols, "result": f"plx.source {rel[0]}", "read_from": "the capture"}
+    _print_rows(head, [[r.get(c) for c in cols] for r in out_rows], fmt, "|", False, sys.stdout)
+    return 0
 
 
 # --------------------------------------------------------------------------------------------
@@ -250,7 +516,7 @@ def _sql_main(argv: list[str]) -> int:
         elif a in ("-F", "--field-separator"):
             i += 1
             sep = argv[i]
-        elif a == "--args":   # plx.sql's own arguments as JSON (over, names, measure, ...)
+        elif a == "--args":   # plx.sql's own arguments as JSON (over, names, ...)
             i += 1
             raw = json.loads(argv[i])
         elif a in ("-d", "-h", "-p", "-U", "--dbname", "--host", "--port", "--username"):
@@ -304,6 +570,12 @@ def _main(argv: list[str]) -> int:
     cmd, rest = argv[0], argv[1:]
     if cmd == "sql":
         return _sql_main(rest)
+    if cmd == "source":
+        return _source_main(rest)
+    if cmd == "notes":
+        return _notes_main(rest)
+    if cmd == "live":
+        return _live_main(rest)
     try:
         if cmd == "search":
             if rest and rest[0] == "--args":

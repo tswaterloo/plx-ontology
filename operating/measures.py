@@ -1,6 +1,9 @@
 """The metrics catalogue: named business measures with their definition, source view, owner
-and the one statement that computes them, so an answer that states "revenue" or "late
-orders" uses the same definition every time and cites it (``plx.sql {"measure": ...}``).
+and the one statement that computes them, for the pages, alerts, stored values and checks
+that read them. Since 12-09 no model reads it (owner: the model decides what "late",
+"revenue" or "margin" mean from the evidence and states its assumptions): plx.sql takes no
+``measure`` argument, a hand-written statement is told none of its exclusions, and tiles,
+Genie and the Ask's watch tool never run a catalogue statement.
 
 Two kinds of entries:
 
@@ -14,18 +17,43 @@ Two kinds of entries:
   change" answer starts from. A comparison whose earlier period starts before the source's
   first record (``data_from``: a source captured only lately) has no previous value and no
   change, and says it is incomplete, rather than reading the uncaptured period as 0.
-- a *report*: a company-wide Insights built-in tile (``operator_api/insights_builtin.json``,
-  scope "everyone", or "full" for the readers who see everyone, no person column), run as
-  saved; it takes no breakdown or period. A "full" one runs only for a full reader, as
-  Insights lists it only for them. The Insights people tiles (scope "self" or "org", or a
-  person column) are left out: the Team rule cuts their rows per viewer after the door, and
-  plx.sql applies no such rule. A measure's own
+- A measure's own
   person-like dimensions (salesperson, purchaser, a finding's sender) are columns of
   business views plx.sql already serves: they follow its door like any other column.
 
 Nothing here reads data or decides permissions: the statement is checked and run by
 ``plx.sql`` as the reader, through the business views' door, like any other statement. A
-name, dimension or period this catalogue does not hold is refused, never guessed."""
+name, dimension or period this catalogue does not hold is refused, never guessed.
+
+Not the truth (owner 12-08: the model decides what data means; fixed rules only for
+permissions, safety and plumbing). The model's environment holds no catalogue
+(Genie's ``genie_list_measures``/``genie_run_measure`` are gone; the model decides what a term
+means). What still reads this module, and why:
+
+- Pages (owner 12-09, "that UI is set"): the restored 12-08 Insights dashboard lists and runs
+  the catalogue's measure tiles and their "why it changed" stream (``operator_api.insights``,
+  ``listing``); those cards are fixed formulas until the owner decides otherwise.
+
+- Kept answers: a turn kept before 12-09 carries the entry it was answered with
+  (``ask_queries.present`` words its definition, ``insights_pages`` re-runs a saved answer's
+  measure item); nothing new is made from it.
+- Plumbing, one definition of a record's class or state (guardrail 4), not of a business figure:
+  the pilot/test/exclusion predicates (``pilot_or_test_sql``, ``bc_pilot_sql``,
+  ``exclusions_sql``, ``flagged_sql``, ``left_out_sql``) read by
+  ``page_reads``, ``purchasing_loop``, ``schedule_productivity(_measures)``, ``quote_evidence``,
+  ``record_lists``, ``pg.receivable_reads``, ``pg.stock_reads``, ``pg.view_reads``, ``po_pilot``,
+  ``governed_truth``, ``ontology_tools_packages`` (open orders), ``late_page`` (what the late
+  list leaves out), ``meeting_brief_door``, ``briefs``, ``gap_list``, ``source_health``,
+  ``currency_audit``; the door's column marking (``pg.door``) and view naming
+  (``pg.named_views``).
+- Alerts: ``pg.alerts`` reads a measure's ``where`` as the rows an alert type is about (one
+  definition of the rows, not a verdict); ``insights.measure_watch`` (``POST
+  /api/insights/watch``) is a watch a person chose on a saved reading.
+- Checks: the nightly number check (``numbers_check``, ``numbers_invariants``,
+  ``pg.measure_values``, ``pg.business_views_measures``), ``tools/page_truth``, ``evals/watch``
+  and ``evals/genie_source_truth`` compare figures with the database; proposed definitions are
+  reviewed in ``measure_candidates`` (``/api/measures/candidates``); ``assist_workflows`` resolves
+  a workflow's named metric."""
 from __future__ import annotations
 
 import json
@@ -42,7 +70,6 @@ from operating.ontology_tools_identity import ToolError
 log = logging.getLogger(__name__)
 HERE = Path(__file__).resolve().parent
 CATALOGUE = HERE / "measures.json"
-REPORTS = HERE.parent / "operator_api" / "insights_builtin.json"
 TIME_DIMENSIONS = ("day", "week", "month")
 MAX_DAYS = 3650
 TREND_DAYS = 365          # a breakdown by week or month with no period named
@@ -94,12 +121,11 @@ def bc_pilot_sql(rel: str) -> str:
     return f"({record_class_sql(rel)} = 'pilot')"
 
 
-def pilot_or_test_sql(rel: str) -> str:
-    """SQL true for a record of ``rel`` that a read leaves out by default: a BC pilot record
-    or a test record, the two exclusions every measure leaves out unless asked for
-    (``bc_pilot``, ``test_records``). A BC record a test rule marks is both flagged pilot and
-    classed test: it stays out, so the raw flag's reads and this one leave out the same rows."""
-    return f"({record_class_sql(rel)} IN ('pilot', 'test'))"
+def test_record_sql(rel: str) -> str:
+    """SQL true for a test record of ``rel``: its record class is 'test' (a test rule marks
+    it). A BC pilot record is NOT left out (``record_class`` is a column the reader sees; a
+    pilot exclusion is only the named measure parameter ``bc_pilot``, default included)."""
+    return f"({record_class_sql(rel)} = 'test')"
 
 
 def parameters_of(m: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -115,68 +141,8 @@ def parameter_name(p: Mapping[str, Any]) -> str:
     return str(p.get("says") or p.get("id") or "").split(" (")[0].strip()
 
 
-def governed_exclusions(view: str, columns: Sequence[str]) -> list[dict[str, Any]]:
-    """The rows the measures over ``view`` leave out unless the reader counts them in: one
-    entry per stated exclusion that is off by default (its ``excludes_where``), with what it
-    says, the measures it governs and the view's ``columns`` its condition names. The one
-    place a read written by hand learns the measures' rule (HARD20 h18, 12-03: a raw sum
-    over sales_invoice_lines counted the BC pilot invoices ``revenue`` leaves out), so a
-    count or total by hand and the measure agree, or say why not."""
-    out: dict[str, dict[str, Any]] = {}
-    for mid, m in measures().items():
-        if m.get("view") != view:
-            continue
-        for p in parameters_of(m):
-            cond = str(p.get("excludes_where") or "").strip()
-            if not cond or p.get("default", False):
-                continue
-            entry = out.setdefault(cond, {
-                "leaves_out": readable_condition(cond, view), "says": str(p.get("says") or ""),
-                "measures": [], "columns": condition_columns(cond, columns)})
-            entry["measures"].append(mid)
-    return list(out.values())
-
-
 # the flag a view still carries beside its record class, for each class a condition names
 _CLASS_FLAGS = (("pilot", "pilot"), ("test", "is_test"))
-
-
-def readable_condition(cond: str, view: str) -> str:
-    """A measure's condition as a statement over ``view`` writes it: outer parentheses and
-    the view's own qualifier dropped (``coalesce(record_class, '') = 'pilot'``)."""
-    text = re.sub(rf"(?<![\w.]){re.escape(view)}\.(?=[a-z_])", "", cond.strip())
-    while text.startswith("(") and text.endswith(")") and \
-            text[1:-1].count("(") == text[1:-1].count(")"):
-        text = text[1:-1].strip()
-    return text
-
-
-def condition_columns(cond: str, columns: Sequence[str]) -> list[str]:
-    """The ``columns`` of a view that a condition decides on: the ones it names (outside its
-    quoted text) and, for a record class it names, the flag of that class the view carries
-    (``pilot``, ``is_test``): a statement that filters on either has decided those rows."""
-    bare = re.sub(r"'(?:[^']|'')*'", "''", cond)
-    named = [c for c in columns if re.search(rf"(?<![\w])(?:\w+\.)?{re.escape(c)}(?!\w)", bare)]
-    if "record_class" in named:
-        quoted = set(re.findall(r"'([a-z_]+)'", cond))
-        named += [f for cls, f in _CLASS_FLAGS if cls in quoted and f in columns and f not in named]
-    return named
-
-
-def decides(cond: str, columns: Sequence[str], filter_text: str) -> bool:
-    """Whether a statement's filter ``filter_text`` decides the rows condition ``cond`` names:
-    it filters on one of the condition's ``columns`` (``condition_columns``), and where that
-    column is ``record_class``, on a class the condition names or on the real class (which
-    chooses every class): a filter on the test class alone has not decided the pilot rows."""
-    bare = re.sub(r"'(?:[^']|'')*'", "''", filter_text)
-    named = [c for c in columns if re.search(rf"(?<!\w){re.escape(c)}(?!\w)", bare, re.I)]
-    if not named:
-        return False
-    if any(c != "record_class" for c in named):
-        return True
-    classes = {cls for cls, _f in _CLASS_FLAGS} & set(re.findall(r"'([a-z_]+)'", cond))
-    said = set(re.findall(r"'([a-z_]+)'", filter_text.lower()))
-    return not classes or bool((classes | {"real"}) & said)
 
 
 def default_filters_summary(m: Mapping[str, Any], on: Mapping[str, Any] = {}) -> dict[str, Any]:
@@ -235,7 +201,7 @@ def effective_where(m: Mapping[str, Any], on: Mapping[str, Any] = {},
 _WHERE_REF = re.compile(r"\{where:([a-z_]+)\}")
 
 
-_PILOT_REF = re.compile(r"\{(pilot|pilot_or_test):([a-z_][a-z0-9_]*)\}")
+_PILOT_REF = re.compile(r"\{(pilot|test_record):([a-z_][a-z0-9_]*)\}")
 
 
 _NOT_RETIRED_REF = re.compile(r"\{not_retired:([a-z_][a-z0-9_.]*)\}")
@@ -251,33 +217,18 @@ def not_retired_sql(expr: str) -> str:
     return f"coalesce({expr}, '') !~* '{pattern}'"
 
 
-_NOT_AUTOMATED_REF = re.compile(r"\{not_automated:([a-z_][a-z0-9_]*)\}")
-
-
-def not_automated_sql(alias: str) -> str:
-    """The mail row ``alias`` is a person's mail, not an automated notice or bulk mail: the
-    readings' screen (``is_bulk``, ``bulk_sender``) and the reply rule's automated-notice test
-    (``alerts.OWED_TESTS``: no-reply, notification senders, system subjects), one definition."""
-    from operating.pg.alerts import OWED_TESTS
-    notice = re.sub(r"(?<![\w\\])e\.", f"{alias}.", dict(OWED_TESTS)["automated notice"])
-    return (f"({alias}.is_bulk IS FALSE AND coalesce({alias}.bulk_sender, false) IS FALSE "
-            f"AND {notice})")
-
-
 def fill(sql: str) -> str:
     """A tile's statement with its placeholders filled: the company's time zone
-    (``{business_tz}``), a measure's own row definition (``{where:<measure>}``) and the
-    person's-mail screen of a mail row (``{not_automated:<alias>}``), a BC pilot record
-    (``{pilot:<alias>}``, ``bc_pilot_sql``), a pilot or test record (``{pilot_or_test:<alias>}``,
-    ``pilot_or_test_sql``) and the one definition of
+    (``{business_tz}``), a measure's own row definition (``{where:<measure>}``), a BC pilot record
+    (``{pilot:<alias>}``, ``bc_pilot_sql``), a test record (``{test_record:<alias>}``,
+    ``test_record_sql``) and the one definition of
     customer mail waiting on us (``{customer_conversations}``, ``operating.mail_conversations``)."""
     from operating.pg.business_views import BUSINESS_TZ
     if "{customer_conversations}" in sql:
         from operating.mail_conversations import customer_conversations_sql
         sql = sql.replace("{customer_conversations}", customer_conversations_sql())
     sql = _NOT_RETIRED_REF.sub(lambda m: not_retired_sql(m.group(1)), sql)
-    sql = _NOT_AUTOMATED_REF.sub(lambda m: not_automated_sql(m.group(1)), sql)
-    sql = _PILOT_REF.sub(lambda m: (bc_pilot_sql if m.group(1) == "pilot" else pilot_or_test_sql)(m.group(2)), sql)
+    sql = _PILOT_REF.sub(lambda m: (bc_pilot_sql if m.group(1) == "pilot" else test_record_sql)(m.group(2)), sql)
     return _WHERE_REF.sub(lambda m: where_sql(m.group(1)), sql.replace("{business_tz}", BUSINESS_TZ))
 
 
@@ -350,29 +301,6 @@ def _cell(cell: Any) -> Any:
         else:
             return None
     return cell
-
-
-def flag_columns(name: str, key: str, on: Mapping[str, Any] = {}) -> str:
-    """SELECT items marking each row of the measure's view (no alias) true or false, never
-    NULL: counted by the measure (``AS <key>``) and in the bucket of a stated exclusion, left
-    out or counted in flagged (``AS <key>__<parameter>``). A list's rows say which are the fact and which are not;
-    summed, they are ``counted_as``'s row."""
-    if not _NAME.match(key):
-        raise ValueError(f"{key!r} is not a column name")
-    items = [f"coalesce({counted_where(name, on)}, false) AS {key}"]
-    items += [f"coalesce({cond}, false) AS {key}__{p['id']}" for p, cond in _buckets(name, on)]
-    return ", ".join(items)
-
-
-def flag_sums(rows: Sequence[Mapping[str, Any]], name: str, key: str,
-              on: Mapping[str, Any] = {}) -> dict[str, int]:
-    """The ``flag_columns`` of ``rows`` summed: the counted rows and each bucket."""
-    cols = [key] + [f"{key}__{p['id']}" for p, _cond in _buckets(name, on)]
-
-    def true(cell: Any) -> bool:
-        cell = _cell(cell)
-        return cell is True or str(cell).strip().lower() in ("true", "t", "1")
-    return {c: sum(1 for r in rows if true(r.get(c))) for c in cols}
 
 
 def counted_as(name: str, row: Mapping[str, Any] = {}, key: str = "",
@@ -486,39 +414,6 @@ def _validate_reconcile(m: Mapping[str, Any]) -> dict[str, Any]:
         if param.get("excludes_where"):
             check_where(param["excludes_where"], out["view"])
     return out
-
-
-def reconcile_statement(args: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
-    """The statement of a measure call's second path (``reconcile``): the call's own period,
-    days, breakdown, filter and parameters over the reconcile view, made by ``statement``
-    itself (one period and exclusion logic). ``ToolError`` ``not_reconciled`` when the
-    measure declares none or the call asks what the second path cannot say (a comparison,
-    an unusual scan, a forecast, a breakdown by a dimension the other view lacks)."""
-    m = measures().get(args.get("measure")) if isinstance(args.get("measure"), str) else None
-    r = (m or {}).get("reconcile")
-    if not r:
-        raise _bad("this measure declares no second path", code="not_reconciled")
-    asked = [k for k in ("compare", "against", "unusual", "why", "forecast") if args.get(k)]
-    if asked:
-        raise _bad(f"the second path reads one period, not {', '.join(asked)}",
-                   code="not_reconciled")
-    by = args.get("by")
-    for b in (by if isinstance(by, (list, tuple)) else [by]):
-        if b is not None and b not in r["dimensions"] and b not in TIME_DIMENSIONS:
-            raise _bad(f"the second path has no {b}", code="not_reconciled")
-    if isinstance(args.get("filter"), Mapping) and set(args["filter"]) - set(r["dimensions"]):
-        raise _bad("the second path cannot filter on " + ", ".join(
-            sorted(set(args["filter"]) - set(r["dimensions"]))), code="not_reconciled")
-    # its stated exclusions are the measure's own, read over the second view (a condition
-    # qualifies its columns by the view it is written for)
-    moved = [{**p, "excludes_where": on_alias(str(p.get("excludes_where") or ""), m["view"], r["view"])}
-             for p in parameters_of(m)]
-    second = {**m, "view": r["view"], "value": r["value"], "per": r["per"],
-              "date": r["date"], "where": r["where"], "dimensions": r["dimensions"],
-              "parameters": moved, "requires": []}
-    return statement(m["id"], by, args.get("days"), False, args.get("period"), None,
-                     args.get("filter"), False, parameters=args.get("parameters"),
-                     unchecked=True, entry=second)
 
 
 @lru_cache(maxsize=1)
@@ -654,22 +549,6 @@ def defined_on(m: Mapping[str, Any]) -> str:
         and _DAY.match(day) else ""
 
 
-@lru_cache(maxsize=1)
-def reports() -> dict[str, dict[str, Any]]:
-    try:
-        data = json.loads(REPORTS.read_text(encoding="utf-8"))["insights"]
-    except (OSError, ValueError, KeyError):
-        return {}
-    # only the company-wide ones: a people view's rows are cut per viewer by the Insights
-    # Team rule after the door (``operator_api.insights``), which plx.sql does not apply
-    # a tile's day and week edges are the company's ({business_tz}) and a counted fact is the
-    # measure's own definition ({where:...}), as Insights runs it
-    data = [{**r, "sql": fill(r["sql"])} if r.get("sql") else r for r in data]
-    return {r["id"]: r for r in data if r.get("id") not in measures() and r.get("sql")
-            and r.get("scope") in ("everyone", "full") and not r.get("person")
-            and not r.get("rollup")}
-
-
 def _short_def(text: str, limit: int = 120) -> str:
     """Compact one-line summary of a measure/report definition so ``plx.sql {"measure": true}``
     stays well inside the MCP client response limit even after output-firewall wrapping."""
@@ -678,84 +557,6 @@ def _short_def(text: str, limit: int = 120) -> str:
         return s
     cut = s.rfind(" ", 0, limit - 1)
     return s[:cut if cut > 20 else limit - 1].rstrip(" ,;:-") + "…"
-
-
-def listing(full: bool = False, *, compact: bool = False) -> dict[str, Any]:
-    """The whole catalogue as plx.sql {"measure": true} returns it (definitions only); the
-    reports for full readers only when ``full``.
-
-    When ``compact=True`` (used by ``plx.sql {"measure": true}`` so the tool response stays
-    comfortably under the MCP client shown-chars limit after output-firewall wrapping),
-    returns a compact index with short definitions; full definitions and SQL are returned
-    when running ``plx.sql {"measure": "<id>"}``."""
-    if compact:
-        return {
-            "measures": [{"id": m["id"], "name": m["name"], "owner": m["owner"],
-                          "definition": _short_def(m["definition"], 100),
-                          **({"synonyms": synonyms_of(m)} if synonyms_of(m) else {}),
-                          "unit": m["unit"], "source": m["view"],
-                          **({"by": list(m["dimensions"])
-                              + (list(TIME_DIMENSIONS) if m["date"] else [])}
-                             if (m["dimensions"] or m["date"]) else {}),
-                          **({"denominator": m["denominator"]} if m.get("denominator") else {})}
-                         for m in measures().values()],
-            "reports": [{"id": r["id"], "name": r["title"],
-                         "definition": _short_def(r.get("about", ""), 80),
-                         "owner": r.get("group", "")}
-                        for r in reports().values()
-                        if full or r.get("scope") == "everyone"],
-            "use": ('plx.sql {"measure":"<id>"} runs one (returns full definition + rows); '
-                    'optional: "by", "days", "period" (' + PERIOD_FORMS + '), "compare": true, "against".'),
-        }
-    return {
-        "measures": [{"id": m["id"], "name": m["name"], "definition": m["definition"],
-                      **({"synonyms": synonyms_of(m)} if synonyms_of(m) else {}),
-                      "owner": m["owner"], "unit": m["unit"], "source": m["view"],
-                      "dimensions": list(m["dimensions"])
-                      + (list(TIME_DIMENSIONS) if m["date"] else []),
-                      "period": ("as defined" if m.get("sql")
-                                 else f"last {m.get('days', 30)} days by {m['date']}"
-                                 if m["date"] else "now (a snapshot)"),
-                      **({"denominator": m["denominator"]} if m.get("denominator") else {}),
-                      **({"ask": m["ask"]} if m.get("ask") else {})}
-                     for m in measures().values()],
-        "reports": [{"id": r["id"], "name": r["title"], "definition": r.get("about", ""),
-                     "owner": r.get("group", "")} for r in reports().values()
-                    if full or r.get("scope") == "everyone"],
-        "use": ("plx.sql {\"measure\": \"<id>\"} runs one; a measure also takes \"by\": "
-                "\"<dimension>\" (or week/month), \"days\": N (the last N days) or \"period\": "
-                + PERIOD_FORMS + ", and \"compare\": true (this period against the one "
-                "before, each part's share of the change; with a period, \"against\": "
-                "another named period or \"same_period_last_year\", else the same kind of period just "
-                "before; a period not over is set against the same days of the earlier one, "
-                "the whole earlier period beside it; \"by\": \"month\" with compare gives one "
-                "row per month against its pair; \"by\": [\"<dimension>\", \"month\"] two at once)."),
-    }
-
-
-def lines(full: bool = False) -> list[str]:
-    """One line per entry, for a prompt: id (owner): name; dimensions; then its agreed
-    definition (what the figure means: the semantics an answer must follow even when it
-    writes its own SQL instead of running the measure; x10 11-21 led with gross invoices
-    because only the name was in the prompt). The reports for full readers only when
-    ``full`` (as ``listing``): a prompt every reader is given names only what every
-    reader may run."""
-    out = []
-    for m in measures().values():
-        dims = ", ".join(m["dimensions"]) + (", week, month" if m["date"] else "")
-        when = f"by {m['date']}" if m["date"] else "now"
-        by_part = f"; by {dims}" if dims else ""
-        denom_part = f" Denominator: {m['denominator']}." if m.get("denominator") else ""
-        src = m["view"] or "sql"
-        also = f" (also: {', '.join(synonyms_of(m))})" if synonyms_of(m) else ""
-        out.append(f"- {m['id']} ({m['owner']}, {src}, {when}): {m['name']}{also}{by_part}. "
-                   f"Means: {m['definition']}{denom_part}")
-    for r in reports().values():
-        if not full and r.get("scope") != "everyone":
-            continue
-        whom = "; readers who see everyone" if r["scope"] == "full" else ""
-        out.append(f"- {r['id']} (report, {r.get('group', '')}{whom}): {r['title']}")
-    return out
 
 
 def _bad(message: str, code: str = "invalid_request") -> ToolError:
@@ -1303,17 +1104,6 @@ def excluded_statements(name: str, days: Any = None, period: Any = None, filter:
     return out
 
 
-def excluded_records(name: str, parameter: str, days: Any = None, period: Any = None,
-                     filter: Any = None, parameters: Any = None) -> str:
-    """The statement listing each row ``parameter`` leaves out of measure ``name`` (same
-    view, conditions, period and filter as its ``excluded_statements`` count): the records
-    a reader names beside the figure."""
-    on = parameters if isinstance(parameters, Mapping) else {}
-    _sql, entry = statement(name, None, days, False, period, None, filter, False,
-                            parameters=on, excluded=parameter, unchecked=True)
-    return str(entry["records_sql"])
-
-
 def excluded_of(p: Mapping[str, Any], columns: Sequence[str], rows: Sequence[Sequence[Any]]
                 ) -> dict[str, Any]:
     """An ``excluded_statements`` read as said beside the figure: {parameter, says, n,
@@ -1431,18 +1221,7 @@ def statement(name: Any, by: Any = None, days: Any = None,
     # ``entry``: a measure's second path (``reconcile_statement``), read in place of its entry
     m = measures().get(name) if entry is None else entry
     if m is None:
-        r = reports().get(name)
-        if r is None:
-            raise _bad(f"no measure or report named {name[:64]!r}").uncovered(
-                "measure", name)
-        if by is not None or days is not None or compare or period is not None \
-                or filter is not None or unusual:
-            raise _bad(f"{name} is a report: it runs as saved, with no by, days, period, "
-                       "filter, unusual or compare")
-        return r["sql"], {"id": name, "name": r["title"], "kind": "report",
-                          "scope": r["scope"],
-                          "definition": r.get("about", ""), "owner": r.get("group", ""),
-                          "sql": r["sql"]}
+        raise _bad(f"no measure named {name[:64]!r}").uncovered("measure", name)
     if m.get("sql"):
         if by is not None or days is not None or compare or period is not None \
                 or filter is not None or unusual or why:
@@ -1747,12 +1526,6 @@ FORECAST_MAX = {"month": 12, "week": 26}
 FORECAST_HISTORY = {"month": 36, "week": 156}   # full periods read (demand_forecast's 3 years)
 
 
-def _period_start(day: dt.date, bucket: str) -> dt.date:
-    if bucket == "month":
-        return day.replace(day=1)
-    return day - dt.timedelta(days=day.weekday())   # weeks start on Mondays, as date_trunc
-
-
 def _why(inner: str, shown: str, change: str, per: Optional[str], *, prefix: str = "") -> str:
     """Which dimension holds the change: per dimension (and currency or unit) the parts it
     has, the fewest parts whose changes make up half of the dimension's movement (the
@@ -1831,107 +1604,3 @@ def _trend_compare(m: Mapping[str, Any], by: str, named: Period, earlier: Period
             f"FROM p ORDER BY step" + (f", {per}" if per else ""))
 
 
-def forecast_statement(name: Any, horizon: Any, by: Any = None, filter: Any = None,
-                       today: Optional[dt.date] = None) -> tuple[str, dict[str, Any]]:
-    """The history a forecast of one dated measure reads: its ``by`` (month or week, default
-    month) breakdown over the last ``FORECAST_HISTORY`` full periods, the current (partial)
-    period left out; ``filter`` as ``statement``. ``horizon`` periods are forecast from it
-    by ``forecasted``."""
-    bucket = "month" if by is None else by
-    if bucket not in FORECAST_MAX:
-        raise _bad("a forecast reads the measure by month or week")
-    most = FORECAST_MAX[bucket]
-    if isinstance(horizon, bool) or not isinstance(horizon, int) or not 1 <= horizon <= most:
-        raise _bad(f"forecast is the number of {bucket}s ahead, 1 to {most}")
-    m = measures().get(name) if isinstance(name, str) else None
-    if m is None or not m["date"]:
-        raise _bad("a forecast is of a dated measure of the catalogue (not a report or a "
-                   "snapshot)")
-    today = today or dt.datetime.now(_zone()).date()
-    end = _period_start(today, bucket)
-    start = (_months_on(end, -FORECAST_HISTORY[bucket]) if bucket == "month"
-             else end - dt.timedelta(weeks=FORECAST_HISTORY[bucket]))
-    last = end - dt.timedelta(days=1)
-    sql, entry = statement(name, bucket, None, False, f"{start}..{last}", None, filter)
-    return sql, {**entry, "forecast": {"periods": horizon, "bucket": bucket,
-                                       "history_from": start.isoformat(),
-                                       "history_to": last.isoformat()}}
-
-
-def _zone():
-    from zoneinfo import ZoneInfo
-    return ZoneInfo(ZONE)
-
-
-def forecasted(columns: Sequence[str], rows: Sequence[Sequence[Any]], entry: Mapping[str, Any],
-               today: Optional[dt.date] = None) -> tuple[list[str], list[list[Any]], dict]:
-    """The history rows (``forecast_statement``) and, per currency or unit, the forecast
-    of the ``periods`` from the current one on (``operating.demand_forecast``'s method:
-    seasonal naive with trend or simple exponential smoothing, chosen on a holdout), with
-    80% bands and the method's own holdout error. A series with a value below zero, a
-    cell the reader may not read or too little history is not forecast (said per series,
-    never guessed). Returns (columns, rows, what to cite)."""
-    from decimal import Decimal, InvalidOperation
-    from operating import demand_forecast as df
-
-    plan = entry["forecast"]
-    bucket, horizon = plan["bucket"], plan["periods"]
-    today = today or dt.datetime.now(_zone()).date()
-    m = measures()[entry["id"]]
-    per = m["per"]
-    at = {c: i for i, c in enumerate(columns)}
-    series: dict[Any, dict[int, Decimal]] = {}
-    unread: set = set()
-    out_rows: list[list[Any]] = []
-    for r in rows:
-        key = r[at[per]] if per else None
-        series.setdefault(key, {})
-        when = dt.date.fromisoformat(str(r[at[bucket]])[:10])
-        try:
-            value = Decimal(str(r[at["value"]])) if r[at["value"]] is not None else None
-        except InvalidOperation:
-            value = None
-        if value is None or int(r[at["unread_cells"]] or 0) > 0:
-            unread.add(key)
-        if value is not None:
-            series[key][df.period(when, bucket)] = value
-        out_rows.append([str(when), *([key] if per else []), r[at["value"]], "actual",
-                         None, None])
-    last = df.period(_period_start(today, bucket), bucket) - 1
-    said = []
-    for key in sorted(series, key=lambda k: "" if k is None else str(k)):
-        values = series[key]
-        shown = {per: key} if per else {}
-        if key in unread:
-            said.append({**shown, "not_forecast": "cells the reader may not read (or never "
-                         "recorded): the history is incomplete"})
-            continue
-        if any(v < 0 for v in values.values()):
-            said.append({**shown, "not_forecast": "the history holds values below zero"})
-            continue
-        got = df.forecast_series(values, last, today, bucket, horizon)
-        if isinstance(got, str):
-            said.append({**shown, "not_forecast": got})
-            continue
-        for f in got["forecast"]:
-            start = df.period_start(df.period(dt.date.fromisoformat(
-                f["period"] + ("-01" if bucket == "month" else "")), bucket), bucket)
-            out_rows.append([str(start), *([key] if per else []), f["quantity"], "forecast",
-                             f["low_80"], f["high_80"]])
-        said.append({**shown, "method": got["method"],
-                     **({"alpha": got["alpha"]} if "alpha" in got else {}),
-                     "history": got["history"], "forecast_total": got["forecast_total"],
-                     "holdout": df._holdout_shown(got["_holdout"])})
-    cols = [bucket, *([per] if per else []), "value", "kind", "low_80", "high_80"]
-    out_rows.sort(key=lambda r: (str(r[1]) if per else "", r[0]))
-    cite = {**plan, "series": said, "method": (
-        "per series, the history's full periods (the current one left out): seasonal naive "
-        "with trend (the same period a season back plus the change between the last two "
-        "seasons) with two full seasons, else simple exponential smoothing (weight chosen on "
-        "the one-step error); with both possible, the one with the smaller error on the last "
-        "periods. holdout: the same rule refit without the last periods and scored on them "
-        "(mae, wape = errors over actuals, bias = forecast less actual, naive_mae = repeating "
-        "the last period, within_80 = share inside the 80% band). Rows of kind forecast run "
-        "from the current period on; low_80/high_80 their 80% band. A projection from the "
-        "history only: it knows nothing of orders, prices or plans")}
-    return cols, out_rows, cite

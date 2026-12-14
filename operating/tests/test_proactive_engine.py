@@ -1071,6 +1071,29 @@ class InboxTest(Engine):
         self.assertEqual(side["detectors"], serial["detectors"])
         self.assertEqual((free.held, free.relieved), (0, 0))
 
+    def test_scope_headroom_never_changes_detector_admission(self):
+        from operating import proactive_engine_budget as peb
+        gib = 1 << 30
+        with mock.patch.object(peb, "_host_room") as room, mock.patch.object(
+                peb, "_cgroup_used") as used:
+            previous = pe._MemoryGate.for_process({})
+            new = pe._MemoryGate.for_process({peb.GATE_BYTES_ENV: str(8 * gib)})
+            self.assertEqual(previous.share, new.share)
+            for high, available in ((9, 40), (9, 6), (7, 35), (7, 4), (3, 30)):
+                for value in (1, 2, 3, 4, 5, 6, 7):
+                    used.return_value = value * gib
+                    room.return_value = min(8, high, available) * gib
+                    expected = previous.over()
+                    room.return_value = min(high, available) * gib
+                    self.assertEqual(new.over(), expected)
+                    self.assertEqual(new.limit(), min(8, high, available) * gib)
+            room.return_value = None
+            self.assertIsNone(previous.limit())
+            self.assertEqual(new.limit(), 8 * gib)
+            for bad in ("-1", "??"):
+                with self.assertRaises(ValueError):
+                    pe._MemoryGate.for_process({peb.GATE_BYTES_ENV: bad})
+
     def test_the_memory_gate_counts_what_the_host_has_left(self):
         """The 11-12/13 kills were the host's OOM killer, no unit at its MemoryMax: a run
         whose own cgroup is far under its limit starts no detector beside a running one

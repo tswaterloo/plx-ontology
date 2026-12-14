@@ -40,6 +40,20 @@ class FakeConn:
 
 
 class Candidates(unittest.TestCase):
+    def test_address_filter_preserves_boundaries_and_long_unbroken_text(self):
+        import itertools
+        import re
+        prior = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+|<[^>\s]*[/@][^>\s]*>")
+        parts = ("@", "a", " ", "WINN01", "@@", "<a/>", "https://", "www.", "<", "/",
+                 ">", "\n", "\u00a0", "é")
+        for tokens in itertools.product(parts, repeat=3):
+            text = "".join(tokens)
+            self.assertEqual(BM._URL_OR_ADDRESS.sub(" ", text), prior.sub(" ", text), tokens)
+        long = "x" * 200000
+        self.assertEqual(BM._URL_OR_ADDRESS.sub(" ", long), long)
+        self.assertEqual(BM._URL_OR_ADDRESS.sub(" ", long + "@example.org"), " ")
+        self.assertEqual(BM.candidates("WINN01 " + long + " PROD02", ()), {"WINN01", "PROD02"})
+
     def test_closed_shapes(self):
         text = ("RE: winn01 order\nItems MC4206, BR900 and FT600 - 4 cases of BR100.\n"
                 "Packing Slip #1000089711; PO#3976; qty 12500; 2024-05-01; 905-555-1234\n"
@@ -78,6 +92,27 @@ class Rows(unittest.TestCase):
                 ("sage_ar_document", "IN1000118446", "RelSageArOpenDocument:sage:1")]
         return FakeConn([(self.MAIL, "h1", '["finance"]'), ("Attachment:x", "h1", "[]")],
                         ids, served, twins)
+
+    def test_only_resolved_mail_objects_probe_served_links(self):
+        conn = self.conn(served=[(self.MAIL, "Product:portal:1")], holders=2)
+        conn.versions.extend([("Email:other", "h1", "[]"), ("Email:unknown", "h2", "[]"),
+                              ("Email:empty", "h3", "[]"), ("Email:ambiguous", "h4", "[]")])
+        mails = [{"handle": "h1", "tokens": ["MC4206"]},
+                 {"handle": "h2", "tokens": ["UNKNOWN99"]},
+                 {"handle": "h3", "tokens": []},
+                 {"handle": "h4", "tokens": ["WINN01"]}]
+        stats = {}
+        with mock.patch.object(conn, "execute", wraps=conn.execute) as execute:
+            rows = BM.mail_rows(conn, mails, OWN, "t", stats)
+            probes = [params[0] for (sql, params), _ in execute.call_args_list
+                      if "link_type LIKE" in sql]
+        self.assertEqual(probes, [sorted([self.MAIL, "Email:other"])])
+        self.assertEqual(stats["ambiguous"], 1)
+        self.assertEqual([(r["from_object"], r["to_object"]) for r in rows],
+                         [("Email:other", "Product:portal:1")])
+        conn.sql.clear()
+        self.assertEqual(BM.mail_rows(conn, mails[1:], OWN, "t"), [])
+        self.assertFalse(any("link_type LIKE" in sql for sql in conn.sql))
 
     def test_rows_carry_mail_markings_and_skip_served(self):
         mails = [{"handle": "h1", "text": "RE: WINN01 MC4206 IN1000118446"}]
@@ -580,6 +615,28 @@ class PgTests(unittest.TestCase):
         self.assertEqual(self.build(), 2)
         self.assertIn((m, "Customer:bc:7"), [r[:2] for r in self.stored()])
 
+    def test_staging_preserves_constraints_and_only_indexes_link_id(self):
+        self.mail(1, "WINN01")
+        self.ident("customer_erp_code", "WINN01", "Customer:bc:1")
+        real = BM._build_range
+
+        def inspect(args):
+            with self.conn() as c:
+                indexes = c.execute(
+                    "SELECT indisprimary, pg_get_indexdef(indexrelid, 1, true) "
+                    "FROM pg_index WHERE indrelid = %s::regclass", (BM.NEXT,)).fetchall()
+                self.assertEqual(indexes, [(True, "link_id")])
+                for table in (BM.TABLE, BM.NEXT):
+                    self.assertTrue(c.execute(
+                        "SELECT 1 FROM pg_constraint WHERE conrelid = %s::regclass "
+                        "AND contype = 'c'", (table,)).fetchone())
+            count = real(args)
+            self.assertEqual(real(args), count)  # duplicate insert still uses ON CONFLICT
+            return count
+
+        with mock.patch.object(BM, "_build_range", inspect):
+            self.assertEqual(BM.build(1, None)["rows"], 1)
+
     def test_rebuild_keeps_the_served_rows_readable_and_their_first_time(self):
         self.mail(1, "WINN01 and MC4206")
         self.ident("customer_erp_code", "WINN01", "Customer:bc:1")
@@ -627,6 +684,39 @@ class PgTests(unittest.TestCase):
         self.assertEqual((report["staged"], report["pending"]), (1, 1))
         self.assertEqual(self.stored(), [], "the stale staged row is not served")
         self.assertEqual(BM.refresh(self.dsn, ["Customer:bc:1"])["pending"], 0)
+
+    def test_refused_builder_preserves_inflight_rows_and_pending_refresh(self):
+        self.mail(1, "WINN01")
+        self.ident("customer_erp_code", "WINN01", "Customer:bc:1")
+        real = BM._build_range
+
+        def contender(args):
+            count = real(args)
+            self.assertEqual(count, 1)
+            self.assertEqual(BM.refresh(self.dsn, ["Customer:bc:1"])["pending"], 1)
+            with self.assertRaisesRegex(SystemExit, "another build"):
+                self.build()
+            with self.conn() as c:
+                self.assertEqual(c.execute(f"SELECT count(*) FROM {BM.NEXT}").fetchone(), (1,))
+                self.assertEqual(c.execute(f"SELECT object_id FROM {BM.PENDING}").fetchall(),
+                                 [("Customer:bc:1",)])
+            return count
+
+        with mock.patch.object(BM, "_build_range", contender):
+            report = BM.build(1, None)
+        self.assertEqual((report["staged"], report["pending"], report["rows"]), (1, 1, 1))
+
+    def test_orphan_cleanup_owns_the_build_lock_until_commit(self):
+        with self.conn() as c, self.conn() as contender:
+            c.execute(f"CREATE UNLOGGED TABLE {BM.PENDING} (object_id text NOT NULL)")
+            c.execute(f"CREATE UNLOGGED TABLE {BM.NEXT} (LIKE {BM.TABLE} INCLUDING ALL)")
+            sql = "SELECT pg_try_advisory_lock(%s)"
+            with c.transaction():
+                self.assertEqual(BM._log_pending(c), 0)
+                self.assertEqual(contender.execute(sql, (BM.BUILD_LOCK,)).fetchone(), (False,))
+            self.assertEqual(contender.execute(sql, (BM.BUILD_LOCK,)).fetchone(), (True,))
+            self.assertEqual(contender.execute("SELECT to_regclass(%s), to_regclass(%s)",
+                                               (BM.NEXT, BM.PENDING)).fetchone(), (None, None))
 
     def test_a_second_build_or_a_trial_on_a_built_table_is_refused(self):
         self.mail(1, "WINN01")

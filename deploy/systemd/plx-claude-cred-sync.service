@@ -1,0 +1,13 @@
+# Copies the operator account's current Claude access token into the Workbench's own model
+# config (PLX_CHAT_ASK_CLAUDE_HOME, no refresh token), root, by the host script
+# /usr/local/sbin/plx-claude-cred-sync (root-only; installed by hand on the host). Every 5 min by
+# the timer. Without it that config's token expires within hours and every model call of
+# autopilot, the alert judge and the readings fails. A failure of this unit alarms
+# (plx-.service.d/onfailure.conf), and so does an expired token (operating/claude_logins.py).
+[Unit]
+Description=Copy the operator account's current Claude access token to the Workbench (no refresh token)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/plx-claude-cred-sync
+TimeoutStartSec=2min

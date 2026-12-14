@@ -13,12 +13,20 @@ GUARD = Path(__file__).resolve().parents[1] / "deploy/ops/guards/free_space_run.
 
 class FreeSpaceRun(unittest.TestCase):
     def setUp(self):
-        self.dir = Path(tempfile.mkdtemp())
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = Path(tmp.name)
         self.gb = self.dir / "gb"          # what the fake df says is free
         self.copy = self.dir / "copy"      # non-empty: a standby copy unit is active
         bin_ = self.dir / "bin"
         bin_.mkdir()
-        (bin_ / "df").write_text(f'#!/bin/sh\necho Avail\necho "$(cat {self.gb})G"\n')
+        self.raw = self.dir / "bytes"
+        self.header = self.dir / "header"
+        self.header.write_text("   Avail\n")
+        (bin_ / "df").write_text(
+            f'#!/bin/sh\n[ "$1" = -B1 ] || exit 1\ncat {self.header}\n'
+            f'if [ -f {self.raw} ]; then cat {self.raw}; exit 0; fi\n'
+            f'[ -s {self.gb} ] || exit 1\necho "  $(($(cat {self.gb}) * 1073741824))"\n')
         (bin_ / "systemctl").write_text(f'#!/bin/sh\ncat {self.copy} 2>/dev/null\n')
         # psql stand-in: prints the count of slots not streaming (file "lag"), or fails
         self.lag = self.dir / "lag"
@@ -41,6 +49,30 @@ class FreeSpaceRun(unittest.TestCase):
         got = self.run_guard("touch", str(mark))
         self.assertEqual(got.returncode, 75)
         self.assertFalse(mark.exists())
+
+    def test_exact_start_boundary_and_invalid_probes(self):
+        mark = self.dir / "ran"
+        boundary = 85 * 1024 ** 3
+        for value in (str(boundary - 1), "", "-1", "999GB", "error 900000000000",
+                      "900000000000\n900000000000", "99999999999999999999"):
+            with self.subTest(value=value):
+                self.raw.write_text(value)
+                self.assertEqual(self.run_guard("touch", str(mark)).returncode, 75)
+                self.assertFalse(mark.exists())
+        self.raw.write_text(str(boundary))
+        for value in ("warning\n", "991234565432\n"):
+            self.header.write_text(value)
+            self.assertEqual(self.run_guard("touch", str(mark)).returncode, 75)
+            self.assertFalse(mark.exists())
+        self.header.write_text("Available\n")
+        self.assertEqual(self.run_guard("touch", str(mark)).returncode, 0)
+        self.assertTrue(mark.exists())
+
+    def test_probe_failure_during_run_stops_writer(self):
+        self.gb.write_text("90")
+        got = self.run_guard("bash", "-c", 'touch "$1"; exec sleep 120', "test", str(self.raw))
+        self.assertEqual(got.returncode, 75)
+        self.assertIn("free space unreadable: stopping", got.stdout)
 
     def test_unreadable_free_space_runs_nothing(self):
         self.gb.write_text("")
@@ -97,7 +129,7 @@ class FreeSpaceRun(unittest.TestCase):
         proc = subprocess.Popen([str(GUARD), "85", "75", "/data", "--", "sleep", "300"],
                                 env=self.env, stdout=subprocess.PIPE, text=True)
         time.sleep(1)
-        self.gb.write_text("74")
+        self.raw.write_text(str(75 * 1024 ** 3 - 1))
         out, _ = proc.communicate(timeout=60)
         self.assertEqual(proc.returncode, 75)
         self.assertIn("stopping", out)
@@ -137,12 +169,22 @@ class FreeSpaceRun(unittest.TestCase):
         mark = self.dir / "ran"
         for start, stop, floor in (("floor+15", "floor", None), ("floor+x", "floor", "60"),
                                    ("floor-5", "floor", "60"), ("85", "", "60"),
-                                   ("eighty", "75", "60")):
+                                   ("eighty", "75", "60"), ("floor+", "floor", "60"),
+                                   ("floor+1", "floor", "nan"), ("74", "75", "60"),
+                                   ("floor+99999999999999999999", "floor", "60")):
             with self.subTest(start=start, stop=stop, floor=floor):
                 got = self.floor_guard(start, stop, "touch", str(mark), floor=floor)
                 self.assertEqual(got.returncode, 75)
                 self.assertIn("unreadable", got.stdout)
                 self.assertFalse(mark.exists())
+
+    def test_fractional_reserve_never_rounds_down(self):
+        self.gb.write_text("75")
+        mark = self.dir / "ran"
+        got = self.floor_guard("floor+15", "floor", "touch", str(mark), floor="60.1")
+        self.assertEqual(got.returncode, 75)
+        self.assertIn("under 76 GB", got.stdout)
+        self.assertFalse(mark.exists())
 
     def test_falling_under_the_floor_stops_the_command(self):
         self.gb.write_text("90")

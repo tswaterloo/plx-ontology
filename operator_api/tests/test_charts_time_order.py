@@ -30,12 +30,17 @@ class TimeOrderTest(unittest.TestCase):
         self.assertEqual(by["b"], [None, 2, None, 5])
 
     def test_missing_month_zero_for_a_sum_gap_for_an_average(self):
+        """Whether a month with no row is 0 is what the requester (the model) said the values
+        are over time: a flow (a sum or count) is 0, anything else a gap; never a catalogue's."""
         rows = [["2026-01", 5], ["2026-03", 7]]
-        self.assertEqual(line(rows, additive=True)["series"][0]["values"], [5, 0.0, 7])
-        out = line(rows, additive=False)
+        flow = {"over_time": "flow", "over_time_why": "invoices issued each month"}
+        level = {"over_time": "level", "over_time_why": "the balance at month end"}
+        self.assertEqual(line(rows, spec=flow)["series"][0]["values"], [5, 0.0, 7])
+        out = line(rows, spec=level)
         self.assertEqual(out["series"][0]["values"], [5, None, 7])
         self.assertIn("no data", out["aggregation"])
-        self.assertIn("zero", line(rows, additive=True)["aggregation"])
+        self.assertIn("zero", line(rows, spec=flow)["aggregation"])
+        self.assertEqual(line(rows)["series"][0]["values"], [5, None, 7])   # unsaid: a gap
 
     def test_year_boundary_and_days(self):
         out = line([["2026-02", 1], ["2025-11", 2]])
@@ -62,10 +67,14 @@ class TimeOrderTest(unittest.TestCase):
         out = line([["2026-02", 2], ["2026-01", 1]])
         self.assertNotIn("aggregation", out)
 
-    def test_additive_reads_the_catalogue(self):
-        self.assertTrue(ch._additive({"id": "revenue"})[0])
-        self.assertFalse(ch._additive({"id": "no-such"})[0])
-        self.assertFalse(ch._additive(None)[0])
+    def test_over_time_said_flow_for_every_value_decides_zero_fill_never_a_catalogue(self):
+        rows = [["2026-03", 3], ["2026-01", 1]]
+        flow = ch.build({"kind": "line", "x": "m", "y": ["v"], "over_time": {"v": "flow"},
+                         "over_time_why": "a count per month"},
+                        ("m", "v"), rows)
+        self.assertEqual(flow["series"][0]["values"], [1, 0, 3])
+        said_nothing = ch.build({"kind": "line", "x": "m", "y": ["v"]}, ("m", "v"), rows)
+        self.assertNotEqual(said_nothing["series"][0]["values"], [1, 0, 3])
 
 
 if __name__ == "__main__":

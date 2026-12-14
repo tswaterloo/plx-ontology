@@ -78,6 +78,30 @@ class RouteTests(unittest.TestCase):
         self.assertIn(json.dumps({"release": code_version()}, separators=(",", ":")), text)
         self.assertIn("event: door", text)
 
+    def test_the_release_mark_is_worked_out_off_the_event_loop(self):
+        # the first code_version() hashes the whole source tree (165-326 ms measured): it
+        # must never run on the loop that serves every other request
+        from unittest import mock
+        threads = []
+        real = code_version()
+
+        def recording(*a, **k):
+            try:
+                asyncio.get_running_loop()
+                threads.append("on the event loop")
+            except RuntimeError:
+                threads.append("off the loop")
+            return real
+        c, _ = self.client()
+        with mock.patch("operator_api.page_store.code_version", recording):
+            with c.stream("GET", "/api/events") as r:
+                for line in r.iter_lines():
+                    if line.startswith("data:") and "release" in line:
+                        self.assertIn(real, line)
+                        break
+        self.assertTrue(threads)
+        self.assertNotIn("on the event loop", threads)
+
     def test_the_stream_needs_a_reader(self):
         app = create_app(MockBackend(), DevAuth(fixture_identity("plx", ["staff:demo"]), mode="mock"),
                          secure_cookie=False)

@@ -87,7 +87,9 @@ class PoPriceReads(unittest.TestCase):
         self.line("PurchaseOrderLine:real", "3")
         ids = ["PurchaseOrderLine:" + n for n in
                ("marked", "needs", "finance", "no-ai", "pilot", "real")]
-        self.assertEqual(sorted(po_price_reads.stated(self.conn, ids)), ["PurchaseOrderLine:real"])
+        # withheld rows are left out; a BC pilot line is read like any other (its class is a column)
+        self.assertEqual(sorted(po_price_reads.stated(self.conn, ids)),
+                         ["PurchaseOrderLine:pilot", "PurchaseOrderLine:real"])
 
     def test_two_rows_of_one_line_that_disagree_state_no_price(self):
         self.line("PurchaseOrderLine:clash", "2.50")

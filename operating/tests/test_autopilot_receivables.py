@@ -9,6 +9,7 @@ import json
 import unittest
 
 from operating import autopilot as ap
+from operating.autopilot_propose import routes
 from operating import autopilot_engine
 from operating import autopilot_handlers
 from operating import autopilot_queue
@@ -87,8 +88,8 @@ class Receivables(World):
         got = {e["object_id"]: e for e in ar.invoice_entry_events(st, reg, DAY)}
         self.assertEqual(set(got), {due, odd, part, rest})
         spec = next(s for s in reg["autopilots"] if s["id"] == "invoice_entry")
-        self.assertTrue(ap.matches(spec["when"], got[due]))
-        self.assertFalse(any(ap.matches(s.get("when") or {}, got[due])
+        self.assertTrue(routes({**spec, "enabled": True}, got[due]))
+        self.assertFalse(any(routes({**s, "enabled": True}, got[due])
                              for s in reg["autopilots"] if s["on"] == "record.due"
                              and s["id"] != "invoice_entry"))
         prepared = ap._prepare(st, spec, got[due], DAY, (), 30)
@@ -363,7 +364,7 @@ class Receivables(World):
         self.assertEqual(sorted(e["object_id"] for e in events), sorted([due, recent]))
         spec = next(s for s in reg["autopilots"] if s["id"] == "shipment_posting")
         event = next(e for e in events if e["object_id"] == due)
-        self.assertTrue(ap.matches(spec["when"], event))
+        self.assertTrue(routes({**spec, "enabled": True}, event))
         prepared = ap._prepare(st, spec, event, DAY, (), 30)
         work = prepared["work"]
         self.assertEqual([(ln["item"], ln["quantity"]) for ln in work["entry"]["lines"]],

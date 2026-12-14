@@ -110,6 +110,42 @@ class InterruptedRunTests(unittest.TestCase):
         listed = {c["conversation_id"]: c for c in after.get("/api/ask/chats").json()["chats"]}
         self.assertFalse(listed["restart0001"]["interrupted"])
 
+    def test_a_chat_renamed_or_deleted_while_its_first_answer_runs_keeps_it(self) -> None:
+        # 12-08 dev walk: renaming (or deleting) a chat right after asking answered "not found":
+        # the list showed it from its run, but no event of it was logged yet
+        client = self._client()
+        self._start_and_leave(client, "rename0001", "Robertet invoices 2025")
+        got = client.post("/api/ask/chats/rename0001", json={"name": "Robertet check"})
+        self.assertEqual(got.status_code, 200, got.text)
+        listed = {c["conversation_id"]: c for c in got.json()["chats"]}
+        self.assertEqual((listed["rename0001"]["title"], listed["rename0001"]["named"],
+                          listed["rename0001"]["running"]), ("Robertet check", True, True))
+        # another reader can neither name nor see it
+        other = self._client("staff:other")
+        self.assertEqual(other.post("/api/ask/chats/rename0001", json={"name": "x"}).status_code,
+                         404)
+        # the answer lands: the name holds, after a reload too
+        self.backend.release.set()
+        self.assertTrue(self.backend.finished.wait(3.0))
+        for _ in range(50):
+            if client.get("/api/work-log/threads/ask:rename0001").status_code == 200:
+                break
+            threading.Event().wait(0.1)
+        listed = {c["conversation_id"]: c for c in self._client().get(
+            "/api/ask/chats", params={"limit": 98}).json()["chats"]}
+        self.assertEqual((listed["rename0001"]["title"], listed["rename0001"]["named"]),
+                         ("Robertet check", True))
+
+    def test_a_chat_deleted_while_its_first_answer_runs_stays_deleted(self) -> None:
+        client = self._client()
+        self._start_and_leave(client, "delete0001", "Robertet invoices 2025")
+        got = client.post("/api/ask/chats/delete0001", json={"deleted": True})
+        self.assertEqual(got.status_code, 200, got.text)
+        self.assertNotIn("delete0001", [c["conversation_id"] for c in got.json()["chats"]])
+        self.backend.release.set()
+        listed = self._client().get("/api/ask/chats", params={"limit": 97}).json()["chats"]
+        self.assertNotIn("delete0001", [c["conversation_id"] for c in listed])
+
     def test_a_run_that_ends_removes_its_mark_and_a_logged_answer_outranks_one(self) -> None:
         marks = ask_runs.RunMarks(Path(self.tmp.name) / "ask-runs", boot="old")
         run = ask_runs.AskRun("staff:demo", "endedrun01", "q")

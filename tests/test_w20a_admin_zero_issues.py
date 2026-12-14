@@ -52,9 +52,10 @@ class SurfaceTruthAndScrubHygieneTests(unittest.TestCase):
     def test_fixed_files_contain_no_hardcoded_internal_username(self) -> None:
         # Guard against regressions that break plx-rishi-push code scrubbing.
         needle = "tan" + "ush"
+        # (operator_api/tests/test_wave19b_pipeline_stripdown.py, the other file fixed then,
+        # was deleted since: nothing left to scrub)
         for rel in (
             "evals/watch/surface_truth.py",
-            "operator_api/tests/test_wave19b_pipeline_stripdown.py",
         ):
             text = (ROOT / rel).read_text(encoding="utf-8").lower()
             self.assertNotIn(needle, text, f"{rel} must not hardcode internal username")

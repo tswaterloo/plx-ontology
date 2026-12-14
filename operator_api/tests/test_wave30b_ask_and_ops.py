@@ -416,6 +416,10 @@ class PackagesWave30BTests(unittest.TestCase):
                          "handle", "withheld"], [])
             if "SELECT current_date" in sql:
                 return (["current_date"], [(dt.date(2026, 12, 3),)])
+            if "FROM pg_catalog.pg_class c JOIN pg_catalog.pg_attribute" in sql:
+                # row_reads.resolve_on's catalog read of a whole-row read's columns: this
+                # fixture's statements name their columns, so the catalog adds nothing
+                return (["relname", "attname", "format_type"], [])
             raise AssertionError(f"Unexpected SQL: {sql}")
 
         tool, pg = self._fake_tool(responder, with_savepoints=True)
@@ -578,37 +582,21 @@ class SalesOrderCustomerCodePrecedenceTests(unittest.TestCase):
             cells={k: [bv.Cell(v, None, None, k, 1, "[]", h)] for k, v in props.items()},
         )
 
-    def test_customer_code_prefers_linked_customer_and_rejects_order_number_prefixes(self) -> None:
-        # 1. Linked Customer code wins over order-level erp_code='OR100099999'
-        ord_rec = self._rec("order-1", "portal.sales_order", {"erp_code": "OR100099999"})
-        cust_rec = self._rec("cust-1", "sage.ar_customer", {"erp_code": "ACME01"})
-        ord_thing = bv.Thing(members=[ord_rec])
-        cust_thing = bv.Thing(members=[cust_rec])
-        row = bv.Row(ord_thing)
-        bv._fill_order_customer_code(row, ord_thing, cust_thing)
-        self.assertEqual(row.values.get("customer_code"), "ACME01")
-
-        # 2. No linked Customer; erp_code='OR100099999' is rejected, falls back to valid fm_erp_code='BLUE02'
-        ord_rec2 = self._rec("order-2", "filemaker.sales_order", {"erp_code": "OR100099999", "fm_erp_code": "BLUE02"})
-        ord_thing2 = bv.Thing(members=[ord_rec2])
-        row2 = bv.Row(ord_thing2)
-        bv._fill_order_customer_code(row2, ord_thing2, None)
-        self.assertEqual(row2.values.get("customer_code"), "BLUE02")
-
-        # 3. No linked Customer; order-number-shaped erp_code ('SO12345', 'DSO999', 'or456') leaves None
-        for bad in ("OR100012345", "SO12345", "DSO99901", "or4567"):
-            rec_b = self._rec(f"order-{bad}", "portal.sales_order", {"erp_code": bad})
-            t_b = bv.Thing(members=[rec_b])
-            r_b = bv.Row(t_b)
-            bv._fill_order_customer_code(r_b, t_b, None)
-            self.assertIsNone(r_b.values.get("customer_code"), bad)
-
-        # 4. No linked Customer; legitimate non-order customer code in erp_code is preserved
-        rec_ok = self._rec("order-ok", "portal.sales_order", {"erp_code": "WEST07"})
-        t_ok = bv.Thing(members=[rec_ok])
-        r_ok = bv.Row(t_ok)
-        bv._fill_order_customer_code(r_ok, t_ok, None)
-        self.assertEqual(r_ok.values.get("customer_code"), "WEST07")
+    def test_customer_code_is_the_linked_customers_own_never_the_orders_erp_number(self) -> None:
+        # The order's erp_code / fm_erp_code is its ERP order number (schema: so_number),
+        # whatever its shape: no shape test decides it is a customer code (12-09).
+        for erp in ("OR100099999", "WEST07", "03-04-2026"):
+            rec = self._rec(f"order-{erp}", "filemaker.sales_order",
+                            {"erp_code": erp, "fm_erp_code": erp})
+            ord_thing = bv.Thing(members=[rec])
+            row = bv.Row(ord_thing)
+            bv._fill_order_customer_code(row, None)
+            self.assertIsNone(row.values.get("customer_code"), erp)
+            linked = bv.Row(ord_thing)
+            cust = bv.Thing(members=[self._rec("cust-1", "sage.ar_customer",
+                                               {"erp_code": "ACME01"})])
+            bv._fill_order_customer_code(linked, cust)
+            self.assertEqual(linked.values.get("customer_code"), "ACME01", erp)
 
 
 class NumbersCheckIsTestExclusionTests(unittest.TestCase):

@@ -12,6 +12,7 @@ import { draftText, mailtoHref } from "@/lib/proposals";
 import type { Proposal } from "@/lib/types";
 import { SourceChips } from "./source-chip";
 import { OpenRing } from "./ui/glyphs";
+import { useLater } from "@/lib/use-later";
 
 const SYSTEM_NAME: Record<string, string> = { BC: "Business Central", Portal: "the Portal", FileMaker: "FileMaker", Sage: "Sage" };
 
@@ -20,6 +21,7 @@ function dateOr(v: string): string {
 }
 
 function Draft({ p }: { p: Proposal }) {
+  const later = useLater();
   const [to, setTo] = useState(p.to ?? "");
   const [subject, setSubject] = useState(p.email_subject ?? "");
   const [body, setBody] = useState(p.body ?? "");
@@ -28,7 +30,7 @@ function Draft({ p }: { p: Proposal }) {
     try {
       await navigator.clipboard.writeText(draftText(to, subject, body));
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      later(() => setCopied(false), 2000);
     } catch {
       setCopied(false);
     }

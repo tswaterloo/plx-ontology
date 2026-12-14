@@ -256,6 +256,140 @@ class Meter(unittest.TestCase):
         short, cur = self.charges({11: 9e6}, minutes=3)          # 3 minutes: not a 10-min pace
         self.assertIsNone(meter.decide(short, cur["t"], REGISTRY, cur)["pace_10m"])
 
+    def test_a_nightly_job_is_held_to_its_own_day_not_the_box_pace(self):
+        # 12-10: the dump restore test sends ~8.6 GB in ~50 min (3 MB/s = $23/day of pace)
+        # inside its 10 GB/day; the box alarm held for its whole run every night
+        charges, cur = self.charges({18: 3e6, 15: 1e4})
+        status = meter.decide(charges, cur["t"], REGISTRY, cur)
+        self.assertGreater(status["pace_15m"], 20)              # the whole pace is still said
+        self.assertLess(status["pace_15m_paced"], 1)
+        self.assertFalse(status["alarm"])
+        self.assertEqual([j["unit"] for j in status["day_judged"]], ["plx-restore-test.service"])
+        self.assertNotIn("plx-restore-test", " ".join(status["over_budget"]))
+        # the same job past its own day budget alarms and says so
+        budget = REGISTRY["paths"]["plx-restore-test.service"]["budget_gb_day"]
+        over = meter.decide(charges, cur["t"], REGISTRY, cur,
+                            day={"plx-restore-test.service": int(budget * 1.1 * 10**9)})
+        self.assertTrue(over["alarm"])
+        self.assertIn(f"plx-restore-test.service {budget * 1.1:.1f} GB over the last day",
+                      " ".join(over["over_budget"]))
+        # an unlisted sender at the same rate keeps the pace rule
+        unlisted, cur = self.charges({19: 3e6})
+        self.assertTrue(meter.decide(unlisted, cur["t"], REGISTRY, cur)["alarm"])
+
+    def test_the_day_is_the_hourly_tally_of_the_last_24_hours(self):
+        held = {}
+        now = 100 * 3600.0
+        for h in range(30):                                   # 30 hours, 1 GB each hour
+            t1 = now - (29 - h) * 3600 + 10
+            held = meter.add_hours(held, {"t1": t1, "units": {"plx-restore-test.service": 10**9}}, t1)
+        self.assertLessEqual(len(held), meter.DAY_HOURS + 1)
+        self.assertEqual(meter.day_bytes(held, now + 10)["plx-restore-test.service"], 24 * 10**9)
+
+
+class KillIsAPause(unittest.TestCase):
+    """12-13 and 12-14 near 5 AM ET the kill switch stopped plx-ask-standby-tunnel (kill:true,
+    1.6 GB/day over its 1.0) while backup WAL held the box over the line; nothing started it
+    again and the Ask read the box primary for hours. A stopped service comes back once the box
+    has been under the kill line for resume_after_minutes, unless someone disabled it."""
+
+    UNIT = "plx-ask-standby-tunnel.service"
+
+    def systemd(self, active=False, enabled=True, start_ok=True):
+        calls = []
+
+        def run(args, user=False):
+            calls.append((tuple(args), user))
+            verb = args[0]
+            if verb == "is-active":
+                return 0 if active else 3
+            if verb == "is-enabled":
+                return 0 if enabled else 1
+            if verb == "start":
+                return 0 if start_ok else 1
+            return 0
+        return run, calls
+
+    def test_stopped_then_held_through_the_kill_and_calm_window_then_started(self):
+        resume_s = float(REGISTRY["resume_after_minutes"]) * 60
+        self.assertGreaterEqual(resume_s, REGISTRY["kill_minutes"] * 60)
+        state = {"units": {}}
+        run, calls = self.systemd()
+        status = {"stop": [{"unit": self.UNIT, "why": "1.6 GB/day over its budget 1.0 GB/day"}]}
+        t0 = 1_000_000.0
+        done = meter.enforce(status, {}, run, lambda *a: None, held=state["units"], now=t0)
+        self.assertEqual(len(done), 1)
+        self.assertIn(self.UNIT, state["units"])
+        # the box stays over the line for 20 min, then is calm: no start until resume_s after
+        for minute in range(0, 20):
+            self.assertEqual(meter.resume_held(state, t0 + 60 * minute, True, resume_s, run), [])
+        last_due = t0 + 60 * 19
+        for t in (last_due + 60, last_due + resume_s - 1):
+            self.assertEqual(meter.resume_held(state, t, False, resume_s, run), [])
+        self.assertFalse(any(a[0] == "start" for a, _ in calls))
+        said = meter.resume_held(state, last_due + resume_s, False, resume_s, run)
+        self.assertIn((("start", self.UNIT), False), calls)
+        self.assertEqual(state["units"], {})
+        self.assertTrue(said[0].startswith(f"started {self.UNIT} again"), said)
+        # nothing held: nothing more is done
+        calls.clear()
+        self.assertEqual(meter.resume_held(state, last_due + 2 * resume_s, False, resume_s, run), [])
+        self.assertEqual(calls, [])
+
+    def test_disabled_running_or_failing_units(self):
+        for kind, kw, kept, started in (("disabled", {"enabled": False}, False, False),
+                                        ("running", {"active": True}, False, False),
+                                        ("start fails", {"start_ok": False}, True, True)):
+            with self.subTest(kind):
+                state = {"units": {f"user:{self.UNIT}": {"at": 0.0, "why": "x"}},
+                         "last_kill_due_at": 0.0}
+                run, calls = self.systemd(**kw)
+                said = meter.resume_held(state, 3600.0, False, 1800.0, run)
+                self.assertEqual(bool(state["units"]), kept)
+                self.assertEqual(any(a[0] == "start" for a, _ in calls), started)
+                self.assertTrue(all(user for _, user in calls))   # a user unit stays a user unit
+                self.assertEqual(len(said), 1)
+
+    def test_run_once_resumes_from_the_held_file_and_says_so(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "state").mkdir()
+            (root / "net_dev").write_text(_dev(10**9))
+            (root / "state" / meter.HELD_FILE).write_text(json.dumps(
+                {"units": {self.UNIT: {"at": 0.0, "why": "over budget"}}, "last_kill_due_at": 0.0}))
+            run, calls = self.systemd()
+            raised = []
+
+            def fake_run(argv, **kw):
+                if argv[:1] == ["ss"]:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                raised.append(argv)
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            with mock.patch.object(meter, "STATE", root / "state"), \
+                    mock.patch.object(meter, "NET_DEV", root / "net_dev"), \
+                    mock.patch.object(meter, "STATUS", root / "status.json"), \
+                    mock.patch.object(meter, "TSV", root / "x.tsv"), \
+                    mock.patch.object(meter, "systemctl", run), \
+                    mock.patch.object(meter.subprocess, "run", side_effect=fake_run):
+                status = meter.run_once(False, ROOT / "deploy/spark/egress_budget.json")
+            self.assertIn((("start", self.UNIT), False), calls, status)
+            self.assertEqual(status["held"], [])
+            self.assertTrue(status["resumed"][0].startswith(f"started {self.UNIT} again"))
+            held = json.loads((root / "state" / meter.HELD_FILE).read_text())
+            self.assertEqual(held["units"], {})
+            self.assertTrue(any("after the kill switch" in " ".join(a) for a in raised), raised)
+            # an unreadable held file is a fresh start, never a crash
+            (root / "state" / meter.HELD_FILE).write_text("[1, 2")
+            with mock.patch.object(meter, "STATE", root / "state"), \
+                    mock.patch.object(meter, "NET_DEV", root / "net_dev"), \
+                    mock.patch.object(meter, "STATUS", root / "status.json"), \
+                    mock.patch.object(meter, "TSV", root / "x.tsv"), \
+                    mock.patch.object(meter, "systemctl", run), \
+                    mock.patch.object(meter.subprocess, "run", side_effect=fake_run):
+                self.assertEqual(meter.run_once(False, ROOT / "deploy/spark/egress_budget.json")
+                                 ["held"], [])
+
 
 class InAppAlarm(unittest.TestCase):
     def test_states(self):
@@ -280,6 +414,14 @@ class InAppAlarm(unittest.TestCase):
                                                                "what": ["stopped plx-x.service"]}]}))
             got = egress.egress_check(state, now, True)
             self.assertEqual((got["state"], got["level"]), ("breach", "critical"))
+            judged = {**base, "pace_15m": 23.0, "pace_15m_paced": 0.4, "alarm": False,
+                      "day_judged": [{"unit": "plx-restore-test.service", "gb_day": 8.6,
+                                      "budget_gb_day": 10.0, "over": False}]}
+            f.write_text(json.dumps(judged))
+            got = egress.egress_check(state, now, True)
+            self.assertEqual((got["state"], got["value"]), ("ok", 0.4))
+            self.assertIn("plx-restore-test.service 8.6 of 10.0 GB/day", got["detail"])
+            self.assertIn("$23.0/day with them", got["detail"])
             f.write_text(json.dumps({**base, "checked_at": now.timestamp() - 3600}))
             self.assertIn("last reported", egress.egress_check(state, now, True)["detail"])
 

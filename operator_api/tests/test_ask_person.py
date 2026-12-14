@@ -155,12 +155,17 @@ class RoundTripTest(unittest.TestCase):
         cancel = threading.Event()
         line, shown = self.line(cancel)
         session = Session(write=lambda got: "")
-        threading.Thread(target=lambda: run_with(session, line, cancel=cancel),
-                         daemon=True).start()
+        got = []
+        runner = threading.Thread(target=lambda: got.append(run_with(session, line, cancel=cancel)),
+                                  daemon=True)
+        runner.start()
         shown.get(timeout=10)
         cancel.set()
         self.assertTrue(session.returned.wait(5))
+        runner.join(5)
         self.assertEqual(session.result, {"answered": False, "why": "stopped"})
+        self.assertIsNone(got[0].clarify)
+        self.assertFalse(got[0].text.strip())
 
     def test_a_question_the_sessions_end_cut_off_is_asked_back_never_lost(self):
         line, shown = self.line()
@@ -170,6 +175,7 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(ran.clarify, {"question": ASKED["question"],
                                        "options": ["Croda Inc (US)", "Croda Canada"]})
         self.assertIn("ended before your answer", ran.text)
+        self.assertTrue(ran.stopped)
         payload = sa.answer_payload(ran, "Open orders for Croda?", "c1", 5, "a1")
         self.assertEqual(payload.outcome, "abstained")
         self.assertEqual([o.label for o in payload.clarify.options],
@@ -197,9 +203,25 @@ class RoundTripTest(unittest.TestCase):
         self.assertEqual(ran.clarify, {"question": ASKED["question"],
                                        "options": ["Croda Inc (US)", "Croda Canada"]})
         self.assertIn("no answer came", ran.text)
+        self.assertIsNone(ran.failure)
         payload = sa.answer_payload(ran, "Open orders for Croda?", "c1", 5, "a1")
         self.assertEqual(payload.outcome, "abstained")
         self.assertEqual(payload.clarify.question, ASKED["question"])
+
+    def test_an_unanswered_question_does_not_mask_a_provider_failure(self):
+        class FailedSession(Session):
+            def run(self, prompt, host):
+                super().run(prompt, host)
+                return AgentRun(events=[], final_text="Provider diagnostic.",
+                                usage={"is_error": True, "subtype": "success"})
+
+        line, shown = self.line()
+        ran = run_with(FailedSession(end_before_answer=True), line)
+        self.assertEqual(shown.get(timeout=5)["state"], "pending")
+        self.assertEqual((ran.failure, ran.agent_text), ("error", ""))
+        payload = sa.answer_payload(ran, "q", "c1", 5, "a1")
+        self.assertEqual(payload.assistant_unavailable, "error")
+        self.assertNotIn("Provider diagnostic", payload.direct_answer)
 
     def test_the_idle_wait_is_read_from_the_environment(self):
         self.assertEqual(ap.idle_seconds({}), 1800.0)
@@ -226,7 +248,7 @@ class NobodyThereTest(unittest.TestCase):
                {"question": "Which?", "options": ["a", "b"], "allow_other": "yes"},
                {"question": "Which?", "options": ["a", {"label": "b", "colour": "red"}]},
                {"question": "Which?", "options": ["a", "b"], "urgent": True},
-               {"question": "x" * 301, "options": ["a", "b"]},
+               {"question": "x" * (ap.MAX_QUESTION + 1), "options": ["a", "b"]},   # the abuse guard (3d7396ee12)
                "Which?"]
         with ap.attached(holder, line):
             for arguments in bad:

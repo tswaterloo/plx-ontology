@@ -280,10 +280,11 @@ def _probe_portal(env: Mapping[str, str]) -> tuple[list[str], bool, dict[str, An
     if not key:
         missing.append(f"the Portal write key is not configured ({PortalWriteTransport.KEY_ENV})")
     elif not key.startswith("plx_"):
-        missing.append(f"{PortalWriteTransport.KEY_ENV} is not a Portal workbench_write key "
+        missing.append(f"{PortalWriteTransport.KEY_ENV} is not a Portal workbench_write_as key "
                        "(plx_...)")
     info = {
         "host": host,
+        "required_scope": "workbench_write_as",
         "routes": sorted(portal_routes(env)),
         "confirm_gated": True,
         "verified": "configuration only (no Portal call is made by the probe)",
@@ -361,8 +362,7 @@ def probe(state: Path, environ: Mapping[str, str] | None = None, *,
             flag = flag and info["production_flag"]
         elif system == "portal":
             # Portal writes stay strictly confirm-gated: require explicit env opt-in too
-            info["explicit_env_flag"] = ("portal" in explicit_writes
-                                         or "portal_write" in approved_kinds)
+            info["explicit_env_flag"] = "portal_write" in approved_kinds
             flag = flag and info["explicit_env_flag"]
         elif system == "teams":
             # Delegated Teams posting requires PLX_ACTIONS_LIVE=1 plus explicit env opt-in

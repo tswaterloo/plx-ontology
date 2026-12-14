@@ -1443,11 +1443,12 @@ def convert(s: Session, *, own_min: int | None = None, buckets: int = BUCKETS,
             raise Refused("already_partitioned")
         if _exists(cur, OLD):
             raise Refused(f"{OLD}_exists")
-        # the new table would not carry grants or row security (LIKE copies neither)
-        cur.execute("SELECT relacl IS NOT NULL OR relrowsecurity FROM pg_class WHERE oid = "
-                    "%s::regclass", (f"{SCHEMA}.{PARENT}",))
+        # the new table would not carry row security (LIKE copies none): refused. Its
+        # grants are copied from the served table in the rename's transaction (_copy_grants)
+        cur.execute("SELECT relrowsecurity FROM pg_class WHERE oid = %s::regclass",
+                    (f"{SCHEMA}.{PARENT}",))
         if cur.fetchone()[0]:
-            raise Refused("grants_or_row_security_not_copied")
+            raise Refused("row_security_not_copied")
         counts = dict(counts) if counts is not None else type_counts(cur)
         proj = convert_plan(cur, workers=s.workers, budget_s=budget_s, counts=counts)
         total, pages = proj["rows"], proj["read_bytes"] // 8192
@@ -1479,6 +1480,19 @@ def convert(s: Session, *, own_min: int | None = None, buckets: int = BUCKETS,
         raise
     return {"partitions": len(parts), "rows": total, "projected": proj,
             "timings": dict(s.timings), "yielded_to_delta_s": round(s.yielded_s, 1), **report}
+
+
+def _copy_grants(cur: Any, source: str, target: str) -> None:
+    """Every privilege a role (or PUBLIC) holds on ``source`` granted on ``target`` too, in
+    the caller's transaction: readers keep reading the served table under its new name. The
+    owner's own rights come with ownership and are not copied."""
+    cur.execute("SELECT CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE quote_ident(r.rolname) END, "
+                "a.privilege_type, a.is_grantable FROM pg_class c, aclexplode(c.relacl) a "
+                "LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE c.oid = %s::regclass "
+                "AND a.grantee <> c.relowner", (f"{SCHEMA}.{source}",))
+    for grantee, privilege, grantable in cur.fetchall():
+        cur.execute(f"GRANT {privilege} ON {SCHEMA}.{q(target)} TO {grantee}"
+                    + (" WITH GRANT OPTION" if grantable else ""))
 
 
 def _convert_catch_up(cur: Any, new: str, token: str, *, source: str | None = None) -> int:
@@ -1521,6 +1535,7 @@ def _rename(s: Session, new: str, token: str, lock_timeout_ms: int, tries: int) 
         view = cur.fetchone()[0]
         cur.execute(f"DROP TRIGGER IF EXISTS {_trigger(token)} ON {SCHEMA}.{PARENT}")
         cur.execute(f"DELETE FROM {SCHEMA}.{ACTIVE} WHERE token = %s", (token,))
+        _copy_grants(cur, PARENT, new)
         cur.execute(f"ALTER TABLE {SCHEMA}.{PARENT} RENAME TO {OLD}")
         _rename_indexes(cur, OLD, PARENT, OLD)
         cur.execute(f"ALTER TABLE {SCHEMA}.{new} RENAME TO {PARENT}")

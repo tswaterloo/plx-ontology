@@ -888,5 +888,16 @@ class ApiRestartPaths(unittest.TestCase):
         self.assertEqual(got, self.RESTART)
 
 
+def setUpModule():
+    # the service accounts deploy/service-users.json names, on a test host that lacks them
+    from tests import hermetic_accounts
+    hermetic_accounts.install()
+
+
+def tearDownModule():
+    from tests import hermetic_accounts
+    hermetic_accounts.uninstall()
+
+
 if __name__ == "__main__":
     unittest.main()

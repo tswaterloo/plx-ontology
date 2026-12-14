@@ -6,7 +6,9 @@ alarm (if it gets worse than its stored ``level`` it is open again) moves from `
 only carries its owner and what to do) in the status the page reads, with the owner, the
 reason and the date, so the page counts only what still needs a person's action and the
 red line and nav dot stay quiet for it. After ``until`` it is open again (a hold expires,
-never lasts by default). The file is read on every call; an unreadable file or entry is
+never lasts by default). An entry with ``waiting_on`` (a named person) and ``ask`` (the
+exact thing that person is asked to do) moves to ``waiting`` instead: shown as "Waiting on
+<person>: <ask>" with its dates, not counted as broken. The file is read on every call; an unreadable file or entry is
 logged and shows everything as open: a broken list never hides an alarm. It changes nothing
 about the alarm itself: the check, its mail and its history are the alarm engine's.
 """
@@ -55,24 +57,42 @@ def load(path: Path = KNOWN_FILE, now: Optional[datetime] = None) -> dict[str, d
                 held[e["key"]]["level"] = e["level"]
             if e.get("needs_action") is True:    # real and needing a person: stays open, owner shown
                 held[e["key"]]["needs_action"] = True
+            # waiting on a named person for one exact ask (12-13): listed as
+            # "Waiting on <person>: <ask>" with its dates, not as a broken alarm
+            if isinstance(e.get("waiting_on"), str) and e["waiting_on"].strip() \
+                    and isinstance(e.get("ask"), str) and e["ask"].strip():
+                held[e["key"]]["waiting_on"] = e["waiting_on"].strip()
+                held[e["key"]]["ask"] = e["ask"].strip()
+                held[e["key"]].pop("needs_action", None)
     return held
 
 
 def apply(status: dict[str, Any], now: Optional[datetime] = None,
           path: Path = KNOWN_FILE) -> dict[str, Any]:
-    """``status`` with the held open incidents moved from ``open`` to ``known``."""
+    """``status`` with the held open incidents moved from ``open`` to ``known`` (or to
+    ``waiting``: an entry naming the person and the ask). An entry holds an incident by its
+    key or by the key of one it carries in ``also`` (``operating.ops_triage``: one incident
+    per failing job, so an entry for a job's timer holds the whole job)."""
     held = load(path, now)
-    is_open = status.get("open") or []
-    stays = {k for k, v in held.items() if v.get("needs_action")}
-    for i in is_open:       # worse than when it was owned: it is a new problem, open again
-        k, mine = i.get("key"), held.get(i.get("key"))
+    known: list[dict[str, Any]] = []
+    waiting: list[dict[str, Any]] = []
+    still: list[dict[str, Any]] = []
+    for i in status.get("open") or []:
+        keys = [i.get("key")] + [a.get("key") for a in i.get("also") or [] if isinstance(a, Mapping)]
+        mine = next((held[k] for k in keys if k in held), None)
+        # worse than when it was owned: it is a new problem, open again
         if mine and mine.get("level") and i.get("level") in LEVELS and \
                 LEVELS.index(i["level"]) > LEVELS.index(mine["level"]):
-            held.pop(k)
-            stays.discard(k)
-    known = [dict(i, known=held[i["key"]]) for i in is_open
-             if i.get("key") in held and i["key"] not in stays]
-    status["open"] = [dict(i, known=held[i["key"]]) if i.get("key") in stays else i
-                      for i in is_open if i.get("key") not in held or i["key"] in stays]
+            mine = None
+        if mine is None:
+            still.append(i)
+        elif mine.get("waiting_on"):
+            waiting.append(dict(i, known=mine))
+        elif mine.get("needs_action"):
+            still.append(dict(i, known=mine))     # real and needing action: open, owner shown
+        else:
+            known.append(dict(i, known=mine))
+    status["open"] = still
     status["known"] = known
+    status["waiting"] = waiting
     return status

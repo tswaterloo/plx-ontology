@@ -222,27 +222,27 @@ class FetchStore:
         return {"deferred": len(rows), "unique_new": unique, "added": added}
 
     def plan_dropped(self, mail: Any, withheld: Iterable[str], *,
-                     min_bytes: int = MIN_IMAGE_BYTES) -> dict[str, int]:
-        """Add the mail store's unread images (``unsupported``) whose original the store
-        dropped (``MailCaptureStore.original_dropped``: kept as readings only, from before
-        mail images were read) to the work list, so ``download`` fetches each again by
-        its message and attachment id and ``read`` reads it; ingest applies the reading
-        through the stored plan (``capture_mail.apply_stored_pass``: by bytes, type and
-        name, only where the attachment is still unread). One row per distinct reading
-        (bytes, type and name; its newest current message version), an OCR image type of
-        at least ``min_bytes`` by its listed size, never one of a ``withheld`` mailbox;
-        rows already listed keep their state. A reading of fetched bytes that differ from
-        the pin is keyed by those bytes and never applied. Counts only."""
-        from .captured_text import _ocr_image
+                     min_bytes: int = 0) -> dict[str, int]:
+        """Add the mail store's unread files (``unsupported``/``failed``: an image, or any
+        file an earlier reader could not read, ``StoredPlan``) whose original the store
+        dropped (``MailCaptureStore.original_dropped``: kept as readings only) to the work
+        list, so ``download`` fetches each again by its message and attachment id and
+        ``read`` reads it; ingest applies the reading through the stored plan
+        (``capture_mail.apply_stored_pass``: by bytes, type and name, only where the
+        attachment is still unread). One row per distinct reading (bytes, type and name;
+        its newest current message version), never one of a ``withheld`` mailbox; rows
+        already listed keep their state. ``min_bytes`` (default none) is the operator's own
+        cut by listed size, counted ``small``, never a default. A reading of fetched bytes
+        that differ from the pin is keyed by those bytes and never applied. Counts only."""
         held = {str(m).lower() for m in withheld}
-        counts = {"seen": 0, "withheld": 0, "not_image": 0, "no_size": 0, "small": 0,
+        counts = {"seen": 0, "withheld": 0, "no_size": 0, "small": 0,
                   "distinct": 0, "added": 0}
         rows = mail.db.execute(
             "SELECT a.message_handle, a.attachment_id, a.mailbox_id, m.message_id, "
             "m.version_id, a.metadata, a.content_sha256 FROM attachments a JOIN messages m "
             "ON m.l1_handle=a.message_handle AND m.superseded_at IS NULL JOIN blobs b ON "
             "b.sha256=a.content_sha256 AND b.dropped_at IS NOT NULL WHERE "
-            "a.content_status='captured' AND a.text_status='unsupported' "
+            "a.content_status='captured' AND a.text_status IN ('unsupported','failed') "
             "ORDER BY m.version_id DESC, a.attachment_id").fetchall()
         seen: set[str] = set()
         out = []
@@ -257,9 +257,6 @@ class FetchStore:
                 meta = {}
             meta = meta if isinstance(meta, dict) else {}
             name, kind, size = meta.get("name"), meta.get("content_type"), meta.get("size")
-            if not _ocr_image(str(name or ""), str(kind or "")):
-                counts["not_image"] += 1
-                continue
             if not isinstance(size, int):
                 counts["no_size"] += 1
                 continue
@@ -428,10 +425,6 @@ def _retry_after(headers: Mapping[str, str], default: float = 10.0) -> float:
         return default
 
 
-class _GuardLost(Exception):
-    """The people guard stopped deciding mid-run: the run stops, its rows wait."""
-
-
 class Downloader:
     """Bytes only: the guarded reads of the module docstring, ``threads`` in all and
     ``per_mailbox`` on one mailbox at once."""
@@ -524,7 +517,6 @@ class Downloader:
     def run_chunk(self, mailbox: str, rows: list[sqlite3.Row]
                   ) -> tuple[list[tuple[sqlite3.Row, dict[str, Any]]], list[sqlite3.Row], float | None]:
         """(settled rows, rows to queue again, back-off seconds) of one chunk."""
-        from . import people_exclusion
         from .graph_evidence import decode_file_attachment
         from .graph_read import mail_citation
         from . import live_source_grammar as grammar
@@ -569,18 +561,8 @@ class Downloader:
             if not self.reader._belongs(box, body, cache):
                 settled += [(row, {"status": NOT_VISIBLE}) for row in mine]
                 continue
-            try:
-                party = self.reader._excluded_party(body)
-            except people_exclusion.ExclusionUnavailable:
-                # the guard itself went unready: nothing more is requested this run and
-                # the chunk waits as it was
-                raise _GuardLost() from None
-            if party == "withheld":   # undecided now: left, read again on a later run
-                settled += [(row, {"status": LEFT}) for row in mine]
-                continue
-            if party:
-                settled += [(row, {"status": EXCLUDED}) for row in mine]
-                continue
+            # who sent or received the message never keeps its attachment out (owner
+            # 2026-12-13); the mailbox itself was decided when it was opened
             change = body.get("changeKey")
             if not isinstance(change, str) or not change:
                 settled += [(row, {"status": LEFT}) for row in mine]
@@ -765,11 +747,6 @@ class Downloader:
                 again, back_off = [], None
                 try:
                     settled, again, back_off = self.run_chunk(box, chunk)
-                except _GuardLost:
-                    self.stats["people_guard_lost"] = 1
-                    scheduler.stop()
-                    scheduler.finish(box, chunk)
-                    return
                 except Exception as exc:  # noqa: BLE001 - counted; the rows stay todo
                     kind = type(exc).__name__
                     with self.stats_lock:
@@ -853,6 +830,13 @@ STORED_DB = "stored.sqlite"
 # Kinds of a stored item (``plan-stored``): an image the capture kept unread
 # (``unsupported``) and a scanned PDF it left for OCR (``ocr_pending``).
 STORED_KINDS = {"unsupported": "image", "ocr_pending": "scan"}
+# Any other file an earlier reader could not read (``unsupported`` or ``failed``: a
+# legacy .xls, a calendar invite, a CSV captured before today's extractor read them) is
+# read again by today's reader (kind ``reread``); whatever it now says that is a
+# reading (text, no text, a terminal class) replaces the old status at apply
+# (``capture_mail.apply_stored_pass``). Every file, by its status alone, never by name.
+REREAD_KIND = "reread"
+REREAD_WAS = ("unsupported", "failed")
 
 
 class StoredPlan:
@@ -877,17 +861,21 @@ class StoredPlan:
 
     def plan(self, mail: Any, withheld: Iterable[str]) -> dict[str, int]:
         """List every distinct (bytes, type, name) of a current message version's captured
-        attachment the capture left unread: an image (``unsupported``, an OCR image type,
-        at or above the capture's size rule is decided at read time) or a paged file left
-        for OCR (``ocr_pending``), never one of a ``withheld`` mailbox. Counts only."""
+        attachment the capture left unread: an image (``unsupported``, an OCR image type;
+        the stored plan reads every one, whatever its size or look), a paged file left
+        for OCR (``ocr_pending``), or any other file an earlier reader could not read
+        (``unsupported``/``failed``: :data:`REREAD_KIND`), never one of a ``withheld``
+        mailbox. Counts only."""
         from .captured_text import _ocr_image, is_paged_file
         held = {str(m).lower() for m in withheld}
-        counts = {"seen": 0, "withheld": 0, "listed": 0, "images": 0, "scans": 0}
+        counts = {"seen": 0, "withheld": 0, "listed": 0, "images": 0, "scans": 0,
+                  "rereads": 0}
         rows = mail.db.execute(
             "SELECT a.content_sha256, a.metadata, a.text_status, a.mailbox_id FROM "
             "attachments a JOIN messages m ON m.l1_handle=a.message_handle AND "
             "m.superseded_at IS NULL WHERE a.content_status='captured' AND "
-            "a.text_status IN ('unsupported','ocr_pending') AND a.content_sha256 IS NOT NULL")
+            "a.text_status IN ('unsupported','ocr_pending','failed') AND "
+            "a.content_sha256 IS NOT NULL")
         now, batch = time.time(), []
         for row in rows:
             counts["seen"] += 1
@@ -896,14 +884,18 @@ class StoredPlan:
                 continue
             meta = json.loads(row["metadata"])
             name, kind = str(meta.get("name") or ""), str(meta.get("content_type") or "")
-            what = STORED_KINDS[row["text_status"]]
-            if what == "image" and not _ocr_image(name, kind):
-                continue
-            if what == "scan" and not is_paged_file({"mime_type": kind, "name": name}):
-                continue
+            status = row["text_status"]
+            if status == "ocr_pending":
+                if not is_paged_file({"mime_type": kind, "name": name}):
+                    continue
+                what = "scan"
+            elif status == "unsupported" and _ocr_image(name, kind):
+                what = "image"
+            else:
+                what = REREAD_KIND
             batch.append((read_key(row["content_sha256"], meta), row["content_sha256"], what,
                           json.dumps(meta, sort_keys=True),
-                          0 if what == "scan" else 3, now))
+                          {"scan": 0, REREAD_KIND: 1}.get(what, 3), now))
         with self.db:
             before = self.db.execute("SELECT COUNT(*) FROM stored").fetchone()[0]
             self.db.executemany("INSERT OR IGNORE INTO stored VALUES (?,?,?,?,?,?)", batch)
@@ -945,12 +937,28 @@ REUSED = "reused: the mail store's reading of the same bytes"
 _REUSABLE = ("extracted", "extracted_ocr")
 
 
+def _reuse_key(digest: str, metadata: Mapping[str, Any]) -> str:
+    """Use the extractor's full identity except for renamed copies of raster images.
+
+    A priority bucket can contain unrelated readers. Raster OCR uses the bytes,
+    independent of the basename, so keep sharing copies with the same suffix and MIME.
+    """
+    from .captured_text import IMAGE_OCR_SUFFIXES
+
+    name = metadata.get("name")
+    if isinstance(name, str):
+        suffix = Path(name).suffix.lower()
+        if suffix in IMAGE_OCR_SUFFIXES:
+            return read_key(digest, {**metadata, "name": "image" + suffix})
+    return read_key(digest, metadata)
+
+
 def mail_reading(mail: Any, digest: str, metadata: Mapping[str, Any],
                  withheld: set[str]) -> tuple[str, str] | None:
     """(text status, text) of the mail store's own reading of these exact bytes as the
-    same kind of file (``type_rank`` of name and type), from an attachment in a mailbox
+    same reader (``_reuse_key``), from an attachment in a mailbox
     ``withheld`` does not hold, whose text blob re-hashes; else None (read it)."""
-    kind = type_rank(metadata.get("name"), metadata.get("content_type"))
+    identity = _reuse_key(digest, metadata)
     for row in mail.db.execute(
             "SELECT metadata, text_status, text_sha256, mailbox_id FROM attachments "
             "WHERE content_sha256=? AND text_status IN (?,?) AND text_sha256 IS NOT NULL",
@@ -961,7 +969,7 @@ def mail_reading(mail: Any, digest: str, metadata: Mapping[str, Any],
             meta = json.loads(row["metadata"])
         except (TypeError, ValueError):
             continue
-        if type_rank(meta.get("name"), meta.get("content_type")) != kind:
+        if _reuse_key(digest, meta) != identity:
             continue
         try:
             text = mail.blob(row["text_sha256"]).decode("utf-8")
@@ -1000,6 +1008,12 @@ def text_likely(content: bytes) -> bool:
     except Exception:  # noqa: BLE001 - not judged: read as before
         return True
     return edge_share >= MIN_EDGE_SHARE and background >= MIN_BACKGROUND_SHARE
+
+
+def _ocr_readable(metadata: Mapping[str, Any]) -> bool:
+    """Whether a file is an image type the local OCR reads (``captured_text._ocr_image``)."""
+    from .captured_text import _ocr_image
+    return _ocr_image(str(metadata.get("name") or ""), str(metadata.get("content_type") or ""))
 
 
 def _is_image(metadata: Mapping[str, Any]) -> bool:
@@ -1123,10 +1137,15 @@ def read_pass(root: str | Path, *, workers: int = 12, budget_seconds: float,
             # bytes are read here, so a cut-short text is noted for the recap as always
             if known is not None and _capped_pages(content, metadata, *known) is None:
                 return known[0], known[1], None, time.monotonic() - began, (REUSED, None)
-        image_ocr = image_ocr_rule(content, metadata, min_image_bytes)
         note = None
-        if image_ocr and prefilter and _is_image(metadata) and not text_likely(content):
-            image_ocr, note = False, (NOTE_NO_TEXT_LIKELY, None)
+        if source == "stored":
+            # an image the capture kept unread: only a reading can say whether it holds
+            # text, so every one is OCR-read (no size rule, no prefilter)
+            image_ocr = _ocr_readable(metadata)
+        else:
+            image_ocr = image_ocr_rule(content, metadata, min_image_bytes)
+            if image_ocr and prefilter and _is_image(metadata) and not text_likely(content):
+                image_ocr, note = False, (NOTE_NO_TEXT_LIKELY, None)
         status, text, made = reader(content, metadata, image_ocr)
         if ocr_limits is not None and note is None:
             capped = _capped_pages(content, metadata, status, text)
@@ -1142,8 +1161,8 @@ def read_pass(root: str | Path, *, workers: int = 12, budget_seconds: float,
     import heapq
     queue: list[tuple[int, int, str, str, str, str]] = []
     queued: set[str] = set()
-    twins: dict[tuple[str, int], list[str]] = {}   # (digest, kind) -> other keys
-    heads: dict[str, tuple[str, int]] = {}         # read key -> its (digest, kind)
+    twins: dict[tuple[str, str], list[str]] = {}   # (source, reader identity) -> other keys
+    heads: dict[str, tuple[str, str]] = {}
     since = {"done_at": float("-inf"), "rowid": 0, "looked": float("-inf")}
 
     def look() -> int:
@@ -1173,12 +1192,14 @@ def read_pass(root: str | Path, *, workers: int = 12, budget_seconds: float,
             if key in queued:
                 continue
             queued.add(key)   # read before (a restart) or now: never looked at again
-            if readings.get(key):
+            known = readings.get(key)
+            if known and not (source == "stored" and known["text_status"] == "unsupported"
+                              and _ocr_readable(json.loads(meta))):
+                # an image read before without OCR (the size rule or the prefilter of an
+                # earlier pass left it ``unsupported``) is read again, in full, once
                 continue
-            # Content dedupe: the same bytes of the same kind are read once; the other
-            # names get that reading when it is recorded (``twins``).
-            twin = (digest, type_rank(*(lambda m: (m.get("name"), m.get("content_type")))(
-                json.loads(meta))))
+            # Stored images always get OCR. Fetched copies can be prefiltered.
+            twin = (source, _reuse_key(digest, json.loads(meta)))
             if twin in twins:
                 twins[twin].append(key)
                 continue
@@ -1436,11 +1457,12 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     stored.add_argument("--state-dir", required=True)
     stored.add_argument("--fetch-dir", required=True)
     dropped = sub.add_parser("plan-dropped",
-                             help="list the unread images whose original the mail store "
+                             help="list the unread files whose original the mail store "
                                   "dropped, to download again")
     dropped.add_argument("--state-dir", required=True)
     dropped.add_argument("--fetch-dir", required=True)
-    dropped.add_argument("--min-bytes", type=int, default=MIN_IMAGE_BYTES)
+    dropped.add_argument("--min-bytes", type=int, default=0,
+                         help="the operator's own cut by listed size (default: none)")
     status = sub.add_parser("status", help="counts of the fetch store")
     status.add_argument("--fetch-dir", required=True)
     args = parser.parse_args(argv)
@@ -1557,7 +1579,7 @@ def main(argv: Sequence[str] | None = None, *, environ: Mapping[str, str] | None
     audience = LiveSourceAudience.from_file(args.live_audience)
     env = os.environ if environ is None else environ
     api, _transport = build_graph(env, sender=sender, retry=BoundedBackoff(budget_seconds=60),
-                                  capture=True)
+                                  capture="mail")
     reader = GraphMailReader(api, audience)
     actor = Actor(audience.tenant, frozenset({args.principal or CAPTURE_PRINCIPAL}),
                   "restricted")

@@ -157,6 +157,17 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/work-log/saved"), ("POST", "/api/work-log/threads/{thread:path}"),
     ("POST", "/api/workload/grants"),
     ("POST", "/api/writes"),                             # a write intent, recorded only
+    # Home/Insights tiles: saved questions asked by Ask as their reader, kept in the Workbench
+    # (a share names a colleague in-app, as an Ask chat's share; nothing is sent)
+    ("POST", "/api/tiles"), ("POST", "/api/tiles/seen"), ("PATCH", "/api/tiles/{tile_id}"),
+    ("DELETE", "/api/tiles/{tile_id}"), ("POST", "/api/tiles/{tile_id}/again"),
+    ("POST", "/api/tiles/{tile_id}/show"), ("POST", "/api/tiles/{tile_id}/share"),
+    ("DELETE", "/api/tiles/{tile_id}/share/{recipient_key}"),
+    ("PUT", "/api/tiles/freshness"),         # the person's preference, nothing asked or sent
+    ("POST", "/api/panels/{panel}/ask"),     # a Home panel's question to the Ask, as /api/ask
+    ("POST", "/api/ask/runs/{conversation_id}/answer"),  # a reply to the run's own question
+    ("PUT", "/api/alerts/audience/{event_type}"),        # which alert types are yours, in-app
+    ("POST", "/api/people/notes/correct"),               # your word on a note about you
 })
 READS = ("GET", "HEAD", "OPTIONS")
 

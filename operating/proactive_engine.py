@@ -287,7 +287,18 @@ class _Store:
         # the file the recent-mail read keeps what it judged in (set by a run over an inbox)
         self.cursor_path: Path | None = None
         self.pin: Callable[[], Callable[[], int]] | None = None
-        problem = ostore.format_problem(self.conn)
+        # what ``close`` lets go, set before the first read: a store that cannot be opened
+        # closes cleanly and its own error is the one raised (12-09: an AttributeError
+        # here hid ``store_not_whole``)
+        self.link_rows = _LinkRows()
+        self._pass = None
+        self._memo: dict[str, Any] = {}
+        self._making: dict[str, threading.Lock] = {}
+        try:
+            problem = ostore.format_problem(self.conn)
+        except BaseException:
+            self.close()
+            raise
         if problem is not None:
             self.close()
             raise ostore.StoreError("store_format_mismatch", problem)
@@ -296,7 +307,6 @@ class _Store:
         self.pg = isinstance(self.conn, PgCompatConnection)
         self.digest = self.meta("content_digest")
         self.threads = scan_threads() if threads is None else max(1, threads)
-        self.link_rows = _LinkRows()
         # a pass's groups share what one read (``PassCache``): never in an incremental
         # pass (its reads are narrowed to its scope) nor a scratch file of a few records
         self._pass = shared if self.limit is None and not file_only else None
@@ -306,8 +316,6 @@ class _Store:
         # the budget's SQLite progress handler (``Budget.interrupt``, ``interrupt``), on
         # every connection this store opens: a scan stops at the deadline as the detectors'
         # queries do (it reads the window of the thread running the statement)
-        self._memo: dict[str, Any] = {}
-        self._making: dict[str, threading.Lock] = {}
         self._removed: frozenset[str] | None = None
         self._removed_of: dict[str, frozenset[str]] = {}
         self._removed_lock = threading.Lock()
@@ -594,8 +602,9 @@ class _Store:
                                                        params)]
         from operating.pg import own_issued
         if own_issued.TYPES.keys() & set(types):
-            # PLX's own sales documents held as supplier documents: removed (``removed``)
-            own = own_issued.hidden_ids()
+            # PLX's own sales documents held as supplier documents (the hide list, or a
+            # reading saying PLX issued it): removed (``removed``)
+            own = own_issued.supplier_excluded_ids()
             ids = [i for i in ids if i not in own] if own else ids
         chunk_params: dict[str, Any] = {}
         size = VALUES_CHUNK
@@ -753,7 +762,7 @@ class _Store:
         # PLX's own sales documents the served store holds as supplier documents
         # (``operating.pg.own_issued``) count as removed: no rule reads them as a supplier's
         from operating.pg import own_issued
-        own = own_issued.hidden_ids()
+        own = own_issued.supplier_excluded_ids()
         with self._removed_lock:
             if types is None:
                 live = self._live_pass()
@@ -983,7 +992,6 @@ def _run_link_types() -> list[str]:
     return list(dict.fromkeys([
         *po_status.TWIN_LINKS, po_status.LINE_OF, po_status.RECEIPT_RECEIVES_LINE,
         po_status.QC_RECEIVES_LINE, po_status.RECEIVED_LOT, *po_status.CONFIRMATION_LINKS,
-        *po_status.SUPPLIER_LEAD_LINKS,
         *TEST_ORDER_LINKS, *TEST_TWIN_LINKS, *RECEIPT_LINKS, *_identity_link_types(),
         *declared_qc_links(),
         pg.LINE_LINK, pg.SUPPLIER_LINK, CONFIRMATION_LINK, *so_status.twin_links(),

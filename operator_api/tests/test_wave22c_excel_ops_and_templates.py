@@ -237,7 +237,8 @@ class Wave22CExcelOpsInEditDocumentTests(unittest.TestCase):
         })
         self.assertIn("refused", too_many)
 
-        # Excluded person inside nested add_sheet payload is refused
+        # A person named in a nested add_sheet payload is the reader's own edit: made
+        # (A mention is not the excluded person's data)
         excl = tool.call({
             "citation": citation,
             "add_sheet": {
@@ -245,9 +246,10 @@ class Wave22CExcelOpsInEditDocumentTests(unittest.TestCase):
                 "headers": ["Email"],
                 "rows": [[EXCLUDED_EMAIL]],
             },
-            "reason": "Excluded person leak check",
+            "reason": "Named person check",
         })
-        self.assertIn("refused", excl)
+        self.assertNotIn("refused", excl, excl)
+        self.assertEqual(excl["diff"][0]["field"], "sheet:Contacts")
 
         # Payment card number is masked via mask_served in both written cell and diff
         card_res = tool.call({
@@ -435,10 +437,11 @@ class Wave22CRepoTemplatesInPlxTemplateTests(unittest.TestCase):
         self.assertEqual(got_bare["format"], ".md")
         self.assertIn("po_number", got_bare["placeholders"])
 
-        # Fail closed when people-exclusion guard is unavailable
+        # The repo's own templates name nobody: listed and read whatever the exclusion list
         self.backend.people_guard = lambda: None
-        self.assertIn("refused", tpl.call({"action": "list"}))
-        self.assertIn("refused", tpl.call({"action": "get", "template_id": "repo:gallon_quote_tiers"}))
+        self.assertTrue(tpl.call({"action": "list"})["repo_templates"])
+        self.assertEqual(tpl.call({"action": "get", "template_id": "repo:gallon_quote_tiers"})
+                         ["source"], "repo")
 
     def test_render_quote_workbook_and_markdown_draft_and_chain_edit(self) -> None:
         tpl = self._template_tool()
@@ -516,13 +519,14 @@ class Wave22CRepoTemplatesInPlxTemplateTests(unittest.TestCase):
         self.assertIn("PO-9991", md["text"])
         self.assertIn("[TBD - confirm eta_date]", md["text"])
 
-        # Excluded person in render data is refused
+        # A person named in the render data is rendered like any other value
         excl = tpl.call({
             "action": "render",
             "template_id": "repo:po_eta_followup",
             "data": {"po_number": "PO-9992", "supplier_contact": EXCLUDED_EMAIL},
         })
-        self.assertIn("refused", excl)
+        self.assertNotIn("refused", excl, excl)
+        self.assertIn("PO-9992", excl["text"])
 
         # P1-6: malformed nested render data returns clean refused dict (never TypeError/AttributeError)
         for bad_data in (
@@ -577,7 +581,6 @@ class Wave22CVmSparkSystemdTests(unittest.TestCase):
             "plx-sheet-readings.service",
             "plx-system-activity.service",
             "plx-daily-changes.service",
-            "plx-mail-exclusion-purge.service",
             "plx-work-graph.service",
             "plx-assist-job.service",
             "plx-assist-plan.service",
@@ -603,6 +606,17 @@ class Wave22CVmSparkSystemdTests(unittest.TestCase):
         joined = " ".join(rw_lines)
         self.assertIn("/data/plx-state/learning", joined)
         self.assertIn("/var/lib/plx-ops/load-gate", joined)
+
+
+def setUpModule():
+    # the service accounts deploy/service-users.json names, on a test host that lacks them
+    from tests import hermetic_accounts
+    hermetic_accounts.install()
+
+
+def tearDownModule():
+    from tests import hermetic_accounts
+    hermetic_accounts.uninstall()
 
 
 if __name__ == "__main__":

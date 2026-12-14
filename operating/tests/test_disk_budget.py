@@ -59,6 +59,40 @@ class Budget(unittest.TestCase):
         with mock.patch.object(db.time, "time", return_value=time.time() + 5):
             self.assertEqual(db.status(environ=self.env)["reservations"], {})
 
+    def test_admission_uses_unrounded_bytes_and_counts_existing_reservations(self):
+        db.reserve("held", 1, environ=self.env)
+        with mock.patch.object(db, "free_gb", return_value=db.FLOOR_GB + 10 - 1 / GB):
+            self.assertEqual(db.status(environ=self.env)["available_gb"], 9)
+            self.assertFalse(db.check(9, environ=self.env))
+            with self.assertRaises(db.Refused):
+                db.reserve("new", 9, environ=self.env)
+        self.assertTrue(db.check(9, environ=self.env))
+
+    def test_nonfinite_or_negative_inputs_cannot_poison_or_release_a_reservation(self):
+        db.reserve("ok", 3, environ=self.env)
+        for n in (float("nan"), float("inf"), -1):
+            with self.subTest(n=n):
+                with self.assertRaises(ValueError):
+                    db.reserve("bad", n, environ=self.env)
+                with self.assertRaises(ValueError):
+                    db.reserve("bad", 1, ttl_s=n, environ=self.env)
+                with self.assertRaises(ValueError):
+                    db.check(n, environ=self.env)
+        self.assertEqual(db.status(environ=self.env)["available_gb"], 7)
+        path = db._state_file(self.env)
+        for invalid in ({"gb": -1, "until": time.time() + 600}, {"gb": 3, "until": float("nan")}):
+            raw = json.dumps({"reservations": {"bad": invalid}})
+            path.write_text(raw)
+            with self.assertRaises(ValueError):
+                db.reserve("new", 1, environ=self.env)
+            self.assertEqual(path.read_text(), raw)
+
+    def test_bad_mount_overrides_fall_back_to_the_standard_floor(self):
+        from operating.disk_floor import mount_floor_bytes
+        for value in ("nan", "inf", "-1", "1e305", "invalid"):
+            self.assertEqual(mount_floor_bytes("/data2", {"PLX_DISK_FLOOR_GB_DATA2": value}),
+                             mount_floor_bytes("/data2", {}))
+
     def test_two_processes_cannot_both_take_the_last_room(self):
         q = multiprocessing.get_context("fork").Queue()
         procs = [multiprocessing.get_context("fork").Process(
@@ -83,8 +117,10 @@ class Budget(unittest.TestCase):
         self.assertLess(took[60], 3 * took[1] + 0.05)
 
     def test_a_bad_floor_setting_is_refused(self):
-        with self.assertRaises(RuntimeError):
-            db.floor_gb({"PLX_DISK_FLOOR_GB_DATA": "lots"})
+        for value in ("lots", "nan", "inf", "-Infinity", "-1"):
+            with self.subTest(value=value), self.assertRaises(RuntimeError):
+                db.floor_gb({"PLX_DISK_FLOOR_GB_DATA": value})
+        self.assertEqual(db.floor_gb({"PLX_DISK_FLOOR_GB_DATA": "0"}), 0.0)
         self.assertEqual(db.floor_gb({"PLX_DISK_FLOOR_GB_DATA": "30"}), 30.0)
 
 

@@ -167,29 +167,34 @@ class Snapshot(unittest.TestCase):
         w.chat(oid(1), "chat-x", ago=h, name="Avery Lindqvist")           # a chat with them
         w.chat(oid(1), "chat-y", ago=h, name="Avery Lindqvist")
         s = w.build()
-        # the undecidable recipient's message counts for the readable sender; the three
-        # others (excluded named, undecidable sender, excluded sender) for nobody
-        self.assertEqual(sum(c.get("mail_sent", 0) for c in s["people"][oid(1)]["days"].values()), 2)
-        self.assertEqual(sum(c.get("mail_received", 0) for c in s["people"][oid(1)]["days"].values()), 0)
-        self.assertEqual(sum(c.get("teams", 0) for c in s["people"][oid(1)]["days"].values()), 1)
+        # a message naming an excluded colleague (as recipient or sender) counts for the
+        # others (who took part decides nothing); only the undecidable SENDER's is read for nobody
+        self.assertEqual(sum(c.get("mail_sent", 0) for c in s["people"][oid(1)]["days"].values()), 3)
+        self.assertEqual(sum(c.get("mail_received", 0) for c in s["people"][oid(1)]["days"].values()), 1)
+        self.assertEqual(sum(c.get("teams", 0) for c in s["people"][oid(1)]["days"].values()), 2)
         self.assertNotIn(EXCL, json.dumps(s))
         self.assertNotIn("Gone", json.dumps(s))
-        self.assertEqual(s["withheld"], {"mail": 3, "mail_names": 1, "mail_mailbox": 1, "teams": 2})
+        self.assertEqual(s["withheld"], {"mail": 1, "mail_names": 1, "mail_mailbox": 1})
         for guard in (None, mock.Mock(unavailable="no_list")):
             blocked = w.build(guard=guard)
             self.assertEqual((blocked["status"], blocked["people"]), ("blocked", {}))
 
-    def test_a_message_naming_an_excluded_person_leaves_what_is_served_unchanged(self):
-        """The people, counts and days are the same with or without a message that names an
-        excluded colleague, whether they sent it or got it: nothing shows who is excluded."""
+    def test_a_message_naming_an_excluded_person_counts_for_the_others_and_shows_no_row_for_them(self):
+        """A message that names an excluded colleague, whether they sent it or got it, counts
+        for the others; the excluded colleague has no row and is in no ``with`` list."""
         plain = World(2)
         plain.message(1, addr(1), [addr(2)], ago=timedelta(hours=1))
         named = World(2)
         named.message(1, addr(1), [addr(2)], ago=timedelta(hours=1))
         named.message(1, addr(1), [addr(2), "gone@" + DOMAIN], ago=timedelta(hours=2))
         named.message(1, "gone@" + DOMAIN, [addr(1)], ago=timedelta(hours=3))
-        self.assertEqual(json.dumps(plain.build()["people"], sort_keys=True),
-                         json.dumps(named.build()["people"], sort_keys=True))
+        mine = lambda w: w.build()["people"][oid(1)]["days"]   # noqa: E731
+        total = lambda days, key: sum(c.get(key, 0) for c in days.values())   # noqa: E731
+        self.assertEqual(total(mine(plain), "mail_sent"), 1)
+        self.assertEqual((total(mine(named), "mail_sent"), total(mine(named), "mail_received")),
+                         (2, 1))
+        self.assertNotIn("gone@", json.dumps(named.build()))
+        self.assertEqual(set(named.build()["people"]), set(plain.build()["people"]))
 
     def test_mail_sent_follows_the_measure_bulk_mail_is_not_a_persons_sent_mail(self):
         w = self.w

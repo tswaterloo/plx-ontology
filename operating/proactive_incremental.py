@@ -625,7 +625,7 @@ def _base_neighbors(base: Path | None, ids: Sequence[str], *,
 # --------------------------------------------------------------------------- the scope
 
 def _walk(st: pe._Store, start: Iterable[str], spec: Inputs, *, back: bool,
-          links: dict[str, list[tuple]], types: Iterable[str] | None = None) -> set[str]:
+          links: dict[str, list[tuple[str, str, str]]], types: Iterable[str] | None = None) -> set[str]:
     """Every record within ``spec.hops`` link hops of ``start`` over the rule's links,
     identity clusters taken whole at each step. Forward (``back`` False: what a subject
     reads), a shared record reached by a hub link is read, never walked through; back
@@ -633,24 +633,35 @@ def _walk(st: pe._Store, start: Iterable[str], spec: Inputs, *, back: bool,
     kinds = set(spec.links) | set(spec.identity) | set(spec.hubs)
     hubs, identity = set(spec.hubs), set(spec.identity)
 
-    def at(ids: Iterable[str]) -> list[tuple]:
+    def at(ids: Iterable[str]) -> Iterator[tuple[str, str, str]]:
         need = [i for i in ids if i not in links]
         if need:
             for oid in need:
                 links[oid] = []
-            for row in st.touching(need, None if types is None else sorted(types)):
-                links.setdefault(row[3], []).append(row) if row[3] in links else None
-                if row[4] != row[3]:
-                    links.setdefault(row[4], []).append(row) if row[4] in links else None
-        return [row for i in ids for row in links[i]]
+            # touching returns its own fresh sorted list. Consume it in
+            # original order, releasing each full row during projection.
+            rows = st.touching(need, None if types is None else sorted(types))
+            rows.reverse()
+            while rows:
+                row = rows.pop()
+                # Only the kind and endpoints participate in a walk. Keep the
+                # same order, multiplicity and shared edge at both cached ends.
+                edge = row[2:5]
+                _, left, right = edge
+                if left in links:
+                    links[left].append(edge)
+                if right != left and right in links:
+                    links[right].append(edge)
+        for oid in ids:
+            yield from links[oid]
 
     def cluster(ids: set[str]) -> set[str]:
         grown, edge = set(ids), set(ids)
         while edge and identity:
             nxt = set()
-            for row in at(edge):
-                if row[2] in identity:
-                    nxt.update((row[3], row[4]))
+            for kind, left, right in at(edge):
+                if kind in identity:
+                    nxt.update((left, right))
             edge = nxt - grown
             grown |= edge
         return grown
@@ -662,11 +673,11 @@ def _walk(st: pe._Store, start: Iterable[str], spec: Inputs, *, back: bool,
     for _hop in range(spec.hops):
         nxt: set[str] = set()
         for node in frontier - terminal:
-            for row in links.get(node) or at([node]):
-                if row[2] not in kinds:
+            for kind, left, right in links.get(node) or at([node]):
+                if kind not in kinds:
                     continue
-                other = row[4] if row[3] == node else row[3]
-                if row[2] in hubs:
+                other = right if left == node else left
+                if kind in hubs:
                     if back and node not in seeds:
                         continue
                     if not back:
@@ -710,7 +721,7 @@ def plan(st: pe._Store, changed: set[str], before: Mapping[str, set[str]],
                         "ON c.gap_id = g.gap_id WHERE g.state = 'open' AND c.object_id IN "
                         "(SELECT value FROM json_each(?))", (json.dumps(list(part)),)):
                     cited.setdefault(detector, set()).add(subject)
-    links: dict[str, list[tuple]] = {}
+    links: dict[str, list[tuple[str, str, str]]] = {}
     moved: dict[str, set[str]] = {}
     for rule in rules:
         moved[rule] = _walk(st, seeds, INPUTS[rule], back=True, links=links, types=kinds) \
@@ -985,7 +996,8 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
                   fold_export: Callable[[Mapping[str, Any]], None] | None = None,
                   write_inbox: bool = True,
                   capture_freshness: Mapping[str, Any] | None = None) -> tuple[dict[str, Any], dict[str, Any], Any]:
-    """Plan and run one incremental pass; returns ``(summary, state_payload, feed_batch)``."""
+    """Return (summary, state_payload, feed_batch). Only the fused writer
+    receives a batch for committing. Split compute exports its cursor in state."""
     started = time.monotonic()
     moment = clock()
     day = po_status.business_today(moment) if as_of is None else as_of
@@ -1028,6 +1040,12 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
                     reread=feed is not None and feed.state == "gap",
                     seen_layers=seen_layers, pointer_file=pointer_file,
                     owned_cache=owned_cache)
+        # Split apply consumes only the cursor and counts. Release the per-row
+        # change metadata before fingerprinting and the whole detector groups.
+        # Never advance to head on overflow: retain the original batch end.
+        feed_payload = _feed_payload(feed)
+        if not write_inbox:
+            feed = None
         if changed is None and reader != "generation_only" and (
                 len(owned) > read_cap or whole_feed):
             prints, moved, flood = {}, set(), owned
@@ -1037,6 +1055,7 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
             prints = fingerprints(st, owned, kinds)
             kept = _kept_prints(ch if keep_prints else None, fb, prints)
             moved = {oid for oid, (fp, _n) in prints.items() if kept.get(oid) != fp}
+            del kept
         elif changed is not None:
             moved = set(changed)
             prints = fingerprints(st, moved, kinds)
@@ -1054,6 +1073,7 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
                  and r not in NOT_INCREMENTAL]
         subjects, read = (plan(st, moved, before, inbox, rules, kinds) if moved
                           else ({}, set()))
+        del before  # planning is complete, no earlier adjacency needed by the detectors
         if len(read) > read_cap or flood is not None:
             whole = sorted(set(whole) | set(rules))
             subjects, read = {}, set()
@@ -1097,6 +1117,8 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
         whole = sorted(set(whole) | set(found.get("population_moved") or ()))
         if found.get("populations_moved"):
             ran["populations_moved"] = found["populations_moved"]
+    # Counts are in ran. Whole groups do not consume the scoped sets.
+    del subjects, busy, read, keys
     whole = [r for r in STORE_ONLY if r in whole]
     if stale_capture_copy:
         kept_whole = []
@@ -1148,7 +1170,7 @@ def _compute_core(store: Path, inbox: Path, ch: sqlite3.Connection | None, *,
         "watermark_held": watermark_held,
         "skipped_stale_capture_detectors": skipped_stale_list,
         "capture_freshness": dict(capture_freshness) if capture_freshness is not None else None,
-        "feed": _feed_payload(feed),
+        "feed": feed_payload,
         "summary": out,
     }
     return out, state_payload, feed

@@ -61,6 +61,25 @@ const SAMPLE_EVIDENCE: EvidenceItem[] = [
 ];
 
 describe("EvidenceList & Chain of Custody", () => {
+  it("keeps a shared row visible without a drilldown and preserves the original reader's action", () => {
+    const item: EvidenceItem = {
+      handle: "sql://" + "ab".repeat(10) + "#saved=1.50." + "b".repeat(64),
+      system: "Query", kind: "Saved query row", title: "Saved query row · OR9842",
+      opened: false, open_url: "/source?handle=saved",
+    };
+    const { rerender } = render(<EvidenceList items={[{
+      ...item, can_open: false, no_link: "Only the original reader can open this saved row.",
+    }]} />);
+    const card = screen.getByTestId("evidence-item");
+    expect(card).toHaveTextContent("OR9842");
+    expect(card).toHaveTextContent("Only the original reader");
+    expect(within(card).queryByRole("button")).toBeNull();
+    expect(within(card).queryByRole("link")).toBeNull();
+    rerender(<EvidenceList items={[item]} />);
+    fireEvent.click(screen.getByTestId("evidence-open-source"));
+    expect(screen.getByTestId("mock-evidence-drawer")).toHaveTextContent("OR9842");
+  });
+
   it("renders exact original items with 1-click external links and system filters", () => {
     render(<EvidenceList items={SAMPLE_EVIDENCE} />);
 
@@ -145,7 +164,7 @@ describe("EvidenceList & Chain of Custody", () => {
     expect(link).toHaveAttribute("href", "https://contoso.sharepoint.com/sites/Ops/Acme_BOL_Nov2025.pdf");
   });
 
-  it("renders compact Sources summary strip in Brief and switches to Evidence tab for full source rows", () => {
+  it("lists the sources once each in How I got this, by their own system, nothing strung around the answer", async () => {
     const answer = {
       answer_id: "a-vis",
       question: "Where is PO100432?",
@@ -163,33 +182,19 @@ describe("EvidenceList & Chain of Custody", () => {
       definitions: [],
       evidence: [
         ...SAMPLE_EVIDENCE,
-        // Duplicate handle to verify consistent deduplicated count across tab badge, Brief strip, and All N filter
+        // a duplicate handle is one source
         { ...SAMPLE_EVIDENCE[0] },
       ],
       cited: [],
     } as unknown as Answer;
 
     render(<SimpleAnswer answer={answer} streamed="" busy={false} />);
-
-    // Brief shows the compact summary strip (never dumping a full EvidenceList wall inline)
-    const coc = screen.getByTestId("chain-of-custody");
-    expect(coc).toBeInTheDocument();
-    expect(coc).toHaveTextContent("3 sources");
-    expect(coc).toHaveTextContent("Outlook 1");
-    expect(coc).toHaveTextContent("SharePoint 1");
-    expect(coc).toHaveTextContent("Business Central 1");
-    expect(within(coc).queryAllByTestId("evidence-item")).toHaveLength(0);
-    // Evidence tab badge reports the exact same deduplicated count (3, not 4)
-    expect(screen.getByTestId("display-tab-evidence")).toHaveTextContent("3");
-
-    // Clicking "View all" switches cleanly to the Evidence tab showing all 3 deduplicated rows
-    fireEvent.click(screen.getByTestId("chain-of-custody-view-all"));
-    const evPanel = screen.getByTestId("display-panel-evidence");
-    expect(within(evPanel).getAllByTestId("evidence-item")).toHaveLength(3);
-    expect(within(evPanel).getAllByTestId("evidence-source-badge")[0]).toHaveTextContent("Outlook");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[0]).toHaveAttribute("aria-label", "Open in Outlook");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[1]).toHaveAttribute("aria-label", "Open in SharePoint");
-    expect(within(evPanel).getAllByTestId("evidence-open-external")[2]).toHaveAttribute("aria-label", "Open in Business Central");
+    expect(screen.queryByTestId("chain-of-custody")).toBeNull();
+    expect(screen.queryAllByTestId("evidence-item")).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("answer-how-open"));
+    const listed = await screen.findAllByTestId("how-source");
+    expect(listed).toHaveLength(3);
+    expect(listed.map((e) => e.textContent)).toEqual([expect.stringContaining("Outlook"), expect.stringContaining("SharePoint"), expect.stringContaining("Business Central")]);
   });
 
   it("says a captured copy once, on its Open copy action: no repeated disclaimer, badge or legend line (12-05 owner)", () => {
@@ -395,7 +400,7 @@ describe("EvidenceList & Chain of Custody", () => {
     expect(rawDetails).not.toHaveAttribute("open");
     expect(rawDetails).toHaveTextContent(/All raw ERP fields/);
 
-    expect(screen.getByTestId("source-open-record")).toHaveAttribute("href", "/ask?find=IN00000366");
+    expect(screen.getByTestId("source-open-record")).toHaveAttribute("href", "/source?handle=sage%3A%2F%2FAROBL%2FCUST01%7CIN00000366");
     expect(screen.getByTestId("source-copy-ref")).toHaveTextContent("Copy ref");
     expect(screen.getByTestId("source-onprem-badge")).toHaveTextContent("On-prem Sage 300 · Ref IN00000366");
   });
@@ -439,9 +444,10 @@ describe("EvidenceList & Chain of Custody", () => {
     expect(screen.getByTestId("evidence-source-badge")).toHaveTextContent("Sage 300");
     expect(screen.getByTestId("evidence-onprem-badge")).toHaveTextContent("On-prem");
 
-    // 1-click Open record link + 1-click Inspect drawer (never dead-ends!)
-    expect(screen.getByTestId("evidence-open-record")).toHaveAttribute("href", "/ask?find=IN00000366");
-    fireEvent.click(screen.getByTestId("evidence-inspect"));
+    // Open shows the record itself (never a search back on Ask, owner 12-09) + 1-click Inspect drawer (never dead-ends!)
+    expect(screen.queryByTestId("evidence-open-record")).toBeNull();
+    expect(document.querySelector('a[href*="/ask?find="]')).toBeNull();
+    fireEvent.click(screen.getByTestId("evidence-open-source"));
     expect(screen.getByTestId("mock-evidence-drawer")).toHaveTextContent("Invoice IN00000366 · CUST01");
   });
 

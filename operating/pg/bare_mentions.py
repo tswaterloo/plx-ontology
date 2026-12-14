@@ -115,7 +115,10 @@ COLUMNS = ("link_id", "link_type", "from_object", "to_object", "tier", "binding_
 
 _TOKEN = re.compile(r"(?<![A-Za-z0-9@._/\\-])([A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9])"
                     r"(?![A-Za-z0-9@_/\\]|[.-][A-Za-z0-9])")
-_URL_OR_ADDRESS = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\S+@\S+|<[^>\s]*[/@][^>\s]*>")
+# A nonspace run containing an interior @ is always consumed from its start.
+# Retrying the same suffix at each character is quadratic on long runs without @.
+# For tags, split on the first slash or @ instead of trying every separator.
+_URL_OR_ADDRESS = re.compile(r"(?i)\b(?:https?://|www\.)\S+|(?<!\S)\S+@\S+|<[^>\s/@]*[/@][^>\s]*>")
 _NUMBER_RUN = re.compile(r"\d+(?:-\d+)+")
 # a token, a dash (hyphen, en or em dash) with up to two spaces or tabs around it, a suffix:
 # "AC600 \u2013 NF" may write the known code AC600-NF
@@ -340,7 +343,11 @@ def mail_rows(conn: Any, mails: Sequence[Mapping[str, Any]], own: Iterable[str],
     holders = resolve(conn, wanted, stats, known)
     chosen = {t: ([_alternatives(t)[0]] if _alternatives(t)[0] in known
                   else _alternatives(t)[1]) for t in alts}
-    tokens = {h: {x for t in toks for x in chosen.get(t, [t])} for h, toks in tokens.items()}
+    # Resolve ambiguity and longer codes across the whole batch first. Only mails with
+    # a remaining target need the existing-link check against partitioned link_rows.
+    tokens = {h: {x for t in toks for x in chosen.get(t, (t,)) if x in holders}
+              for h, toks in tokens.items()}
+    tokens = {h: toks for h, toks in tokens.items() if toks}
     froms = sorted({o for h in tokens for o, _ in objects[h]})
     served = {(f, t) for f, t in conn.execute(
         "SELECT from_object, to_object FROM ontology.link_rows WHERE from_object = ANY(%s) "
@@ -449,6 +456,7 @@ def build(workers: int, state: str | None, limit: int | None = None, step: int =
     lo, hi = store.db.execute("SELECT min(version_id), max(version_id) FROM messages").fetchone()
     store.db.close()
     conn = _connect(read_only=False)
+    staging = False
     try:
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (BUILD_LOCK,)).fetchone()[0]:
             raise SystemExit("bare_mentions: another build is running; refused")
@@ -456,9 +464,13 @@ def build(workers: int, state: str | None, limit: int | None = None, step: int =
                 f"SELECT EXISTS (SELECT 1 FROM {TABLE})").fetchone()[0]:
             raise SystemExit("bare_mentions: a --limit trial on a built table would drop "
                              "its other rows; refused (clear first)")
+        staging = True  # only the admitted builder may touch the shared staging tables
         conn.execute(f"DROP TABLE IF EXISTS {NEXT}, {PENDING}")   # a crashed run's leftovers
         conn.execute(f"CREATE UNLOGGED TABLE {PENDING} (object_id text NOT NULL)")
-        conn.execute(f"CREATE UNLOGGED TABLE {NEXT} (LIKE {TABLE} INCLUDING ALL)")
+        # Staging only needs link_id for conflict handling and the merge anti-join.
+        # Keep the row constraints without rebuilding the serving and JSON token indexes.
+        conn.execute(f"CREATE UNLOGGED TABLE {NEXT} (LIKE {TABLE} INCLUDING ALL "
+                     "EXCLUDING INDEXES, PRIMARY KEY (link_id))")
         staged = 0
         if lo is not None:
             if limit is not None:
@@ -482,10 +494,10 @@ def build(workers: int, state: str | None, limit: int | None = None, step: int =
         return report
     finally:
         try:
-            conn.execute(f"DROP TABLE IF EXISTS {NEXT}, {PENDING}")
-            conn.execute("SELECT pg_advisory_unlock_all()")
+            if staging:
+                conn.execute(f"DROP TABLE IF EXISTS {NEXT}, {PENDING}")
         finally:
-            conn.close()
+            conn.close()  # releases the session build lock after cleanup
 
 
 def merge(conn: Any) -> dict[str, Any]:
@@ -713,8 +725,9 @@ def _log_pending(conn: Any) -> int:
     conn.execute("SELECT pg_advisory_xact_lock(%s)", (MERGE_LOCK,))
     if conn.execute("SELECT to_regclass(%s)", (PENDING,)).fetchone()[0] is None:
         return 0
-    if conn.execute("SELECT pg_try_advisory_lock(%s)", (BUILD_LOCK,)).fetchone()[0]:
-        conn.execute("SELECT pg_advisory_unlock(%s)", (BUILD_LOCK,))
+    # Hold ownership through the DROP's commit. Otherwise a new builder could
+    # replace the abandoned tables between our unlock and cleanup.
+    if conn.execute("SELECT pg_try_advisory_xact_lock(%s)", (BUILD_LOCK,)).fetchone()[0]:
         conn.execute(f"DROP TABLE IF EXISTS {NEXT}, {PENDING}")
         return 0
     return conn.execute(f"INSERT INTO {PENDING} (object_id) SELECT object_id "

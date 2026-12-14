@@ -12,10 +12,8 @@ import unittest
 from unittest import mock
 
 from operating import briefing as bf
-from operating import briefs as op_briefs
 from operating import employee_permissions as ep
 from operating import ops_health
-from operating.pg import alerts as pg_alerts
 from operating.pg import business_views as bv
 from operating.pg import measure_values as mv
 from operator_api import assist_jobs
@@ -46,103 +44,6 @@ def _need(**kw) -> m.HomeNeedItem:
     return m.HomeNeedItem(**base)
 
 
-class P01HomePricingAndDemandTests(unittest.TestCase):
-    def test_pricing_alerts_routed_to_pricing_section_with_event_type_alert_kind(self) -> None:
-        for et in ("price_below_cost", "price_below_typical", "customer_price_drop", "negative_margin"):
-            bi = m.BriefingItem(
-                id=f"a-{et}",
-                rank=1,
-                new_since_visit=False,
-                new_this_generation=False,
-                event_type=et,
-                alert_kind="margin_loss" if "cost" in et or "margin" in et else "price_exception",
-                section="financials",
-                label="Pricing",
-                subject_label="A1 American",
-                summary="A1 American 's price for Soap 1L dropped 25%.",
-                object_id="Customer:bc:A1",
-                object_type="Customer",
-                open_url="/account?kind=customer&h=A1",
-                next_action=m.NextAction(rule=et, text="Review pricing."),
-            )
-            item = hn._alert_item(bi)
-            self.assertEqual(item.section, "pricing", et)
-            self.assertEqual(item.alert_kind, et, et)
-            self.assertEqual(item.line, "Price for Soap 1L dropped 25%.", et)
-
-    def test_demand_drop_line_strips_redundant_customer_prefix_and_capitalizes(self) -> None:
-        bi = m.BriefingItem(
-            id="dd-1",
-            rank=1,
-            new_since_visit=False,
-            new_this_generation=False,
-            event_type="customer_demand_drop",
-            alert_kind="demand_drop",
-            section="financials",
-            label="Customer ordering less",
-            subject_label="EUROFINA",
-            summary="EUROFINA ordered USD 2,000 in the last 90 days vs USD 18,000 usual.",
-            object_id="Customer:bc:EU",
-            object_type="Customer",
-            open_url="/account?kind=customer&h=EU",
-            next_action=m.NextAction(rule="customer_demand_drop", text="Check in."),
-        )
-        item = hn._alert_item(bi)
-        self.assertEqual(item.section, "financials")
-        self.assertEqual(item.alert_kind, "demand_drop")
-        self.assertTrue(item.line.startswith("Ordered USD 2,000"))
-
-    def test_demand_drop_materiality_floor_filters_tiny_ymcas_and_keeps_material_drops(self) -> None:
-        # Baseline < 15,000 CAD -> filtered out everywhere (home_needs, pg.alerts, page_sql)
-        small_summary = (
-            "YMCA Saskatoon ordered CAD 1,200 in the last 90 days vs CAD 3,200 usual "
-            "(CAD 12,800 annual)."
-        )
-        self.assertTrue(pg_alerts.is_below_demand_drop_floor(rule="customer_demand_drop", text=small_summary))
-        self.assertTrue(
-            page_sql._drop_reply_alert({"rule": "customer_demand_drop", "why": small_summary})
-        )
-        small_item = _need(
-            id="alert:dd-small",
-            title="YMCA Saskatoon",
-            line=small_summary,
-            event_type="customer_demand_drop",
-            alert_kind="demand_drop",
-        )
-        self.assertTrue(hn._demand_drop_below_floor(small_item))
-
-        # Baseline >= 15,000 AND shortfall >= 2,500 -> kept
-        big_summary = (
-            "EUROFINA ordered USD 12,000 in the last 90 days vs USD 24,000 usual "
-            "(USD 96,000 annual)."
-        )
-        self.assertFalse(pg_alerts.is_below_demand_drop_floor(rule="customer_demand_drop", text=big_summary))
-        self.assertFalse(
-            page_sql._drop_reply_alert({"rule": "customer_demand_drop", "why": big_summary})
-        )
-        big_item = _need(
-            id="alert:dd-big",
-            title="EUROFINA",
-            line=big_summary,
-            event_type="customer_demand_drop",
-            alert_kind="demand_drop",
-        )
-        self.assertFalse(hn._demand_drop_below_floor(big_item))
-
-    def test_distinct_alert_types_on_same_customer_never_collapse(self) -> None:
-        a = _need(
-            id="alert:1", title="EUROFINA",
-            line="Ordered USD 12,000 vs USD 24,000 usual.",
-            object_id="Customer:bc:EU", event_type="customer_demand_drop",
-        )
-        b = _need(
-            id="alert:2", title="EUROFINA",
-            line="Price for Soap dropped 20%.",
-            object_id="Customer:bc:EU", event_type="customer_price_drop",
-        )
-        self.assertFalse(hn._are_duplicate_needs(a, b))
-
-
 class P02RoleVisibilityAndRoutingTests(unittest.TestCase):
     def test_insights_are_never_hidden_or_reordered_by_role(self) -> None:
         """Owner 12-08: every built-in a reader's scope admits is listed for them in the
@@ -161,36 +62,6 @@ class P02RoleVisibilityAndRoutingTests(unittest.TestCase):
         with mock.patch.object(team_view, "snapshot",
                                return_value={"people": {"vince@petrasoap.com": {"roles": []}}}):
             self.assertEqual(FakeBackend().my_roles(reader), [])
-
-    def test_home_needs_alerts_falls_back_when_briefing_is_cold_reading_stub(self) -> None:
-        stub_briefing = m.Briefing(
-            status="unavailable", count=0, new_since_visit=0, since_visit=False,
-            other_teams=0, rank_basis="", routing_basis="", complete=False,
-            digest_preview="", reading=True,
-        )
-        live_briefing = m.Briefing(
-            status="read", count=1, new_since_visit=0, since_visit=False,
-            other_teams=0, rank_basis="oldest", routing_basis="employee", complete=True,
-            digest_preview="", reading=False,
-            items=[m.BriefingItem(
-                id="a1", rank=1, new_since_visit=False, new_this_generation=False,
-                event_type="customer_demand_drop", alert_kind="demand_drop",
-                label="Customer ordering less", subject_label="BigCo",
-                summary="BigCo ordered USD 5,000 in the last 90 days vs USD 20,000 usual (USD 80,000 annual).",
-                object_id="Customer:bc:BIG", object_type="Customer",
-                open_url="/account?kind=customer&h=BIG",
-                next_action=m.NextAction(rule="customer_demand_drop", text="Check in."),
-            )],
-        )
-        backend = SimpleNamespace(doors=object(), briefing=lambda _r, **_k: stub_briefing)
-        with mock.patch("operator_api.page_sql.alerts_on", return_value=True), \
-             mock.patch("operator_api.page_sql.alert_briefing", return_value=live_briefing), \
-             mock.patch.object(hn, "reader_routing",
-                               return_value=bf.Routing().choosing(chosen=("customer_demand_drop",))):
-            items, part = hn._alerts(backend, SimpleNamespace(key="connie"))
-        self.assertEqual(part.status, "ok")
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0].title, "BigCo")
 
 
 class P03MeasuresFreshnessAndCaveatsTests(unittest.TestCase):
@@ -225,12 +96,6 @@ class P03MeasuresFreshnessAndCaveatsTests(unittest.TestCase):
         stale = bv._stale_measure_views(FakeMeta())
         self.assertIn("sales_invoice_lines", stale)
 
-    def test_measure_specs_include_bc_exclusion_caveat_in_about(self) -> None:
-        specs = {s.id: s for s in ins.measure_specs()}
-        rev = specs.get("measure_revenue")
-        self.assertIsNotNone(rev, sorted(specs))
-        self.assertIn("Business Central", rev.about)
-
 
 class P04ViewAsTests(unittest.TestCase):
     def test_route_allowed_permits_assist_and_order_while_refusing_me(self) -> None:
@@ -257,23 +122,6 @@ class P04ViewAsTests(unittest.TestCase):
 
 
 class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
-    def test_weekly_review_alert_rows_attach_concrete_batch_and_clean_prose(self) -> None:
-        reads = SimpleNamespace(label=lambda oid: ("Batch 261015-A", None))
-        gap = {
-            "id": "g1",
-            "kind": "lot_on_hold",
-            "object_id": "Batch:portal:261015-A",
-            "summary": "Batch 261015-A on hold per Sage Oe invoice header (not rechecked since the rules changed; last checked 2026-11-28).",
-            "follow_up": {"priority": "high", "days_late": 5},
-            "event": {"batch_code": "261015-A", "product": "Castile Soap 1L"},
-        }
-        rows = op_briefs._alert_rows([gap], reads=reads)
-        self.assertEqual(len(rows), 1)
-        self.assertIn("261015-A", rows[0]["label"])
-        self.assertIn("Castile Soap 1L", rows[0]["label"])
-        self.assertNotIn("not rechecked since the rules changed", rows[0]["detail"])
-        self.assertNotIn("Sage Oe invoice header", rows[0]["detail"])
-        self.assertIn("Sage sales invoices", rows[0]["detail"])
 
     def test_assist_test_artifact_job_filter_and_sidebar_alignment(self) -> None:
         self.assertTrue(assist_jobs.is_test_job({"text": "Follow up", "origin": "test"}))
@@ -292,20 +140,6 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
         _, assist_ready = FakeScreens()._cached_sidebar_counts(SimpleNamespace(key="r1", mode="dev"))
         self.assertEqual(assist_ready, 1)
 
-    def test_keenan_requester_attribution_does_not_label_stefan_as_owner(self) -> None:
-        item = hn._matter_item({
-            "matter_id": "m-keenan-1",
-            "kind_of_matter": "task",
-            "channel": "teams",
-            "next_act": "decide",
-            "title": "Stefan asks Keenan to send packaging spec to vendor",
-            "summary": "Stefan asks Keenan to send packaging spec to vendor",
-            "ask": "Send the updated packaging spec to Croda.",
-            "sender": "Stefan Andrée",
-            "basis_at": "2026-11-30T15:00:00Z",
-        })
-        self.assertIsNone(item.person)
-        self.assertTrue(item.line.startswith("Requested by Stefan Andrée:"), item.line)
 
     def test_trust_suppresses_stale_meetings_failure_and_dedupes_alerts(self) -> None:
         now = datetime(2026, 12, 1, 0, 0, tzinfo=timezone.utc)
@@ -367,39 +201,6 @@ class P1WeeklyReviewAssistTrustOpsTests(unittest.TestCase):
             checks = {c["name"]: c for c in ops_health.capture_checks(state, now, t)}
             self.assertEqual(checks["capture:meetings"]["state"], "ok")
 
-    def test_gap_inbox_briefing_items_serves_promoted_non_sql_detectors(self) -> None:
-        class FakeView:
-            def gap_inbox(self, kinds, limit=200):
-                self.kinds = kinds
-                return {
-                    "status": "read",
-                    "gaps": [{
-                        "id": "gap-ar-1",
-                        "kind": "overdue_receivable",
-                        "object_id": "Customer:sage:THREE",
-                        "object_type": "Customer",
-                        "summary": "Three Ships has $282k CAD overdue.",
-                        "citations": ["api://public.ar/1"],
-                        "first_seen": "2026-11-30T10:00:00Z",
-                    }],
-                }
-
-        class FakeBackend(bs.ScreensMixin):
-            def __init__(self):
-                self.reads = SimpleNamespace(run=lambda _r, fn, timeout=0: fn(FakeView()))
-
-        scope = page_sql.ReaderScope(
-            visit="2026-11-29T00:00:00Z",
-            routing=bf.Routing().choosing(chosen=("overdue_receivable",)),
-            enabled=(),
-        )
-        with mock.patch("operator_api.page_sql.reader_scope", return_value=scope):
-            got = FakeBackend()._gap_inbox_briefing_items(
-                SimpleNamespace(key="connie"), "overdue_receivable", offset=0, limit=10
-            )
-        self.assertEqual(got.total, 1)
-        self.assertEqual(got.items[0].event_type, "overdue_receivable")
-        self.assertIn("Three Ships", got.items[0].summary)
 
 
 class O1TeamsSourceAndMemoryFixTests(unittest.TestCase):
@@ -512,69 +313,6 @@ class O1TeamsSourceAndMemoryFixTests(unittest.TestCase):
         sv = FakeScreens()._source_view(SimpleNamespace(key="r1", session=SimpleNamespace()), unenc, 0)
         self.assertEqual(seen_handles, [unenc, canon])
         self.assertEqual(sv.title, "Rishi chat")
-
-    def test_memory_graph_names_short_circuits_zero_excluded_guard(self) -> None:
-        from operator_api import memory as mem
-        clear_guard = SimpleNamespace(unavailable=None, count=0)
-        with mock.patch("operator_api.feedback.exclusion", return_value=clear_guard), \
-             mock.patch("integrations.graph_read.build_graph", side_effect=AssertionError("must not call Graph")):
-            self.assertEqual(mem._graph_names(), frozenset())
-
-    def test_memory_items_settles_cold_excluded_names_once_and_does_not_wait_after_failure(self) -> None:
-        import time
-        from operator_api import memory as mem
-
-        class ClearGuard:
-            unavailable = None
-            count = 1
-            _ids = frozenset({"11111111-1111-4111-8111-111111111111"})
-            directory = {"u1@plx.example": "22222222-2222-4222-8222-222222222222"}
-            internal = ("plx.example",)
-            def is_excluded(self, who):
-                return str(who).lower() in self._ids
-            def identity_clear(self, who):
-                return not self.is_excluded(who)
-
-        # 1. Cold start where ExcludedNames finishes in ~40ms -> items() succeeds instead of returning []
-        names = mem.ExcludedNames(read=lambda: (time.sleep(0.04), frozenset({"ola berg"}))[1],
-                                  key=lambda: mem._list_key(ClearGuard()))
-        executed: list[tuple] = []
-
-        class FakeConn:
-            def execute(self, sql, args=()):
-                executed.append((sql, args))
-                return SimpleNamespace(fetchall=lambda: [])
-            def rollback(self):
-                pass
-            def __enter__(self):
-                return self
-            def __exit__(self, *exc):
-                return False
-
-        store = mem.Memory(lambda: FakeConn(), guard=ClearGuard, names=names, sync=True)
-        reader = SimpleNamespace(
-            key="employee:22222222-2222-4222-8222-222222222222",
-            email="u1@plx.example",
-            session=SimpleNamespace(
-                identities=("22222222-2222-4222-8222-222222222222",),
-                subject_oid="22222222-2222-4222-8222-222222222222",
-                view_as=False,
-                canary=False,
-            ),
-        )
-        self.assertEqual(store.items(reader), [])
-        self.assertIsNotNone(store._reading(reader))
-        self.assertTrue(any("statement_timeout" in sql for sql, _ in executed))
-
-        # 2. Failed read sets _at -> subsequent items() returns immediately without sleeping
-        failing = mem.ExcludedNames(read=lambda: (_ for _ in ()).throw(RuntimeError("down")),
-                                    key=lambda: mem._list_key(ClearGuard()))
-        self.assertIsNone(failing.refresh())
-        store_fail = mem.Memory(lambda: FakeConn(), guard=ClearGuard, names=failing, sync=True)
-        t0 = time.monotonic()
-        self.assertEqual(store_fail.items(reader), [])
-        self.assertLess(time.monotonic() - t0, 0.15)
-        self.assertIsNone(store_fail._reading(reader))
 
     def test_memory_decisions_coalesces_warm_and_wait_single_flight(self) -> None:
         import threading

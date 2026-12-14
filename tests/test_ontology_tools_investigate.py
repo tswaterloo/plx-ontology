@@ -1749,7 +1749,10 @@ class CaseHostToolsTests(Base):
                                            "plx.purchase_order_package",
                                            "plx.party_relationship_brief",
                                            "plx.shipment_cost_package",
-                                           "plx.pricing_catalog_brief"})
+                                           "plx.pricing_catalog_brief",
+                                           # da9691551e / 4f8b2f924d (12-08): the captured source
+                                           # rows and the GET-only live read, same doors
+                                           "plx.source", "plx.live"})
         from operating.ontology_host import table_tool_names
         self.assertEqual(set(host.table), table_tool_names())
         result = host.call("plx.investigate", {"family": "F3", "root": self.root_of(item),

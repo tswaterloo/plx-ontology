@@ -4,7 +4,7 @@
 # Spark's 20 cores).
 #   spark_run.sh [--host s7d3d|sb4ec] [--sha <commit>] [--ship <path>]... [--out <dir>]...
 #                [--env NAME]... [--state copy|none] [--state-stale-ok] [--pg standby] [--name <label>] [--spark-out <dir>]...
-#                [--cleanup-ship] -- <command> [args...]
+#                [--mem-high-percent 85|90] [--cleanup-ship] -- <command> [args...]
 # Postgres: the hot standby this Spark reads (its own; sb4ec: s7d3d's over the LAN), as plx_eval,
 #   a FULL reader, read-only by being a standby, once standby_guard.py passes (in recovery, a
 #   commit replayed within 10 min). SPARK RUNS NEVER READ THE BOX'S POSTGRES: every byte back
@@ -43,12 +43,14 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
 host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=()
+mem_high_percent=85
 mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
   --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
   --out) outs+=("$2"); shift 2 ;; --env) envs+=("$2"); shift 2 ;; --state) state=$2; shift 2 ;;
   --pg) pg=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
   --mem-cap) mem_cap=$2; shift 2 ;; --cpu-weight) cpu_weight=$2; shift 2 ;;
+  --mem-high-percent) mem_high_percent=${2-}; [ $# -ge 2 ] || exit 2; shift 2 ;;
   --name) name=$2; shift 2 ;; --no-sandbox) sandbox=never; shift ;; --sandbox) sandbox=always; shift ;;
   --cleanup-ship) cleanup_ship=1; shift ;; --state-stale-ok) stale_ok=1; shift ;; --) shift; break ;; -h|--help) sed -n 2,40p "$0"; exit 2 ;;
   *) echo "spark_run: unknown option $1 (the command goes after --)" >&2; exit 2 ;; esac; done
@@ -57,6 +59,7 @@ case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&
 case "$state" in copy|none) ;; *) echo "spark_run: --state is copy or none" >&2; exit 2 ;; esac
 case "$pg" in standby) ;; *) echo "spark_run: --pg is standby only: Spark runs never read the box's Postgres (AWS egress)" >&2; exit 2 ;; esac
 [ -z "$mem_cap" ] || [[ "$mem_cap" =~ ^[1-9][0-9]*$ ]] || { echo "spark_run: --mem-cap must be a positive integer GB" >&2; exit 2; }
+case "$mem_high_percent" in 85|90) ;; *) echo "spark_run: --mem-high-percent must be 85 or 90" >&2; exit 2 ;; esac
 [[ "$cpu_weight" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "spark_run: --cpu-weight must be 1..9999" >&2; exit 2; }
 [[ "$swap_max" =~ ^[0-9]+[KMG]?$ ]] || swap_max=512M
 if [ -n "${SPARK_MEM_RESERVE_GB:-}" ] && [[ "$SPARK_MEM_RESERVE_GB" =~ ^[0-9]+$ ]]; then
@@ -88,11 +91,43 @@ $R true 2>/dev/null || { echo "spark_run: $host unreachable (exit 96)" >&2; exit
 # The Spark's Claude login (spark_cred_sync.sh's copy) must be present and not about to run
 # out, else every Claude call of the job answers "Not logged in": stop here, loudly, instead of
 # producing those results. SPARK_SKIP_LOGIN_CHECK=1 for a job that makes no Claude call.
-if [ "${SPARK_SKIP_LOGIN_CHECK:-0}" != 1 ]; then
-  login_msg=$($R python3 - 2>&1 <<'PY'
+# An app job (a box unit given the app's model accounts: owner 12-10/12-13, UAT first, COS while
+# UAT is over its limit; operating/model_account.py) calls Claude on the account chosen now:
+# its token goes in CLAUDE_CODE_OAUTH_TOKEN on ssh stdin (--env), never a file on the Spark, a
+# command line or a log, and the synced login files (a person's login) are not used at all.
+oauth_passed=0
+if [ "${SPARK_SKIP_LOGIN_CHECK:-0}" != 1 ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}${PLX_AI_FALLBACK_OAUTH_TOKEN:-}" ]; then
+  acct_root=$(readlink -f "$here/../..")
+  acct_var=$(cd "$acct_root" && python3 -m operating.model_account var 2>/dev/null)
+  case "$acct_var" in
+    CLAUDE_CODE_OAUTH_TOKEN|PLX_AI_FALLBACK_OAUTH_TOKEN)
+      CLAUDE_CODE_OAUTH_TOKEN=${!acct_var}; export CLAUDE_CODE_OAUTH_TOKEN
+      echo "spark_run: model account $(cd "$acct_root" && python3 -m operating.model_account active 2>/dev/null)" >&2
+      have=0; for e in "${envs[@]+"${envs[@]}"}"; do [ "$e" = CLAUDE_CODE_OAUTH_TOKEN ] && have=1; done
+      [ "$have" = 1 ] || envs+=(CLAUDE_CODE_OAUTH_TOKEN) ;;
+    *) echo "spark_run: no usable app model account token; the job falls back to the login check" >&2 ;;
+  esac
+fi
+# an app job (PLX_MODEL_ACCOUNT_REQUIRED=1, the plx- units) with no token is refused: it never
+# falls back to a login file on the Spark (a person's)
+if [ "${SPARK_SKIP_LOGIN_CHECK:-0}" != 1 ] && [ "${PLX_MODEL_ACCOUNT_REQUIRED:-}" = 1 ] \
+   && [ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
+  echo "spark_run: an app job with no app model account token: refused (exit 95)" >&2; exit 95
+fi
+for e in "${envs[@]+"${envs[@]}"}"; do
+  [ "$e" = CLAUDE_CODE_OAUTH_TOKEN ] && [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ] && oauth_passed=1
+done
+if [ "${SPARK_SKIP_LOGIN_CHECK:-0}" != 1 ] && [ "$oauth_passed" != 1 ]; then
+  profile=${SPARK_LOGIN_PROFILE:-both}
+  case "$profile" in
+    both|autopilot|plx-workbench) ;;
+    *) echo "spark_run: unknown login profile" >&2; exit 2 ;;
+  esac
+  login_msg=$($R python3 - "$profile" 2>&1 <<'PY'
 import json, os, sys, time
 bad = []
-for d in ("plx-workbench", "autopilot"):
+profiles = ("plx-workbench", "autopilot") if sys.argv[1] == "both" else (sys.argv[1],)
+for d in profiles:
     p = os.path.expanduser("~/plx-ai/home/%s/.claude/.credentials.json" % d)
     try:
         left = json.load(open(p))["claudeAiOauth"]["expiresAt"] / 1000 - time.time()
@@ -147,7 +182,8 @@ spec=$(SPEC_SHA=$sha SPEC_TREE=$top SPEC_CWD=$cwd SPEC_STATE=$state SPEC_STALE_O
   python3 "$here/spark_run_spec.py" "${#ship_paths[@]}" "${ship_paths[@]+"${ship_paths[@]}"}" \
   "$(( ${#out_paths[@]} + ${#spark_out_paths[@]} ))" "${out_paths[@]+"${out_paths[@]}"}" "${spark_out_paths[@]+"${spark_out_paths[@]}"}" "${#envs[@]}" "${envs[@]+"${envs[@]}"}" "$@") || exit 2
 # memory guard (as spark_test.sh): the run's scope holds MemoryMax = min(MemAvailable - reserve,
-# mem_cap) with MemoryHigh at 85% and MemorySwapMax bounded so Sparks never thrash swap, and
+# mem_cap). Use 85% unless the caller requested 90% and the full requested cap fits.
+# Keep MemorySwapMax bounded so Sparks never thrash swap, and
 # the run is the kernel's first choice under memory pressure (oom_score_adj 800: 11-22 an eval
 # beside the s7d3d standby got the standby OOM-killed; a user scope cannot protect the standby
 # itself, so the runs volunteer first)
@@ -156,7 +192,8 @@ errlog=$(mktemp)
 printf '%s\n' "$spec" | $R "mem=\$(awk '/MemAvailable/ {print int(\$2/1048576)}' /proc/meminfo); cap=\$((mem-${mem_reserve}));
   [ -z '${mem_cap}' ] || [ \$cap -le ${mem_cap:-9999} ] || cap=${mem_cap:-9999};
   [ \$cap -ge 4 ] || cap=4;
-  high=\$((cap * 85 / 100)); [ \$high -ge 3 ] || high=3;
+  pct=85; if [ \"\$cap\" = '${mem_cap}' ]; then pct=$mem_high_percent; fi;
+  high=\$((cap * pct / 100)); [ \$high -ge 3 ] || high=3;
   exec systemd-run --user --scope -q -p CPUWeight=${cpu_weight} -p MemoryHigh=\${high}G -p MemoryMax=\${cap}G -p MemorySwapMax=${swap_max} -- choom -n 800 -- python3 ~/plx-run/r-$rh/spark_run_remote.py" \
   2> >(tee "$errlog" >&2)
 rc=$?

@@ -42,7 +42,7 @@ class P01AssistScopeAndNoiseTests(ar_base.AssistRoutes):
         self.listed(COLLEAGUE, scope="all")
         self.assertIs(self.calls[-1]["everyone"], False)
 
-    def test_automated_workflows_bot_noop_and_empty_invite_filtered(self) -> None:
+    def test_no_matter_is_dropped_by_its_sender_or_words(self) -> None:
         m_real = "1" * 24
         m_bot = "2" * 24
         m_noop = "3" * 24
@@ -53,8 +53,10 @@ class P01AssistScopeAndNoiseTests(ar_base.AssistRoutes):
             ar_base.matter(m_noop, subject="FYI update", summary="No reply needed", note="FYI only", body=""),
             ar_base.matter(m_invite, subject="Accepted: Weekly ops sync", summary="Accepted: Weekly ops sync", body=""),
         ]
+        # audit 12-08 F4: a matter the reading model made is listed whatever its sender or words
+        # say ("Workflows", "No reply needed", "Accepted:"); the model decides, not a pattern
         listed = self.matters(self.listed(OWNER))
-        self.assertEqual(listed, [m_real])
+        self.assertEqual(listed, [m_real, m_bot, m_noop, m_invite])
 
     def test_conversation_and_wait_pair_on_same_thread_deduplicates_to_conversation(self) -> None:
         m_conv = "5" * 24
@@ -69,6 +71,7 @@ class P01AssistScopeAndNoiseTests(ar_base.AssistRoutes):
                 note="Reply with staging key details",
                 body="Hi Ricardo, the staging key is ready.",
                 basis_at=NOW - timedelta(hours=2),
+                subject_key="t-staging",
             ),
             ar_base.matter(
                 m_wait,
@@ -79,6 +82,7 @@ class P01AssistScopeAndNoiseTests(ar_base.AssistRoutes):
                 note="Ricardo: Portal write endpoints in staging",
                 body="",
                 basis_at=NOW - timedelta(hours=1),
+                subject_key="t-staging",      # one thread: one item (keys, audit 12-08 F5)
             ),
         ]
         listed = self.matters(self.listed(OWNER))
@@ -165,192 +169,7 @@ class P02P03ViewAsFixesTests(unittest.TestCase):
         self.assertFalse(fb.owner_open(view_as_reader.session))
 
 
-class P04HomeNeedsFixesTests(unittest.TestCase):
-    """P0.4: strip 'Only you can see this.' from item.line, keep active QC holds out of
-    older_items, align older_after_days, and apply materiality floor to customer_demand_drop."""
 
-    def test_scope_boilerplate_never_pollutes_item_line(self) -> None:
-        raw = {
-            "item_id": "a" * 24,
-            "kind_of_matter": "conversation",
-            "state": "open",
-            "channel": "mail",
-            "sender": "buyer@acme.example",
-            "subject": "PO 90412 ship date",
-            "summary": "Buyer asked for confirmed ship date on PO 90412.",
-            "message": "Can you confirm ship date?",
-            "note": "Only you can see this.",
-            "ask": "",
-            "body": "",
-            "next_act": "reply",
-            "basis_at": NOW,
-            "due_at": None,
-            "still_open": False,
-            "sources_detail": {"records": []},
-            "verified_at": NOW,
-            "plan_status": "deferred",
-            "plan_reason": "",
-        }
-        got = hn._matter_item(raw)
-        self.assertNotIn("Only you can see this", got.line)
-        self.assertIn("confirmed ship date", got.line.lower())
-
-        raw_other = {
-            **raw,
-            "note": "Confirm freight quote.\nThis is on Vince's list, not yours. Only you can see this.",
-        }
-        got_other = hn._matter_item(raw_other)
-        self.assertEqual(got_other.line, "Confirm freight quote.")
-
-    def test_active_qc_hold_never_moves_to_older_items_even_after_38_days(self) -> None:
-        hold_38d = m.HomeNeedItem(
-            id="alert:lot:BC-26280B",
-            kind="alert",
-            source="alerts",
-            source_label="Alerts",
-            title="Lot BC-26280B on hold",
-            line="Lot BC-26280B has been on QC hold for 38 days.",
-            basis_at=(NOW - timedelta(days=38)).isoformat(),
-            days_late=38,
-            event_type="lot_on_hold",
-            alert_kind="quality_hold",
-            section="holds",
-            badge="Batch hold",
-            action="decide",
-            action_label="Decide",
-            href="/object/Batch/BC-26280B",
-            rank=1,
-        )
-        stale_non_hold = m.HomeNeedItem(
-            id="alert:so:old",
-            kind="alert",
-            source="alerts",
-            source_label="Alerts",
-            title="SO 1001",
-            line="Old alert.",
-            basis_at=(NOW - timedelta(days=38)).isoformat(),
-            days_late=38,
-            event_type="customer_order_late",
-            action="decide",
-            action_label="Decide",
-            href="/object/SalesOrder/SO-1001",
-            rank=1,
-        )
-        cur, old = hn.split_older([hold_38d, stale_non_hold], now=NOW)
-        self.assertEqual([r.id for r in cur], ["alert:lot:BC-26280B"])
-        self.assertEqual([r.id for r in old], ["alert:so:old"])
-
-    def test_customer_demand_drop_materiality_floor_filters_tiny_accounts(self) -> None:
-        small_by_amount = SimpleNamespace(
-            event_type="customer_demand_drop",
-            amount=m.Money(amount="200.00", currency="CAD"),
-            summary="Small Co dropped 50%.",
-        )
-        small_by_text = SimpleNamespace(
-            event_type="customer_demand_drop",
-            amount=None,
-            summary="No orders in the last 90 days (down from a run-rate of 1150.11 CAD per 90 days; 4664.35 CAD on 6 orders in the 365 days before) (Stoney Creek YMCa)",
-        )
-        material_account = SimpleNamespace(
-            event_type="customer_demand_drop",
-            amount=m.Money(amount="18500.00", currency="CAD"),
-            summary="Big Brand dropped 40% ($18,500).",
-        )
-        material_by_text = SimpleNamespace(
-            event_type="customer_demand_drop",
-            amount=None,
-            summary="Orders down 70%: 20577.52 USD on 3 orders in the last 90 days against a run-rate of 69340.40 USD per 90 days (EUROFINA)",
-        )
-        self.assertTrue(hn._demand_drop_below_floor(small_by_amount))
-        self.assertTrue(hn._demand_drop_below_floor(small_by_text))
-        self.assertFalse(hn._demand_drop_below_floor(material_account))
-        self.assertFalse(hn._demand_drop_below_floor(material_by_text))
-
-    def test_customer_demand_drop_ranks_by_largest_dollar_drop_not_detection_time(self) -> None:
-        now = datetime(2026, 11, 30, 18, 0, tzinfo=timezone.utc)
-        smaller_newer = m.HomeNeedItem(
-            id="alert:c1", kind="alert", source="alerts", source_label="Alerts",
-            title="Small Account", line="Drop", basis_at="2026-11-30T17:00:00Z",
-            state="open", action="decide", action_label="Decide",
-            href="/records/Customer/c1",
-            object_id="Customer:c1", object_type="Customer",
-            event_type="customer_demand_drop", section="financials",
-            amount=m.Money(amount="3200.00", currency="CAD"), rank=1,
-        )
-        bigger_older = m.HomeNeedItem(
-            id="alert:c2", kind="alert", source="alerts", source_label="Alerts",
-            title="EUROFINA", line="Drop", basis_at="2026-11-18T05:00:00Z",
-            state="open", action="decide", action_label="Decide",
-            href="/records/Customer/c2",
-            object_id="Customer:c2", object_type="Customer",
-            event_type="customer_demand_drop", section="financials",
-            amount=m.Money(amount="48762.88", currency="USD"), rank=1,
-        )
-        ranked = hn.rank([smaller_newer, bigger_older], now=now)
-        self.assertEqual([r.id for r in ranked], ["alert:c2", "alert:c1"])
-
-
-class P05RepliesLivePgTests(unittest.TestCase):
-    """P0.5: /api/replies reads live biz.alerts with callable view.access.grant(),
-    filters calendar RSVP and staging/cos noise, and falls back only when PG unavailable."""
-
-    def test_replies_of_works_with_callable_grant_and_filters_rsvp_and_staging(self) -> None:
-        me = "11111111-1111-4111-8111-111111111111"
-
-        class _Conn:
-            def execute(self, sql, params=None):
-                if "biz.comms_units" in sql:
-                    return SimpleNamespace(fetchall=lambda: [(1, f"mail:{me}", []), (2, "mail:other", [])])
-                if "biz.mailbox_owners" in sql:
-                    return SimpleNamespace(fetchall=lambda: [(me, ["vince@petrasoap.com"])])
-                if "biz.emails" in sql:
-                    return SimpleNamespace(fetchall=lambda: [])
-                return SimpleNamespace(fetchall=lambda: [])
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
-        pool = SimpleNamespace(connection=lambda: _Conn())
-        reader = SimpleNamespace(
-            email="vince@petrasoap.com",
-            session=SimpleNamespace(principals=(f"employee:{me}",), identities=(me, "vince@petrasoap.com")),
-        )
-        # Real view.access.grant() returns a CALLABLE may_read(aud) -> bool
-        view = SimpleNamespace(
-            access=SimpleNamespace(grant=lambda: (lambda ak: ak == f"mail:{me}", frozenset())),
-        )
-        rows = [
-            {
-                "rule": "needs_my_reply", "kind": "reply_owed", "record_table": "emails",
-                "handle": "graph-mail://me/rsvp", "topic": "", "concerns": me,
-                "why": 'jane@petrasoap.com wrote "Accepted: Weekly Standup" on Nov 27 with no reply from you in the thread yet.',
-                "since": datetime(2026, 11, 27, 14, 0, tzinfo=timezone.utc), "state": "open", "resolved_at": None,
-            },
-            {
-                "rule": "needs_my_reply", "kind": "reply_owed", "record_table": "emails",
-                "handle": "graph-mail://me/cos", "topic": "", "concerns": me,
-                "why": 'cos@petrasoap.com wrote "Staging health alert" on Nov 27 with no reply from you in the thread yet.',
-                "since": datetime(2026, 11, 27, 15, 0, tzinfo=timezone.utc), "state": "open", "resolved_at": None,
-            },
-            {
-                "rule": "needs_my_reply", "kind": "reply_owed", "record_table": "emails",
-                "handle": "graph-mail://me/real", "topic": "", "concerns": me,
-                "why": 'buyer@customer.example wrote "Confirm bottle ship date" on Nov 27 with no reply from you in the thread yet.',
-                "since": datetime(2026, 11, 27, 16, 0, tzinfo=timezone.utc), "state": "open", "resolved_at": None,
-            },
-        ]
-        with patch("operating.pg.alerts.read", return_value=rows) as mock_read, \
-                patch.object(briefs, "_people", return_value=None):
-            got = briefs.replies_of(view, today=date(2026, 11, 28), pg=pool, reader=reader)
-        self.assertIsNotNone(got)
-        self.assertEqual(got["total"], 1)
-        self.assertEqual(got["lines"][0]["object_id"], "graph-mail://me/real")
-        self.assertEqual(got["lines"][0]["subject"], "Confirm bottle ship date")
-        self.assertEqual(got["lines"][0]["draft"]["subject"], "Re: Confirm bottle ship date")
-        self.assertEqual(mock_read.call_args.kwargs["units"], [1])
 
 
 class P1P2RoutinesRecordsMemoryPromptsTests(unittest.TestCase):

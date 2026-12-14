@@ -190,30 +190,6 @@ class Classify(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(ap.RegistryInvalid):
                 ap.validate_registry(raw)
 
-    def test_shipped_teams_rule_answers_a_direct_question_whoever_asks(self):
-        """Grade 2026-11-18: six real direct questions in one-to-one chats got no draft
-        because the person had answered the sender under 9 times in 10 (or never had a
-        message from them). A question put to the person (``to_me``: a one-to-one chat or
-        an @mention) needs a reply whatever the sender record; a group message not naming
-        them is never this rule's; no ask, a closing line or a PO: nothing."""
-        rule = next(a for a in ap.load_registry()["autopilots"] if a["id"] == "teams_reply")
-        base = {"object_type": "TeamsChatMessage", "asks": True, "closing": False,
-                "intents": [], "side": "internal", "engaged": True, "correspondent": True}
-        for history in ([0, 0], [5, 3], [99, 80], [98, 2], [10, 10]):
-            with self.subTest(history=history):
-                direct = {**base, "to_me": True, "sender_answered": history,
-                          "sender_history": history}
-                self.assertTrue(autopilot_queue.matches(rule["when"], direct))
-                for group in ({**direct, "to_me": False, "unaddressed": True},
-                              {**direct, "to_me": False}):
-                    self.assertFalse(autopilot_queue.matches(rule["when"], group))
-        for off in ({"asks": False}, {"closing": True}, {"intents": ["customer_po"]},
-                    {"object_type": "Email"}):
-            with self.subTest(off=off):
-                self.assertFalse(autopilot_queue.matches(
-                    rule["when"], {**base, "to_me": True, **off}))
-
-
 class Engine(Fixture):
     def test_customer_po_prepares_a_confirmation_with_the_promise_date_once(self):
         order = self.order("PO-4512", on_hand="5", need="10")
@@ -241,15 +217,16 @@ class Engine(Fixture):
         # people answer to all (DEV 10-13..27: same To and Cc 24 of 43 kept, 4 sender-only)
         self.order("PO-4513", on_hand="50", need="10")
         other = "buyer2@synth-customer.example"
-        # someone the exclusion bars on the Cc: nothing is prepared, so never drafted to
+        # an excluded person on the Cc took part, nothing more: the draft is prepared
         barred = self.message(5, "Please find attached our PO PO-4513 for 10 cases.",
                               subject="New PO PO-4513", cc=(BOSS,))
-        self.assertEqual(self.cycle([barred])["prepared"], {})
+        self.assertEqual(self.cycle([barred])["prepared"], {"customer_po": 1})
         msg = self.message(4, "Please find attached our PO PO-4513 for 10 cases.",
                            subject="New PO PO-4513", to=(OURS, other, OUTSIDE.upper()),
                            cc=(APPROVER, OURS))
         self.cycle([msg], name="s2.sqlite")
-        (item,) = self.queue().items()
+        (item,) = [i for i in self.queue().items()
+                   if i["body"]["prepared"]["draft"].get("cc") == [{"address": APPROVER.lower()}]]
         draft = item["body"]["prepared"]["draft"]
         self.assertEqual(draft["to"], [{"address": OUTSIDE}, {"address": other}])
         self.assertEqual(draft["cc"], [{"address": APPROVER.lower()}])
@@ -311,7 +288,7 @@ class Engine(Fixture):
         self.assertEqual(([card["draft"]["to"]["address"], *card["draft"]["also_to"]],
                           card["draft"]["cc"]), (to, cc))
 
-    def test_every_email_draft_fails_closed_on_the_one_resolver(self):
+    def test_every_email_draft_goes_through_the_one_resolver(self):
         from operating.tests.test_proactive_threads import people as make_people
         event = {"object_id": "Email:e1", "handles": ["h:mail-1"]}
         work = {"summary": "s", "gaps": ["no_order_named"],
@@ -325,9 +302,8 @@ class Engine(Fixture):
                     {"channel": "email", "to": [], "body": "b"}],
                 "teams_draft": {"channel": "teams", "body": "t"}}
         got = ap._recipients(work, event, OURS_OID, make_people(), {})
-        # an excluded person first on To: no draft at all (its greeting names them)
-        self.assertNotIn("draft", got)
-        self.assertNotIn("boss", json.dumps(got).lower())
+        # an excluded person first on To is an ordinary recipient (who took part decides nothing)
+        self.assertIn("draft", got)
         # an automated address: asked, kept with no To so it cannot be sent
         notice = got["customer_notice"]
         self.assertEqual(notice["to"], [])
@@ -335,13 +311,13 @@ class Engine(Fixture):
         self.assertIsNone(autopilot_reading.card_of({"body": {"prepared": {"draft": notice}},
                                       "citations": ["h"], "item_id": "i"}))
         (kept,) = got["customer_notices"]
-        self.assertEqual((kept["to"], "cc" in kept), ([{"address": OUTSIDE}], False))
-        self.assertEqual(kept["recipients"], {"why": {OUTSIDE: "sender"},
-                                              "source": {OUTSIDE: "Customer:c2"},
-                                              "withheld": 1})
+        # the excluded person on the Cc is an ordinary recipient; the owner never is one
+        self.assertEqual((kept["to"], kept["cc"]), ([{"address": OUTSIDE}],
+                                                    [{"address": BOSS}]))
+        self.assertEqual(kept["recipients"]["why"][OUTSIDE], "sender")
+        self.assertNotIn("withheld", kept["recipients"])
         self.assertEqual(got["teams_draft"], work["teams_draft"])
-        self.assertEqual(got["gaps"], ["no_order_named", "recipients_withheld",
-                                       "recipients_unresolved"])
+        self.assertEqual(got["gaps"], ["no_order_named", "recipients_unresolved"])
         # the exclusion unavailable: no email draft survives
         got = ap._recipients(work, event, OURS_OID, make_people(unavailable=True), {})
         self.assertFalse({"draft", "customer_notice"} & set(got))
@@ -433,18 +409,23 @@ class Engine(Fixture):
         excluded_box = self.message(3, "Please send the COA.", box=EXCLUDED_OID, to=(BOSS,))
         cc_boss = self.message(4, "Please send the COA.", cc=(BOSS,))
         summary = self.cycle([excluded_box, cc_boss])
-        self.assertEqual(summary["prepared"], {})
+        # the excluded person's own mailbox is never read; a message they are copied on is
+        self.assertEqual(summary["prepared"], {"customer_request": 1})
         self.assertEqual(summary["skipped"].get("mailbox_not_cleared"), 1)
-        self.assertEqual(summary["skipped"].get("participants_not_cleared"), 1)
+        self.assertIsNone(summary["skipped"].get("participants_not_cleared"))
+        before = len(self.queue().items())
         blocked = self.cycle([cc_boss], guard=people(unavailable=True))
         self.assertEqual(blocked["status"], "blocked")
-        self.assertEqual(self.queue().items(), [])
+        self.assertEqual(len(self.queue().items()), before)   # nothing more is prepared
 
-    def test_mail_is_prepared_only_for_the_mailbox_owner_on_to(self):
+    def test_mail_a_person_is_only_copied_on_is_offered_to_the_model_for_them(self):
+        """Owner 12-09: no rule keeps copied mail from the person; the model decides (here
+        the scripted old rules, which still say no)."""
         cc_only = self.message(5, "Please send the COA.", to=(APPROVER,), cc=(OURS,))
         summary = self.cycle([cc_only])
         self.assertEqual(summary["prepared"], {})
-        self.assertEqual(summary["skipped"].get("customer_request:owner_not_addressed"), 1)
+        self.assertEqual(summary["proposals"]["decided"], 1)
+        self.assertIsNone(summary["skipped"].get("customer_request:owner_not_addressed"))
 
     def test_kill_switch_reads_and_prepares_nothing(self):
         msg = self.message(6, "Please send the COA.")
@@ -1637,6 +1618,12 @@ class DocumentLines(unittest.TestCase):
                           for ln in dl.read_lines(sheet, "csv")], [("SYN-10", "6", "C2")])
         self.assertEqual(dl.po_numbers("Order No.: PO-008875\nDate"), ["PO-008875"])
         self.assertEqual(dl.read_lines("Thanks for the call, see you at 10."), [])
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

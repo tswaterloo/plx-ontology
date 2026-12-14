@@ -111,6 +111,10 @@ def is_excluded(key: str, unit: Unit | None, exclusion: PeopleExclusion) -> bool
         return (not is_shared(key, unit) or _family(key) in ("mail", "teams")
                 or bool(unit and unit.people))
     people = list(unit.people) if unit else []
+    if _family(key) == "teams":
+        # who is in a chat decides nothing (business rule 2026-11-21): only a person's OWN
+        # mailbox, calendar or OneDrive is theirs to withhold
+        people = []
     if _family(key) == "mail":
         people.append(key.partition(":")[2])
     if _family(key) == "mail-any":

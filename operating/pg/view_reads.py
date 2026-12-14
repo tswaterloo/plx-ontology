@@ -4,7 +4,7 @@
 Every stated-figure reader over ``biz.*`` applies the exact same contract guards:
 * AI-readable row (``ai_ok``, not ``blocked``, no document marks, no non-empty record marks);
 * column-level marking/needs check on every read figure (``open_col`` / ``readable``);
-* real business records only (``NOT measures.pilot_or_test_sql``);
+* real business records only (``NOT measures.test_record_sql``);
 * cross-view twin deduplication driven from the registry (``business_views_twins``), never
   hand-coded per reader;
 * disagreement suppression across rows for one object id (never guess between conflicting
@@ -55,7 +55,7 @@ def open_col(column: str, expr: str | None = None) -> str:
 def from_view(view: str, required_col: str, *, ids_alias: str = "l", join: str = "",
               by_oids: bool = True, unnest_oids: bool | None = None, extra: str = "") -> str:
     """Canonical ``FROM biz.<view> b ... WHERE ...`` joining lineage, access_classes and
-    col_classes, excluding pilot/test rows and enforcing ``readable('b', required_col)``.
+    col_classes, excluding test rows and enforcing ``readable('b', required_col)``.
     When ``by_oids`` is True, unnests ``{ids_alias}.object_ids`` and filters by a JSON array
     parameter ``?`` (for ``u.oid``). Set ``unnest_oids=True`` with ``by_oids=False`` to unnest
     every row's object ids without filtering."""
@@ -73,7 +73,7 @@ def from_view(view: str, required_col: str, *, ids_alias: str = "l", join: str =
         f"FROM biz.{v} b JOIN biz.lineage l ON l.view = '{v}' AND l.handle = b.handle "
         f"{join_part}JOIN biz.access_classes a ON a.id = b.access_class "
         f"JOIN biz.col_classes c ON c.id = b.col_class "
-        f"{unnest}WHERE {where}NOT {measures.pilot_or_test_sql('b')} "
+        f"{unnest}WHERE {where}NOT {measures.test_record_sql('b')} "
         f"AND {readable('b', req)}{extra_part}"
     )
 
@@ -93,12 +93,35 @@ def cites_map(raw: Any) -> Mapping[str, Any]:
     return raw if isinstance(raw, Mapping) else {}
 
 
-def disagree(group: Sequence[Mapping[str, Any]], keys: Sequence[str], *,
-             ignore_none: bool = False) -> bool:
-    """Whether rows of ``group`` disagree on any column in ``keys``."""
+def differing(group: Sequence[Mapping[str, Any]], keys: Sequence[str], *,
+              ignore_none: bool = False) -> list[str]:
+    """The columns in ``keys`` the rows of ``group`` state differently (``ignore_none``: a
+    row stating nothing for one is not counted)."""
     if ignore_none:
-        return any(len({r[k] for r in group if r[k] is not None}) > 1 for k in keys)
-    return any(len({r[k] for r in group}) > 1 for k in keys)
+        return [k for k in keys if len({r[k] for r in group if r[k] is not None}) > 1]
+    return [k for k in keys if len({r[k] for r in group}) > 1]
+
+
+def with_copies(head: dict[str, Any], group: Sequence[Mapping[str, Any]],
+                differ: Sequence[str], shown: Sequence[str],
+                handles: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """``head`` (one record's figures read from several rows) with every row's figures:
+    when the rows state a figure differently, none of them is chosen over another: the
+    head states it as None (never 0, never one row's), ``handles`` (figure -> the head's key
+    holding its cite) loses its cite, and ``copies`` lists each row's ``shown`` keys, so a
+    reader sees every statement. Rows that agree: ``head`` as it is, without ``copies``."""
+    if not differ:
+        return head
+    for key in differ:
+        head[key] = None
+        cite = (handles or {}).get(key)
+        if cite is not None:
+            if isinstance(head.get("handles"), dict):
+                head["handles"][cite] = None
+            else:
+                head[cite] = None
+    head["copies"] = [{k: r.get(k) for k in shown} for r in group]
+    return head
 
 
 def stands_for_keys(conn: Any, secondary: str, primary: str,

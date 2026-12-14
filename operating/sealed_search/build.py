@@ -34,15 +34,30 @@ from operating.sealed_search.sealed import DATA_CLASS, SCOPE, DirKeyStore, Recor
 
 FORMAT = "plx-sealed-search/v1"
 _ITEM = "regexp_replace(c.source_handle, '[#&]page=[0-9]+$', '')"
-ROWS_SQL = f"""
+BLOCK_RANGE = "c.ctid >= %(lo)s::tid AND c.ctid < %(hi)s::tid"
+
+
+def rows_sql(*, words_only: bool, narrow: bool) -> str:
+    """The same projection for a build and a follow, before their respective WHERE clauses."""
+    join, header = "", "c.header"
+    if words_only:
+        embedding, header = "NULL::bytea", "''::text"
+    elif narrow:
+        # A chunk awaiting its vector must still be in the lexical and fuzzy lists.
+        join = ("LEFT JOIN search.chunk_vectors v ON v.kind = c.kind "
+                "AND v.content_sha = c.content_sha AND v.embed_model = %(model)s")
+        embedding = "halfvec_send(v.embedding)"
+    else:
+        embedding = "CASE WHEN c.embed_model = %(model)s THEN halfvec_send(c.embedding) END"
+    return f"""
 SELECT c.chunk_id, c.audience_key, c.markings, c.kind, {_ITEM} AS item,
-       CASE WHEN c.embed_model = %(model)s THEN halfvec_send(c.embedding) END AS emb,
-       t.lx, t.tf, c.header
+       {embedding} AS emb, t.lx, t.tf, {header} AS header
 FROM search.chunks c
+{join}
 LEFT JOIN LATERAL (SELECT array_agg(u.lexeme) AS lx,
                           array_agg(coalesce(array_length(u.positions, 1), 1)) AS tf
                    FROM unnest(c.tsv) u) t ON true
-WHERE c.ctid >= %(lo)s::tid AND c.ctid < %(hi)s::tid"""
+"""
 
 
 class BuildError(RuntimeError):
@@ -87,6 +102,7 @@ def _yield(conn: Any) -> None:
 
 def catalog(conn: Any) -> dict[str, Any]:
     """Units, markings, kinds, the embedding model and the heap size of ``search.chunks``."""
+    from operating.pg import chunk_vectors
     from operating.search import retrievers as rt
     units = rt.audience_keys(conn)
     kinds = [r[0] for r in conn.execute(
@@ -105,16 +121,26 @@ def catalog(conn: Any) -> dict[str, Any]:
     markings = sorted(set(re.findall(r"'([a-z_0-9]+)'::text", check[0] if check else "")))
     if not markings or len(markings) > 8:
         raise BuildError("cannot read the markings vocabulary from chunks_markings_check")
-    models = [r[0] for r in conn.execute(
-        "SELECT DISTINCT embed_model FROM search.chunks WHERE embed_model IS NOT NULL").fetchall()]
-    if len(models) != 1:
-        raise BuildError(f"expected one embedding model, found {len(models)}")
-    dim = rt.column_dim(conn)
+    # Resolve the mode inside the exported snapshot. Workers must not consult a
+    # process-local mode cache that can straddle a switch or rollback.
+    narrow = chunk_vectors.read_mode(conn) == "narrow"
+    if narrow:
+        config = conn.execute(
+            "SELECT model, dim FROM search.embedding_config WHERE singleton").fetchone()
+        if not config:
+            raise BuildError("missing embedding configuration")
+        model, dim = config
+    else:
+        models = [r[0] for r in conn.execute(
+            "SELECT DISTINCT embed_model FROM search.chunks WHERE embed_model IS NOT NULL").fetchall()]
+        if len(models) != 1:
+            raise BuildError(f"expected one embedding model, found {len(models)}")
+        model, dim = models[0], rt.column_dim(conn)
     blocks = conn.execute("SELECT pg_relation_size('search.chunks') / "
                           "current_setting('block_size')::int").fetchone()[0]
     if len(units) > 65535 or len(kinds) > 255:
         raise BuildError("units or kinds past the index's integer widths")
-    return {"units": units, "kinds": kinds, "markings": markings, "embed_model": models[0],
+    return {"units": units, "kinds": kinds, "markings": markings, "embed_model": model, "narrow": narrow,
             "dim": int(dim or 0), "blocks": int(blocks)}
 
 
@@ -168,6 +194,8 @@ class SegmentWriter:
         if self.dim <= 0 or self.dim % 64:
             raise BuildError("the vector dimension must be a positive multiple of 64")
         self.name = f"s{seg:04d}"
+        # the compact postings (variable-byte gaps, nibble frequencies): a words-only build's
+        self.compact = bool(cat.get("compact", cat.get("words_only")))
         self.vec_writer = (RecordWriter(sealer, self.directory / f"{self.name}.vec",
                                         f"{self.name}.vec", self.dim * 2)
                            if sealer is not None else None)
@@ -250,7 +278,9 @@ class SegmentWriter:
         metas = {k: self.sealer.write_array(self.directory / f"{self.name}.{k}",
                                             f"{self.name}.{k}", v) for k, v in arrays.items()}
         return {"name": self.name, "seg": self.seg, "n_docs": n,
-                "n_vec": int(arrays["codes"].shape[0]), "n_postings": int(len(arrays["post_tf"])),
+                "n_vec": int(arrays["codes"].shape[0]),
+                "n_postings": int(arrays["pv_vstarts"][-1] if "pv_vstarts" in arrays
+                                  else len(arrays["post_tf"])),
                 "n_lexemes": int(len(arrays["lex_hash"])), "arrays": metas, "vectors": vec_meta}
 
     def arrays(self) -> dict[str, np.ndarray]:
@@ -302,8 +332,9 @@ class SegmentWriter:
             "lex_hash": hashes[order],
             "lex_blob": np.frombuffer(b"".join(blobs), dtype=np.uint8),
             "lex_offs": lex_offs,
-            **packed.prefixed("pd_", packed.encode(lex_start, pdoc[sort])),
-            "post_tf": ptf[sort],
+            **(packed.prefixed("pv_", packed.encode_var(lex_start, pdoc[sort]))
+               if self.compact else packed.prefixed("pd_", packed.encode(lex_start, pdoc[sort]))),
+            **(packed.encode_tf(ptf[sort]) if self.compact else {"post_tf": ptf[sort]}),
             "doc_hdr": np.frombuffer(self.doc_hdr, dtype=np.int32),
             "trg_hash": g_hash[g_order],
             "trg_blob": np.frombuffer(b"".join(g_blobs), dtype=np.uint8),
@@ -335,8 +366,9 @@ def build_segment(dsn: str, out: str, dev_key_file: Optional[str], index_id: str
     conn.autocommit = False
     _snapshot_tx(conn, cat["snapshot_id"])
     try:
+        sql = rows_sql(words_only=bool(cat.get("words_only")), narrow=bool(cat.get("narrow")))
         for a in range(lo, hi, sub):
-            rows = conn.cursor(binary=True).execute(ROWS_SQL, {
+            rows = conn.cursor(binary=True).execute(sql + " WHERE " + BLOCK_RANGE, {
                 "model": cat["embed_model"], "lo": f"({a},0)",
                 "hi": f"({min(a + sub, hi)},0)"}).fetchall()
             for chunk_id, key, markings, kind, item, emb, lx, tf, header in rows:
@@ -356,6 +388,85 @@ def build_segment(dsn: str, out: str, dev_key_file: Optional[str], index_id: str
     return meta
 
 
+def _ragged_index(starts: np.ndarray, lengths: np.ndarray) -> np.ndarray:
+    """Every byte position of rows ``[starts[i], starts[i] + lengths[i])``, row after row."""
+    total = int(lengths.sum())
+    rows = np.repeat(np.arange(len(starts)), lengths)
+    first = np.zeros(len(starts), dtype=np.int64)
+    np.cumsum(lengths[:-1], out=first[1:])
+    return starts[rows] + (np.arange(total, dtype=np.int64) - first[rows])
+
+
+def global_lexicon(sealer: Sealer, out: Path, segs: dict[int, dict[str, Any]],
+                   batch: int = 1 << 20) -> dict[str, Any]:
+    """One lexicon for every segment (a words-only build's): each distinct lexeme's hash and
+    text once (8.0M of 24.6M segment entries on the 11.8M-chunk copy), so a loaded segment
+    keeps only its sorted hashes. Exact: every segment entry whose hash was seen before is
+    checked byte for byte against the first entry with that hash, and two different lexemes
+    with one hash stop the build (a segment's hash then names one lexeme only).
+
+    Held at once: the distinct hashes, where each was first seen, and the segments' texts (on
+    the box about 1 GB; the plain way, every entry's positions sorted together, sat at 5 GB)."""
+    order = sorted(segs)
+    g_hash = np.unique(np.concatenate([sealer.read_array(out, segs[i]["arrays"]["lex_hash"], 1)
+                                       for i in order]))
+    first_seg = np.full(len(g_hash), -1, dtype=np.int32)
+    first_loc = np.zeros(len(g_hash), dtype=np.int64)
+    blobs: list[np.ndarray] = []
+    offs: list[np.ndarray] = []
+
+    def texts(si: int, loc: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        o = offs[si]
+        return o[loc].astype(np.int64), (o[loc + 1] - o[loc]).astype(np.int64)
+
+    def same(si: int, loc: np.ndarray, sj: int, ref: np.ndarray) -> None:
+        """Entries ``loc`` of segment ``si`` hold the texts of entries ``ref`` of ``sj``."""
+        for a in range(0, len(loc), batch):
+            p, lp = texts(si, loc[a:a + batch])
+            q, lq = texts(sj, ref[a:a + batch])
+            if np.any(lp != lq) or not np.array_equal(
+                    blobs[si][_ragged_index(p, lp)], blobs[sj][_ragged_index(q, lq)]):
+                raise BuildError("two different lexemes share a hash: the index cannot name them")
+
+    for si, i in enumerate(order):
+        meta = segs[i]["arrays"]
+        h = sealer.read_array(out, meta["lex_hash"], 1)
+        blobs.append(sealer.read_array(out, meta["lex_blob"], 1))
+        offs.append(sealer.read_array(out, meta["lex_offs"], 1).astype(np.int64))
+        idx = np.searchsorted(g_hash, h)
+        local = np.arange(len(h), dtype=np.int64)
+        # the first entry of each hash not seen before takes it; every other entry is checked
+        _u, take = np.unique(idx, return_index=True)
+        fresh = np.zeros(len(h), dtype=bool)
+        fresh[take] = True
+        fresh &= first_seg[idx] < 0
+        first_seg[idx[fresh]] = si
+        first_loc[idx[fresh]] = local[fresh]
+        rest = ~fresh
+        if rest.any():
+            ridx, rloc = idx[rest], local[rest]
+            for sj in np.unique(first_seg[ridx]):
+                pick = first_seg[ridx] == sj
+                same(si, rloc[pick], int(sj), first_loc[ridx[pick]])
+        del h, idx, local, fresh, rest
+    lens = np.zeros(len(g_hash), dtype=np.int64)
+    for sj in range(len(order)):
+        pick = np.flatnonzero(first_seg == sj)
+        lens[pick] = texts(sj, first_loc[pick])[1]
+    g_offs = np.zeros(len(g_hash) + 1, dtype=np.int64)
+    np.cumsum(lens, out=g_offs[1:])
+    g_blob = np.empty(int(g_offs[-1]), dtype=np.uint8)
+    for sj in range(len(order)):
+        pick = np.flatnonzero(first_seg == sj)
+        for a in range(0, len(pick), batch):
+            part = pick[a:a + batch]
+            p, lp = texts(sj, first_loc[part])
+            g_blob[_ragged_index(g_offs[part], lp)] = blobs[sj][_ragged_index(p, lp)]
+    return {"g_hash": sealer.write_array(out / "lexicon.hash", "lexicon.hash", g_hash),
+            "g_blob": sealer.write_array(out / "lexicon.blob", "lexicon.blob", g_blob),
+            "g_offs": sealer.write_array(out / "lexicon.offs", "lexicon.offs", g_offs)}
+
+
 def seal_manifest(keyring: KeyRing, out: Path, index_id: str, cat: dict[str, Any],
                   segs: dict[int, dict[str, Any]]) -> dict[str, Any]:
     """Number the segments' rows globally and seal the manifest (last: an index without its
@@ -371,6 +482,9 @@ def seal_manifest(keyring: KeyRing, out: Path, index_id: str, cat: dict[str, Any
     manifest = {"format": FORMAT, "index_id": index_id, "built_at": time.time(),
                 "units": cat["units"], "kinds": cat["kinds"], "markings": cat["markings"],
                 "embed_model": cat["embed_model"], "dim": cat["dim"], "n_docs": doc_start,
+                "lexicon": cat.get("lexicon"),
+                # no vectors or headers sealed: only a words-only process may load it
+                "words_only": bool(cat.get("words_only")),
                 "n_vec": vec_start, "segments": segments,
                 # the rows past this index (capture order, design review M5): written by a
                 # transaction this snapshot could not see (candidates.recheck_sql's rule)
@@ -398,7 +512,8 @@ def lower_self(cores: Optional[int], log: Callable[[str], None] = print) -> None
 
 def build(dsn: str, out: Path, *, dev_key_file: Optional[str], workers: int,
           segment_blocks: int, sub_blocks: int, max_blocks: Optional[int] = None,
-          cores: Optional[int] = None, low: bool = False,
+          cores: Optional[int] = None, low: bool = False, words_only: bool = False,
+          compact: Optional[bool] = None,
           log: Callable[[str], None] = print) -> dict[str, Any]:
     if low or cores:
         lower_self(cores, log)
@@ -421,6 +536,10 @@ def build(dsn: str, out: Path, *, dev_key_file: Optional[str], workers: int,
         "SELECT pg_export_snapshot(), pg_current_snapshot()::text").fetchone()
     cat = catalog(hold)
     cat["snapshot_id"] = snapshot_id
+    cat["words_only"] = bool(words_only)
+    # the compact form (variable-byte postings, one lexicon): a words-only build's unless asked
+    # for the plain one (comparisons)
+    cat["compact"] = bool(words_only if compact is None else compact)
     from operating.sealed_search.candidates import cutoff
     cat["cutoff"] = cutoff(snap)
     blocks = cat["blocks"] if max_blocks is None else min(cat["blocks"], max_blocks)
@@ -439,6 +558,8 @@ def build(dsn: str, out: Path, *, dev_key_file: Optional[str], workers: int,
                 f"{got['seconds']} s")
     hold.rollback()
     hold.close()
+    if cat["compact"]:   # one lexicon for every segment (the loaded segments keep only hashes)
+        cat["lexicon"] = global_lexicon(Sealer(keyring, index_id), out, segs)
     manifest = seal_manifest(keyring, out, index_id, cat, segs)
     summary = {"index_id": index_id, "n_docs": manifest["n_docs"], "n_vec": manifest["n_vec"],
                "postings": sum(s["n_postings"] for s in manifest["segments"]),
@@ -451,7 +572,7 @@ def build(dsn: str, out: Path, *, dev_key_file: Optional[str], workers: int,
 
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--dsn", required=True)
+    ap.add_argument("--dsn", required=True, help="'default': the API's database (PLX_PG_DSN)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--dev-key-file")
     ap.add_argument("--workers", type=int, default=4)
@@ -460,10 +581,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--max-blocks", type=int)
     ap.add_argument("--cores", type=int, help="at most this many CPUs (implies --low)")
     ap.add_argument("--low", action="store_true", help="nice 19 and idle IO")
+    ap.add_argument("--words-only", action="store_true",
+                    help="the word list alone: no embeddings or headers read or sealed")
+    ap.add_argument("--plain-postings", action="store_true",
+                    help="with --words-only: the plain posting form (for comparisons)")
     args = ap.parse_args(argv)
+    if args.dsn == "default":
+        from operating.pg import config as pg_config
+        args.dsn = pg_config.dsn()
     build(args.dsn, Path(args.out), dev_key_file=args.dev_key_file, workers=args.workers,
           segment_blocks=args.segment_blocks, sub_blocks=args.sub_blocks,
           max_blocks=args.max_blocks, cores=args.cores, low=args.low,
+          words_only=args.words_only, compact=False if args.plain_postings else None,
           log=lambda m: print(m, flush=True))
     return 0
 

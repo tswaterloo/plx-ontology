@@ -111,6 +111,25 @@ LEFT JOIN LATERAL (SELECT v.markings FROM ontology.object_versions v
 GROUP BY 1, 2, 3, 4, 5, 6"""
 
 
+def _regroup_slice(after: bool) -> str:
+    """Read each bounded PK slice once. Its cursor and insert share the same rows.
+
+    A temporary heap per slice previously wrote and reread all object IDs, plus
+    a TRUNCATE and ANALYZE for every batch. Materialize just the statement's
+    slice. PostgreSQL executes the modifying CTE once to completion, including
+    when there are no rows from which to return a cursor.
+    """
+    where = "WHERE (day, object_id) > (%(day)s, %(object_id)s)" if after else ""
+    return f"""
+WITH dc_slice AS MATERIALIZED (
+    SELECT day, object_id, created, changed, removed FROM biz.{OBJECTS} {where}
+    ORDER BY day, object_id LIMIT %(chunk)s
+), grouped AS (
+    {_SLICE_GROUPS}
+)
+SELECT day, object_id FROM dc_slice ORDER BY day DESC, object_id DESC LIMIT 1"""
+
+
 def handle_of(day: Any, system: str, kind: str, audience: str, marks: str, only: bool) -> str:
     key = f"{day}|{system}|{kind}|{audience}|{marks}|{only}"
     return f"daily_changes:{day}:{system}:{hashlib.sha256(key.encode()).hexdigest()[:16]}"
@@ -162,35 +181,20 @@ def regroup(write: Any, regroup_chunk: int = REGROUP_CHUNK) -> dict[str, Any]:
     from operating.pg.access_classes import OWNER_KEY
     with write.transaction():
         write.execute(
-            "CREATE TEMP TABLE dc_slice (day date, object_id text, created integer, "
-            "changed integer, removed integer) ON COMMIT DROP")
-        write.execute(
             "CREATE TEMP TABLE dc_part (day date, system text, object_type text, "
             "audience_key text, markings text, owner_only boolean, created bigint, "
             "changed bigint, removed bigint, orphan_rows bigint) ON COMMIT DROP")
-        cursor: tuple[Any, str] | None = None
+        first, more = _regroup_slice(False), _regroup_slice(True)
+        params = {"owner": OWNER_KEY, "chunk": regroup_chunk}
+        sql = first
         while True:
-            write.execute("TRUNCATE dc_slice")
+            # A generic plan cannot see the requested slice size or how much
+            # remains after the cursor. Plan against the actual bounds.
+            cursor = write.execute(sql, params, prepare=False).fetchone()
             if cursor is None:
-                inserted = write.execute(
-                    f"INSERT INTO dc_slice SELECT day, object_id, created, changed, removed "
-                    f"FROM biz.{OBJECTS} ORDER BY day, object_id LIMIT %s",
-                    (regroup_chunk,)).rowcount
-            else:
-                inserted = write.execute(
-                    f"INSERT INTO dc_slice SELECT day, object_id, created, changed, removed "
-                    f"FROM biz.{OBJECTS} WHERE (day, object_id) > (%s, %s) "
-                    f"ORDER BY day, object_id LIMIT %s",
-                    (cursor[0], cursor[1], regroup_chunk)).rowcount
-            if not inserted:
                 break
-            cursor = write.execute(
-                "SELECT day, object_id FROM dc_slice ORDER BY day DESC, object_id DESC LIMIT 1"
-            ).fetchone()
-            write.execute("ANALYZE dc_slice")
-            write.execute(_SLICE_GROUPS, {"owner": OWNER_KEY})
-            if inserted < regroup_chunk:
-                break
+            params = {**params, "day": cursor[0], "object_id": cursor[1]}
+            sql = more
         orphans = int(write.execute(
             "SELECT coalesce(sum(orphan_rows), 0) FROM dc_part").fetchone()[0])
         write.execute(

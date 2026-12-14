@@ -41,6 +41,13 @@ class TuningBarTests(unittest.TestCase):
 
     def test_no_usable_guard_or_a_raising_decider_bars_everything(self):
         self.assertIsNone(guard_clear(guard(usable=False), OURS))
+        # The capture's guard keeps everyone (owner 2026-12-13): handed to the bar by
+        # mistake it decides nothing, so every item stays barred.
+        from integrations.people_capture import capture_guard
+        including = capture_guard({"PLX_EXCLUDED_PEOPLE_OIDS": PARTNER})
+        self.assertFalse(including.unavailable)
+        self.assertIsNone(guard_clear(including, OURS))
+        self.assertTrue(tuning_barred(guard_clear(including, OURS), "partner@example-plx.com"))
         self.assertTrue(tuning_barred(None, "buyer@outside.example"))
 
         def boom(_value):
@@ -72,6 +79,41 @@ class TuningBarTests(unittest.TestCase):
             kept = [r for r in rows if senders.cleared("staff@example-plx.com", OURS, r)]
             self.assertEqual(len(kept), sum(1 for i in range(n) if i % 3), n)
             self.assertFalse(any("partner@example-plx.com" in r["to"] for r in kept), n)
+
+    def test_serving_clears_a_participant_and_a_tuning_run_does_not(self):
+        """The one split (business rule 2026-11-21): who only took part in an item is no reason
+        to skip it when serving (``participant_clear``); a tuning, eval or learning run
+        (``for_tuning``) skips it as before; the data's own owner is decided by
+        ``identity_clear`` either way, so a partner's own mail stays out."""
+        from operating.chunking.permissions import Exclusion
+        ex = Exclusion(guard(), directory={"partner@example-plx.com": PARTNER,
+                                           "staff@example-plx.com": STAFF},
+                       internal_domains=OURS)
+        for who in (PARTNER, "partner@example-plx.com", STAFF, "ghost@example-plx.com"):
+            self.assertTrue(ex.participant_clear(who), who)
+        self.assertFalse(ex.identity_clear(PARTNER))
+        self.assertFalse(ex.identity_clear("partner@example-plx.com"))
+        tuning = ex.for_tuning()
+        self.assertFalse(tuning.participant_clear(PARTNER))
+        self.assertFalse(tuning.participant_clear("ghost@example-plx.com"))   # undecidable
+        self.assertTrue(tuning.participant_clear(STAFF))
+        self.assertTrue(ex.participant_clear(PARTNER))   # the serving object is untouched
+        # a partner's own mailbox unit is withheld whatever the mode; a chat naming them is not
+        self.assertFalse(ex.unit_clear(f"mail:{PARTNER}"))
+        ex.chat_members["19:c"] = (PARTNER, STAFF)
+        self.assertTrue(ex.unit_clear("teams:chat:19:c"))
+        self.assertFalse(tuning.unit_clear(f"mail:{PARTNER}"))
+        tuning.chat_members["19:c"] = (PARTNER, STAFF)
+        self.assertFalse(tuning.unit_clear("teams:chat:19:c"))
+
+    def test_the_search_drops_a_partners_own_unit_but_not_a_chat_they_are_in(self):
+        from operating.pg.permissions import Unit, is_excluded
+        chat = Unit(sharing="personal", label=None, people=(PARTNER, STAFF))
+        mailbox = Unit(sharing="personal", label=None, people=(PARTNER,))
+        self.assertFalse(is_excluded("teams:chat:19:c", chat, guard()))
+        self.assertTrue(is_excluded(f"mail:{PARTNER}", mailbox, guard()))
+        self.assertFalse(is_excluded(f"mail:{STAFF}", Unit(sharing="personal", label=None,
+                                                        people=(STAFF,)), guard()))
 
 
 if __name__ == "__main__":

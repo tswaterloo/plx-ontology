@@ -342,7 +342,6 @@ export function ReportView({ report }: { report: InstructReport }) {
                   {s.as_of ? ` · as of ${shownCell(s.as_of, { type: "date" })}` : ""}
                   {s.measure ? ` · ${s.measure}` : ""}
                 </span>
-                {s.statement ? <pre className="mt-1 whitespace-pre-wrap break-words font-mono text-[11px] text-muted">{s.statement}</pre> : null}
               </li>
             ))}
           </ol>

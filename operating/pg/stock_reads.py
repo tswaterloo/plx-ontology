@@ -15,7 +15,7 @@ What is left out, as the views' readers leave it out:
 * a row no reader of the AI may open (``blocked``, record or document markings), and a figure
   whose own column carries a marking or a further requirement: the readers cite the figure,
   so only a figure every reader of the item may read is returned;
-* a BC pilot or test record (``measures.pilot_or_test_sql``);
+* a test record (``measures.test_record_sql``);
 * a figure the views do not state (NULL: no source, mixed units) is absent, never 0;
 * an expired lot (its state read now), which has nothing available.
 
@@ -94,7 +94,7 @@ def _expired_sql(schema: str, many: bool) -> str:
     return (f"SELECT {keys}remaining_unit AS unit, sum(remaining_quantity::numeric) AS quantity "
             f"FROM {lots} WHERE {who} AND remaining_quantity::numeric > 0 AND "
             + record_lists.lot_state_sql(f"{lots}.status", f"{lots}.expiry_date") + " = 'expired' "
-            f"AND NOT {measures.pilot_or_test_sql(lots)} GROUP BY {group} "
+            f"AND NOT {measures.test_record_sql(lots)} GROUP BY {group} "
             f"ORDER BY {group} NULLS LAST")
 
 
@@ -104,7 +104,7 @@ def expired_in_lots_sql(schema: str = "") -> str:
     the reader's door shows it (``schema``: that view's schema, else the search path), so the
     door's access and column markings apply to it as to the stock beside it, and it states
     the same state as every lot list (``record_lists.lot_state_sql``). A lot with no stated
-    quantity, a pilot or test lot and an unexpired lot add nothing; units are never added."""
+    quantity, a test lot and an unexpired lot add nothing; units are never added."""
     return _expired_sql(schema, False)
 
 

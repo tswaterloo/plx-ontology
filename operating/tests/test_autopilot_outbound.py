@@ -178,6 +178,12 @@ class LiveProposal(OutsideReaders):
                 self.assertEqual(out["skipped"].get("assistant:outbound_held"), 1, out)
 
 
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
+
+
 if __name__ == "__main__":
     import unittest
     unittest.main()

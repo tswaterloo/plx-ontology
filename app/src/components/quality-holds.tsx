@@ -221,7 +221,7 @@ export function Holds({ liveHoldCount }: { liveHoldCount?: number } = {}) {
           )}
         </div>
         <div className="flex items-center gap-3">
-          <Link href="/ask?q=Which+batches+are+on+QC+hold+right+now" className="text-[12.5px] font-medium text-accent hover:underline">
+          <Link prefetch={false} href="/ask?q=Which+batches+are+on+QC+hold+right+now" className="text-[12.5px] font-medium text-accent hover:underline">
             Ask about holds
           </Link>
           <span className="t-meta tabular-nums">

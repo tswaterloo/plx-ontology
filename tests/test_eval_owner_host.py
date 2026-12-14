@@ -215,7 +215,7 @@ class OwnerEvalHostTest(unittest.TestCase):
                                         "--owner"], environ=ENV), 2)
         self.assertFalse((self.tmp / "ro").exists())
 
-    def test_a_department_member_is_routed_by_its_department_never_as_an_admin(self):
+    def test_a_department_member_is_routed_as_an_employee_never_as_an_admin(self):
         from operating.briefing import Routing
         for role, (principals, marking) in tool.ROLES.items():
             out = self.tmp / f"member-{role}"
@@ -232,7 +232,11 @@ class OwnerEvalHostTest(unittest.TestCase):
             self.assertNotIn("finance", json.dumps(doc["marking_grants"]))
             routing = Routing.of(held)
             self.assertFalse(routing.all_types)
-            self.assertEqual(routing.departments, {tool.ROLE_DEPARTMENTS[role]})
+            # people, not boxes (c7d3632b11): the department routes nothing; the person's
+            # choices and the model's suggestions do, and none are held here
+            self.assertEqual((routing.basis, routing.chosen, routing.suggested),
+                             ("nothing_chosen", frozenset(), ()))
+            self.assertFalse(hasattr(routing, "departments"))
         with self.assertRaises(ValueError):
             tool.build(CLAIMS, department_member=True)
 

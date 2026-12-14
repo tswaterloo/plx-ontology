@@ -11,9 +11,11 @@ from operator_api import page_sql
 
 class CustomerDisambiguationTest(unittest.TestCase):
     def test_find_sql_selects_customer_currency(self) -> None:
+        # fd1f8629eb: a currency the copies disagree on is said ("systems disagree: ..."), not dropped
         self.assertIn("'customer' AS kind, c.handle AS handle, c.name AS title, "
-                      "c.customer_code AS code, c.chain AS context, c.currency AS status",
+                      "c.customer_code AS code, c.chain AS context, COALESCE(c.currency, (CASE WHEN",
                       page_reads.FIND_SQL)
+        self.assertIn(") AS status", page_reads.FIND_SQL)
         self.assertIn("'customer' AS kind, handle AS handle, name AS title, customer_code AS code, "
                       "chain AS context, currency AS status", page_reads.FIND_NEAR_SQL)
 

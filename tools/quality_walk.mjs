@@ -7,7 +7,7 @@
 //   node tools/quality_walk.mjs --job JOB.json --out DIR [--link FILE] [--local] [--conc N]
 //
 // JOB.json: {"pages": [{"id", "path"}], "dynamic": [{"id", "pattern"}], "asks": [{"id", "turns"}],
-//            "gets": [{"id", "path"}], "ask_timeout_s": 420, "settle_ms": 60000}
+//            "gets": [{"id", "path"}], "ask_timeout_s": 7560, "settle_ms": 60000}
 //   pages    each page is opened and left to settle; recorded: final URL, load seconds, console
 //            and page errors, failed and slow /api calls, the visible text of <main> (whole),
 //            the buttons, tabs and links on it, every in-app link it shows, every /api call it made
@@ -50,6 +50,10 @@ try {
 } catch (e) {
   usage(`cannot read the job ${opts.job}: ${e.message}`);
 }
+// How long one Ask turn is waited for: the job says it (evals/watch reads the API's own wait), never a
+// walker default, so the walk never ends an answer the API is still working on.
+const askWaitS = Number(job.ask_timeout_s);
+if ((job.asks ?? []).length && !(Number.isFinite(askWaitS) && askWaitS > 0)) usage("a job with asks needs ask_timeout_s (seconds, > 0)");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appDirs = [process.env.PLX_APP_DIR, path.join(here, "..", "app"), "/data/OntologyProject/app"].filter(Boolean);
@@ -185,7 +189,7 @@ function sourcesOf(value, found = new Map()) {
 }
 
 async function ask(spec) {
-  const row = { id: spec.id, turns: [], seconds: null, answer: null, error: null, sources: [] };
+  const row = { id: spec.id, turns: [], seconds: null, answer: null, error: null, error_kind: null, sources: [] };
   const conv = `qw-${spec.id.replace(/[^A-Za-z0-9-]+/g, "-")}-${Date.now()}`;
   const history = [];
   const t0 = Date.now();
@@ -193,28 +197,34 @@ async function ask(spec) {
     const ts = Date.now();
     let answer = null;
     let error = null;
+    let kind = null;   // what ended the turn, said by the code that saw it (never read back out of the text)
     try {
       const res = await context.request.post(`${origin}/api/ask`, {
         data: { question: turn, conversation_id: conv, history: history.slice(-12) },
         headers: { Accept: "text/event-stream", "X-PLX-Machine-Ask": "1" },
-        timeout: Number(job.ask_timeout_s ?? 420) * 1000,
+        timeout: askWaitS * 1000,
       });
-      if (res.status() !== 200) error = `http_${res.status()}`;
+      if (res.status() !== 200) error = kind = `http_${res.status()}`;
       else {
         for (const [event, data] of sseEvents(await res.text())) {
           if (event === "answer") answer = data;
-          else if (event === "error" && !answer) error = String(data?.code ?? data?.message ?? "error").slice(0, 120);
+          else if (event === "error" && !answer) {
+            error = String(data?.code ?? data?.message ?? "error").slice(0, 120);
+            kind = data?.code ? `api_error:${String(data.code).slice(0, 60)}` : "api_error";
+          }
         }
-        if (!answer && !error) error = "no_answer_event";
+        if (!answer && !error) error = kind = "no_answer_event";
       }
     } catch (e) {
       error = String(e.message).split("\n")[0].slice(0, 200);
+      kind = e?.name === "TimeoutError" ? "walk_wait_ended" : "transport";
     }
     const said = answer ? String(answer.direct_answer ?? "") : "";
     row.turns.push({ turn, seconds: Math.round((Date.now() - ts) / 100) / 10, error });
     history.push({ role: "user", text: turn.slice(0, 4000) }, { role: "assistant", text: said.slice(0, 4000) || "(no answer)" });
     row.answer = answer;
     row.error = error;
+    row.error_kind = kind;
     if (error && stopping) row.aborted = true;   // the walk was stopped: never graded as an answer
     if (error) break;
   }

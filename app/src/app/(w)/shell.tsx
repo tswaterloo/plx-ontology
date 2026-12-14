@@ -2,36 +2,65 @@
 
 // The shell: a crystal-clear refractive Liquid Glass sidebar (@zakisheriff/liquid-glass Snell's-law
 // squircle bevel + baked specular rim), calm work canvas, and unified Cmd+K search.
-import { BookMarked, ChevronDown, ChevronRight, ChevronsLeft, ChevronsRight, Eye, FileText, HelpCircle, History, LogOut, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, TriangleAlert, Workflow, X } from "@/lib/icons";
+import { ChevronDown, ChevronRight, ChevronsLeft, ChevronsRight, Mail, MessageSquareText, MessageSquareWarning, PanelLeft, Pin, Search, Server, Workflow, X } from "@/lib/icons";
 import dynamic from "next/dynamic";
 import Link from "next/link";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { createContext, lazy, memo, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { DropdownMenu } from "radix-ui";
+import { createContext, memo, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { RequireAuth, useAuth } from "@/components/auth";
-import { DesktopBridge } from "@/components/desktop-bridge";
 import { FeedbackProvider, useFeedbackDialog } from "@/components/feedback-dialog";
-import { switchTo, ViewAsBar } from "@/components/view-as";
+import { fastLazy } from "@/lib/fast-lazy";
 import { hasTeamGrant, isOpsReader } from "@/components/shell-access";
 import { unpinPage, usePins } from "@/lib/pins";
 import { useSaved } from "@/lib/saved";
 import { unpinFromSidebar, useSidebarPins, type SidebarPinKind } from "@/lib/sidebar-pins";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
-import { afterPageReads, cancelPrefetchRecords, getAssistJobs, getAutopilotDrafts, getHomeNeeds, getOpsAlarms, getSidebar, markShellHydrated, peekFresh, peekSessionFresh, prefetchRecord, prefetchRouteData, shouldSkipPrefetch, suggest, type AssistJobs, type DraftList, type OpsAlarms } from "@/lib/api";
-import { ApiError, plainError } from "@/lib/errors";
-import { afterReady, resetReady, watchReady } from "@/lib/ready";
+import { cancelPrefetchRecords, getAssistJobs, getAutopilotDrafts, getHomeNeeds, getSidebar, markShellHydrated, peekFresh, peekSessionFresh, prefetchRecord, prefetchRouteData, shouldSkipPrefetch, suggest, type AssistJobs, type DraftList } from "@/lib/api";
+import { HOVER_PREFETCH_MS } from "@/lib/prefetch";
+import { plainError } from "@/lib/errors";
+import { resetReady, watchReady } from "@/lib/ready";
 import type { HomeNeeds, SidebarResponse } from "@/lib/types";
 import { useLoad } from "../(main)/live";
 import { GLASS_PRESETS, LiquidGlidePill, useGlass } from "./glass";
 import { prefersReducedMotion } from "@/lib/liquid-glass-optics";
-import { eastern, formatPersonName } from "@/lib/format";
-import { suggestionMatchesQuery } from "@/lib/record-match";
+import { formatPersonName } from "@/lib/format";
 import { Backdrop } from "./backdrop";
 import { ChartBar, ChatCircleText, House, Pulse, Tray, UsersThree } from "@/lib/nav-icons";
 import { isDecision, useMe } from "../_core/data";
 
-const SearchSheet = dynamic(() => import("./shell-sheets").then((m) => m.SearchSheet));
-const RecordSheet = dynamic(() => import("./shell-sheets").then((m) => m.RecordSheet));
+export { buildFreshnessNotice } from "./shell-admin-alarm";
+export { isAllowedInViewAs } from "./shell-view-as-gate";
+
+const SearchSheet = fastLazy(() => import("./search-sheet").then((m) => m.SearchSheet));
+const RecordSheet = fastLazy(() => import("./record-sheet").then((m) => m.RecordSheet));
+const loadSearchSheet = () => SearchSheet.preload();
+const loadRecordSheet = () => RecordSheet.preload();
+const LazyDesktopBridge = dynamic(() => import("@/components/desktop-bridge").then((m) => m.DesktopBridge), { ssr: false });
+const LazyViewAsBar = dynamic(() => import("@/components/view-as").then((m) => m.ViewAsBar), { ssr: false });
+const LazyShellAdminAlarm = dynamic(() => import("./shell-admin-alarm").then((m) => m.ShellAdminAlarm), { ssr: false });
+const AccountMenuPopup = fastLazy(() => import("./shell-account-menu").then((m) => m.AccountMenuPopup));
+const ViewAsGateActive = fastLazy(() => import("./shell-view-as-gate").then((m) => m.ViewAsGateActive));
+
+function DesktopBridgeGate() {
+  const [active, setActive] = useState(false);
+  useEffect(() => {
+    const d = (window as unknown as { plxDesktop?: { app?: unknown; notify?: unknown; onMenu?: unknown } }).plxDesktop;
+    if (d && d.app === true && typeof d.notify === "function" && typeof d.onMenu === "function") {
+      setActive(true);
+    }
+  }, []);
+  return active ? <LazyDesktopBridge /> : null;
+}
+
+function ViewAsBarGate() {
+  const [hasVa, setHasVa] = useState(false);
+  useEffect(() => {
+    const sync = () => setHasVa(Boolean(viewingAs()));
+    sync();
+    return onViewingAs(sync);
+  }, []);
+  return hasVa ? <LazyViewAsBar /> : null;
+}
 
 export type Tell = { text: string; undo?: () => void | Promise<void>; action?: { label: string; href: string } };
 type Ctx = { tell: (t: Tell) => void; openRecord: (h: string, page?: string | null) => void; search: () => void };
@@ -52,6 +81,8 @@ const GROUPS: { label: string | null; collapsible?: boolean; items: Place[] }[] 
   ] },
 ];
 const NAV = GROUPS.flatMap((g) => g.items);
+/** The sidebar's Ask while on Ask: a new chat (``/ask`` reads ``new=1``, starts one and drops the param). */
+export const ASK_NEW_CHAT_HREF = "/ask?new=1";
 
 function useVisibleGroups() {
   const { state: authState } = useAuth();
@@ -165,134 +196,14 @@ function readStoredAssistReady(vaKey: string): number | undefined {
 }
 
 const ADMIN_ALARM_PATHS = ["/ops", "/data-health", "/feedback", "/trust"];
-const SOURCE_WORDS: Record<string, string> = {
-  mail: "Mail", teams: "Teams", bc: "Business Central", portal: "Portal", sage: "Sage", fm: "FileMaker",
-  mc: "Mission Control", meetings: "Meetings", sharepoint: "SharePoint files", sharepoint_lists: "SharePoint lists",
-};
-const SINGULAR_SOURCE = new Set(["mail", "mc"]);
-
-function behindDuration(hours: number): string {
-  if (hours < 1) {
-    const m = Math.max(1, Math.round(hours * 60));
-    return `${m} min`;
-  }
-  if (hours < 48) {
-    const h = Math.round(hours);
-    return `${h} ${h === 1 ? "hour" : "hours"}`;
-  }
-  const d = Math.round(hours / 24);
-  return `${d} days`;
-}
-
-/** Distinguish actual source-capture staleness from general delta/serving refresh lag so
- *  a delta_last_cycle or served_lag delay is never mislabeled as "Mail is 35 minutes behind"
- *  when Mail capture itself is up to date. */
-function buildFreshnessNotice(alarms: OpsAlarms | null): { text: string; calm: boolean } | null {
-  if (!alarms || !alarms.configured) return null;
-  const checks = new Map((alarms.checks ?? []).map((c) => [c.name, c]));
-  const hoursOf = (key: string): number | null => {
-    const c = checks.get(key);
-    if (!c || typeof c.value !== "number") return null;
-    return c.unit === "h" ? c.value : c.unit === "min" ? c.value / 60 : null;
-  };
-  const captureBehind = new Map<string, number>();
-  const noteCapture = (source: string, hours: number) => captureBehind.set(source, Math.max(captureBehind.get(source) ?? 0, hours));
-  let refreshLag = false;
-  let maxRefreshHours = 0;
-  let alerts = false;
-  let search = false;
-  for (const i of alarms.open ?? []) {
-    const [kind, source] = i.key.split(":");
-    if ((kind === "capture_newest" || kind === "capture") && source && SOURCE_WORDS[source]) {
-      noteCapture(source, hoursOf(i.key) ?? 0);
-    } else if (kind === "capture_failing" && source && SOURCE_WORDS[source]) {
-      noteCapture(source, Number.POSITIVE_INFINITY);
-    } else if (kind === "delta_last_cycle" || kind === "served_lag") {
-      refreshLag = true;
-      const h = hoursOf(i.key);
-      if (h !== null && h > maxRefreshHours) maxRefreshHours = h;
-    } else if (kind === "proactive_last_pass" || kind === "proactive_detectors" || /^unit:plx-proactive/.test(i.key)) {
-      alerts = true;
-    } else if (kind === "search_follow_lag" || kind === "search_follow_last_pass") {
-      search = true;
-    }
-  }
-  const parts: string[] = [];
-  const sources = [...captureBehind.entries()];
-  if (sources.length > 2) {
-    const names = sources.map(([s]) => SOURCE_WORDS[s]);
-    parts.push(`${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} are behind`);
-  } else {
-    for (const [s, h] of sources) {
-      const name = SOURCE_WORDS[s];
-      const verb = SINGULAR_SOURCE.has(s) ? "is" : "are";
-      parts.push(h === Number.POSITIVE_INFINITY ? `${name} ${verb} not updating` : h > 0 ? `${name} ${verb} ${behindDuration(h)} behind` : `${name} ${verb} behind`);
-    }
-  }
-  if (refreshLag) {
-    parts.push(
-      maxRefreshHours > 0
-        ? `Data refresh is catching up (${behindDuration(maxRefreshHours)} behind)`
-        : "Data refresh is catching up",
-    );
-  }
-  if (alerts) parts.push("Alerts show the last check's findings; new ones follow when the check runs again");
-  if (search) parts.push("Search is still indexing the newest items; it catches up on its own");
-  const m = alarms.maintenance;
-  if (parts.length === 0 && m?.state === "in_window") {
-    return { text: `Planned maintenance until ${eastern(m.until)}: alerts and updates are paused.`, calm: true };
-  }
-  if (m?.state === "overrun") parts.unshift("Maintenance is taking longer than planned");
-  if (parts.length === 0) return null;
-  const urgent = sources.length > 0 || m?.state === "overrun";
-  return { text: `${parts.join(". ")}.`, calm: !urgent };
-}
 
 function ShellAdminAlarm() {
   const path = usePathname() ?? "/";
   const isAdmin = ADMIN_ALARM_PATHS.some((p) => path === p || path.startsWith(`${p}/`));
-  const { state } = useAuth();
-  const owner = isAdmin && state.status === "signed-in" && isOpsReader(state.me);
-  const [alarms, setAlarms] = useState<OpsAlarms | null>(null);
-  useEffect(() => {
-    if (!owner) return;
-    let live = true;
-    const ctl = new AbortController();
-    let id: ReturnType<typeof setInterval> | undefined;
-    const load = () =>
-      getOpsAlarms(ctl.signal, true).then(
-        (a) => { if (live) setAlarms(a); },
-        (e) => { if (live && e instanceof ApiError && (e.status === 401 || e.status === 403)) clearInterval(id); },
-      );
-    const cancel = afterReady(() => {
-      load();
-      id = setInterval(load, 60_000);
-    });
-    return () => {
-      live = false;
-      ctl.abort();
-      cancel();
-      clearInterval(id);
-    };
-  }, [owner]);
-  const notice = owner ? buildFreshnessNotice(alarms) : null;
-  if (!notice) return null;
-  return (
-    <Link
-      href="/ops"
-      role={notice.calm ? "status" : "alert"}
-      data-tone={notice.calm ? "calm" : "urgent"}
-      title="Details on the Admin page"
-      className="flex shrink-0 items-center gap-2 border-b border-border px-5 py-1.5 text-[12px] leading-4 text-fg hover:underline"
-      data-testid="ops-alarm-banner"
-    >
-      <TriangleAlert className={`size-3 shrink-0 ${notice.calm ? "text-amber-600" : "text-late"}`} strokeWidth={2} aria-hidden />
-      <span className="min-w-0 truncate">{notice.text}</span>
-    </Link>
-  );
+  return isAdmin ? <LazyShellAdminAlarm /> : null;
 }
 
-const ViewAsPicker = lazy(() => import("@/components/view-as-picker"));
+const ViewAsPicker = fastLazy(() => import("@/components/view-as-picker").then((m) => m.default));
 
 /** The sidebar: every place in the company one click away, in four groups, with plain counts that
  *  use the same rules as the pages they lead to. It folds to a rail of icons (remembered). */
@@ -308,8 +219,13 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     dispersion: 0.28,
     strength: 1.0,
   });
-  const menuGlass = useGlass<HTMLDivElement>(GLASS_PRESETS.panel);
   const sideScrollRef = useRef<HTMLDivElement | null>(null);
+  const accountBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [accountOpen, setAccountOpen] = useState(false);
+  const closeAccount = useCallback((restoreFocus = false) => {
+    setAccountOpen(false);
+    if (restoreFocus) accountBtnRef.current?.focus();
+  }, []);
   const { search } = useW();
   const me = useMe();
   const { signOut } = useAuth();
@@ -436,6 +352,10 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     });
   }, [vaScope, liveHome, liveAssist]);
   const hoverTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const prefetchedRoutes = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    prefetchedRoutes.current.clear();
+  }, [vaScope]);
   useEffect(() => {
     const timers = hoverTimers.current;
     return () => {
@@ -443,16 +363,14 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       timers.clear();
     };
   }, []);
-  const prefetchFull = useCallback((href: string) => {
+  const prefetchOnce = useCallback((href: string) => {
+    const route = href.split(/[?#]/)[0] || "/";
+    if (prefetchedRoutes.current.has(route)) return;
+    prefetchedRoutes.current.add(route);
     try {
-      // Request full dynamic RSC payload + client route chunks so click switches do 0 RSC/JS round-trips
-      (router.prefetch as (h: string, opts?: { kind?: "auto" | "full" }) => void)(href, { kind: "full" });
+      router.prefetch(href);
     } catch {
-      try {
-        router.prefetch(href);
-      } catch {
-        // ignore prefetch errors in tests/offline
-      }
+      // ignore prefetch errors in tests/offline
     }
   }, [router]);
   const warmLink = useCallback((href: string, immediateData: boolean) => {
@@ -465,20 +383,20 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       timers.delete(href);
     }
     if (immediateData) {
-      prefetchFull(href);
+      prefetchOnce(href);
       prefetchRouteData(href);
       return;
     }
-    // Debounce route/RSC prefetch while sweeping the cursor along the sidebar so 60fps gliding stays silk-smooth
+    // Debounce route/RSC prefetch while sweeping the cursor along the sidebar so quick pass-overs send 0 wire bytes
     timers.set(
       href,
       setTimeout(() => {
         timers.delete(href);
-        prefetchFull(href);
+        prefetchOnce(href);
         prefetchRouteData(href);
-      }, 110),
+      }, HOVER_PREFETCH_MS),
     );
-  }, [path, prefetchFull]);
+  }, [path, prefetchOnce]);
   const stopWarmLink = useCallback((href: string) => {
     const t = hoverTimers.current.get(href);
     if (t !== undefined) {
@@ -486,70 +404,6 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       hoverTimers.current.delete(href);
     }
   }, []);
-  // Idle predictive prefetcher: once the document has loaded, active page reads settle, and the
-  // network has been quiet for >1s, politely pre-warm Next.js route chunks and primary nav APIs
-  // in staggered micro-batches so top-level route switches paint in <100ms with zero contention
-  // during initial page load.
-  const visibleHrefs = useMemo(() => visibleGroups.flatMap((g) => g.items.map((i) => i.href)), [visibleGroups]);
-  const idleWarmedRef = useRef<{ va: string; done: boolean }>({ va: "", done: false });
-  useEffect(() => {
-    if (!hydrated || !authMe || shouldSkipPrefetch()) return;
-    const vaKey = va?.key ?? "";
-    if (idleWarmedRef.current.va === vaKey && idleWarmedRef.current.done) return;
-    let dead = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let idleId: number | undefined;
-    const ric = typeof requestIdleCallback === "function" ? requestIdleCallback : null;
-    const cic = typeof cancelIdleCallback === "function" ? cancelIdleCallback : null;
-    const schedule = (fn: () => void, delayMs: number) => {
-      timer = setTimeout(() => {
-        if (dead || document.hidden) return;
-        if (ric) {
-          idleId = ric(() => {
-            if (!dead && !document.hidden) fn();
-          }, { timeout: 1500 });
-        } else {
-          fn();
-        }
-      }, delayMs);
-    };
-    const targets = visibleHrefs.filter((href) => href !== path);
-    const startWhenQuiet = () => {
-      void afterPageReads(2000).then(() => {
-        if (dead || shouldSkipPrefetch() || document.hidden) return;
-        // Wait well past initial quiet-load detection (1800ms) so cold loads never contend with background warms
-        schedule(() => {
-          let idx = 0;
-          const step = () => {
-            if (dead || shouldSkipPrefetch() || document.hidden) return;
-            if (idx >= targets.length) {
-              idleWarmedRef.current = { va: vaKey, done: true };
-              return;
-            }
-            const batch = targets.slice(idx, idx + 2);
-            idx += 2;
-            for (const href of batch) {
-              prefetchFull(href);
-            }
-            if (idx < targets.length) schedule(step, 150);
-            else idleWarmedRef.current = { va: vaKey, done: true };
-          };
-          step();
-        }, 1800);
-      });
-    };
-    if (document.readyState === "complete") {
-      startWhenQuiet();
-    } else {
-      window.addEventListener("load", startWhenQuiet, { once: true });
-    }
-    return () => {
-      dead = true;
-      window.removeEventListener("load", startWhenQuiet);
-      if (timer !== undefined) clearTimeout(timer);
-      if (idleId !== undefined && cic) cic(idleId);
-    };
-  }, [hydrated, authMe, va?.key, path, prefetchFull, visibleHrefs]);
   const resolvedHome = liveHome !== undefined ? liveHome : keptCounts.va === vaScope ? keptCounts.home : undefined;
   const resolvedAssist = liveAssist !== undefined ? liveAssist : keptCounts.va === vaScope ? keptCounts.assist : undefined;
   const count = {
@@ -625,14 +479,16 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       className={`wn side lg-glass lg-glass--host pt-3.5 pb-3 ${effectiveRail ? "w-[60px] px-2" : "w-[236px] px-3"}`}
     >
       <div className={`flex h-9 items-center ${effectiveRail ? "justify-center" : "justify-between px-2.5"}`}>
-        {!effectiveRail && <Link href="/" onClick={onCloseMobile} className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--w-ink)]">Workbench</Link>}
+        {!effectiveRail && <Link href="/" prefetch={false} onClick={onCloseMobile} className="text-[16px] font-semibold tracking-[-0.02em] text-[var(--w-ink)]">Workbench</Link>}
         <button type="button" onClick={onFold} aria-label={rail ? "Expand the sidebar" : "Fold the sidebar to icons"} title={rail ? "Expand the sidebar" : "Fold the sidebar"} className="side-fold-btn btn btn-quiet btn-sm hidden !h-8 !w-8 justify-center !px-0 md:inline-flex">{rail ? <ChevronsRight className="size-4" /> : <ChevronsLeft className="size-4" />}</button>
         <button type="button" onClick={onCloseMobile} aria-label="Close navigation" title="Close navigation" className="side-close-mobile-btn btn btn-quiet btn-sm inline-flex !h-8 !w-8 justify-center !px-0 md:hidden"><X className="size-4" /></button>
       </div>
       <button
         type="button"
         onClick={() => { onCloseMobile(); search(); }}
-        onMouseEnter={(e) => showTip("Search orders, suppliers, files... (⌘K)", e.currentTarget)}
+        onPointerDown={() => { void loadSearchSheet(); }}
+        onFocus={() => { void loadSearchSheet(); }}
+        onMouseEnter={(e) => { void loadSearchSheet(); showTip("Search orders, suppliers, files... (⌘K)", e.currentTarget); }}
         onMouseLeave={hideTip}
         aria-label="Search orders, suppliers, files..."
         title="Search orders, suppliers, files... (⌘K)"
@@ -690,7 +546,9 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
                 return (
                   <li key={p.href}>
                     <Link
-                      href={p.href}
+                      // Ask clicked while on Ask starts a new chat, as a chat app's "New chat"
+                      // does (owner 12-09); from any other page it opens Ask as it was left
+                      href={p.href === "/ask" && path.startsWith("/ask") ? ASK_NEW_CHAT_HREF : p.href}
                       prefetch={false}
                       onClick={() => {
                         hideTip();
@@ -789,7 +647,9 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
       <button
         type="button"
         onClick={() => { onCloseMobile(); feedback.open(); }}
-        onMouseEnter={(e) => showTip("Give feedback (F)", e.currentTarget)}
+        onPointerDown={() => feedback.preload?.()}
+        onFocus={() => feedback.preload?.()}
+        onMouseEnter={(e) => { feedback.preload?.(); showTip("Give feedback (F)", e.currentTarget); }}
         onMouseLeave={hideTip}
         aria-label="Give feedback"
         title="Give feedback (F)"
@@ -806,29 +666,33 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
           </>
         )}
       </button>
-      <DropdownMenu.Root>
-        <DropdownMenu.Trigger asChild>
-          <button type="button" aria-label="Account and settings" className={`side-account mt-2 flex items-center gap-3 rounded-[14px] py-2 text-left transition-colors duration-150 hover:bg-[rgb(255_255_255/0.6)] ${effectiveRail ? "justify-center" : "px-2"}`}>
-            {me.name ? <Avatar name={me.name} size={24} /> : <span className="avatar av-24" />}
-            {!effectiveRail && <span className="min-w-0 leading-[18px]"><span className="block truncate text-[14px] font-semibold text-[var(--w-ink)]">{me.name || "Signed in"}</span><span className="side-account-sub block truncate text-[13px]">Account and settings</span></span>}
-          </button>
-        </DropdownMenu.Trigger>
-        <DropdownMenu.Portal>
-          <DropdownMenu.Content ref={menuGlass} data-dir="w" side="top" align="start" sideOffset={8} className="wn glass menu z-[65] min-w-[230px] rounded-[14px] p-1.5 shadow-[var(--w-shadow-2)]">
-            {([["/assist?tab=memory", "Memory", BookMarked], ["/templates", "Templates", FileText], ["/assist?tab=log", "What it did", History], ["/help", "Help", HelpCircle]] as const)
-              .filter(([href]) => !va || href === "/help")
-              .map(([href, label, I]) => (
-              <DropdownMenu.Item key={href} onSelect={() => { onCloseMobile(); router.push(href); }} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[15px] outline-none data-[highlighted]:bg-[var(--w-select)]"><I className="size-4 text-[var(--w-ink-2)]" />{label}</DropdownMenu.Item>
-            ))}
-            {me.owner && (
-              <DropdownMenu.Item onSelect={() => { onCloseMobile(); setViewAsOpen(true); }} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[15px] outline-none data-[highlighted]:bg-[var(--w-select)]"><Eye className="size-4 text-[var(--w-ink-2)]" />View as someone</DropdownMenu.Item>
-            )}
-            <DropdownMenu.Item onSelect={() => { onCloseMobile(); feedback.open(); }} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[15px] outline-none data-[highlighted]:bg-[var(--w-select)]"><MessageSquareWarning className="size-4 text-[var(--w-ink-2)]" />Give feedback</DropdownMenu.Item>
-            <DropdownMenu.Separator className="my-1 h-px bg-[var(--w-line)]" />
-            <DropdownMenu.Item onSelect={() => void signOut().then((ok) => ok && router.replace("/signin"))} className="flex h-9 cursor-pointer items-center gap-2.5 rounded-[9px] px-2.5 text-[15px] outline-none data-[highlighted]:bg-[var(--w-select)]"><LogOut className="size-4 text-[var(--w-ink-2)]" />Sign out</DropdownMenu.Item>
-          </DropdownMenu.Content>
-        </DropdownMenu.Portal>
-      </DropdownMenu.Root>
+      <button
+        ref={accountBtnRef}
+        type="button"
+        aria-label="Account and settings"
+        aria-haspopup="menu"
+        aria-expanded={accountOpen}
+        onClick={() => setAccountOpen((o) => !o)}
+        onMouseEnter={() => { void AccountMenuPopup.preload(); }}
+        onPointerDown={() => { void AccountMenuPopup.preload(); }}
+        onFocus={() => { void AccountMenuPopup.preload(); }}
+        className={`side-account mt-2 flex items-center gap-3 rounded-[14px] py-2 text-left transition-colors duration-150 hover:bg-[rgb(255_255_255/0.6)] ${effectiveRail ? "justify-center" : "px-2"}`}
+      >
+        {me.name ? <Avatar name={me.name} size={24} /> : <span className="avatar av-24" />}
+        {!effectiveRail && <span className="min-w-0 leading-[18px]"><span className="block truncate text-[14px] font-semibold text-[var(--w-ink)]">{me.name || "Signed in"}</span><span className="side-account-sub block truncate text-[13px]">Account and settings</span></span>}
+      </button>
+      {accountOpen && (
+        <AccountMenuPopup
+          anchorRef={accountBtnRef}
+          va={va}
+          isOwner={Boolean(me.owner)}
+          onClose={closeAccount}
+          onNavigate={(href) => { setAccountOpen(false); onCloseMobile(); router.push(href); }}
+          onViewAs={() => { setAccountOpen(false); onCloseMobile(); setViewAsOpen(true); }}
+          onFeedback={() => { setAccountOpen(false); onCloseMobile(); feedback.open(); }}
+          onSignOut={() => { setAccountOpen(false); void signOut().then((ok) => ok && router.replace("/signin")); }}
+        />
+      )}
     </nav>
     {effectiveRail && railTip && (
       <div
@@ -841,62 +705,6 @@ function Sidebar({ rail, onFold, mobileOpen, onCloseMobile }: { rail: boolean; o
     )}
     {viewAsOpen && <Suspense fallback={null}><ViewAsPicker open={viewAsOpen} onOpenChange={setViewAsOpen} /></Suspense>}
     </>
-  );
-}
-
-/** Routes the server's read-only View-As mode (operator_api/view_as.py) actually serves: Home
- *  (including alerts & late POs), Assist (inbox, jobs, workflows & switches), Insights, Meetings,
- *  read-only record/order/account pages, Data health, and Help.
- *  Every other page gets a clear notice instead of firing 403 Forbidden reads. */
-const VIEW_AS_ASSIST_TABS = new Set(["overview", "ready", "waiting", "replies", "tasks", "working", "done", "history", "workflows", "switches", "automations", "memory", "log"]);
-
-export function isAllowedInViewAs(path: string, tab: string | null): boolean {
-  if (
-    path === "/" ||
-    path === "/help" ||
-    path === "/insights" ||
-    path === "/order" ||
-    path === "/account" ||
-    path === "/data-health" ||
-    path === "/preview/work" ||
-    path.startsWith("/po/") ||
-    path === "/source" ||
-    path.startsWith("/source/") ||
-    path === "/meetings" ||
-    path.startsWith("/meetings/") ||
-    path.startsWith("/object/") ||
-    path.startsWith("/supplier/") ||
-    path.startsWith("/customer/") ||
-    path.startsWith("/ao/")
-  ) {
-    return true;
-  }
-  return path === "/assist" && (!tab || VIEW_AS_ASSIST_TABS.has(tab));
-}
-
-function ViewAsGateActive({ va, children }: { va: ViewingAs; children: React.ReactNode }) {
-  const path = usePathname() || "/";
-  const searchParams = useSearchParams();
-  const tab = searchParams?.get("tab") ?? null;
-  const allowed = isAllowedInViewAs(path, tab);
-  if (allowed) return <>{children}</>;
-  return (
-    <div className="wn mx-auto max-w-[680px] px-8 py-14" data-testid="view-as-scope-gate">
-      <section className="card space-y-4 p-6">
-        <p className="t-meta">Read-only view as {va.name}</p>
-        <h1 className="t-page">This screen isn&apos;t part of View as {va.name}</h1>
-        <p className="t-read text-[var(--w-ink-2)]">
-          Viewing as {va.name} covers {va.name}&apos;s Home desk, Assist inbox &amp; workflows, Insights, Meetings, and read-only records (every view is audited). Stop viewing to open this screen as yourself.
-        </p>
-        <div className="flex flex-wrap items-center gap-2 pt-1">
-          <Link href="/" className="btn btn-primary">Back to {va.name}&apos;s Home</Link>
-          <Link href="/assist" className="btn">{va.name}&apos;s Assist</Link>
-          <Link href="/insights" className="btn">{va.name}&apos;s Insights</Link>
-          <Link href="/meetings" className="btn">{va.name}&apos;s Meetings</Link>
-          <button type="button" onClick={() => void switchTo(null)} className="btn btn-quiet">Stop viewing</button>
-        </div>
-      </section>
-    </div>
   );
 }
 
@@ -924,22 +732,21 @@ function RouteStage({ children }: { children: React.ReactNode }) {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const prevPathRef = useRef(path);
 
-  useEffect(() => {
+  const useIsoLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
+  useIsoLayoutEffect(() => {
     if (prevPathRef.current === path) return;
     prevPathRef.current = path;
     const el = stageRef.current;
     if (!el || prefersReducedMotion()) return;
     el.classList.remove("w-route-enter");
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Restart GPU entrance synchronously before paint (zero 1-frame blank/flash)
+    void el.offsetWidth;
+    el.classList.add("w-route-enter");
     const clear = () => el.classList.remove("w-route-enter");
-    const raf = requestAnimationFrame(() => {
-      el.classList.add("w-route-enter");
-      timer = setTimeout(clear, 220);
-    });
+    const timer = setTimeout(clear, 160);
     el.addEventListener("animationend", clear, { once: true });
     return () => {
-      cancelAnimationFrame(raf);
-      if (timer !== undefined) clearTimeout(timer);
+      clearTimeout(timer);
       el.removeEventListener("animationend", clear);
     };
   }, [path]);
@@ -1118,7 +925,17 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
     window.history.replaceState(null, "", `${u.pathname}${u.search}${u.hash}`);
   }, [pathNow]);
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setSrch((o) => !o); } };
+    const k = (e: KeyboardEvent) => {
+      if ((e.key === "Meta" || e.key === "Control") && !e.repeat) {
+        void loadSearchSheet();
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        void loadSearchSheet();
+        setSrch((o) => !o);
+      }
+    };
     window.addEventListener("keydown", k); return () => window.removeEventListener("keydown", k);
   }, []);
   // kept from the previous shell: hovering a record link reads its page ahead after brief hover intent
@@ -1145,6 +962,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
       lastHref = hit.href;
       timer = setTimeout(() => {
         timer = undefined;
+        void loadRecordSheet();
         prefetchRecord(hit.type, hit.id);
       }, 120);
     };
@@ -1158,7 +976,10 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
     const focus = (e: Event) => {
       clearTimer();
       const hit = matchObject(e);
-      if (hit) prefetchRecord(hit.type, hit.id);
+      if (hit) {
+        void loadRecordSheet();
+        prefetchRecord(hit.type, hit.id);
+      }
     };
     document.addEventListener("pointerover", over, { passive: true });
     document.addEventListener("pointerout", out, { passive: true });
@@ -1180,7 +1001,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
       const wantType = normalizeRecordKindToType(detail?.kind, q);
       if (!q) return;
       try {
-        const r = await suggest(q, undefined, 8);
+        const [r, { suggestionMatchesQuery }] = await Promise.all([suggest(q, undefined, 8), import("@/lib/record-match")]);
         const matching = r.suggestions.filter((x) => suggestionMatchesQuery(x, q, wantType));
         const exactMatch =
           matching.find((x) => x.match === "exact" && (!wantType || x.type === wantType)) ??
@@ -1190,7 +1011,9 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
         if (exactMatch) {
           openRecord(exactMatch.object_id, exactMatch.open_url);
         } else {
-          setToast({ text: `No internal record matched ${q}` });
+          // the number stays as plain text from now on: never a link that leads nowhere
+          void import("@/components/answer-format").then((m) => m.markUnmatched(q));
+          setToast({ text: `${q} isn't a record in the Workbench.` });
         }
       } catch { setToast({ text: `Couldn't open ${q} just now` }); }
     };
@@ -1211,7 +1034,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
         <Suspense fallback={null}>
           <RouteEffects onPathChange={closeMobileNav} />
         </Suspense>
-        <DesktopBridge />
+        <DesktopBridgeGate />
         <a href="#wmain" className="skip btn btn-primary">Skip to content</a>
         <MemoBackdrop />
         <button
@@ -1228,7 +1051,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
           <Sidebar rail={rail} onFold={fold} mobileOpen={mobileNav} onCloseMobile={closeMobileNav} />
         </Suspense>
         <main id="wmain" tabIndex={-1} className={`relative h-dvh min-h-0 outline-none pl-0 ${rail ? "md:pl-[78px]" : "md:pl-[254px]"}`}>
-          <ViewAsBar />
+          <ViewAsBarGate />
           <ShellAdminAlarm />
           <RequireAuth fallback={<div className="p-10"><div className="h-8 w-64 rounded-[9px] bg-[var(--w-well)]" /></div>}>
             <RouteStage>
@@ -1237,7 +1060,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
           </RequireAuth>
         </main>
         {srch && <SearchSheet open={srch} onOpen={(o) => { setSrch(o); if (!o) setFindText(""); }} initialQuery={findText} onRecord={openRecord} tell={tell} nav={visibleNav} />}
-        {rec && <RecordSheet handle={rec} page={recPage} onClose={() => setRec(null)} />}
+        {rec && <RecordSheet fromAsk={pathNow === "/ask"} handle={rec} page={recPage} onClose={() => setRec(null)} />}
         <div role="status" aria-live="polite" data-testid="shell-toast-host" className="toast-host wn pointer-events-none fixed top-4 right-5 z-[70] max-w-[min(460px,calc(100vw-32px))]">
           {toast && (
             <div className="toast pointer-events-auto flex items-center gap-4 rounded-[14px] bg-[var(--w-ink)] px-5 py-3 text-[15px] text-[var(--w-canvas)] shadow-[var(--w-shadow-2)]">
@@ -1245,6 +1068,7 @@ export function WShell({ children, fontClass }: { children: React.ReactNode; fon
               {toast.action && (
                 <Link
                   href={toast.action.href}
+                  prefetch={false}
                   onClick={() => setToast(null)}
                   className="shrink-0 font-semibold text-[var(--w-accent-tint)] hover:underline"
                 >

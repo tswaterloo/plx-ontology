@@ -533,7 +533,10 @@ class InProcessRunTest(unittest.TestCase):
 
         po = self.po
 
-        def stub_ask(backend, reader, request, conversation, ms, files=None):
+        # ``backend.ask`` passes the run's cache, settings and tile (539851db62, b184721edf,
+        # 74af8d318b, 12-08)
+        def stub_ask(backend, reader, request, conversation, ms, files=None, *, cache=None,
+                     run_settings=None, tile=False):
             return m.AnswerPayload(
                 answer_id="g" * 24, question=request.question, outcome="answered",
                 direct_answer=f"{po} is late.",

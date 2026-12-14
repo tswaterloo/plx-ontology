@@ -255,20 +255,16 @@ def _plain_title(title: str) -> str:
 
 def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
           title: str = "", as_of: Any = None, sql: Optional[str] = None,
-          truncated: bool = False, additive: Optional[bool] = None,
-          never_sums: Optional[str] = None) -> dict[str, Any]:
+          truncated: bool = False) -> dict[str, Any]:
     """``draw``, raising ``NotDrawn`` with the reason instead of returning None.
-    ``truncated``: the result holds only the first rows of its statement's.
-    ``additive``: the value is a sum or a count (a measure's catalogue entry says so): a
-    month or day with no row is then 0; otherwise (None, an average, a rate) it is a gap.
-    ``never_sums``: why the result's own definition says its values never add up across
-    periods (a catalogue measure's point-in-time snapshot or rate): every value column is
-    then a level whatever the spec says, and the spec drawn says so (a pin keeps it)."""
+    ``truncated``: the result holds only the first rows of its statement's. What the values
+    are over time is what the chart's requester said (``over_time``, the model reading the
+    data), never a catalogue's: a month or day with no row is 0 only when every value column
+    is said to be a flow (a sum or count over the period); otherwise it is a gap."""
     spec = spec if isinstance(spec, Mapping) and spec.get("kind") in KINDS \
         and "y2" in spec else _parse(spec)
-    if never_sums and "flow" in (spec.get("over_time") or {}).values():
-        spec = dict(spec, over_time={c: "level" for c in spec["over_time"]},
-                    over_time_why=never_sums)
+    said = spec.get("over_time") or {}
+    additive = bool(said) and all(said.get(c) == "flow" for c in (*spec["y"], *spec.get("y2", ())))
     columns = [str(c) for c in columns]
     missing = [c for c in columns_of(spec) if c not in columns]
     if missing:
@@ -322,7 +318,7 @@ def build(spec: Any, columns: Sequence[Any], rows: Sequence[Sequence[Any]], *,
     if kind == "scatter" and all(v is None for v in out.get("xs") or ()):
         raise NotDrawn("The label column of a scatter holds no numbers.")
     if kind in TIME_SERIES_KINDS:
-        _order_time_series(out, bool(additive))
+        _order_time_series(out, additive)
         said = out.pop("aggregation", None)
         _aggregate_time_series(out, spec)
         if said:
@@ -1044,16 +1040,6 @@ def _each(text: str, events: Sequence[Mapping[str, Any]], raw: bool = False) -> 
                 and isinstance(got.get("columns"), list):
             args = event.get("arguments")
             sql = args.get("sql") if isinstance(args, Mapping) else None
-            entry = _measure_of(args)
-            if entry is not None:
-                # a measure call: its statement and definition made again from the call's
-                # own arguments and the catalogue (the result the session got carries them
-                # as source text); a forecast's rows are more than its statement reads, so
-                # it keeps none
-                sql = entry.pop("sql", None)
-                got = {**got, "measure": entry}
-            elif isinstance(got, Mapping) and "measure" in got:
-                got = {k: v for k, v in got.items() if k != "measure"}
             results[got["result"]] = (got, sql if isinstance(sql, str) else None)
     out: list = []
     for match in _CHART_BLOCK.finditer(text):
@@ -1075,83 +1061,25 @@ def _each(text: str, events: Sequence[Mapping[str, Any]], raw: bool = False) -> 
                                    "(\"result\": \"sql://...\").")
                 rows = [r.get("cells", []) for r in got.get("rows") or ()
                         if isinstance(r, Mapping)]
-                additive, never_sums = _additive(got.get("measure"))
                 chart = build(spec, got["columns"], rows, title=str(spec_raw.get("title") or ""),
                               as_of=got.get("as_of"), sql=sql,
-                              truncated=bool(got.get("truncated")), additive=additive,
-                              never_sums=never_sums)
-                said = _measure_said(got.get("measure"))
-                if said:
-                    chart["measure"] = said
+                              truncated=bool(got.get("truncated")))
             except NotDrawn as refused_why:
                 why = str(refused_why)
         out.append((chart, why, spec_raw))
     return [(r, w) if raw else (c, w) for c, w, r in out]
 
 
-def _measure_of(args: Any) -> Optional[dict[str, Any]]:
-    """The catalogue entry (with its ``sql``, None for a forecast) a ``plx.sql`` measure
-    call's arguments name, made again by ``operating.measures``; None for any other call
-    or arguments it refuses."""
-    if not isinstance(args, Mapping) or not isinstance(args.get("measure"), str):
-        return None
-    from operating import measures
-    from operating.ontology_tools_identity import ToolError
-    try:
-        if "forecast" in args:
-            _sql, entry = measures.forecast_statement(args["measure"], args["forecast"],
-                                                      args.get("by"), args.get("filter"))
-            return {**entry, "sql": None}
-        _sql, entry = measures.statement(args["measure"], args.get("by"), args.get("days"),
-                                         args.get("compare", False), args.get("period"),
-                                         args.get("against"), args.get("filter"),
-                                         args.get("unusual", False),
-                                         parameters=args.get("parameters"))
-        return dict(entry)
-    except (ToolError, TypeError, ValueError):
-        return None
-
-
-def _additive(entry: Any) -> tuple[bool, Optional[str]]:
-    """``(additive, never_sums)`` of a measure result by its catalogue definition: additive
-    when its value is a sum or a count of rows that are not a point-in-time snapshot, so a
-    period with no rows is 0; else ``never_sums`` says why its values never add up across
-    periods (a snapshot, a rate, an average). Not a catalogue measure: (False, None), and
-    the chart's requester says what its values are (``OVER_TIME``)."""
-    if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str):
-        return False, None
-    try:
-        from operating import measures
-        m = measures.measures().get(entry["id"])
-    except Exception as exc:     # catalogue unreadable: no zero is invented, nothing is added
-        import logging
-        logging.getLogger(__name__).warning("measure catalogue unreadable for %s: %s",
-                                            entry["id"], exc)
-        return False, "the measure's definition could not be read, so nothing is added up"
-    if not m:
-        return False, "the measure is not in the catalogue, so nothing is added up"
-    if m.get("point_in_time"):
-        return False, (f"{m.get('name') or entry['id']} is a point-in-time snapshot: its "
-                       "values never add up across days")
-    if measures.is_rate(m):
-        return False, f"{m.get('name') or entry['id']} is a rate: rates never add up"
-    if not re.match(r"^(sum|count)\(", str(m.get("value") or "")):
-        return False, (f"{m.get('name') or entry['id']} is {m.get('value')}, not a sum or "
-                       "a count: it never adds up across periods")
-    return True, None
-
-
-def _measure_said(entry: Any) -> Optional[dict[str, str]]:
-    """The catalogue entry a ``plx.sql`` measure result answers, as the chart shows it
-    beside the drawing (its name and definition: the trusted meaning of its numbers)."""
-    if not isinstance(entry, Mapping) or not isinstance(entry.get("id"), str) \
-            or not isinstance(entry.get("definition"), str):
-        return None
-    period = entry.get("period")
-    return {"id": entry["id"][:64], "name": str(entry.get("name") or entry["id"])[:200],
-            "definition": entry["definition"][:1200],
-            "owner": str(entry.get("owner") or "")[:80],
-            "period": period[:400] if isinstance(period, str) else ""}
+def draw_one(spec: Any, events: Sequence[Mapping[str, Any]]
+             ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+    """One chart spec (a ```chart block's object, given apart from an answer's text: a
+    tile's card, ``tile_presentation``) drawn from the session's results the way a chart
+    block is: ``(the chart, None)`` or ``(None, why not)``."""
+    if not isinstance(spec, Mapping):
+        return None, "A chart is described by an object."
+    block = "```chart\n" + json.dumps(spec, ensure_ascii=False) + "\n```"
+    got = _each(block, events)
+    return got[0] if got else (None, "The chart could not be read.")
 
 
 # the line the Ask's prompt carries about charts (simple_ask)

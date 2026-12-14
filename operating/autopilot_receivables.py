@@ -133,7 +133,7 @@ def _ids_with_event(st: Any, ids: Sequence[str], event_type: str, lo: date, hi: 
 def _event(handler: str, oid: str, otype: str, at: str, audience: str, handles: list[str],
            fields: Mapping[str, Any], **extra: Any) -> dict[str, Any]:
     return {"event_id": ap._digest("record.due", handler, oid), "event_type": "record.due",
-            "object_id": oid, "object_type": otype, "at": at, "status": handler,
+            "due_for": handler, "object_id": oid, "object_type": otype, "at": at, "status": handler,
             "audience": audience, "handles": handles[:3], "fields": dict(fields), **extra}
 
 
@@ -469,6 +469,9 @@ def prepare_invoice(ctx: Any, shipment: str, order: str | None = None,
 
 
 def h_invoice_entry(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """The invoice entry for a shipment that left (and the same order's other shipments of
+    that day): the lines, quantities and prices to bill, prepared for the person to enter.
+    Nothing is written."""
     return prepare_invoice(ctx, event["object_id"], event.get("order_id"),
                            [o for o in event.get("with") or () if isinstance(o, str)])
 
@@ -623,6 +626,8 @@ def prepare_posting(ctx: Any, order: str) -> dict[str, Any]:
 
 
 def h_shipment_posting(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """The shipment posting for an order ready to ship: its outstanding lines and
+    quantities, prepared for the person to post. Nothing is written."""
     return prepare_posting(ctx, event["object_id"])
 
 
@@ -844,6 +849,8 @@ def prepare_cash(ctx: Any, rows: Sequence[Any], payer: str | None = None) -> dic
 
 
 def h_cash_application(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """A customer's remittance: the payment lines matched to their open invoices, prepared
+    for the person to apply. Nothing is written and no money moves."""
     key, table, parties, payer = [*(event.get("remittance") or ()), None, None, None, None][:4]
     people = getattr(ctx.st, "autopilot_people", None)
     if people is None:

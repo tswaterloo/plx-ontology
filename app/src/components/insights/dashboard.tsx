@@ -82,40 +82,40 @@ function readStoredSessionInstruction(): string {
   }
 }
 
-const loadExcelExportButton = () => import("@/components/excel-export-button");
-const ShowWork = dynamic(() => import("@/components/query-work").then((m) => m.ShowWork));
-const AnswerCharts = dynamic(() => import("@/components/answer-chart").then((m) => m.AnswerCharts), {
-  loading: () => <ChartSkeleton />,
-});
-const ChartSaves = dynamic(() => import("@/components/answer-chart").then((m) => m.ChartSaves));
-const loadDeepResearchPanel = () => import("@/components/insights/deep-research");
-const loadGenieKnowledgeDrawer = () => import("@/components/insights/genie-knowledge-drawer");
-const loadInsightsAsk = () => import("@/components/insights/ask-here");
-const loadWhyDidItChange = () => import("@/components/insights/why");
-const loadBenchmarksPanel = () => import("@/components/insights/benchmarks-panel");
-const loadCreateInsightModal = () => import("@/components/insights/create-insight-modal");
-const loadCreateTriggerModal = () => import("@/components/insights/create-trigger-modal");
-const loadMonitorsAndBriefsPanel = () => import("@/components/insights/genie-panel");
-const loadInsightNewsList = () => import("@/components/insights/news");
-const loadOntologyAndMeasuresPanel = () => import("@/components/insights/ontology-map");
-const loadWidgetLibraryDrawer = () => import("@/components/insights/widget-library-drawer");
-const loadGlassBoxInspector = () => import("@/components/insights/glass-box-inspector");
+import { fastLazy } from "@/lib/fast-lazy";
+const ShowWork = fastLazy(() => import("@/components/query-work").then((m) => m.ShowWork));
+const AnswerCharts = fastLazy(
+  () => import("@/components/answer-chart").then((m) => m.AnswerCharts),
+  () => <ChartSkeleton />,
+);
+const ChartSaves = fastLazy(() => import("@/components/answer-chart").then((m) => m.ChartSaves));
+const ExcelExportButton = fastLazy(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
+const DeepResearchPanel = fastLazy(() => import("@/components/insights/deep-research").then((m) => m.DeepResearchPanel));
+const GenieKnowledgeDrawer = fastLazy(() => import("@/components/insights/genie-knowledge-drawer").then((m) => m.GenieKnowledgeDrawer));
 
-const ExcelExportButton = dynamic(() => loadExcelExportButton().then((m) => m.ExcelExportButton));
-const DeepResearchPanel = dynamic(() => loadDeepResearchPanel().then((m) => m.DeepResearchPanel));
-const GenieKnowledgeDrawer = dynamic(() => loadGenieKnowledgeDrawer().then((m) => m.GenieKnowledgeDrawer));
+const InsightsAsk = fastLazy(() => import("@/components/insights/ask-here").then((m) => m.InsightsAsk));
+const BenchmarksPanel = fastLazy(() => import("@/components/insights/benchmarks-panel").then((m) => m.BenchmarksPanel));
+const CreateInsightModal = fastLazy(() => import("@/components/insights/create-insight-modal").then((m) => m.CreateInsightModal));
+const CreateTriggerModal = fastLazy(() => import("@/components/insights/create-trigger-modal").then((m) => m.CreateTriggerModal));
+const MonitorsAndBriefsPanel = fastLazy(() => import("@/components/insights/genie-panel").then((m) => m.MonitorsAndBriefsPanel));
+const InsightNewsList = fastLazy(() => import("@/components/insights/news").then((m) => m.InsightNewsList));
+const OntologyAndMeasuresPanel = fastLazy(() => import("@/components/insights/ontology-map").then((m) => m.OntologyAndMeasuresPanel));
+const WidgetLibraryDrawer = fastLazy(() => import("@/components/insights/widget-library-drawer").then((m) => m.WidgetLibraryDrawer));
+const GlassBoxInspector = fastLazy(() => import("@/components/insights/glass-box-inspector").then((m) => m.GlassBoxInspector));
+const BenchmarkCompareStrip = fastLazy(() => import("@/components/insights/glass-box-inspector").then((m) => m.BenchmarkCompareStrip));
 
-const InsightsAsk = dynamic(() => loadInsightsAsk().then((m) => m.InsightsAsk));
-const WhyDidItChange = dynamic(() => loadWhyDidItChange().then((m) => m.WhyDidItChange));
-const BenchmarksPanel = dynamic(() => loadBenchmarksPanel().then((m) => m.BenchmarksPanel));
-const CreateInsightModal = dynamic(() => loadCreateInsightModal().then((m) => m.CreateInsightModal));
-const CreateTriggerModal = dynamic(() => loadCreateTriggerModal().then((m) => m.CreateTriggerModal));
-const MonitorsAndBriefsPanel = dynamic(() => loadMonitorsAndBriefsPanel().then((m) => m.MonitorsAndBriefsPanel));
-const InsightNewsList = dynamic(() => loadInsightNewsList().then((m) => m.InsightNewsList));
-const OntologyAndMeasuresPanel = dynamic(() => loadOntologyAndMeasuresPanel().then((m) => m.OntologyAndMeasuresPanel));
-const WidgetLibraryDrawer = dynamic(() => loadWidgetLibraryDrawer().then((m) => m.WidgetLibraryDrawer));
-const GlassBoxInspector = dynamic(() => loadGlassBoxInspector().then((m) => m.GlassBoxInspector));
-const BenchmarkCompareStrip = dynamic(() => loadGlassBoxInspector().then((m) => m.BenchmarkCompareStrip));
+const loadExcelExportButton = () => ExcelExportButton.preload();
+const loadDeepResearchPanel = () => DeepResearchPanel.preload();
+const loadGenieKnowledgeDrawer = () => GenieKnowledgeDrawer.preload();
+const loadInsightsAsk = () => InsightsAsk.preload();
+const loadBenchmarksPanel = () => BenchmarksPanel.preload();
+const loadCreateInsightModal = () => CreateInsightModal.preload();
+const loadCreateTriggerModal = () => CreateTriggerModal.preload();
+const loadMonitorsAndBriefsPanel = () => MonitorsAndBriefsPanel.preload();
+const loadInsightNewsList = () => InsightNewsList.preload();
+const loadOntologyAndMeasuresPanel = () => OntologyAndMeasuresPanel.preload();
+const loadWidgetLibraryDrawer = () => WidgetLibraryDrawer.preload();
+const loadGlassBoxInspector = () => GlassBoxInspector.preload();
 import {
   BENTO_CHART_BOX,
   BENTO_COL_SPAN,
@@ -162,6 +162,7 @@ import { ago, formatDate, isBeforeToday } from "@/lib/format";
 import { full, human } from "@/components/charts/scale";
 import type { InsightInfo, InsightList, InsightResult } from "@/lib/types";
 import { useGlass } from "@/app/(w)/glass";
+import { useLater } from "@/lib/use-later";
 
 const quiet = "h-7 rounded-md border border-border px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,color] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-control hover:bg-hover active:bg-surface-2 cursor-pointer disabled:cursor-default disabled:opacity-50 disabled:hover:bg-transparent";
 
@@ -1092,7 +1093,7 @@ function Rows({ data }: { data: InsightResult }) {
                 <tr key={origIdx} className="border-t border-border/60 first:border-t-0 transition-colors hover:bg-hover/40">
                   {r.map((c, j) => (
                     <td key={j} className={cn("px-2 py-1.5 tabular-nums", (numericCol[j] || /^-?\d+\.\d+$/.test(c ?? "")) && "text-right whitespace-nowrap")}>
-                      {PEOPLE.has(columns[j]) && c ? <Link href={`/team?person=${encodeURIComponent(data.people?.[origIdx] || c)}`} className="hover:underline">{c}</Link> : cellText(c, columns[j], r, columns)}
+                      {PEOPLE.has(columns[j]) && c ? <Link prefetch={false} href={`/team?person=${encodeURIComponent(data.people?.[origIdx] || c)}`} className="hover:underline">{c}</Link> : cellText(c, columns[j], r, columns)}
                     </td>
                   ))}
                 </tr>
@@ -1352,6 +1353,7 @@ export const InsightTile = memo(function InsightTile({
   measureDimensions?: readonly string[];
   forceInspectOpen?: boolean;
 }) {
+  const later = useLater();
   const [read, setData] = useState<InsightResult | null>(() => (streaming !== undefined && !entry?.later && entry?.result ? entry.result : null));
   const data = useMemo(() => sayWithheld(read), [read]);
   const [error, setError] = useState<unknown>(() => (streaming !== undefined && !entry?.later && entry?.error ? new ApiError(entry.error.status, entry.error.code, undefined, entry.error.message) : null));
@@ -1363,7 +1365,6 @@ export const InsightTile = memo(function InsightTile({
   }, [forceInspectOpen]);
   const [compareMode, setCompareMode] = useState<"benchmark" | "currency" | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
-  const [whyOpen, setWhyOpen] = useState(false);
   const [researchInitialMode, setResearchInitialMode] = useState<ResearchMode | null>(null);
   const askAboutChart = useContext(AskAboutCtx);
   const [scheduleOpen, setScheduleOpen] = useState(false);
@@ -1547,7 +1548,7 @@ export const InsightTile = memo(function InsightTile({
   const effectiveSize: BentoSize = dragSizePreview ?? sizeOverride ?? defaultTileSize(item, data);
   const effectiveHeight: BentoHeight | undefined = dragHeightPreview ?? heightOverride;
   const wideTableActive = view === "table" && (data?.columns?.length ?? 0) >= 6;
-  const expandedFullRow = !arrange && !dragSizePreview && (open || whyOpen || glassBoxOpen || wideTableActive);
+  const expandedFullRow = !arrange && !dragSizePreview && (open || glassBoxOpen || wideTableActive);
   const colSpanClass = expandedFullRow
     ? "lg:col-span-12"
     : fillSolo && !sizeOverride && !dragSizePreview && effectiveSize === "m"
@@ -1753,7 +1754,6 @@ export const InsightTile = memo(function InsightTile({
   );
   const domainCaption = item.measure?.owner || (item.group ? item.group.replace(/^Measures:\s*/i, "") : "");
   const tileCurrency = useMemo(() => detectTileCurrency(item, data), [item, data]);
-  const hasMeasureWhy = Boolean(item.measure && item.id.startsWith("measure_") && (data?.columns ?? []).includes("month"));
 
   const asOfDate = data?.drawn?.as_of ?? data?.as_of ?? null;
   const isMultiPanel = Boolean(data?.drawn?.panels?.length);
@@ -2250,7 +2250,7 @@ export const InsightTile = memo(function InsightTile({
                             if (pinToHome({ type: /^measure_/.test(item.id) ? "kpi" : "insight", insight: item.id, title: item.title })) {
                               setPinnedHome(true);
                               setPinToast(true);
-                              window.setTimeout(() => setPinToast(false), 3200);
+                              later(() => setPinToast(false), 3200);
                             }
                             setMenuOpen(false);
                           }}
@@ -2456,31 +2456,19 @@ export const InsightTile = memo(function InsightTile({
               >
                 How it&apos;s calculated
               </button>
-              {(hasMeasureWhy || totalPoints >= 2) && (
+              {totalPoints >= 2 && (
                 <button
                   type="button"
-                  aria-expanded={hasMeasureWhy ? whyOpen : undefined}
                   onClick={() =>
                     preserveScroll(() => {
-                      if (hasMeasureWhy) {
-                        setWhyOpen((v) => !v);
-                      } else {
-                        // not an agreed measure: no stored breakdown to open, so the question is
-                        // asked in the page's box, where the answer shows its chart and table
-                        askAboutChart(`Why did "${item.title}" change recently? Break down the main drivers.`, true);
-                      }
+                      // the model works out why it changed, asked in the page's box on this
+                      // click, where the answer shows the drivers with their chart and table
+                      askAboutChart(`Why did "${item.title}" change recently? Break down the main drivers.`, true);
                     })
                   }
-                  {...(hasMeasureWhy
-                    ? hoverPrefetchProps(`insights-why:${item.id}`, () => {
-                        void loadWhyDidItChange();
-                      })
-                    : {})}
-                  title={hasMeasureWhy
-                    ? "Breaks the latest change down into the customers, products or other parts that moved it"
-                    : "Asks why this chart changed in the box at the top; the answer shows the drivers with their chart and table"}
+                  title="Asks why this chart changed in the box at the top; the answer shows the drivers with their chart and table"
                   data-testid={`tile-chip-why-${item.id}`}
-                  className={cn(ACTION_CLASS, hasMeasureWhy && whyOpen ? ACTION_ON : ACTION_OFF)}
+                  className={cn(ACTION_CLASS, ACTION_OFF)}
                 >
                   Why did it change?
                 </button>
@@ -2579,17 +2567,6 @@ export const InsightTile = memo(function InsightTile({
             </p>
           )}
 
-          {/* Why did it change: the measure's own breakdown */}
-          {hasMeasureWhy && whyOpen && (
-            <div className="rounded-lg border border-border/70 bg-bg/70 p-3" data-testid={`why-panel-${item.id}`}>
-              <WhyDidItChange
-                id={item.id}
-                testId={`why-${item.id}`}
-                autoStart
-                currency={data?.drawn?.currency ?? null}
-              />
-            </div>
-          )}
 
           {/* Why / forecast / unusual points for a chart that is not an agreed measure, and the
               forecast from the menu for any chart */}
@@ -2599,7 +2576,6 @@ export const InsightTile = memo(function InsightTile({
                 item={item}
                 data={data}
                 initialMode={researchInitialMode}
-                hasMeasureWhy={hasMeasureWhy}
                 onAskPrompt={(prompt) => askAboutChart(prompt, true)}
                 onPreserveScroll={preserveScroll}
               />
@@ -3093,15 +3069,6 @@ export function InsightsDashboard({
     }
     return roleCanvasIds(viewing ? undefined : roles, visibleItems, DEFAULT_CANVAS_TILES, roleCanvasOpts);
   }, [viewing, bento.canvasIds, visibleItems, roles, roleCanvasOpts]);
-
-  const sampleHint = useMemo(
-    () => ({
-      homeBasis: list.home?.basis ?? null,
-      itemIds: list.home?.measures?.length ? list.home.measures : visibleItems.map((it) => it.id),
-      withheldIds,
-    }),
-    [list.home?.basis, list.home?.measures, visibleItems, withheldIds],
-  );
 
   const canvasIdSet = useMemo(() => new Set(effectiveCanvasIds), [effectiveCanvasIds]);
   const canvasItems = useMemo(() => {
@@ -3773,9 +3740,6 @@ export function InsightsDashboard({
           mode={genieMode}
           onModeChange={handleGenieModeChange}
           onSubmitPrompt={handleGeniePrompt}
-          roles={authState.status === "signed-in" && !viewing ? authState.me.roles : undefined}
-          owner={authState.status === "signed-in" && !viewing ? authState.me.owner : undefined}
-          hint={sampleHint}
           seed={boxSeed}
         />
       )}
@@ -4389,6 +4353,7 @@ export function InsightsDashboard({
  *  read (the newest read any tile reports), and Refresh all, Add from library and Lineage on the
  *  right, quiet until pointed at. */
 function CanvasMicroRow({ shown, spare, onLibrary, onClear }: { shown: number; spare: number; onLibrary: () => void; onClear?: () => void }) {
+  const later = useLater();
   const [latest, setLatest] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [, tick] = useState(0);
@@ -4412,7 +4377,7 @@ function CanvasMicroRow({ shown, spare, onLibrary, onClear }: { shown: number; s
             Clear
           </button>
         )}
-        <button type="button" className="micro-act" disabled={busy} title="Read every chart on this page again from your systems" onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); window.setTimeout(() => setBusy(false), 20_000); }}>
+        <button type="button" className="micro-act" disabled={busy} title="Read every chart on this page again from your systems" onClick={() => { setBusy(true); window.dispatchEvent(new Event("workbench:insights-refresh")); later(() => setBusy(false), 20_000); }}>
           <RotateCw className={cn("size-3", busy && "animate-spin")} strokeWidth={2} aria-hidden />
           {busy ? "Refreshing" : "Refresh all"}
         </button>

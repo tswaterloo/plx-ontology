@@ -827,7 +827,7 @@ class _Population:
             if "@" not in sender:
                 self.skipped["sender_unknown"] += 1
                 return None
-            if any(self.internal(a) and not people.identity_clear(a) for a in
+            if any(self.internal(a) and not people.participant_clear(a) for a in
                    (sender, *to, *cc)):
                 self.skipped["participants_not_cleared"] += 1
                 return None
@@ -850,7 +850,7 @@ class _Population:
             if not _OID.fullmatch(sender) or said.get("kind") != "user":
                 self.skipped["sender_unknown"] += 1
                 return None
-            if not people.identity_clear(sender):
+            if not people.participant_clear(sender):
                 self.skipped["participants_not_cleared"] += 1
                 return None
             if not self.staff:
@@ -864,7 +864,7 @@ class _Population:
             return None
         organizer = _people_of(_words(entry, "organizer"))
         others = _people_of(_words(entry, "attendees", "speakers"))
-        if not organizer or any(not people.identity_clear(p) for p in (*organizer, *others)
+        if not organizer or any(not people.participant_clear(p) for p in (*organizer, *others)
                                 if self.internal(p) or _OID.fullmatch(p)):
             self.skipped["participants_not_cleared"] += 1
             return None

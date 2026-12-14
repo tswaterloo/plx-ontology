@@ -32,6 +32,8 @@ import threading
 import time
 from typing import Any, Sequence
 
+from operating.pg import chunk_vectors
+
 TABLE = "search.reader_bits"
 STAGING = "search.reader_bits_staging"
 STATE = "search.reader_bits_state"
@@ -89,9 +91,13 @@ def read_ready(conn: Any) -> bool:
     row = conn.execute("SELECT ready FROM search.reader_bits_state WHERE singleton").fetchone()
     if not row or row[0] is not True:
         return False
+    return chunk_vectors.has_inline_vectors(conn) and _sync_enabled(conn)
+
+
+def _sync_enabled(conn: Any) -> bool:
     n = conn.execute(
         "SELECT count(*) FROM pg_trigger WHERE tgrelid = to_regclass('search.chunks') "
-        "AND tgname = ANY(%s) AND tgenabled <> 'D'", (list(_TRIGGERS),)).fetchone()[0]
+        "AND tgname = ANY(%s) AND tgenabled IN ('O', 'A')", (list(_TRIGGERS),)).fetchone()[0]
     return int(n) == len(_TRIGGERS)
 
 
@@ -132,6 +138,8 @@ def stage(dsn: str) -> dict[str, Any]:
     import psycopg
     t = time.monotonic()
     with psycopg.connect(dsn, autocommit=True) as conn:
+        if not chunk_vectors.has_inline_vectors(conn):
+            return {"refused": "inline_chunk_vectors_unavailable"}
         dim = _dim(conn)
         conn.execute(f"DROP TABLE IF EXISTS {STAGING}")
         conn.execute(
@@ -174,6 +182,8 @@ def fill(dsn: str, *, source: str = "chunks", budget: Any = None,
     from operating.pg import business_comms, wal_budget
     t = time.monotonic()
     with psycopg.connect(dsn, autocommit=True) as conn:
+        if not chunk_vectors.has_inline_vectors(conn):
+            return {"refused": "inline_chunk_vectors_unavailable"}
         dim = _dim(conn)
         sql = f"INSERT INTO {TABLE} {_source_sql(source, dim)} ON CONFLICT (chunk_id) DO NOTHING"
         floor = wal_budget.min_free_bytes() if min_free is None else min_free
@@ -201,6 +211,8 @@ def prune(dsn: str, *, budget: Any = None) -> dict[str, Any]:
     import psycopg
     from operating.pg import wal_budget
     with psycopg.connect(dsn, autocommit=True) as conn:
+        if not chunk_vectors.has_inline_vectors(conn):
+            return {"refused": "inline_chunk_vectors_unavailable"}
         budget = budget or wal_budget.Budget.for_conn(conn, job="reader_bits:prune")
         longest = wal_budget.max_wait_seconds()
         removed = 0
@@ -220,6 +232,10 @@ def switch(dsn: str, to: str) -> dict[str, Any]:
         raise ValueError(f"switch_unknown:{to!r}")
     with psycopg.connect(dsn, autocommit=True) as conn:
         if to == "on":
+            if not chunk_vectors.has_inline_vectors(conn):
+                return {"refused": "inline_chunk_vectors_unavailable"}
+            if not _sync_enabled(conn):
+                return {"refused": "reader_bits_sync_unavailable"}
             filled, after = conn.execute(
                 f"SELECT filled_at, fill_after FROM {STATE} WHERE singleton").fetchone()
             if filled is None or after is not None:

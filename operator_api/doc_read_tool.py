@@ -15,12 +15,12 @@ What it reads, and as whom:
 * ``file:<id>``: the person's own file (``_pw_file``: a file they attached to an Ask, or one
   the Ask made or edited for them; another reader's id is none).
 
-Before any of it reaches the model the whole text (the name too) is checked as every
-document read is (``_pw_withheld``): Freightcom named anywhere, an excluded or undecidable
-person's address or id, or the exclusion list not loaded: nothing of it is answered. A
+What a reader may open is decided by the reader's host when the citation is opened (above);
+what a document says is never a reason to withhold it: a document naming an excluded person
+(their address or id in its text or name) is read whole like any other (evaluation and learning only). A
 reading is kept in memory for the reader for ``KEEP_SECONDS`` so the next page or search
-does not parse (or OCR) the same bytes again; the citation is opened and the whole text
-checked again on every call. Nothing is written anywhere.
+does not parse (or OCR) the same bytes again; the citation is opened (the reader's access
+decided again) on every call. Nothing is written anywhere.
 
 Arguments: ``citation``; then ``offset`` (a page of ``doc_read.WINDOW`` characters from it,
 ``chars`` fewer or up to ``doc_read.MAX_WINDOW``) or ``find`` (the lines holding every
@@ -78,8 +78,9 @@ SINGLE_MAX_BYTES = BATCH_MAX_BYTES
 SPEC = {
     "name": NAME,
     "description": (
-        "Read one document (citation) or a batch of up to 6 documents (citations) from "
-        "their originals: every sheet and row of a workbook (dates shown as dates), every "
+        f"Read one document (citation) or a batch of up to {BATCH_MAX} documents (citations) from "
+        "their originals when available, otherwise from captured text when held. "
+        "Sources include every sheet and row of a workbook (dates shown as dates), every "
         "page of a PDF (scanned pages read by OCR), captured raster images (.png, .jpg, "
         ".jpeg, .webp, .tif, .bmp, .gif) attached for direct visual inspection alongside "
         "on-demand local OCR, a Word file's tables, headers and footers, a deck's slides "
@@ -89,7 +90,8 @@ SPEC = {
         "multiple PDF/workbook attachments to inspect in one turn (citations: [...]), or "
         "when the answer needs rows or pages further in. citation / citations: a "
         "sharepoint:// or mail-attachment (graph-mail://...#attachment=...&sha256=...) "
-        "citation or short ref from plx.search or plx.open, or a file: citation of the "
+        "citation from plx.sql (sharepoint_files.handle or attachments.handle), "
+        "a citation or short ref from plx.search or plx.open, or a file: citation of the "
         "person's own file. With no offset or find: the first part and the outline (sheets "
         "with row counts, pages). citations returns documents in order with bounded text "
         "and supports optional find or chars; each ref passes the exact same ACL and "
@@ -186,33 +188,6 @@ def _image_mime_from_magic(data: bytes) -> Optional[str]:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return "image/webp"
     return None
-
-
-def _image_metadata_text(data: bytes) -> str:
-    """Textual metadata (PNG text chunks, EXIF string tags) inside a raster image so
-    people-exclusion screening checks filename, OCR text, and embedded metadata."""
-    try:
-        from PIL import Image
-    except ImportError:
-        return ""
-    parts: list[str] = []
-    try:
-        with Image.open(io.BytesIO(data)) as img:
-            for k, v in (getattr(img, "info", None) or {}).items():
-                if isinstance(v, str) and v.strip():
-                    parts.append(f"{k}: {v.strip()}")
-            exif = img.getexif() if hasattr(img, "getexif") else None
-            if exif:
-                for val in exif.values():
-                    if isinstance(val, str) and val.strip():
-                        parts.append(val.strip())
-                    elif isinstance(val, bytes) and len(val) <= 512:
-                        decoded = val.decode("utf-8", "ignore").strip("\x00 \r\n\t")
-                        if decoded:
-                            parts.append(decoded)
-    except Exception:  # noqa: BLE001 - unreadable metadata never crashes reading
-        return ""
-    return " \n".join(parts)[:8192]
 
 
 def _prepare_image_block(data: bytes, *, max_dim: int = IMAGE_MAX_DIM,
@@ -509,25 +484,10 @@ def _open(backend: Any, reader: Any, citation: str) -> Any:
                   "and file: citations are read whole here; read other items with plx.open.")
 
 
-def _egress_withheld_error(withheld: str) -> dict[str, Any]:
-    """Normalize read-only ``egress_withheld`` message (never say 'edited here' on a read)."""
-    msg = withheld.split(":")[0].rstrip(".") + "."
-    msg = msg.replace("so it is not edited here", "so it is not opened here")
-    msg = msg.replace(
-        "Documents can't be edited right now; nothing was changed.",
-        "Documents can't be opened right now.",
-    )
-    return _error("egress_withheld", msg)
-
-
-def _archive(backend: Any, guard: Any, citation: str, name: str,
-             members: list[dict[str, Any]]) -> dict[str, Any]:
+def _archive(citation: str, name: str, members: list[dict[str, Any]]) -> dict[str, Any]:
     """A plain zip archive: its members, each readable with ``member``, bounded to
     ``SINGLE_MAX_BYTES`` UTF-8 JSON bytes."""
     lines = [f"{m['name']} | {m['size']} bytes | {m['kind']}" for m in members]
-    withheld = backend._pw_withheld(" \n".join([name, *lines]), guard)
-    if withheld:
-        return _egress_withheld_error(withheld)
     out: dict[str, Any] = {
         "citation": citation,
         "name": name,
@@ -604,6 +564,9 @@ def _sheets_for(text: str, about: Mapping[str, Any]) -> list:
     """Every table the reading holds, for ``doc_read.query``: a workbook's or CSV's sheets;
     else a Word file's tables and the ``lines`` of its text; else the ``lines`` (a PDF, a
     scan, a deck), each with where its words came from."""
+    if about.get("unpaged_text"):
+        # Bracketed source lines are content, including apparent sheet/page labels.
+        return doc_read.line_sheet(doc_read.Reading("text", text), parse_markers=False)
     reading = doc_read.Reading(about["kind"], text,
                                ocr_numbers=list(about.get("ocr_numbers") or []),
                                grids=list(about.get("grids") or []))
@@ -1061,8 +1024,7 @@ def _fit_find_bytes(out: dict[str, Any], *, skip: int, matched_total: int,
         m0 = dict(all_matches[0])
         cand = make([m0])
         while _json_bytes(cand) > max_bytes and len(str(m0.get("line") or "")) > 32:
-            m0["line"] = str(m0["line"])[:len(str(m0["line"])) // 2]
-            m0["truncated"] = True
+            m0 = doc_read.find_excerpt(m0, len(m0["line"]) // 2)
             cand = make([m0])
         if _json_bytes(cand) > max_bytes:
             _trim_single_metadata(cand, max_bytes)
@@ -1136,11 +1098,12 @@ def _fit_window_bytes(out: dict[str, Any], max_bytes: Optional[int] = None) -> d
 _BATCH_FORBIDDEN = ("offset", "sheet", "where", "sum", "header_row", "table", "skip", "member")
 
 
-def _call_batch(backend: Any, reader: Any, arguments: Mapping[str, Any]) -> dict[str, Any]:
+def _call_batch(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
+                exact_offset: bool = False) -> dict[str, Any]:
     """Read up to ``BATCH_MAX`` citations in one call, enforcing the exact same per-citation
     ACL and egress gates on every ref while keeping total output bounded."""
     if "citation" in arguments:
-        return _error("invalid_input", "send citation (one) or citations (up to 6), not both")
+        return _error("invalid_input", f"send citation (one) or citations (up to {BATCH_MAX}), not both")
     bad_args = [k for k in _BATCH_FORBIDDEN if k in arguments]
     if bad_args:
         return _error(
@@ -1177,7 +1140,8 @@ def _call_batch(backend: Any, reader: Any, arguments: Mapping[str, Any]) -> dict
             single_args["find"] = words
         else:
             single_args["chars"] = min(per_doc, max(1000, remaining))
-        got = _call_single(backend, reader, single_args, include_image=False)
+        got = _call_single(backend, reader, single_args, include_image=False,
+                           exact_offset=exact_offset)
         if "error" in got:
             documents.append({"citation": c, "error": got["error"]})
             continue
@@ -1265,14 +1229,13 @@ def _fit_batch_bytes(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
                 keep_n = max(0, min(len(matches) - 1,
                                     len(matches) - max(1, (len(matches) * excess) // max(match_bytes * 2, 1),
                                                        len(matches) // 3)))
+                if not keep_n and "match_start" in matches[0]:
+                    keep_n = 1  # shrink the first hit before discarding it
                 matches = matches[:keep_n]
             else:
                 line = str(matches[0].get("line") or "")
                 if len(line) > 64:
-                    m0 = dict(matches[0])
-                    m0["line"] = line[:len(line) // 2]
-                    m0["truncated"] = True
-                    matches = [m0]
+                    matches = [doc_read.find_excerpt(matches[0], len(line) // 2)]
                 else:
                     matches = []
             doc["matches"] = matches
@@ -1349,7 +1312,8 @@ def _fit_batch_bytes(result: dict[str, Any], max_bytes: int) -> dict[str, Any]:
             return out
 
 
-def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
+def call(backend: Any, reader: Any, arguments: Any, *,
+         exact_offset: bool = False) -> dict[str, Any]:
     """One ``plx.read_document`` call as ``reader`` (see the module doc)."""
     if not isinstance(arguments, Mapping):
         return _error("invalid_input", "arguments must be an object")
@@ -1357,12 +1321,13 @@ def call(backend: Any, reader: Any, arguments: Any) -> dict[str, Any]:
     if unknown:
         return _error("invalid_input", "unknown arguments: " + ", ".join(unknown)[:200])
     if "citations" in arguments:
-        return _call_batch(backend, reader, arguments)
-    return _call_single(backend, reader, arguments, include_image=True)
+        return _call_batch(backend, reader, arguments, exact_offset=exact_offset)
+    return _call_single(backend, reader, arguments, include_image=True,
+                        exact_offset=exact_offset)
 
 
 def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
-                 include_image: bool = True) -> dict[str, Any]:
+                 include_image: bool = True, exact_offset: bool = False) -> dict[str, Any]:
     """Single-citation ``plx.read_document`` execution."""
     citation = arguments.get("citation")
     if not isinstance(citation, str) or not citation.strip():
@@ -1391,15 +1356,8 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
             return _error("invalid_input", f"{name} must be a whole number >= 0")
     if sum(x is not None for x in (offset, words)) + asked_rows > 1:
         return _error("invalid_input", "send one of offset, find, or where/sum")
-    try:
-        guard = backend._instruct_guard()
-    except Exception:  # noqa: BLE001 - undecidable: nothing read
-        guard = None
-    if guard is None or getattr(guard, "unavailable", "absent"):
-        return _error("not_ready", "Documents can't be read right now: the list of people "
-                      "whose data stays out is not loaded.")
-    # opened and checked on every call (the reader's access and the exclusion as they are
-    # now); only the reading of the same bytes is kept
+    # opened on every call (the reader's access as it is now); only the reading of the
+    # same bytes is kept
     opened = _open(backend, reader, citation)
     if isinstance(opened, dict):
         return opened
@@ -1413,7 +1371,7 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
         else:
             members = doc_read.zip_members(data)
             if members is not None:
-                return _archive(backend, guard, citation, name, members)
+                return _archive(citation, name, members)
     except ValueError as why:
         return _error("invalid_input", str(why))
     # a kept file's scanned pages the background reading has done (``ocr_background``)
@@ -1435,14 +1393,14 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
                      "outline": _outline(text), "not_read": reading.unread,
                      "ocr_pages": reading.ocr_pages, "pending": len(reading.ocr_pending),
                      "grids": reading.grids, "ocr_numbers": reading.ocr_numbers,
-                     "scans": reading.ocr_total}
+                     "scans": reading.ocr_total, "unpaged_pdf": reading.unpaged_pdf}
             KEPT.put(key, text, about)
         except doc_read.Unread as why:
             if not is_raster:
                 return _error("unreadable", str(why))
             # A product/packaging photo may hold zero OCR words (or OCR may be unavailable);
-            # keep going so the ACL + exclusion gates still screen it and visual inspection
-            # can still return the bounded MCP image block if the bytes decode cleanly.
+            # keep going so visual inspection can still return the bounded MCP image block
+            # if the bytes decode cleanly.
             text = ""
             about = {"kind": "image", "parts": 1, "outline": [], "not_read": [],
                      "ocr_pages": 0, "pending": 0, "grids": [], "ocr_numbers": [],
@@ -1452,22 +1410,19 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
     if about.get("pending") and desk is not None:
         # more scanned pages than one request reads: the rest is read in the background
         about = dict(about, background=ocr_background.start(desk, file_id))
-    # the whole text, image metadata (if any) and the name (including extension-stripped
-    # stem so addresses glued to ".jpg"/".png" still match), before any of it reaches the model
-    meta_text = _image_metadata_text(data) if is_raster else ""
-    base_name = name[:-len(CAPTURED_SUFFIX)] if name.endswith(CAPTURED_SUFFIX) else name
-    stem = os.path.splitext(base_name)[0]
-    tokenized_stem = re.sub(r"[/\\|;,_]+", " ", stem)
-    screen_parts = [name, stem, tokenized_stem, text]
-    if meta_text:
-        screen_parts.append(meta_text)
-    withheld = backend._pw_withheld(" \n".join(screen_parts), guard)
-    if withheld:
-        return _egress_withheld_error(withheld)
     captured = name.endswith(CAPTURED_SUFFIX)
     about = dict(about, name=name[:-len(CAPTURED_SUFFIX)] if captured else name)
     out: dict[str, Any] = {"citation": citation, "name": about["name"], "kind": about["kind"],
                            "total_chars": len(text)}
+    unpaged = exact_offset and about.get("unpaged_pdf", False)
+    if unpaged:
+        # Project only after the shared cache lookup. Blank the synthetic marker
+        # without moving any source characters or introducing searchable words.
+        prefix = "[page 1]\n"
+        if text.startswith(prefix):
+            text = " " * (len(prefix) - 1) + "\n" + text[len(prefix):]
+        about = dict(about, outline=[], unpaged_text=True)
+        out["page_numbers_available"] = False
     if captured:
         out["kind"] = "captured_text"
         out["captured_text_note"] = (
@@ -1491,7 +1446,10 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
         out["ocr_pages"] = about["ocr_pages"]
         out["ocr_note"] = "pages read by OCR: check odd figures or codes against the page"
     if tabular:
-        return _table(out, text, about, citation, key[1], arguments)
+        # Projected rows have different part/provenance cells and potentially
+        # different row numbers from the legacy result for the same bytes.
+        source = "unpaged:" + key[1] if unpaged else key[1]
+        return _table(out, text, about, citation, source, arguments)
     if asked_rows:
         where, sums = arguments.get("where") or [], arguments.get("sum") or []
         if not isinstance(where, list) or not isinstance(sums, list) or not all(
@@ -1520,12 +1478,14 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
     if words is not None:
         skip = arguments.get("skip") or 0
         got = doc_read.find(text, words, skip=skip,
-                            max_line_chars=doc_read.FIND_LINE_CHARS)
+                            max_line_chars=doc_read.FIND_LINE_CHARS, exact_offset=exact_offset,
+                            parse_markers=not unpaged)
         out.update(got)
         out["more"] = bool(got.get("more"))
         out["content"] = {"untrusted_text": _format_find_matches(got["matches"])}
         return _fit_find_bytes(out, skip=skip, matched_total=int(got["matched_total"]))
-    page = doc_read.window(text, offset or 0, chars or doc_read.WINDOW)
+    page = doc_read.window(text, offset or 0, chars or doc_read.WINDOW,
+                           exact_offset=exact_offset)
     if offset is None:
         out["outline"] = about["outline"]
     out.update({"offset": page["offset"], "next_offset": page["next_offset"],
@@ -1556,6 +1516,7 @@ def _call_single(backend: Any, reader: Any, arguments: Mapping[str, Any], *,
     return _fit_window_bytes(out)
 
 
-def tool(backend: Any, reader: Any) -> Any:
+def tool(backend: Any, reader: Any, *, exact_offset: bool = False) -> Any:
     from operating.agent_session import LocalTool
-    return LocalTool(spec=SPEC, call=lambda a: call(backend, reader, a))
+    return LocalTool(spec=SPEC, call=lambda a: call(backend, reader, a,
+                                                    exact_offset=exact_offset))

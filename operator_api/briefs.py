@@ -1,12 +1,14 @@
-"""The app's briefs (``operating.briefs``): a meeting prep brief per calendar event, meeting,
-customer or supplier, the upcoming meetings to prepare, and the weekly review, each read
-as the signed-in reader (their own tool calls, their own trimmed alert list, their
-markings) on the read worker. No model call; an optional summary is a question for the
-answer path (``/api/ask``) with its claim checks, never written here."""
+"""The app's meeting reads (``operating.briefs``): the upcoming meetings to prepare (each
+linking to its prep brief, an Ask answer: ``preset_answers``), meeting follow-ups and
+action items, record packs, approvals and reply triage, each read as the signed-in reader
+(their own tool calls, their own trimmed alert list, their markings) on the read worker.
+The weekly review and the meeting prep brief are not built here: each is one Ask answer
+(``operator_api.preset_answers``)."""
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
+import logging
 import os
 import re
 import threading
@@ -26,93 +28,16 @@ from .page_core import (
     ENRICH_PRIORITY,
     clean_enum,
     clean_location,
-    clean_money_amount,
     clean_person,
     clean_subject,
     clean_text,
-    fix_po_prefix,
 )
 
+LOG = logging.getLogger("operator_api.briefs")
 BRIEF_TIMEOUT_SECONDS = 90
 UPCOMING_CACHE_FRESH_SECONDS = 60.0
 UPCOMING_CACHE_STALE_SECONDS = 1800.0
 UPCOMING_PG_TIMEOUT_MS = 5000
-_CALENDAR_AUTO_RESPONSE_RE = re.compile(
-    r"^(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|new\s+time\s+proposed)\s*:",
-    re.IGNORECASE,
-)
-_QUOTED_CALENDAR_RSVP_RE = re.compile(
-    r'wrote\s+"(?:(?:re|fw|fwd)\s*:\s*)*(?:accepted|declined|tentative|cancell?ed|invitation|new\s+time\s+proposed)\s*:',
-    re.IGNORECASE,
-)
-_WHY_SENDER_SUBJECT_RE = re.compile(r'^\s*([^"]+?)\s+wrote\s+"([^"]*)"', re.IGNORECASE)
-_COS_SYSTEM_BRIEF_RE = re.compile(
-    r"(?:cos@petrasoap\.com|\b(?:staging|gha\s+dispatch|github\s+actions?|email[- ]relay|"
-    r"merge[- ]class|health\s+check|status\s+report|stale\s+views?|storage[- ]finalize|"
-    r"work[- ]routing|ci\s+red|uat\s+loop\s+failed)\b)",
-    re.IGNORECASE,
-)
-_AUTO_RECEIPT_OR_BOT_SENDER_RE = re.compile(
-    r"(?:^(?:\*)?(?:quickbooks|billing-noreply|statements?|noreply|no-reply|do-not-reply|"
-    r"order-confirmation|shipmentconfirmation|report-phishing)@"
-    r"|@notifications?\.|@notification\.intuit\.com$)",
-    re.IGNORECASE,
-)
-_AUTO_RECEIPT_SUBJECT_RE = re.compile(
-    r"(?:^\s*\[request\s+received\]|\(custom\s+statement\s+print\)|^report#[a-z0-9_-]+"
-    r"|^(?:re:\s*)?(?:automatic\s+reply|auto-?reply|out\s+of\s+office)\b"
-    r"|\bshared\s+[\"'][^\"']+[\"']\s+with\s+you\b"
-    r"|^advance\s+ship\s+notification\s+for\b"
-    r"|^your\s+order\s*#?\s*[a-z0-9-]+\s+has\s+been\s+placed\b"
-    r"|^order\s+confirmation\s+for\b"
-    r"|\bmorning\s+headcount\s+logged\b)",
-    re.IGNORECASE,
-)
-
-
-def _extract_reply_sender_subject(why: str) -> tuple[str, str]:
-    """Parse ``<sender> wrote "<subject>" ...`` from a ``needs_my_reply`` alert sentence."""
-    match = _WHY_SENDER_SUBJECT_RE.match(str(why or ""))
-    if not match:
-        return "", ""
-    return match.group(1).strip(), match.group(2).strip()
-
-
-def _is_reply_noise(text: Any = "", *, sender: Any = "", subject: Any = "") -> bool:
-    """True for calendar auto-responses (Accepted/Declined/Tentative/Canceled/Invitation),
-    automated billing/statement/ticket-receipt notices, or Chief-of-Staff / staging / GHA
-    relay notices."""
-    s_sender = str(sender or "").strip().lower()
-    s_subject = str(subject or "").strip()
-    s_text = str(text or "").strip()
-    if not s_sender and not s_subject and s_text:
-        parsed_sender, parsed_subject = _extract_reply_sender_subject(s_text)
-        s_sender = parsed_sender.lower()
-        s_subject = parsed_subject
-    if s_subject and _CALENDAR_AUTO_RESPONSE_RE.match(s_subject):
-        return True
-    if s_text and (_CALENDAR_AUTO_RESPONSE_RE.match(s_text) or _QUOTED_CALENDAR_RSVP_RE.search(s_text)):
-        return True
-    if s_sender and _AUTO_RECEIPT_OR_BOT_SENDER_RE.search(s_sender):
-        return True
-    if s_subject and _AUTO_RECEIPT_SUBJECT_RE.search(s_subject):
-        return True
-    if s_text and _AUTO_RECEIPT_SUBJECT_RE.search(s_text):
-        return True
-    if s_sender == "cos@petrasoap.com":
-        return True
-    combined = " ".join(x for x in (s_sender, s_subject, s_text) if x)
-    if "cos@petrasoap.com" in combined.lower():
-        return True
-    if _COS_SYSTEM_BRIEF_RE.search(combined) and (
-        not s_sender or "@petrasoap.com" in s_sender or "staging" in combined.lower()
-    ):
-        return True
-    return False
-# The weekly review is read whole (owner 11-23, no limit on what a page reads): no time
-# budget cuts it, so a finished week is always kept for its reader (``WeeklyArchive``) and
-# every later visit is the archive row. It was cut at 45 s (a visit) and 300 s (the read-ahead),
-# a cut page was never kept, and the page took 53-60 s on every visit.
 
 
 def _slim_source(source: m.Source) -> m.Source:
@@ -123,27 +48,6 @@ def _slim_source(source: m.Source) -> m.Source:
     if source.handle and url and url.startswith("/source?handle=") and "&" not in url:
         return source.model_copy(update={"open_url": None})
     return source
-
-
-def enrich_brief_links(brief: m.Brief, backend: Any, reader: Any = None) -> m.Brief:
-    """Attach direct BC/Portal/Outlook/Teams/SharePoint links via ``portal_ids`` + ``source_links``."""
-    from .ask_evidence import fill_portal_ids, link_reader_for
-    from .portal_ids import finder as portal_ids_finder
-    from .source_links import resolve_external_links_batch
-    asked: dict[str, dict[str, Any]] = {}
-    for s, obj in [*((x, brief.subject) for x in brief.subject_sources), *((x, r.object) for sec in brief.sections for r in sec.rows for x in r.sources), *((x, None) for sec in brief.sections for f in sec.figures for x in f.sources)]:
-        if s.handle and not (s.open_url or "").startswith("https://") and s.handle not in asked:
-            tok = ((obj.label if obj else s.label) or "").split()[-1:] or [""]
-            asked[s.handle] = {"handle": s.handle, "record_type": obj.type if obj else None, "number": tok[0] if any(c.isdigit() for c in tok[0]) else None, "_fields": dict(s.fields or {})}
-    if not asked: return brief
-    items = list(asked.values())
-    try:
-        fill_portal_ids(items, portal_ids_finder(backend))
-        links = resolve_external_links_batch([{"handle": a["handle"], "fields": a["_fields"], "record_type": a["record_type"], "number": a["number"]} for a in items], state_dir=getattr(backend, "state_dir", None), reader=link_reader_for(backend, reader) if reader is not None else None)
-    except Exception: return brief  # noqa: BLE001 - brief still serves with in-app source drawers
-    if not links: return brief
-    _up = lambda ss: [s.model_copy(update={"open_url": links[s.handle][0]}) if s.handle in links and links[s.handle][0] and (not s.open_url or (s.open_url.startswith("/source?handle=") and "&" not in s.open_url)) else s for s in ss]
-    return brief.model_copy(update={"subject_sources": _up(brief.subject_sources), "sections": [sec.model_copy(update={"rows": [r.model_copy(update={"sources": _up(r.sources)}) for r in sec.rows], "figures": [f.model_copy(update={"sources": _up(f.sources)}) for f in sec.figures]}) for sec in brief.sections]})
 
 
 def _sources(raw: Any) -> list[m.Source]:
@@ -171,164 +75,6 @@ def brief_url(object_id: str) -> str:
     return f"/meetings/brief/{quote(br.type_of(object_id), safe='')}/{quote(object_id, safe='')}"
 
 
-LATE_ROWS = 100   # the late list's page; the rest open from the section's link (Home's Late list)
-
-
-def late_from_home(brief: m.Brief, late: Any) -> m.Brief:
-    """The review's "Late purchase orders (open now)" as Home's Late list counts them (the
-    same reader-scoped read, ``late_list``): the review's own section read another alert
-    store and said nothing while Home listed late orders. ``late`` failing leaves the
-    section as the review had it."""
-    try:
-        got = late()
-    except Exception:  # noqa: BLE001 - the section keeps what the review read
-        return brief
-    if getattr(got, "reading", False):
-        # Home's first read for this reader is still going on: its empty list is no
-        # finding, so the section never says "nothing late" (or a 0) meanwhile
-        section = m.BriefSection(
-            key="late_pos", title="Late purchase orders (open now)", state="unread",
-            note="Still reading the late purchase orders; open the review again in a moment.")
-        sections = [section if s.key == "late_pos" else s for s in brief.sections]
-        if not any(s.key == "late_pos" for s in brief.sections):
-            sections.insert(1, section)
-        return brief.model_copy(update={"sections": sections})
-    from . import page_sql
-    rows = []
-    for po in got.items:
-        live_days = page_sql._purchase_order_live_days_late(
-            {"status": "open", "verdict": "late", "requested_date": po.due_date,
-             "days_late": po.days_late},
-        )
-        eff_days = live_days if isinstance(live_days, int) and live_days > 0 else po.days_late
-        days_word = "1 day late" if eff_days == 1 else f"{eff_days} days late"
-        bits = [clean_text(po.supplier) if po.supplier else "",
-                days_word if eff_days else "",
-                f"expected {po.due_date}" if po.due_date else ""]
-        po_label = clean_text(fix_po_prefix("PO", po.label)) or po.label
-        rows.append(m.BriefRow(
-            label=po_label, detail=", ".join(b for b in bits if b) or None, date=po.due_date,
-            amount=po.amount,
-            object=m.ObjectRef(object_id=po.object_id, type=po.object_id.split(":", 1)[0],
-                               label=po_label, open_url=po.open_url),
-            sources=po.sources))
-    section = m.BriefSection(
-        key="late_pos", title="Late purchase orders (open now)",
-        state="shown" if rows else "empty", rows=rows, more=max(0, got.total - len(rows)),
-        more_href="/late",
-        note=" ".join(x for x in ("The same list as Home's Late, longest late first.",
-                                  got.dating.words if got.dating else "") if x),
-        figures=[m.BriefFigure(label="Late purchase orders", value=str(got.total),
-                               unit="records")] if got.total else [])
-    sections = [section if s.key == "late_pos" else s for s in brief.sections]
-    if not any(s.key == "late_pos" for s in brief.sections):
-        sections.insert(1, section)
-    return brief.model_copy(update={"sections": sections})
-
-
-_AGED_BUCKET_RE = re.compile(
-    r"^aged\s+(receivable|payable)\s*\(([^)]+)\)$", re.IGNORECASE
-)
-_STATUS_BIT_RE = re.compile(r"\bstatus\s+(open|closed|draft|unknown|active)\b", re.IGNORECASE)
-_ORGANISED_BY_GROUP_RE = re.compile(
-    r"^Organised by\s+[^@\s]+@group\.calendar\.google\.com$", re.IGNORECASE
-)
-
-
-def _clean_brief_row_label(raw: Any) -> str:
-    text = clean_text(raw, strip_email_noise=False)
-    if text == "PO PurchaseOrder":
-        return "Purchase order"
-    if text == "Order SalesOrder":
-        return "Sales order"
-    if text.startswith(("Mail: ", "Meeting: ", "Teams: ")):
-        prefix, _, rest = text.partition(": ")
-        cleaned_rest = clean_subject(rest, fallback="(no subject)" if prefix != "Teams" else "Teams chat", max_len=200)
-        return f"{prefix}: {cleaned_rest}"
-    text = re.sub(r"^(Decision|Action item|Issue|Note)\s+\(other\):\s*", r"\1: ", text)
-    return text or "Item"
-
-
-def _clean_brief_row_detail(raw: Any) -> Optional[str]:
-    if raw is None:
-        return None
-    text = str(raw).strip()
-    if not text:
-        return None
-    if _ORGANISED_BY_GROUP_RE.match(text):
-        return "Organised by shared calendar"
-    aged = _AGED_BUCKET_RE.match(text)
-    if aged:
-        side = aged.group(1).lower()
-        bucket = clean_enum(aged.group(2), "aging_bucket") or aged.group(2)
-        return f"Aged {side} ({bucket})"
-    text = _STATUS_BIT_RE.sub(lambda m_: clean_enum(m_.group(1), "status") or m_.group(1), text)
-    cleaned = clean_text(text, max_len=300, strip_email_noise=True)
-    return cleaned or None
-
-
-def brief_model(raw: Mapping[str, Any]) -> m.Brief:
-    sections = []
-    for s in raw.get("sections") or ():
-        rows = []
-        for r in s.get("rows") or ():
-            amt = None
-            if r.get("amount"):
-                a = dict(r["amount"])
-                cleaned_amt = clean_money_amount(a.get("amount"))
-                if cleaned_amt is not None:
-                    a["amount"] = cleaned_amt
-                amt = m.Money(**a)
-            who = r.get("who")
-            who_clean = "Your note" if who == "Your note" else clean_person(who)
-            rows.append(m.BriefRow(
-                label=_clean_brief_row_label(r["label"]),
-                detail=_clean_brief_row_detail(r.get("detail")),
-                date=r.get("date"),
-                who=who_clean,
-                amount=amt,
-                object=_ref(r.get("object_id"), None),
-                sources=_sources(r.get("sources")),
-            ))
-        figures = [m.BriefFigure(**{**f, "sources": _sources(f.get("sources"))})
-                   for f in s.get("figures") or ()]
-        note = clean_text(s.get("note")) if s.get("note") else None
-        sections.append(m.BriefSection(key=s["key"], title=clean_text(s["title"]) or s["title"],
-                                       state=s["state"], note=note or None, rows=rows,
-                                       more=s.get("more", 0), figures=figures))
-    subject = raw.get("subject") or {}
-    clean_title = clean_subject(raw.get("title") or "", fallback="", max_len=200)
-    subj_label = clean_subject(subject.get("label"), fallback=clean_title, max_len=200) if subject.get("label") else None
-    question = None
-    if raw.get("kind") == "meeting" and subj_label:
-        question = (f"Prepare me for the meeting \"{subj_label}\": read everything about "
-                    "its people and topics (earlier meetings' notes and transcripts, mail, Teams, "
-                    "the records, my open work and my own notes) and tell me what I should know "
-                    "and what I have to do.")
-    elif raw.get("kind") == "weekly":
-        question = f"Summarise the {(clean_title or 'weekly review').lower()}."
-    gaps = [
-        m.BriefGap(**{
-            **g,
-            **({"what": clean_text(g["what"])} if g.get("what") else {}),
-            **({"reason": clean_text(g["reason"])} if g.get("reason") else {}),
-        })
-        for g in raw.get("gaps") or ()
-    ]
-    return m.Brief(kind=raw["kind"], title=clean_title,
-                   subject=_ref(subject.get("object_id"), subj_label),
-                   subject_sources=_sources(raw.get("subject_sources")),
-                   when=raw.get("when"), as_of=raw["as_of"],
-                   parties=[r for r in (_ref(p["object_id"], p.get("label"))
-                                        for p in raw.get("parties") or ()) if r],
-                   possible_parties=[r for r in (_ref(p["object_id"], p.get("label"))
-                                                 for p in raw.get("possible_parties") or ())
-                                     if r],
-                   sections=sections, gaps=gaps,
-                   basis=clean_text(raw.get("basis") or ""), summary_question=question,
-                   stored_at=raw.get("stored_at"))
-
-
 def _held(view: Any) -> frozenset[str] | None:
     grant = getattr(getattr(view, "access", None), "grant", None)
     if grant is None:
@@ -337,11 +83,8 @@ def _held(view: Any) -> frozenset[str] | None:
         return grant()[1]
 
 
-WEEKLY_FILE = "weekly-reviews.sqlite"
 # how long each reader's week took to build here (seconds, the last ``WEEKLY_TIMES_KEPT``):
 # the estimate the page shows while a first review is built (an archive read is not a build).
-WEEKLY_TIMES_FILE = "weekly-build-seconds.json"
-WEEKLY_TIMES_KEPT = 20
 
 
 def _alerts(view: Any, *, resolved: bool = False,
@@ -370,41 +113,6 @@ def _decide(view: Any) -> Any:
     if decide is None:
         return lambda handles: {h: {"reason": "undecided"} for h in handles}
     return decide
-
-
-def meeting_brief_of(view: Any, object_id: str, who: Any = None, state_dir: Any = None,
-                     *, store: Any = None, reader: Optional[str] = None,
-                     refresh: bool = False) -> Optional[dict[str, Any]]:
-    """The meeting brief as this reader reads it, whole (no time budget: Guardrail 1). With
-    a ``store`` and the reader's key: the kept brief when the grant is the same and every
-    source it shows still opens (``MeetingBriefStore``), else built now and kept.
-    ``refresh``: built now whatever is kept. The brief carries ``kept`` (it came from the
-    store) and ``kept_age`` (seconds)."""
-    held = _held(view)
-    if held is None:
-        return None
-    decide = _decide(view)
-    grant = None
-    if store is not None and reader:
-        with view._request():
-            grant = _grant_key(view, held)
-        kept = store.get(reader, object_id, grant, decide) if grant and not refresh else None
-        if kept is not None:
-            from .meeting_briefs import age_seconds
-            raw = with_carried_items(kept, held, who, state_dir)
-            raw["kept"] = True
-            raw["kept_age"] = age_seconds(kept.get("stored_at"))
-            return raw
-    alerts = _alerts(view)
-    with view._request():
-        brief = br.meeting_brief(view._call, held, alerts, object_id, decide=decide,
-                                 people=_people(), budget_seconds=None)
-    if store is not None and reader and grant:
-        if (brief.get("budget") or {}).get("stopped") or not store.put(reader, object_id,
-                                                                       grant, brief):
-            import logging
-            logging.getLogger("operator_api").info("meeting brief not kept")
-    return with_carried_items(brief, held, who, state_dir)
 
 
 def _viewer(who: Any, held: frozenset[str]) -> Any:
@@ -438,27 +146,6 @@ def _follow_up_stamp(state_dir: Any) -> Optional[str]:
     except OSError:
         return "unreadable"
     return hashlib.sha256(repr(entries).encode()).hexdigest()[:16]
-
-
-def with_carried_items(brief: Any, held: frozenset[str], who: Any, state_dir: Any) -> Any:
-    """The meeting brief with the open action items of the series' earlier meetings (meeting
-    follow-ups the reader may see) in its "Last meeting" section."""
-    if not isinstance(brief, dict) or brief.get("kind") != "meeting":
-        return brief
-    store = _follow_ups(state_dir)
-    if store is None or who is None:
-        return brief
-    from operating import meeting_followup as mf
-    meeting = {"title": (brief.get("subject") or {}).get("label") or brief.get("title"),
-               "start": brief.get("when") or ""}
-    rows = mf.carried_items(store, meeting, _viewer(who, held))
-    for section in brief.get("sections") or ():
-        if section.get("key") == "notes" and rows:
-            section["rows"] = list(section.get("rows") or ()) + [
-                {**r, "sources": list(r.get("sources") or ())} for r in rows]
-            section["state"] = "shown"
-            section["note"] = None
-    return brief
 
 
 def follow_up_of(view: Any, meeting_id: str, who: Any, state_dir: Any
@@ -503,73 +190,6 @@ def action_items_of(view: Any, person: Optional[str], who: Any, state_dir: Any
     if held is None or store is None:
         return None
     return mf.my_items(store, _viewer(who, held), person)
-
-
-WEEKLY_ARCHIVE_VERSION = "v3"
-
-
-def _grant_key(view: Any, held: frozenset[str]) -> Optional[str]:
-    """The reader's grant now (reader-scoped policy, owner-open, people exclusion rule
-    stamp and held markings): a kept week is served only under the same one. None: never kept."""
-    from . import weekly_cache
-    return weekly_cache.grant_key(view, held, WEEKLY_ARCHIVE_VERSION)
-
-
-def weekly_review_of(view: Any, week: Optional[date], *, archive: Any = None,
-                     reader: Optional[str] = None, today: Optional[date] = None,
-                     built: Any = None, alerts_cache: Any = None) -> Optional[dict[str, Any]]:
-    """The weekly review as this reader reads it, whole (no time budget; ``built(seconds)``
-    is told how long a build took, never an archive read); a finished week is
-    kept in ``archive`` for ``reader`` and served from it while the grant is the same and
-    every source it shows still opens for the reader."""
-    held = _held(view)
-    if held is None:
-        return None
-    today = today or date.today()
-    start = br.week_of(week) if week else br.week_of(today) - timedelta(days=7)
-    decide = _decide(view)
-    grant = None
-    if archive is not None and reader:
-        with view._request():
-            grant = _grant_key(view, held)
-            kept = archive.get(reader, start, grant, decide) if grant else None
-        if kept is not None:
-            return kept
-    import time
-    began = time.monotonic()
-    alerts = None
-    alerts_key = None
-    if alerts_cache is not None:
-        from .backend import reader_key
-        with view._request():
-            alerts_key = reader_key(view, ("weekly_alerts_resolved",), watcher=False)
-        if alerts_key is not None:
-            cached = alerts_cache.get(alerts_key)
-            if isinstance(cached, Mapping):
-                alerts = cached
-    if alerts is None:
-        alerts = _alerts(view, resolved=True)
-        if alerts_cache is not None and alerts_key is not None and isinstance(alerts, Mapping):
-            if alerts.get("status") == "read":
-                alerts_cache.put(alerts_key, alerts)
-    kept = archive is not None and bool(reader) and grant is not None \
-        and start + timedelta(days=7) <= today
-    with view._request():
-        raw = br.weekly_review(view._call, held, alerts, week=start, today=today,
-                               decide=decide, people=_people(), budget_seconds=None)
-    if built is not None:
-        built(time.monotonic() - began)
-    import logging
-    log = logging.getLogger("operator_api")
-    if archive is not None and reader and grant:
-        if archive.put(reader, start, grant, raw, today):
-            log.info("weekly review of %s kept", start.isoformat())
-        elif kept:
-            log.info("weekly review not kept: %s", "cut (%s)" % (raw.get("budget") or {}).get(
-                "stopped") if (raw.get("budget") or {}).get("stopped") else "archive unwritable")
-    elif archive is not None:
-        log.info("weekly review not kept: %s", "no reader" if not reader else "no grant")
-    return raw
 
 
 def _people() -> Any:
@@ -888,280 +508,13 @@ def reply_card(line: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             "teams_draft": None, "playbook": True}
 
 
-def _reader_reply_identities(reader: Any, extra: Iterable[str] = ()) -> list[str]:
-    """All lowercase mailbox/OID/address tokens belonging to ``reader`` for scoping
-    ``biz.alerts`` ``needs_my_reply`` rows."""
-    from operating.proactive_commitments import owner_ids
-    session = getattr(reader, "session", None)
-    principals = ",".join(sorted(getattr(session, "principals", ()) or ()))
-    tokens: set[str] = {o.lower() for o in owner_ids(principals) if o}
-    for raw in (
-        getattr(reader, "email", None),
-        getattr(session, "subject_oid", None),
-        *(getattr(session, "identities", ()) or ()),
-        *extra,
-    ):
-        val = str(raw or "").strip().lower()
-        if val and val != "unknown":
-            tokens.add(val)
-    return sorted(tokens)
-
-
-def _pg_replies_from_pool(
-    pool_or_fn: Any,
-    reader: Any,
-    view: Any,
-    *,
-    today: Optional[date] = None,
-    extra_identities: Iterable[str] = (),
-    grant_override: Optional[tuple[Any, Any]] = None,
-    doors: Any = None,
-) -> Optional[dict[str, Any]]:
-    """Read open ``needs_my_reply`` / ``reply_owed`` alerts from Postgres ``biz.alerts``,
-    strictly fail-closed on ``view.access.grant()`` (or pre-decided door ``grant_override``),
-    comms units, people exclusion, and the reader's own mailboxes/identities."""
-    from contextlib import nullcontext
-    from operating.pg import alerts as pg_alerts
-    my_tokens = _reader_reply_identities(reader, extra=extra_identities)
-    if not my_tokens:
-        return None
-    if grant_override is not None:
-        may_read, held = grant_override
-    else:
-        grant = getattr(getattr(view, "access", None), "grant", None)
-        if grant is None:
-            return None
-        req_ctx = view._request() if callable(getattr(view, "_request", None)) else nullcontext()
-        try:
-            with req_ctx:
-                may_read, held = grant()
-        except Exception:  # noqa: BLE001 - fail closed
-            return None
-    held_set = set(held or ())
-    if callable(may_read):
-        def _allows(ak: str) -> bool:
-            try:
-                return bool(may_read(ak))
-            except Exception:  # noqa: BLE001 - fail closed
-                return False
-    else:
-        may_set = set(may_read or ())
-        if not may_set:
-            return None
-        def _allows(ak: str) -> bool:
-            return ak in may_set
-    ref_today = today or date.today()
-    people_guard = _people()
-    if people_guard is not None and getattr(people_guard, "unavailable", None):
-        return None
-    allowed_handles: Optional[set[str]] = None
-    excluded_handles: set[str] = set()
+def _as_day(value: Any) -> Optional[date]:
+    """The calendar day of an ISO time (a need's ``at``); None when it is not one."""
+    from datetime import datetime
     try:
-        pool = pool_or_fn() if callable(pool_or_fn) else pool_or_fn
-        if pool is None:
-            return None
-        with pool.connection() as conn:
-            tx_fn = getattr(conn, "transaction", None)
-            def _subtx() -> Any:
-                return tx_fn() if callable(tx_fn) else nullcontext()
-
-            unit_rows = conn.execute(
-                "SELECT unit, audience_key, marks FROM biz.comms_units"
-            ).fetchall()
-            units = [
-                int(u) for u, ak, marks in unit_rows
-                if _allows(ak) and set(marks or ()) <= held_set
-            ]
-            if not units:
-                return {
-                    "as_of": ref_today.isoformat(), "total": 0,
-                    "lines": [], "sent": 0, "writes": 0,
-                }
-            # Expand mailbox keys via biz.staff (plx_api-readable) and biz.mailbox_owners
-            # (when permitted); each optional query runs in its own savepoint so a privilege
-            # denial never poisons the Postgres transaction before pg_alerts.read().
-            mailboxes = set(my_tokens)
-            staff_names: dict[str, str] = {}
-            try:
-                with _subtx():
-                    st_rows = conn.execute(
-                        "SELECT person_id, email, name FROM biz.staff "
-                        "WHERE email IS NOT NULL AND trim(email) <> ''"
-                    ).fetchall()
-                for pid, email, sname in st_rows or ():
-                    pid_l = str(pid or "").strip().lower()
-                    email_l = str(email or "").strip().lower()
-                    sname_c = str(sname or "").strip()
-                    if email_l and sname_c:
-                        staff_names[email_l] = sname_c
-                    if (pid_l and pid_l in mailboxes) or (email_l and email_l in mailboxes):
-                        if pid_l:
-                            mailboxes.add(pid_l)
-                        if email_l:
-                            mailboxes.add(email_l)
-            except Exception:  # noqa: BLE001 - biz.staff optional in minimal fixtures
-                pass
-            try:
-                with _subtx():
-                    mb_rows = conn.execute(
-                        "SELECT mailbox, addrs FROM biz.mailbox_owners "
-                        "WHERE lower(mailbox) = ANY(%s) OR EXISTS ("
-                        "  SELECT 1 FROM unnest(addrs) a WHERE lower(a) = ANY(%s)"
-                        ")",
-                        (my_tokens, my_tokens),
-                    ).fetchall()
-                for mb, addrs in mb_rows or ():
-                    if mb:
-                        mailboxes.add(str(mb).strip().lower())
-                    for a in (addrs or ()):
-                        if a:
-                            mailboxes.add(str(a).strip().lower())
-            except Exception:  # noqa: BLE001 - table optional or restricted to plx_api
-                pass
-            rows = pg_alerts.read(
-                conn, classes=(), units=units,
-                mailboxes=sorted(mailboxes), me=sorted(mailboxes),
-                kinds=["reply_owed"], state="open", ai=False, limit=bf_max(),
-            )
-            # Fail-closed people-exclusion filtering on reply alert handles:
-            # 1) Prefer the reader's guarded ``biz_person.emails`` door when ``doors`` is present
-            #    (enforces ACL + people exclusion under plx_api without needing raw biz.emails);
-            #    run the door lookup AFTER releasing ``conn`` so we never hold 2 pool connections.
-            # 2) Otherwise query ``biz.emails`` + ``ontology.people_excluded_objects``; NEVER
-            #    swallow InsufficientPrivilege / query errors into an empty exclusion set!
-            door_lookup: Optional[tuple[list[str], Any, Any]] = None
-            if rows:
-                handles = [str(r["handle"]) for r in rows if r.get("handle")]
-                if handles and doors is not None:
-                    held_door = doors.get(reader)
-                    if held_door is None and callable(getattr(doors, "decide_now", None)):
-                        held_door = doors.decide_now(reader)
-                    if held_door is not None and len(held_door) >= 3 and held_door[2]:
-                        door_lookup = (handles, held_door[1], held_door[2])
-                if handles and door_lookup is None:
-                    with _subtx():
-                        ex_rows = conn.execute(
-                            "SELECT e.handle FROM biz.emails e "
-                            "WHERE e.handle = ANY(%s) AND ("
-                            "  e.excluded IS TRUE OR EXISTS ("
-                            "    SELECT 1 FROM unnest(coalesce(e.object_ids, '{}')) o(id) "
-                            "    JOIN ontology.people_excluded_objects p ON p.object_id = o.id"
-                            "  )"
-                            ")",
-                            (handles,),
-                        ).fetchall()
-                    excluded_handles = {str(r[0]) for r in ex_rows or () if r and r[0]}
-        if door_lookup is not None:
-            door_handles, door_dsn, comms = door_lookup
-            from operating.ontology_tools_sql import scoped_read
-            from operating.page_reads import pool_for
-            from operating.pg import business_views as bv, sql_views
-            person_schema = sql_views.person_schema(bv.SCHEMA)
-
-            def _read_allowed(pconn: Any) -> set[str]:
-                found = pconn.execute(
-                    f"SELECT handle FROM {person_schema}.emails "
-                    "WHERE handle = ANY(%(handles)s)",
-                    {"handles": door_handles},
-                ).fetchall()
-                return {str(r[0]) for r in found or () if r and r[0]}
-
-            with pool_for(door_dsn).connection() as door_pg:
-                allowed_handles = scoped_read(
-                    door_pg, None, _read_allowed, 3.0,
-                    person=True, as_role=False, extra=comms, lock_ms=200,
-                )
-    except Exception:  # noqa: BLE001 - fail closed, fall back to gap_inbox if needed
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
+    except ValueError:
         return None
-    lines: list[dict[str, Any]] = []
-    for row in rows:
-        if row.get("rule") and row.get("rule") != "needs_my_reply" and row.get("kind") != "reply_owed":
-            continue
-        handle = str(row.get("handle") or "")
-        if allowed_handles is not None and (not handle or handle not in allowed_handles):
-            continue
-        if handle and handle in excluded_handles:
-            continue
-        since = row.get("since")
-        days = max(0, (ref_today - since.date()).days) if since is not None else 0
-        why_clean = clean_text(row["why"], strip_email_noise=True)
-        sender, parsed_subject = _extract_reply_sender_subject(why_clean)
-        if (
-            sender
-            and "@" in sender
-            and people_guard is not None
-            and not getattr(people_guard, "unavailable", None)
-        ):
-            try:
-                inner = getattr(people_guard, "_guard", people_guard)
-                decides = getattr(inner, "decides", None)
-                domains_fn = getattr(people_guard, "known_domains", None)
-                has_dir = bool(callable(domains_fn) and domains_fn()) or bool(
-                    callable(decides) and decides(sender)
-                )
-                if has_dir and people_guard.is_excluded(sender):
-                    continue
-            except Exception:  # noqa: BLE001
-                continue
-        subject_clean = clean_subject(parsed_subject, fallback="") if parsed_subject else None
-        if (
-            days > pg_alerts.REPLY_DAYS
-            or pg_alerts.is_automated_reply_alert(why_clean, sender=sender, subject=parsed_subject)
-            or _is_reply_noise(why_clean, sender=sender, subject=parsed_subject)
-        ):
-            continue
-        # Replace a raw staff email address at the start of the summary with their display name
-        # while keeping the exact email address in draft.to.
-        summary_text = why_clean
-        if sender and "@" in sender:
-            display_name = staff_names.get(sender.strip().lower())
-            if display_name and why_clean.lower().startswith(sender.strip().lower() + " wrote "):
-                summary_text = display_name + why_clean[len(sender.strip()):]
-        draft_subject = (
-            subject_clean if subject_clean and subject_clean.lower().startswith("re:")
-            else (f"Re: {subject_clean}" if subject_clean else "Re: Needs your reply")
-        )
-        lines.append({
-            "id": f"pg:{row['rule']}:{row['handle']}",
-            "kind": row["kind"],
-            "summary": summary_text,
-            "channel": "mail",
-            "sent": since.isoformat() if since is not None else None,
-            "subject": subject_clean,
-            "days": days,
-            "records_named": {},
-            "customer_tier": None,
-            "chases": 0,
-            "rank": [0, 0, 0, min(days, 99)],
-            "new_inquiry": False,
-            "object_id": row["handle"],
-            "citations": [row["handle"]],
-            "draft": {
-                "channel": "email", "status": "draft_not_sent", "sent": False,
-                "to": [{"address": sender}] if sender and "@" in sender else [],
-                "subject": draft_subject, "body": "",
-            },
-        })
-    return {
-        "as_of": ref_today.isoformat(), "total": len(lines),
-        "lines": lines, "sent": 0, "writes": 0,
-    }
-
-
-def replies_of(view: Any, today: Optional[date] = None, *, pg: Any = None,
-               reader: Any = None) -> Optional[dict[str, Any]]:
-    """The reader's "needs my reply" list: reads live Postgres ``biz.alerts``
-    (``rule = 'needs_my_reply'``, ``state = 'open'``) when Postgres and ``reader`` are
-    available, falling back to ``view.gap_inbox(...)`` only when Postgres is unavailable."""
-    if pg is not None and reader is not None:
-        live = _pg_replies_from_pool(pg, reader, view, today=today)
-        if live is not None:
-            return live
-    from operating import inbox_triage as it
-    found = view.gap_inbox(kinds=list(it.TRIAGE_KINDS), limit=bf_max())
-    if not isinstance(found, Mapping) or found.get("status") != "read":
-        return None
-    return it.triage(found.get("gaps") or (), today or date.today())
 
 
 def label_changes_of(view: Any, object_id: str) -> Optional[dict[str, Any]]:
@@ -1465,34 +818,57 @@ class BriefsMixin:
                     return card
         return None
 
-    def _pg_replies_fast(self, reader: Reader) -> Optional[dict[str, Any]]:
-        """Read open reply-owed alerts directly from Postgres using the pre-decided door
-        grant without queuing behind slow reads on ``self.reads``."""
-        if not getattr(self, "pg_dsn", None) or not callable(getattr(self, "pg", None)):
+    def _judged_replies(self, reader: Reader) -> Optional[dict[str, Any]]:
+        """The reader's "needs my reply" list from the model's judgement: every message the
+        per-person Autopilot pass chose work for (``needs_you``'s events: the reader's own
+        directory ids and the role pools open to them), in the model's order, its title and
+        reason as the line. The ``needs_my_reply`` rule is retired (12-09); nothing here
+        reads a subject or a sender's shape to decide anything. None: the judgement could
+        not be read now (said, never an empty list)."""
+        from operating import needs_judgement as nj
+        from .needs_you import _events
+        try:
+            got, part, answered = _events(self, reader)
+        except Exception as exc:  # noqa: BLE001 - said as not read, never as none
+            LOG.warning("replies: the judgement could not be read: %s", type(exc).__name__)
             return None
-        resolved = self._upcoming_fast_grant(reader)
-        if resolved is None:
+        if part.status in ("failed",):
+            return None
+        if not got and part.status != "ok":
+            # nothing judged or read for them (the Autopilot queue not run, an item unreadable):
+            # said as not read, never "no replies owed"
             return None
         today = self.today() if getattr(self, "today", None) else date.today()
-        return _pg_replies_from_pool(
-            self.pg, reader, None, today=today,
-            extra_identities=self._my_oids(reader),
-            grant_override=resolved,
-            doors=getattr(self, "doors", None),
-        )
+        lines: list[dict[str, Any]] = []
+        for n in nj.order(got):
+            if n.source != "message" or n.key in answered:
+                continue
+            at = _as_day(n.at)
+            days = max(0, (today - at).days) if at else 0
+            sender = n.sender if "@" in (n.sender or "") else ""
+            lines.append({
+                "id": f"need:{n.event_id or n.key}", "kind": n.capability or "message",
+                "summary": clean_text(": ".join(x for x in (n.title, " ".join(n.why)) if x),
+                                      strip_email_noise=True),
+                "channel": "teams" if n.channel.lower() == "teams" else "mail",
+                "sent": n.at or None, "subject": None, "days": days, "records_named": {},
+                "customer_tier": None, "chases": 0,
+                "rank": [nj.WHEN_WORDS.index(n.when) if n.when in nj.WHEN_WORDS
+                         else len(nj.WHEN_WORDS), 0, 0, min(days, 99)],
+                "new_inquiry": False, "object_id": n.object_id or None,
+                "citations": list(n.records),
+                "draft": {"channel": "email", "status": "draft_not_sent", "sent": False,
+                          "to": [{"address": sender}] if sender else [],
+                          "subject": "", "body": ""},
+            })
+        return {"as_of": today.isoformat(), "total": len(lines), "lines": lines,
+                "sent": 0, "writes": 0}
 
     def reply_triage(self, reader: Reader) -> m.ReplyTriage:
-        raw = self._pg_replies_fast(reader)
-        if raw is None:
-            raw = self._brief_run(
-                reader,
-                lambda view: self._pg_replies(reader, view) or replies_of(view),
-                priority=ENRICH_PRIORITY,
-            )
+        raw = self._judged_replies(reader)
         if raw is None:
             raise alerts_not_read()
-        lines = raw["lines"] = self._owed_lines(reader, raw["lines"])
-        raw["total"] = len(lines)
+        lines = raw["lines"]
         self._with_drafts(reader, lines)
         for line in lines:
             card = reply_card(line)
@@ -1500,50 +876,6 @@ class BriefsMixin:
                 line["card_id"] = card["id"]
                 line["offers"] = ca.offers(card)
         return m.ReplyTriage(**{k: v for k, v in raw.items() if k != "schema"})
-
-    def _pg_replies(self, reader: Reader, view: Any) -> Optional[dict[str, Any]]:
-        """Read open ``reply_owed`` (``needs_my_reply``) alerts from ``biz.alerts`` when
-        Postgres is configured, strictly fail-closed on ``view.access.grant()``, comms
-        units, people exclusion, and own mailboxes."""
-        if not getattr(self, "pg_dsn", None) or not callable(getattr(self, "pg", None)):
-            return None
-        today = self.today() if getattr(self, "today", None) else date.today()
-        return _pg_replies_from_pool(
-            self.pg, reader, view, today=today, extra_identities=self._my_oids(reader),
-            doors=getattr(self, "doors", None),
-        )
-
-    def _owed_lines(self, reader: Reader, lines: list[dict[str, Any]]
-                    ) -> list[dict[str, Any]]:
-        """The lines whose message the triage model did not read as owed nothing (fyi,
-        automated, notice: ``operating.autopilot_triage``, kept for the reader's own
-        mailboxes in the autopilot queue); a message with no reading stays. Stale (>14 days),
-        calendar auto-responses, and automated Microsoft / Teams / Planner / system
-        notifications are always dropped."""
-        from operating import autopilot_triage as at
-        from operating.pg import alerts as pg_alerts
-        lines = [
-            x for x in lines
-            if int(x.get("days") or 0) <= pg_alerts.REPLY_DAYS
-            and not pg_alerts.is_automated_reply_alert(
-                x.get("summary") or "",
-                sender=x.get("sender") or "",
-                subject=x.get("subject") or "",
-            )
-            and not _is_reply_noise(
-                x.get("summary") or "",
-                sender=x.get("sender") or "",
-                subject=x.get("subject") or "",
-            )
-        ]
-        state = getattr(self, "state_dir", None)
-        if not state or not lines:
-            return lines
-        kinds = at.readings(Path(state) / "autopilot" / "autopilot.sqlite",
-                            sorted(self._my_oids(reader)),
-                            [str(x.get("object_id") or "") for x in lines])
-        return [x for x in lines if kinds.get(str(x.get("object_id") or ""), "reply")
-                == "reply"]
 
     def _with_drafts(self, reader: Reader, lines: list[dict[str, Any]]) -> None:
         """The model's drafts the background job kept for these lines (``reply_drafts``), in
@@ -1554,12 +886,7 @@ class BriefsMixin:
 
     def reply_card_of(self, reader: Reader, card_id: str) -> Optional[dict[str, Any]]:
         """The reply card ``card_id`` rebuilt from this reader's own list (None: gone)."""
-        raw = self._pg_replies_fast(reader)
-        if raw is None:
-            raw = self._brief_run(
-                reader,
-                lambda view: self._pg_replies(reader, view) or replies_of(view),
-            )
+        raw = self._judged_replies(reader)
         lines = (raw or {}).get("lines") or []
         # the same kept model draft the list shows: the send dialog sends what the person
         # read on the line, never the holding body
@@ -1781,344 +1108,10 @@ class BriefsMixin:
     def _brief_run(self, reader: Reader, job: Any, *, priority: int = 0,
                    timeout: Optional[float] = BRIEF_TIMEOUT_SECONDS, long: bool = False) -> Any:
         # an old-engine enrichment read (``ENRICH_PRIORITY``) is a long read; ``timeout``
-        # None: no time limit (the weekly review, whole whatever it takes)
+        # None: no time limit
         return self.reads.run(reader, job, timeout=timeout,  # type: ignore
                               priority=priority, long=long or priority >= ENRICH_PRIORITY)
 
-    def _partial_meeting_brief_from_pg(
-        self, reader: Reader, object_type: str, object_id: str
-    ) -> Optional[dict[str, Any]]:
-        """Best-effort fast partial brief built strictly through the reader's Postgres door
-        (``biz_person.meetings`` / ``biz_person.emails``) when full prep timed out."""
-        doors = getattr(self, "doors", None)
-        if doors is None:
-            return None
-        held = doors.get(reader)
-        if held is None and callable(getattr(doors, "decide_now", None)):
-            held = doors.decide_now(reader)
-        if held is None or len(held) < 3 or not held[2]:
-            return None
-        door_obj, dsn, comms = held[0], held[1], held[2]
-        from operating import meeting_brief_door as mbd
-        from operating.ontology_tools_sql import Door, scoped_read
-        from operating.page_reads import pool_for
-        from operating.pg import business_views as bv, sql_views
-        person_schema = sql_views.person_schema(bv.SCHEMA)
-        today = self.today() if getattr(self, "today", None) else date.today()
-        try:
-            with pool_for(dsn).connection() as pg:
-                handle = mbd._resolve_subject_handle(pg, object_type, object_id, bv.SCHEMA)
-                if not handle:
-                    return None
-                if object_type in br.MEETING_TYPES:
-                    def _read_min(conn: Any) -> Optional[dict[str, Any]]:
-                        mrow = conn.execute(
-                            f"SELECT subject, start_at, organizer, attendees, handle "
-                            f"FROM {person_schema}.meetings WHERE handle = %s LIMIT 1",
-                            (handle,),
-                        ).fetchone()
-                        if mrow is None and handle.startswith("calendar-event://"):
-                            pfx = mbd._calendar_event_handle_prefix(handle)
-                            if pfx:
-                                mrow = conn.execute(
-                                    f"SELECT subject, start_at, organizer, attendees, handle "
-                                    f"FROM {person_schema}.meetings "
-                                    f"WHERE handle >= %s AND handle < %s ORDER BY handle DESC LIMIT 1",
-                                    (pfx, mbd._prefix_upper(pfx)),
-                                ).fetchone()
-                        if mrow is None:
-                            return None
-                        return {
-                            "title": mrow[0] or "Meeting",
-                            "when": mrow[1].isoformat(timespec="seconds") if hasattr(mrow[1], "isoformat") else (str(mrow[1]) if mrow[1] else None),
-                            "organizer": mrow[2], "attendees": list(mrow[3] or ()), "handle": mrow[4],
-                        }
-                    info = scoped_read(pg, None, _read_min, 2.5, person=True, as_role=False, extra=comms, lock_ms=200)
-                else:
-                    tbl = "customers" if object_type == "Customer" else "suppliers"
-                    def _read_party(conn: Any) -> Optional[dict[str, Any]]:
-                        prow = conn.execute(f"SELECT name FROM {tbl} WHERE handle = %s LIMIT 1", (handle,)).fetchone()
-                        return {"title": (prow[0] if prow and prow[0] else object_type), "when": None, "handle": handle}
-                    info = scoped_read(pg, Door(door_obj.grant), _read_party, 2.5, person=True, as_role=True, lock_ms=200)
-                if info is None:
-                    return None
-        except Exception:  # noqa: BLE001
-            return None
-        is_party = object_type in br.PARTY_TYPES
-        title = str(info.get("title") or ("Account prep" if is_party else "Meeting prep"))
-        return {
-            "kind": "meeting", "title": title,
-            "subject": {"object_id": object_id, "type": object_type, "label": title},
-            "subject_sources": [info["handle"]] if info.get("handle") else [],
-            "when": info.get("when"), "as_of": today.isoformat(),
-            "parties": [], "possible_parties": [],
-            "sections": [{
-                "key": "notes", "title": "Account context" if is_party else "Meeting context",
-                "state": "partial",
-                "note": (
-                    "Full brief timed out while loading linked records; showing basic account details."
-                    if is_party else
-                    "Full brief timed out while loading linked records; showing the calendar event details."
-                ),
-                "rows": [], "more": 0, "figures": [],
-            }],
-            "gaps": [],
-            "basis": (
-                "Partial brief from account records (full cross-system prep timed out)."
-                if is_party else
-                "Partial brief from calendar records (full cross-system prep timed out)."
-            ),
-        }
-
-    def meeting_brief(self, reader: Reader, object_type: str, object_id: str) -> m.Brief:
-        """The brief, built fast through the reader's Postgres door (``operating.
-        meeting_brief_door``) when available; else drawn from the one prepared ahead or built
-        via a bounded primitives fallback (<= 8s). The person's own notes about the meeting
-        and its parties are added to the draw."""
-        from operating import meeting_brief_door as mbd
-        from . import meeting_briefs as mb
-        if object_type not in br.MEETING_TYPES + br.PARTY_TYPES \
-                or br.type_of(object_id) != object_type:
-            raise UserFacing("not_found", "A brief is prepared for a calendar event, a "
-                             "meeting, a customer or a supplier.", 404)
-        if getattr(self, "doors", None) is not None:
-            try:
-                raw = mbd.build_for_reader(self, reader, object_id)
-            except br.BriefRefused:
-                raise UserFacing("not_found", "That record is not one you can open.", 404)
-            except mbd.DoorUnavailable:
-                raw = None
-            if raw is not None:
-                held = self._door_held_markings(reader)
-                raw = with_carried_items(raw, held, reader, getattr(self, "state_dir", None))
-                return enrich_brief_links(self._with_notes(reader, brief_model(raw)), self, reader)
-        store = self._meeting_store()
-        try:
-            raw = self._brief_run(reader, lambda view: meeting_brief_of(
-                view, object_id, reader, getattr(self, "state_dir", None), store=store,
-                reader=reader.key), timeout=8.0, long=True)
-        except br.BriefRefused:
-            raw = None
-        except (TimeoutError, UserFacing):
-            raw = self._partial_meeting_brief_from_pg(reader, object_type, object_id)
-            if raw is None:
-                raise UserFacing(
-                    "timeout",
-                    "Meeting prep took too long to gather linked records; try again in a moment.",
-                    504,
-                )
-        if raw is None:
-            raise UserFacing("not_found", "That record is not one you can open.", 404)
-        if raw.get("kept") and raw.get("kept_age", 0) > mb.REFRESH_AFTER:
-            self._prepare_ahead(reader, [object_id], refresh=True)
-        return enrich_brief_links(self._with_notes(reader, brief_model(raw)), self, reader)
-
-    def _door_held_markings(self, reader: Reader) -> frozenset[str]:
-        doors = getattr(self, "doors", None)
-        if doors is None:
-            return frozenset()
-        held = doors.get(reader)
-        if held is None and callable(getattr(doors, "decide_now", None)):
-            held = doors.decide_now(reader)
-        if held is None:
-            return frozenset()
-        return frozenset(getattr(getattr(held[0], "grant", None), "held", ()) or ())
-
-    def _meeting_store(self) -> Any:
-        from . import meeting_briefs as mb
-        data_dir = getattr(self, "data_dir", None)
-        return mb.MeetingBriefStore(Path(data_dir) / mb.DIR) if data_dir is not None else None
-
-    def _with_notes(self, reader: Reader, brief: m.Brief) -> m.Brief:
-        """``brief`` with the reader's own notes about it (``your_notes``, first section)."""
-        from . import meeting_briefs as mb
-        store = getattr(self, "memory", None)
-        ids = {r.object_id for r in [brief.subject, *brief.parties] if r is not None}
-        if store is None or not ids:
-            return brief
-        try:
-            items = store.items(reader, limit=None, about=sorted(ids))
-        except Exception:  # noqa: BLE001 - said in the section, never an empty one
-            import logging
-            logging.getLogger("operator_api").warning("brief notes unreadable", exc_info=True)
-            section = m.BriefSection(key="your_notes", title="Your notes", state="unread",
-                                     note="Your notes could not be read just now.")
-            return brief.model_copy(update={"sections": [section, *brief.sections]})
-        raw = mb.notes_section(items, ids)
-        section = m.BriefSection(
-            key=raw["key"], title=raw["title"], state=raw["state"], note=raw["note"],
-            rows=[m.BriefRow(**r) for r in raw["rows"]])
-        return brief.model_copy(update={"sections": [section, *brief.sections]})
-
-    def _prepare_ahead(self, reader: Reader, object_ids: list[str], *,
-                       refresh: bool = False) -> None:
-        """Build and keep these briefs for ``reader`` on a single bounded background worker,
-        deduplicated per (reader, object_id), with a finite timeout so old-engine link walks
-        never saturate the live read workers or balloon API memory."""
-        from concurrent.futures import ThreadPoolExecutor
-        import logging
-        log = logging.getLogger("operator_api")
-        store = self._meeting_store()
-        if store is None or not object_ids:
-            return
-        lock = self.__dict__.get("_brief_ahead_lock")
-        if lock is None:
-            lock = threading.Lock()
-            self.__dict__["_brief_ahead_lock"] = lock
-        inflight = self.__dict__.setdefault("_brief_ahead_inflight", set())
-        pool = self.__dict__.get("_brief_ahead_pool")
-        if pool is None:
-            pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="brief-ahead")
-            self.__dict__["_brief_ahead_pool"] = pool
-
-        todo: list[str] = []
-        with lock:
-            for oid in dict.fromkeys(object_ids):
-                slot = (reader.key, oid)
-                if slot not in inflight:
-                    inflight.add(slot)
-                    todo.append(oid)
-        if not todo:
-            return
-
-        def run() -> None:
-            for oid in todo:
-                slot = (reader.key, oid)
-                try:
-                    self._brief_run(reader, lambda view, oid=oid: meeting_brief_of(
-                        view, oid, None, None, store=store, reader=reader.key,
-                        refresh=refresh), timeout=45.0, priority=ENRICH_PRIORITY, long=True)
-                except Exception as error:  # noqa: BLE001 - built on open instead
-                    log.info("meeting brief not prepared ahead: %s", type(error).__name__)
-                finally:
-                    with lock:
-                        inflight.discard(slot)
-        try:
-            pool.submit(run)
-        except RuntimeError:
-            with lock:
-                for oid in todo:
-                    inflight.discard((reader.key, oid))
-
-    def _weekly_archive(self) -> Any:
-        data_dir = getattr(self, "data_dir", None)
-        return br.WeeklyArchive(data_dir / WEEKLY_FILE) if data_dir is not None else None
-
-    def _weekly_ahead(self, reader: Reader) -> Any:
-        """Last week's review for ``reader`` as ``/api/brief/weekly`` reads it, kept in the
-        archive (read whole once, served from there after); nothing when no archive."""
-        archive = self._weekly_archive()
-
-        def job(view: Any) -> None:
-            if archive is None:
-                return
-            from . import weekly_cache
-            weekly_cache.mark_began(self, reader.key, None)
-            try:
-                weekly_review_of(view, None, archive=archive, reader=reader.key,
-                                 built=self._weekly_took)
-            except Exception as error:  # noqa: BLE001 - read when opened instead
-                import logging
-                import traceback
-                where = traceback.extract_tb(error.__traceback__)[-1]
-                logging.getLogger("operator_api.warm").info(
-                    "weekly review not read ahead: %s at %s:%s", type(error).__name__,
-                    Path(where.filename).name, where.lineno)
-            finally:
-                weekly_cache.clear_began(self, reader.key, None)
-        return job
-
-    def _weekly_times(self) -> Any:
-        data_dir = getattr(self, "data_dir", None)
-        return data_dir / WEEKLY_TIMES_FILE if data_dir is not None else None
-
-    def _weekly_seconds(self) -> Optional[float]:
-        """The usual time one reader's week took to build here (the median of the last
-        ``WEEKLY_TIMES_KEPT`` builds, kept in ``WEEKLY_TIMES_FILE``); None before any."""
-        import json
-        import statistics
-        path = self._weekly_times()
-        try:
-            seen = [float(x) for x in json.loads(path.read_text())] if path else []
-        except (OSError, ValueError, TypeError):
-            return None   # none measured yet (or unreadable): no estimate is given
-        return statistics.median(seen) if seen else None
-
-    def _weekly_took(self, seconds: float) -> None:
-        import json
-        import logging
-        path = self._weekly_times()
-        if path is None:
-            return
-        try:
-            try:
-                seen = [float(x) for x in json.loads(path.read_text())]
-            except (OSError, ValueError, TypeError):
-                seen = []
-            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps((seen + [round(seconds, 1)])[-WEEKLY_TIMES_KEPT:]))
-            os.replace(tmp, path)
-        except OSError as error:
-            logging.getLogger("operator_api").warning(
-                "weekly review build time not kept: %s", type(error).__name__)
-
-    def weekly_reading(self, reader: Reader, week: Optional[date] = None) -> m.Brief:
-        """The weekly review as shown while its first build goes on (nothing of the
-        reader's data in it): ``reading`` and, anchored to when this build started,
-        about when it will be ready."""
-        from datetime import datetime, timezone
-        from . import weekly_cache
-        now = datetime.now(timezone.utc)
-        ready = weekly_cache.anchored_ready_about(
-            self, reader.key, week, self._weekly_seconds(), now=now,
-        )
-        return m.Brief(kind="weekly", title="Weekly review", as_of=now.isoformat(timespec="seconds"),
-                       sections=[], basis="This review is being built from every record you may "
-                       "read; nothing is left out, so the first one takes a few minutes.",
-                       reading=True, ready_about=ready)
-
-    def weekly_review(self, reader: Reader, week: Optional[date], *,
-                      ahead: bool = False) -> m.Brief:
-        """``ahead``: the warm-up's screen read (the same read, whole, kept in the archive).
-        Finished weeks stored under the same ACL serve immediately via the fast worker
-        (stale-while-revalidate when only the archive format version bumped)."""
-        from . import weekly_cache
-        archive = self._weekly_archive()
-        today = date.today()
-        start = br.week_of(week) if week else br.week_of(today) - timedelta(days=7)
-        if start > today:
-            raise UserFacing("invalid_request", "That week has not started yet.", 422)
-        if not ahead and archive is not None and start + timedelta(days=7) <= today:
-            hit = weekly_cache.fast_archive_hit(
-                self, reader, start, archive,
-                held_fn=_held, grant_fn=_grant_key, decide_fn=_decide,
-            )
-            if hit is not None:
-                state, raw = hit
-                weekly_cache.clear_began(self, reader.key, week)
-                model = brief_model(raw)
-                if state == "stale":
-                    weekly_cache.refresh_archive_bg(
-                        self, reader, week, start, archive,
-                        build_fn=lambda view: weekly_review_of(
-                            view, week, archive=archive, reader=reader.key,
-                            built=self._weekly_took,
-                            alerts_cache=getattr(self, "page_cache", None)),
-                    )
-                    model = model.model_copy(update={"stale_since": raw.get("stored_at")})
-                return enrich_brief_links(late_from_home(model, lambda: self.late_list(reader, limit=LATE_ROWS)), self, reader)
-        weekly_cache.mark_began(self, reader.key, week)
-        try:
-            raw = self.weekly_run(reader, lambda view: weekly_review_of(
-                view, week, archive=archive, reader=reader.key, built=self._weekly_took,
-                alerts_cache=getattr(self, "page_cache", None)))
-        except br.BriefRefused:
-            raise UserFacing("invalid_request", "That week has not started yet.", 422)
-        finally:
-            weekly_cache.clear_began(self, reader.key, week)
-        if raw is None:
-            raise UserFacing("not_found", "The weekly review needs a signed-in reader.", 404)
-        return enrich_brief_links(late_from_home(brief_model(raw), lambda: self.late_list(reader, limit=LATE_ROWS)), self, reader)
 
     def labour(self, reader: Reader, weeks: Optional[int] = None) -> m.LabourPage:
         """Department and week labour hours (``operating.labour_hours``): only for a reader

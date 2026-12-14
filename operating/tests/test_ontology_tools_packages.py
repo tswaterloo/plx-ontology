@@ -295,7 +295,7 @@ class PackageToolsExecutionTests(unittest.TestCase):
                 # the open_orders measure's count and the buckets it leaves out (count_columns)
                 return (
                     ["customer_handle", "value_currency", "open", "open__copy_of_record",
-                     "open__order_entry_forms", "open__not_live", "open_value"],
+                     "open__order_entry_forms", "open__nothing_outstanding", "open_value"],
                     [(c_h, "CAD", 1, 0, 2, 4, Decimal("3200.00"))],
                 )
             if "FROM sales_orders" in sql:
@@ -346,8 +346,8 @@ class PackageToolsExecutionTests(unittest.TestCase):
         said = cust["open_sales_orders"]["counted_as"]["count"]
         self.assertEqual(said["measure"], "open_orders")
         self.assertEqual({x["parameter"]: x["count"] for x in said["left_out"]},
-                         {"copy_of_record": 0, "order_entry_forms": 2, "not_live": 4,
-                          "test_records": 0, "bc_pilot": 0})
+                         {"copy_of_record": 0, "order_entry_forms": 2, "nothing_outstanding": 4,
+                          "test_records": 0})
         lc = cust["last_contact"]
         self.assertEqual(lc["most_recent_date"], "2026-11-29")
         self.assertEqual(lc["most_recent_channel"], "teams")

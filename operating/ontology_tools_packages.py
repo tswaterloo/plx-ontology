@@ -34,7 +34,7 @@ from operating import measures as _ms
 from operating import open_refs
 from operating.ontology_tools_identity import ToolError
 from operating.po_pilot import bc_pilot_po_sql, pilot_column_sql as _rec_pilot
-from operating.pg import business_views as bv, row_reads, stock_reads
+from operating.pg import business_views as bv, copies_sql as _copies, row_reads, stock_reads
 
 # a BC pilot purchase order, by the one record class (``po_pilot``): every pilot flag, count
 # and filter of the purchase order reads below is this expression, never the raw column
@@ -1355,13 +1355,13 @@ class PackageTools:
                 "SELECT po_number, portal_po_number, supplier_po_number, supplier, vendor_number, order_date, "
                 "requested_date, promised_date, status, status_reason, copy_statuses, "
                 "receipt_note, supplier_date_note, verdict, verdict_reason, days_late, "
-                "total, total_currency, total_basis, lines_total, lines_total_currency, "
+                "total, total_currency, lines_total, lines_total_currency, "
                 f"purchaser, line_count, as_of, {_PILOT} AS pilot, supplier_handle, source_systems, "
                 f"handle, withheld FROM purchase_orders{where_sql} {order_sql}",
                 "SELECT po_number, supplier_po_number, supplier, vendor_number, order_date, "
                 "requested_date, promised_date, status, status_reason, copy_statuses, "
                 "receipt_note, supplier_date_note, verdict, verdict_reason, days_late, "
-                "total, total_currency, total_basis, lines_total, lines_total_currency, "
+                "total, total_currency, lines_total, lines_total_currency, "
                 f"purchaser, line_count, as_of, {_PILOT} AS pilot, supplier_handle, source_systems, "
                 f"handle, withheld FROM purchase_orders{legacy_where_sql} {order_sql}",
                 params,
@@ -2211,7 +2211,7 @@ class PackageTools:
             "SELECT name, customer_code, chain, currency, email, phone, contact_person, "
             "salesperson, credit_limit, credit_limit_currency, blocked, party_handles, "
             "source_systems, handle, withheld FROM customers "
-            "WHERE handle = ANY(%(ex)s) OR customer_code = ANY(%(ex)s) "
+            "WHERE handle = ANY(%(ex)s) OR " + _copies.one_of_any("customer_code", "%(ex)s") + " "
             "OR name ILIKE ANY(%(pats)s) OR chain ILIKE ANY(%(pats)s) "
             "ORDER BY name",
             {"ex": exact, "pats": pats},
@@ -2277,7 +2277,7 @@ class PackageTools:
             "SELECT name, supplier_code, currency, status, blocked, supplier_type, "
             "incoterms, lead_time_days, email, phone, party_handles, source_systems, "
             "handle, withheld FROM suppliers "
-            "WHERE handle = ANY(%(ex)s) OR supplier_code = ANY(%(ex)s) "
+            "WHERE handle = ANY(%(ex)s) OR " + _copies.one_of_any("supplier_code", "%(ex)s") + " "
             "OR name ILIKE ANY(%(pats)s) "
             "ORDER BY name",
             {"ex": exact, "pats": pats},

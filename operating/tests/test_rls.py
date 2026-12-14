@@ -84,8 +84,11 @@ class RlsTests(unittest.TestCase):
                 conn.execute(f"CREATE ROLE {role} NOLOGIN NOINHERIT")
             conn.execute(SCHEMA)
             conn.execute(f"GRANT USAGE ON SCHEMA biz, ontology, search TO {APP}, {OTHER}")
+            # OTHER gets its SELECT only inside a test, after ``enable`` (``grant_other``):
+            # ``enable`` refuses while a role no policy admits may read a covered table
+            # (``rls.blind_readers``, e0aa53e99f)
             conn.execute(f"GRANT SELECT ON ALL TABLES IN SCHEMA biz, ontology, search "
-                         f"TO {APP}, {OTHER}")
+                         f"TO {APP}")
 
     @classmethod
     def tearDownClass(cls) -> None:
@@ -117,6 +120,16 @@ class RlsTests(unittest.TestCase):
         self.addCleanup(self.admin.close)
         rls.enable(self.admin)
         self.addCleanup(rls.disable, self.admin)
+        # whatever a test granted OTHER goes before the next test's ``enable``
+        self.addCleanup(self.admin.execute, "REVOKE ALL ON ALL TABLES IN SCHEMA biz, "
+                        f"ontology, search FROM {OTHER}")
+
+    def grant_other(self) -> None:
+        """OTHER may SELECT every table, in neither policy: what ``enable`` refuses to start
+        with, so granted after it (a grant made later); ``status`` names it a problem
+        while RLS is on, and RLS shows it no row."""
+        self.admin.execute("GRANT SELECT ON ALL TABLES IN SCHEMA biz, ontology, search "
+                           f"TO {OTHER}")
 
     def connect(self, role: str = APP, switch: str | None = None):
         pg = pg_testdb.psycopg.connect(self.su)
@@ -181,6 +194,9 @@ class RlsTests(unittest.TestCase):
             "EXPLAIN SELECT * FROM biz.comm_text WHERE tsv @@ 'invoice'::tsquery"))
         self.assertNotIn("EXISTS", plan)
         app.rollback()
+        self.grant_other()
+        self.assertTrue(any(OTHER in p and "no policy admits" in p
+                            for p in self.rls.status(self.admin)["problems"]))
         other = self.connect(OTHER)   # in neither role: RLS denies by default
         self.assertEqual(other.execute("SELECT count(*) FROM biz.emails").fetchone()[0], 0)
         self.assertEqual(self.rls.full_lacking(self.admin, (APP, OTHER)), [OTHER])
@@ -377,7 +393,7 @@ class RlsTests(unittest.TestCase):
             a.execute("ALTER TABLE biz.emails_next RENAME TO emails")
             a.execute("DROP TABLE biz.emails_old")   # no policy holds the old table
             swap_dependents.restore(a, leaning)
-            a.execute(f"GRANT SELECT ON biz.emails TO {APP}, {OTHER}")
+            a.execute(f"GRANT SELECT ON biz.emails TO {APP}")
             # the guarded view made again over the new table, granted to the API's role
             a.execute("CREATE SCHEMA IF NOT EXISTS biz_sql")
             a.execute(f"GRANT USAGE ON SCHEMA biz_sql TO {APP}")
@@ -416,6 +432,7 @@ class RlsTests(unittest.TestCase):
         self.assertFalse(any(v["rls"] for v in st["tables"].values()))
         with self.admin.transaction():
             self.assertFalse(self.rls.follow(self.admin, "biz", "emails"))
+        self.grant_other()
         other = self.connect(OTHER)
         self.assertEqual(other.execute("SELECT count(*) FROM biz.emails").fetchone()[0], 3)
 

@@ -1,0 +1,49 @@
+# The crypto service v2 (operating/crypto_service). Not installed by any deploy step: a person
+# installs it (code and key-policy changes to this service need a named human approval).
+# Interim provider: the KEKs are systemd credentials readable only by root and, through
+# LoadCredential, by this unit's own user (residual: root on the host can read them).
+[Unit]
+Description=PLX crypto service (the only holder of unwrapped data keys)
+After=network-online.target postgresql.service
+
+[Service]
+Type=simple
+User=plx-crypto
+Group=plx-crypto
+ExecStart=/data/venv/bin/python3 -m operating.crypto_service.server --config /etc/plx/crypto-service.json
+WorkingDirectory=/opt/plx/current
+Environment=PYTHONDONTWRITEBYTECODE=1
+LoadCredential=kek-K1:/etc/plx/credentials/crypto/kek-K1
+LoadCredential=kek-K2:/etc/plx/credentials/crypto/kek-K2
+LoadCredential=capture-x25519:/etc/plx/credentials/crypto/capture-x25519
+StateDirectory=plx-crypto
+StateDirectoryMode=0700
+RuntimeDirectory=plx-crypto
+RuntimeDirectoryMode=0750
+# no core dumps, nothing swapped, no new privileges, no shell, no programs
+LimitCORE=0
+LimitMEMLOCK=infinity
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources execve execveat fork vfork
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# outbound: the KMS/STS VPC endpoint only (fill in its addresses when the keys exist);
+# the interim provider needs none
+IPAddressDeny=any
+#IPAddressAllow=<kms vpc endpoint addresses>
+CapabilityBoundingSet=
+AmbientCapabilities=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

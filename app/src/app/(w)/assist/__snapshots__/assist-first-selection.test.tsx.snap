@@ -1,0 +1,27 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`Assist opens on the same row, in the same order > each other list opens on its first row 1`] = `
+{
+  "rows": [],
+  "selected": -1,
+  "tab": "waiting",
+}
+`;
+
+exports[`Assist opens on the same row, in the same order > each other list opens on its first row 2`] = `
+{
+  "rows": [
+    "PO100404 runningWorkingStartingPO1004042w ago",
+  ],
+  "selected": 0,
+  "tab": "working",
+}
+`;
+
+exports[`Assist opens on the same row, in the same order > each other list opens on its first row 3`] = `
+{
+  "rows": [],
+  "selected": -1,
+  "tab": "done",
+}
+`;

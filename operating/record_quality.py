@@ -12,7 +12,7 @@ rule that applies to its type holds:
   is this record's alone: no row of another counterparty holds it (``record_identity.holders``);
 * ``counterparty``: an order or invoice names its customer or supplier; a party or item its name;
 * ``totals``: a header total that is missing or 0 while its lines are priced is computed from
-  the lines and said so (``total_basis``/``value_basis``); an invoice's subtotal equals its
+  the lines and said so (``value_basis``; a purchase order's header and lines are two statements, their difference one summary count); an invoice's subtotal equals its
   lines to the cent;
 * ``dates``: its first own day is stated (ordered, invoiced, scheduled, received);
 * ``links``: every document its page lists as the record's own (the newest
@@ -60,8 +60,10 @@ DOC_TYPES = ["Email", "Attachment", "SharePointFile"]
 # orders whose stated header and priced lines disagree (``Kind.differs``): the whole view's
 # count, said as ONE item beside the sample's score (``disagreement`` / ``line``), never one
 # failure per order. Real, non-draft orders; of = those with both sides stated.
-DIFFERS_SQL = ("SELECT count(*) FILTER (WHERE {c} IS TRUE), count(*) FILTER (WHERE {c} IS NOT "
-               "NULL) FROM biz.{view} WHERE record_class = 'real' AND status IS DISTINCT FROM "
+DIFFERS_SQL = ("SELECT count(*) FILTER (WHERE {h} IS NOT NULL AND {l} IS NOT NULL AND "
+               "({h}_currency IS DISTINCT FROM {l}_currency OR abs({h} - {l}) >= 0.01)), "
+               "count(*) FILTER (WHERE {h} IS NOT NULL AND {l} IS NOT NULL) "
+               "FROM biz.{view} WHERE record_class = 'real' AND status IS DISTINCT FROM "
                "'draft'")
 # the column is made by the view's rebuild: a deploy before it reads none (the check goes on)
 HAS_COLUMN_SQL = ("SELECT 1 FROM information_schema.columns WHERE table_schema = 'biz' AND "
@@ -123,6 +125,13 @@ def _totals(pg: Any, kind: str, row: Mapping[str, Any]) -> tuple[Optional[bool],
     if not n:
         return (header is not None, "no lines; header " + ("stated" if header is not None
                                                            else "missing"))
+    if spec.differs is not None:
+        # the header and its lines are two statements of the record: their difference is the
+        # view's one summary count (``DIFFERS_SQL``), never one failure per record
+        if header is None or lines is None or priced < n:
+            return None, f"header {header}, lines {lines} ({priced} of {n} priced): no comparison"
+        return (True, "consistent") if abs(header - lines) < CENT else (
+            None, f"header {header} beside its lines' {lines}: counted in the summary")
     if (header is None or header == 0) and lines not in (None, Decimal(0)):
         if priced < n:
             # a line with no trusted price (``line_total`` NULL: none stated, or a migrated line
@@ -225,8 +234,9 @@ def score(pg: Any, *, n: int = SAMPLE, seed: str, today: date,
             continue
         shown = {"noun": spec.noun, "count": None, "of": None, "share_pct": None}
         out["disagreements"][kind] = shown
-        if pg.execute(HAS_COLUMN_SQL, {"view": spec.view, "column": spec.differs}).fetchone():
-            count, of = pg.execute(DIFFERS_SQL.format(c=spec.differs, view=spec.view)).fetchone()
+        head, lines = spec.differs
+        if pg.execute(HAS_COLUMN_SQL, {"view": spec.view, "column": head}).fetchone():
+            count, of = pg.execute(DIFFERS_SQL.format(h=head, l=lines, view=spec.view)).fetchone()
             shown.update(count=int(count or 0), of=int(of or 0),
                          share_pct=round(100.0 * count / of, 1) if of else None)
     every = [k for k in out["kinds"].values() if k["n"]]

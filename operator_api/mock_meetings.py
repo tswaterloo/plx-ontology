@@ -1,9 +1,9 @@
 """The demo world's calendar (``--mock``): a synthetic store the real readers run over.
 
-``upcoming`` and ``brief`` call ``operating.briefs.upcoming_meetings`` and
-``operating.briefs.meeting_brief`` unchanged over ``DemoCalendar``, a fake of the primitives
-(``plx.find``, ``plx.object``, ``plx.around``) holding synthetic events, people, parties,
-orders and mail dated relative to now. ``weekly`` is a fixed synthetic week. SYNTHETIC names,
+``upcoming`` calls ``operating.briefs.upcoming_meetings`` unchanged over ``DemoCalendar``, a
+fake of the primitives (``plx.find``, ``plx.object``, ``plx.around``) holding synthetic
+events, people, parties, orders and mail dated relative to now. The weekly review and the
+prep briefs are Ask answers (``preset_answers``), not built here. SYNTHETIC names,
 addresses and numbers only; evidence label: isolated-fixture.
 """
 
@@ -293,126 +293,6 @@ def upcoming(now: datetime | None = None) -> list[dict[str, Any]]:
                             "sources": [{"handle": _h("MeetingTranscript:demo:" + key)}]}
                            for i in OPEN_ITEMS.get(key, ())]
     return _labelled(raw)
-
-
-def brief(object_id: str, now: datetime | None = None) -> dict[str, Any] | None:
-    """The demo prep brief through the real builder; None for a record the demo lacks."""
-    now = now or datetime.now(timezone.utc)
-    cal = DemoCalendar(now)
-    if object_id not in cal.objects or br.type_of(object_id) not in br.MEETING_TYPES + \
-            br.PARTY_TYPES:
-        return None
-    try:
-        raw = br.meeting_brief(cal, frozenset(), {"status": "read", "gaps": []}, object_id,
-                               now=now, declared=False, people=_Nobody())
-    except br.BriefRefused:
-        return None
-    key = object_id.rsplit(":", 1)[1].rsplit("-", 1)[0]
-    today = now.astimezone(ZoneInfo(BUSINESS_TZ)).date()
-    for section in raw["sections"]:
-        if section.get("key") == "notes" and OPEN_ITEMS.get(key):
-            section["rows"] = list(section.get("rows") or ()) + [
-                {"label": i["label"], "detail": i["detail"],
-                 "date": (today + timedelta(days=i["days"])).isoformat(), "who": None,
-                 "amount": None, "object_id": None,
-                 "sources": [{"handle": _h("MeetingTranscript:demo:" + key)}]}
-                for i in OPEN_ITEMS[key]]
-            section["state"] = "shown"
-            section["note"] = None
-    return _labelled(raw)
-
-
-def week_start(today: date) -> date:
-    return today - timedelta(days=today.weekday())
-
-
-def _fig(label: str, value: str | None, unit: str, previous: str | None = None,
-         currency: str | None = None, note: str | None = None, key: str = "") -> dict:
-    delta = None
-    if value is not None and previous is not None:
-        from decimal import Decimal
-        d = Decimal(value) - Decimal(previous)
-        delta = f"{'+' if d > 0 else ''}{d}"
-    return {"label": label, "value": value, "unit": unit, "previous": previous,
-            "delta": delta, "currency": currency, "note": note,
-            "sources": [{"handle": _h("Weekly:demo:" + (key or label))}]}
-
-
-def _alert(label: str, detail: str, day: date, oid: str | None = None) -> dict:
-    return {"label": label, "detail": detail, "date": day.isoformat(), "who": None,
-            "amount": None, "object_id": oid, "sources": [{"handle": _h(oid or "Alert:demo:" + label[:20])}]}
-
-
-def weekly(week: date | None = None, now: datetime | None = None) -> dict[str, Any]:
-    """A synthetic finished week in the weekly review's own shape and sections
-    (``operating.briefs``), as a reader without the finance marking reads it."""
-    now = now or datetime.now(timezone.utc)
-    today = now.astimezone(ZoneInfo(BUSINESS_TZ)).date()
-    start = week_start(week) if week else week_start(today) - timedelta(days=7)
-    d = lambda n: start + timedelta(days=n)  # noqa: E731
-    sec = lambda key, title, rows=(), figures=(), note=None, state=None: {  # noqa: E731
-        "key": key, "title": title, "state": state or ("shown" if rows or figures else "empty"),
-        "note": note, "rows": list(rows), "more": 0, "figures": list(figures)}
-    sections = [
-        sec("figures", "This week", figures=[
-            _fig("Orders booked", "23", "records", "19"),
-            _fig("Orders shipped", "17", "records", "21"),
-            _fig("Invoices issued", "15", "records", "18"),
-            _fig("Shipped on time", "82.4", "percent", "90.5",
-                 note="14 of 17 shipments by their order's required date"),
-            _fig("Shipped late", "3", "records", "2", note="shipped after their order's "
-                 "required date")],
-            note=f"Week of {start.isoformat()} to {d(6).isoformat()}, compared with the week "
-                 f"of {(start - timedelta(days=7)).isoformat()}."),
-        sec("late_pos", "Late purchase orders (open now)", [
-            _alert("PO 90412 Maple Leaf Soapworks: 12 days late", "Lavender bars, 12,000 EA; "
-                   "supplier moved the ship date to 4 Nov", d(1), "PurchaseOrder:demo:90412"),
-            _alert("PO 90388 Northwind Packaging Ltd: 5 days late", "Shipper cartons; no reply "
-                   "to two chasers", d(3), "PurchaseOrder:demo:90388")],
-            figures=[_fig("Late purchase orders", "2", "records")]),
-        sec("slips", "Top slips and their reasons", [
-            _alert("SO 77120 Glow Botanicals: ship date moved 6 Nov to 13 Nov",
-                   "Waiting on PO 90412 lavender bars", d(2), "SalesOrder:demo:77120"),
-            _alert("PO 90455 Ridgeway Labels: at risk", "Label artwork reprint after a "
-                   "misprint", d(4), "PurchaseOrder:demo:90455")],
-            note="Each reason is the alert's own cited summary."),
-        sec("alert_flow", "Alerts opened and closed", [
-            _alert("Lot L-24-0917 fragrance deviation", "QC hold opened", d(2),
-                   "Lot:demo:L-24-0917")], figures=[
-            _fig("Opened", "9", "records", "6", key="opened"),
-            _fig("Closed", "7", "records", "8", key="closed")]),
-        sec("top_alerts", "Top alerts", [
-            _alert("PO 90412 Maple Leaf Soapworks: 12 days late", "Blocks SO 77120", d(1),
-                   "PurchaseOrder:demo:90412"),
-            _alert("Lot L-24-0917 on hold", "Fragrance deviation", d(2), "Lot:demo:L-24-0917")]),
-        # the demo reader holds no finance marking: money sections are marked, as the real
-        # builder marks them
-        sec("cash", "Cash, AR and AP aging", [], state="finance_marked",
-            note="Finance-marked: shown only to readers who hold finance."),
-        sec("mission_control", "Mission Control: approvals waiting and stuck work", [],
-            note="Decided in Mission Control. Approvals waiting first, then tasks with no "
-                 "update, each the longest waiting first."),
-        sec("suppliers", "Supplier reliability", [
-            _alert("Northwind Packaging Ltd: 3 of the last 5 POs late", "Average 6 days", d(4),
-                   "Supplier:demo:northwind")]),
-        sec("commitments_missed", "Promises missed", [
-            _alert("Reply to Harbor Skin Co on sample pricing", "Promised by Claire Dubois for "
-                   "Wednesday", d(2), "Customer:demo:harbor")]),
-        sec("asks", "Top customer asks", [
-            _alert("Glow Botanicals asked to split SO 77120", "Nadia Haddad, by mail", d(1),
-                   "SalesOrder:demo:77120")]),
-        sec("quality", "Quality holds", [
-            _alert("Lot L-24-0917 on hold", "Fragrance deviation; retest booked", d(2),
-                   "Lot:demo:L-24-0917")]),
-        sec("margin", "Margin movers", [], state="finance_marked",
-            note="Finance-marked: shown only to readers who hold finance."),
-    ]
-    return _labelled({"schema": br.WEEKLY_SCHEMA, "kind": "weekly",
-            "title": f"Weekly review, week of {start.isoformat()}", "subject": None,
-            "subject_sources": [], "when": start.isoformat(), "as_of": today.isoformat(),
-            "parties": [], "possible_parties": [], "sections": sections, "gaps": [],
-            "basis": "Counted from the records you may read, no model call; alerts are those "
-                     "open now on your alert list; money per currency, never converted."})
 
 
 def action_items(now: datetime | None = None) -> list[dict[str, Any]]:

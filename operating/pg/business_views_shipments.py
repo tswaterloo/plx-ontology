@@ -30,7 +30,7 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
 
 @view("shipments", "Every customer shipment once (Sage OE, Portal and Business Central "
       "copies joined by settled identity links), with its ship date, linked sales order, "
-      "the order's governing required date (excluding entry defaults equal to order_date), "
+      "the order's governing required date (kept as stated even when it equals order_date; see required_date_note), "
       "and whether it shipped on time (ship_date <= required_date). Business Central-only "
       "shipments carry pilot = true.",
       [("shipment_number", "text", "shipment number (Portal shipment_number, else Sage "
@@ -46,25 +46,27 @@ SHIPMENT_CUSTOMER_LINK = "Shipment.shipped_to"
        ("order_number", "text", "linked sales order number (via Shipment.ships)"),
        ("order_date", "date", "linked sales order date"),
        ("required_date", "date", "the linked sales order's governing required date (same "
-        "rule as sales_orders: empty when entry-default own_day, source default, or missing)"),
-       ("required_date_note", "text", "why required_date is empty: no_order, "
+        "rule as sales_orders: kept when it equals the order day; empty for a source default or when missing)"),
+       ("required_date_note", "text", "a reading of required_date (own_day keeps the date) or why it is empty: no_order, "
         "required_date_own_day, required_date_default, no_required_date, "
         "required_date_unreadable, or required_date_disputed"),
        ("on_time", "boolean", "true when ship_date <= required_date, false when "
-        "ship_date > required_date; NULL when either date is missing"),
+        "ship_date > required_date; NULL when either date is missing or required_date_note is "
+        "required_date_own_day (the date equals the order day: no promise asserted from it)"),
        ("days_late", "integer", "ship_date - required_date in days (0 or less: on time; "
-        "positive: late); NULL when either date is missing"),
+        "positive: late); NULL when either date is missing or required_date_note is "
+        "required_date_own_day"),
         ("customer", "text", "customer name (from Shipment.shipped_to, else the linked "
          "sales order's customer)"),
-        ("customer_code", "text", "customer's ERP code (from the linked sales order or "
-         "billed/shipped customer's Sage/ERP account code)"),
+        ("customer_code", "text", "the shipment's customer's own Sage/ERP account code (the "
+         "shipped-to customer, else the linked sales order's)"),
         CHAIN_COL,
         ("order_handle", "text", "handle of the linked sales order (join sales_orders on "
          "handle), when linked"),
         handle_col("customer", f"the shipment's {SHIPMENT_CUSTOMER_LINK} link")],
       reads=("Shipment", "SalesOrder", "Customer"),
       memos=("customers", "chains"),
-      covers=False, version=3, classed=True,
+      covers=False, version=6, classed=True,
       grain=("shipment_number",))   # keep Shipment in generic records too so source measures keep working
 def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_cover
@@ -138,11 +140,9 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             w = _own_wanted(ot)
             day = w.day if w is not None else None
             note = w.reason if w else None
-            if note == so.OWN_DAY:
-                day = None
             cover_thing: Thing | None = None
             subs = covering.get(key, ())
-            if day is None and len(subs) == 1 and (note in CARRIED_FROM_COVER or note == so.OWN_DAY):
+            if day is None and len(subs) == 1 and note in CARRIED_FROM_COVER:
                 sub_thing = so_by_rep.get(subs[0])
                 theirs = _own_wanted(sub_thing) if sub_thing is not None else None
                 if theirs is not None and theirs.day is not None and theirs.reason is None:
@@ -207,7 +207,9 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.values["required_date_note"] = ("multiple_orders" if len(linked_orders) > 1
                                                 else "no_order")
 
-        if ship_day is not None and req_day is not None:
+        if ship_day is not None and req_day is not None and req_note != so.OWN_DAY:
+            # (a required date equal to the order's own day is kept above, but asserts no
+            # promise: no on_time verdict from it; the reader judges from the two dates)
             delta = (ship_day - req_day).days
             row.values["days_late"] = delta
             row.values["on_time"] = delta <= 0
@@ -223,7 +225,7 @@ def _shipments(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         cust = customer_link(row, thing, shipped_to, cthings, ORDER_RECORD_SYSTEM)
         if cust is None and order_thing is not None:
             cust = customer_link(row, order_thing, so_ordered_by, cthings, ORDER_RECORD_SYSTEM)
-        _fill_order_customer_code(row, order_thing, cust)
+        _fill_order_customer_code(row, cust)
         add_chain(row, cust, chains)
         classify(row, rd, pilot=bc_only(thing.members),
                  labels=("shipment_number", "order_number", "customer_po"), parties=("customer",))

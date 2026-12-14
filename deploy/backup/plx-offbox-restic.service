@@ -4,6 +4,12 @@
 # with restic into sftp:sb4ec:plx-restic. Only chunks the repository does not hold are sent,
 # encrypted (password ~/.config/plx/offbox-restic.pass; escrow copy on s7d3d only, never on
 # the data host: refused). Exit 1 fails the unit, so the plx- OnFailure alarm fires.
+# Upload limit (unlimited it sent 8.6 GB/h = $25/day and filled sb4ec's disk). Default,
+# derived in offbox_restic.py (PLX_OFFBOX_LIMIT_KIB overrides, KiB/s): owner target $5/day of
+# egress minus the box's other ~$1.50/day = $3.50/day; / $0.09/GB (egress status.json
+# price_usd_per_gb) = 38.9 GB/day = 450 KB/s = 439 KiB/s. The ~83 GB first seed then takes
+# ~2.1 days: each run stops itself at PLX_OFFBOX_MAX_SECONDS (20h, under TimeoutStartSec) and
+# records status "seeding"; the next run resumes (what uploaded stays indexed).
 # Install: sudo install -D -m 0755 deploy/backup/offbox_restic.py deploy/backup/offbox_copy.py /usr/local/lib/plx/
 #          /usr/bin/python3 -I /usr/local/lib/plx/offbox_restic.py init-key   (as $PLX_USER, once)
 #          apt install restic
@@ -26,5 +32,10 @@ Nice=15
 IOSchedulingClass=idle
 CPUWeight=20
 MemoryMax=2G
-TimeoutStartSec=22h
+# One run copies one pinned set until it is complete (offbox_restic.py: stops only on no
+# progress for 2 h, or its 4-day backstop); 100 h sits above that backstop.
+TimeoutStartSec=100h
+# A stop sends SIGTERM to the python only; it interrupts restic with SIGINT, the one signal
+# on which restic 0.16 removes its repository lock (on SIGTERM it dies holding it).
+KillMode=mixed
 UMask=0077

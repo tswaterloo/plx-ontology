@@ -94,9 +94,29 @@ def without_unavailable_extensions(toc: str, available: Sequence[str]) -> tuple[
     return "\n".join(keep) + "\n", sorted(set(left))
 
 
+_ROLE = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_POLICY_TO = re.compile(r"CREATE POLICY\b.*?\bTO\s+(.+?)(?:\s+USING\b|\s+WITH\s+CHECK\b|;)",
+                        re.S | re.I)
+
+
+def policy_roles(policies_sql: str) -> list[str]:
+    """The roles the dump's row-security policies are granted TO (``CREATE POLICY ... TO a,
+    b``), PUBLIC left out. Roles are cluster-wide, never in a database dump, so a restore into
+    any other cluster must create them first or pg_restore stops at the first policy (12-11:
+    the policies on 66 tables name plx_rls_reader and plx_rls_full)."""
+    out: set[str] = set()
+    for group in _POLICY_TO.findall(policies_sql):
+        for name in group.split(","):
+            name = name.strip().strip('"')
+            if name and name.lower() != "public":
+                out.add(name)
+    return sorted(out)
+
+
 def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: str = "",
                runner: Runner = subprocess.run,
-               opener: Callable[[], Any] | None = None) -> dict[str, int]:
+               opener: Callable[[], Any] | None = None,
+               roles: Sequence[str] = ()) -> dict[str, int]:
     """Restore ``dump`` into throwaway database ``db`` on ``host`` and return its row counts
     for the tables in ``want`` whose manifest count is not None. ``opener`` gives the dump's
     plaintext as a context-managed readable file (a sealed set: opened on this box, chunk by
@@ -110,6 +130,12 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
     if int(re.sub(r"\D", "", free) or 0) < MIN_FREE_GB:
         raise SparkRestoreError(f"disk_guard:{free.strip()}<{MIN_FREE_GB}G")
     _ssh(host, f"{START}dropdb --if-exists --force {db}; createdb {db}", runner=runner)
+    if any(not _ROLE.match(r) for r in roles):
+        raise SparkRestoreError("unexpected role name in the dump's policies")
+    for role in roles:   # NOLOGIN: only so the policies that name them restore
+        _ssh(host, "psql -X -q -d postgres -c " + shlex.quote(
+            f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
+            f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$"), runner=runner)
     use = ""
     if toc:
         have = _ssh(host, "psql -X -At -d postgres -c 'SELECT name FROM pg_available_extensions'",

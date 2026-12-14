@@ -83,11 +83,38 @@ def purge_chunks(conn: Any, apply: bool) -> dict[str, Any]:
     kinds: Counter[str] = Counter()
     per_column: Counter[str] = Counter()
     scanned = embeddings = with_card = with_secret = 0
-    sql = ("SELECT chunk_id, kind, title, header, body, embedding IS NOT NULL "
+    # Inspect both stores, regardless of which one is serving reads. A retained
+    # inline copy or a staged narrow copy could be used after a rollback.
+    inline = {name for (name,) in conn.execute(
+        "SELECT attname FROM pg_attribute WHERE attrelid = 'search.chunks'::regclass "
+        "AND NOT attisdropped AND attname IN ('embedding', 'embed_model')")}
+    vectors = conn.execute("SELECT to_regclass('search.chunk_vectors') IS NOT NULL").fetchone()[0]
+    embedded_sql = "embedding IS NOT NULL" if "embedding" in inline else "false"
+    resets = "".join(f", {name} = NULL" for name in ("embedding", "embed_model") if name in inline)
+    # For a read-only preview, count how many references would move off each
+    # original key across all pages. Count physical vectors, including each model.
+    leaving: Counter[tuple[str, str]] = Counter()
+    fields = f"chunk_id, kind, title, header, body, content_sha, {embedded_sql}"
+    serialize = apply and vectors
+    # Scan for candidates without blocking vector writers (even a single page
+    # can scan the whole index). Only carry IDs across the lock boundary.
+    sql = (f"SELECT {'chunk_id' if serialize else fields} "
            "FROM search.chunks WHERE chunk_id > %s AND (coalesce(title, '') || ' ' || header "
            "|| ' ' || body) ~* %s ORDER BY chunk_id LIMIT %s")
+    if apply and not serialize:
+        sql += " FOR UPDATE"
     for rows in _pages(conn, sql):
-        for chunk_id, kind, title, header, body, embedded in rows:
+        if serialize:
+            # chunk_vectors.store uses INSERT SELECT joined to the current
+            # chunk hash. Wait for previous inserts to commit, then exclude
+            # new inserts until the masked rows and deletes commit together.
+            # READ COMMITTED gives the re-read a fresh snapshot after waiting.
+            conn.execute("SET LOCAL lock_timeout = '2s'")
+            conn.execute("LOCK TABLE search.chunk_vectors IN SHARE ROW EXCLUSIVE MODE")
+            rows = conn.execute(
+                f"SELECT {fields} FROM search.chunks WHERE chunk_id = ANY(%s) "
+                "ORDER BY chunk_id FOR UPDATE", ([row[0] for row in rows],)).fetchall()
+        for chunk_id, kind, title, header, body, old_sha, embedded in rows:
             scanned += 1
             (new_title, new_header, new_body), hit, found = mask_row((title, header, body))
             if not hit:
@@ -97,15 +124,29 @@ def purge_chunks(conn: Any, apply: bool) -> dict[str, Any]:
             with_secret += "secret" in found
             per_column.update(columns[i] for i in hit)
             embeddings += bool(embedded)
+            new_sha = content_sha(new_header or "", new_body or "")
+            if vectors and new_sha != old_sha:
+                leaving[kind, old_sha] += 1
             if apply:
                 conn.execute(
                     "UPDATE search.chunks SET title = %s, header = %s, body = %s, "
-                    "content_sha = %s, embedding = NULL, embed_model = NULL, "
-                    "updated_at = now() WHERE chunk_id = %s",
-                    (new_title, new_header, new_body,
-                     content_sha(new_header or "", new_body or ""), chunk_id))
+                    f"content_sha = %s{resets}, updated_at = now() WHERE chunk_id = %s",
+                    (new_title, new_header, new_body, new_sha, chunk_id))
         if apply:
+            # If a later page still holds the key, it will retry when it changes
+            # the last reference. Delete in the same transaction as the rewrite.
+            for key in leaving:
+                embeddings += conn.execute(
+                    "DELETE FROM search.chunk_vectors v WHERE v.kind = %s AND v.content_sha = %s "
+                    "AND NOT EXISTS (SELECT 1 FROM search.chunks c WHERE c.kind = v.kind "
+                    "AND c.content_sha = v.content_sha)", key).rowcount
+            leaving.clear()
             conn.commit()
+    for (kind, sha), count in leaving.items():  # dry run only
+        embeddings += conn.execute(
+            "SELECT count(*) FROM search.chunk_vectors WHERE kind = %s AND content_sha = %s "
+            "AND (SELECT count(*) FROM search.chunks WHERE kind = %s AND content_sha = %s) = %s",
+            (kind, sha, kind, sha, count)).fetchone()[0]
     return {"candidates_scanned": scanned, "with_card": with_card, "with_secret": with_secret,
             "by_kind": dict(sorted(kinds.items())), "by_column": dict(sorted(per_column.items())),
             "embeddings_dropped" if apply else "embeddings_to_drop": embeddings}

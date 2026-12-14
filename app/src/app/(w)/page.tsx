@@ -1,214 +1,130 @@
 "use client";
 
-// Home, a desk each person arranges. Everyone opens on the same start (no department, role or
-// title picks it; what fills it is theirs) and every module can be added, removed, resized and
-// moved, by dragging or with the arrow buttons; "Reset" goes back to that start. Modules pack into a 12-column grid by their measured height, so a
+// Home, a desk each person arranges. It opens on their department's preset (Purchasing, Quality,
+// Sales and service, Production, Finance, or company-wide for the owner) and every module can be
+// added, removed, resized and moved, by dragging or with the arrow buttons; "Reset" goes back to
+// the department's default. Modules pack into a 12-column grid by their measured height, so a
 // short module never leaves a hole beside a tall one. The data is the same as before: what needs
 // you (worked in place), today's meetings, metrics from the Insights list the server scopes to the
 // reader, late purchase orders, Assist, and any Insights list. Full alerts and late views stay at
 // /?show=alerts|late.
-import { AlignLeft, ArrowDown, ArrowLeft, ArrowUp, ArrowUpRight, BarChart3, Bell, BookOpen, CalendarDays, Check, ChevronRight, Clock3, Copy, CornerDownLeft, ExternalLink, GripVertical, Hash, Inbox as InboxIcon, LayoutGrid, LineChart, Loader2, Mail, MessageSquareText, Minus, Pencil, Percent, Plus, RotateCcw, Search, Send, SlidersHorizontal, Sparkles, Table2, TrendingUp, Workflow, X } from "@/lib/icons";
-import dynamic from "next/dynamic";
+import { ArrowUpRight, Bell, BookOpen, Check, ChevronRight, Clock3, CornerDownLeft, LayoutGrid, Plus, SlidersHorizontal, Sparkles, Workflow, X } from "@/lib/icons";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
-import { Dialog } from "radix-ui";
-import { plainError } from "@/lib/errors";
-import { getAssistJobs, getAssistWorkflows, getAutopilotDrafts, invalidateAssistCaches, requestDraft, getInsight, getInsights, getLateList, getObjectCore, getSource, readPath, runAssistWorkflow, suggest } from "@/lib/api";
-import { ApiError } from "@/lib/errors";
-import { rateSourceCaption } from "@/components/ui/currency-audit-strip";
+import { fastLazy } from "@/lib/fast-lazy";
+import { plainError, ApiError } from "@/lib/errors";
+import { askPanel, getInsight, getInsights, getLateList, invalidateAssistCaches, prefetchMeetingsTab, requestDraft } from "@/lib/api";
 import { combinedFieldOf, combinedMonth, combinedParts, rateStatement, useCombinedAudit, type CombinedField, type CombinedMonth } from "@/lib/combined-money";
-import { assistItemPortPayload, meetingPortPayload, portToAsk } from "@/lib/ask-port";
 import { onViewingAs, viewingAs, type ViewingAs } from "@/lib/view-as";
-import { MC_TASKS, readableFields } from "../_core/records";
-import type { CurrencyAuditBucketModel, HomeNeedItem, HomeNeeds, InsightInfo, InsightList, InsightResult, MeasureInfo } from "@/lib/types";
-import type { AssistJob, PreparedItem } from "@/lib/api";
-import { cellText, colLabel } from "@/components/answer-format";
-import { applyChartKindOverride, compatibleChartKinds, extractKpiSummary, isPercentageMetric, pickDefaultCanvasIds, rowsToDrawnChart, type TileChartKind } from "@/components/insights/bento-layout";
+import type { CurrencyAuditBucketModel, HomeNeedItem, HomeNeeds, InsightInfo, InsightResult, MeasureInfo, PanelAnswer } from "@/lib/types";
 import type { CreateInsightChartChoice, CreateInsightLayout } from "@/components/insights/create-insight-modal";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
-import { AddTile, TileCard, useTiles } from "@/components/tiles/tiles";
-import { Sheet, useHostDrawer } from "@/components/ui/sheet";
-import { cleanSenderName } from "@/components/comms/clean-message";
+import { HomeScheduleBanner } from "./home-schedule-banner";
 
-const CleanMessageBody = dynamic(() => import("@/components/source-view").then((m) => m.CleanMessageBody));
-const SourceLoader = dynamic(() => import("@/components/source-view").then((m) => m.SourceLoader));
-const Piece = dynamic(() => import("./parts").then((m) => m.Piece));
-const CardEvidencePanel = dynamic(() => import("@/components/card-evidence").then((m) => m.CardEvidencePanel));
+const LateView = fastLazy(() => import("@/components/home/late-view").then((m) => m.LateView));
+const AlertsView = fastLazy(() => import("@/components/home/alerts-view").then((m) => m.AlertsView));
+const InsightNewsList = fastLazy(() => import("@/components/insights/news").then((m) => m.InsightNewsList));
+const CreateInsightModal = fastLazy(() => import("@/components/insights/create-insight-modal").then((m) => m.CreateInsightModal));
+const CreateTriggerModal = fastLazy(() => import("@/components/insights/create-trigger-modal").then((m) => m.CreateTriggerModal));
+const TodayFullWeekSheet = fastLazy(() => import("./home-week-sheet").then((m) => m.TodayFullWeekSheet));
+const PulseMetricsDrawer = fastLazy(() => import("./home-pulse-drawer").then((m) => m.PulseMetricsDrawer));
+const JobPeek = fastLazy(() => import("./home-job-peek").then((m) => m.JobPeek));
+const EditBar = fastLazy(() => import("./home-customize").then((m) => m.EditBar));
+const Gallery = fastLazy(() => import("./home-customize").then((m) => m.Gallery));
+const NeedSheet = fastLazy(() => import("./home-need-sheet").then((m) => m.NeedSheet));
+const HomeChartPicker = fastLazy(() => import("./home-chart-view").then((m) => m.HomeChartPicker));
+const HomeChartBody = fastLazy(() => import("./home-chart-view").then((m) => m.HomeChartBody));
+const AssistViewMod = fastLazy(() => import("./home-chart-view").then((m) => m.AssistViewMod));
+const WorkflowMod = fastLazy(() => import("./home-chart-view").then((m) => m.WorkflowMod));
+const FrameEditChrome = fastLazy(() => import("./home-edit-chrome").then((m) => m.FrameEditChrome));
+const MetricPick = fastLazy(() => import("./home-edit-chrome").then((m) => m.MetricPick));
 
-const AlertsView = dynamic(() => import("@/components/home/alerts-view").then((m) => m.AlertsView));
-const LateView = dynamic(() => import("@/components/home/late-view").then((m) => m.LateView));
-const ChartView = dynamic(() => import("@/components/charts/chart-view").then((m) => m.ChartView), {
-  loading: () => <div className="h-[240px] rounded-[12px] bg-[var(--w-well)]" />,
-});
-const InsightNewsList = dynamic(() => import("@/components/insights/news").then((m) => m.InsightNewsList));
-const CreateInsightModal = dynamic(() => import("@/components/insights/create-insight-modal").then((m) => m.CreateInsightModal));
-const CreateTriggerModal = dynamic(() => import("@/components/insights/create-trigger-modal").then((m) => m.CreateTriggerModal));
+const preloadCustomize = () => {
+  void EditBar.preload();
+  void FrameEditChrome.preload();
+  void Gallery.preload();
+};
+const preloadFullWeek = () => {
+  void TodayFullWeekSheet.preload();
+};
+
 import { ago, at, clock, money, useLoad } from "../(main)/live";
-import { isEmptyPreparedShell, itemTitle, jobTitle, readyCount, stripPreparedLead, useHome, useMe } from "../_core/data";
-import { nextStep, useItem, useNeedActions } from "../_core/run";
-import { startJob } from "../_core/search";
+import { jobTitle, readyCount, useHome, useMe } from "../_core/data";
+import { nextStep, useNeedActions } from "../_core/run";
 import { useUrlState } from "../_core/url";
 import { bucketParts } from "@/lib/late";
-import { FILLING_MAX_RETRIES, HEAD_TITLE_CLASS, fillingRetryDelay, formatHomeMetric, insightRowHref, isNonScalarMeasure, kpiCompareText, kpiCompareTone, kpiDeltas, latePoBadgeState, MONEY_COL, shownOfTotal, totalsPerCurrency, monthFigure, orderInsightListRows, replyUnknownNote, pickInsightListColumns, pickKpiFallbackId, viewAsHomeMods, MODULES, needsOrder, SECTION_LABEL, SECTIONS, SIZE_LABEL, SPAN, useHomeLayout, type Mod, type ModType, type KpiDelta, type Section, type Size } from "./home-modules";
-import { cleanLeadingHandle, decodeEscapes, fieldLabel, fieldValue, formatPersonName, isInternalField, isUnsetDate, safeHref, typeLabel } from "@/lib/format";
-import { externalOpenLabel, Inline, messageHeading, Rich, smooth } from "./parts-text";
-import { Avatar, publishHomeDecisions, useW, Who } from "./shell";
-import { GlassSelect, LiquidGlidePill, PageBar, SlideSeg, useGlass } from "./glass";
-import { CalendarBlank as PhCalendar, ChartBar as PhChart, ChartLineUp as PhTrend, FlowArrow as PhFlow, ShoppingCart as PhCart, Tray as PhTray } from "@/lib/nav-icons";
+import {
+  cleanNeedCopy,
+  extractHomeKpiFallback,
+  FILLING_MAX_RETRIES,
+  fillingRetryDelay,
+  fitLayout,
+  formatHomeMetric,
+  HEAD_TITLE_CLASS,
+  HOME_CHART_KIND_SET,
+  homeCellText as cellText,
+  homeColLabel as colLabel,
+  insightRowHref,
+  isHomePercentMetric,
+  isNonScalarMeasure,
+  kpiCompareText,
+  kpiCompareTone,
+  kpiDeltas,
+  latePoBadgeState,
+  lineOfNeed as lineOf,
+  MODULES,
+  MONEY_COL,
+  monthFigure,
+  needsOrder,
+  orderInsightListRows,
+  pickDefaultPulseIds,
+  pickInsightListColumns,
+  pickKpiFallbackId,
+  presentNeedItem,
+  PRESET_LABEL,
+  presetFor,
+  rateSourceCaption,
+  readHomeChartKind,
+  replyUnknownNote,
+  SECTION_LABEL,
+  SECTIONS,
+  servedIds,
+  servedMods,
+  shortInsightTitle as short,
+  shownOfTotal,
+  SPAN,
+  totalsPerCurrency,
+  useHomeLayout,
+  viewAsHomeMods,
+  type HomeChartKind,
+  type KpiDelta,
+  type Mod,
+  type ModType,
+  type Section,
+  type Size,
+} from "./home-modules";
+import { formatPersonName, safeHref } from "@/lib/format";
+import { smooth } from "./parts-text";
+import { publishHomeDecisions, useW } from "./shell";
+import { LiquidGlidePill, PageBar, SlideSeg } from "./glass";
 import { leftOutLines, leftOutShort, type LeftOut } from "@/lib/left-out";
+
+export { presentNeedItem };
+const present = presentNeedItem;
 
 type HomeData = ReturnType<typeof useHome>;
 type LayoutApi = ReturnType<typeof useHomeLayout>;
 
-const dshort = (s: string) => s.replace(/,?\s*\d{4}$/, "");
-
-function formatCurrencyMentions(text: string): string {
-  const fmt = (whole: string, frac: string | undefined, cur: string) => {
-    const num = Number(`${whole.replace(/,/g, "")}${frac ? `.${frac}` : ""}`);
-    if (!Number.isFinite(num)) return null;
-    const sym = cur === "EUR" ? "€" : cur === "GBP" ? "£" : "$";
-    const formatted = new Intl.NumberFormat("en-US", {
-      minimumFractionDigits: frac ? 2 : 0,
-      maximumFractionDigits: frac ? 2 : 0,
-    }).format(num);
-    return `${sym}${formatted} ${cur}`;
-  };
-  return text
-    .replace(
-      /(^|[^\w$.,])(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{1,2}))?\s+(USD|CAD|EUR|GBP)\b/g,
-      (_m, prefix: string, whole: string, frac: string | undefined, cur: string) => {
-        const f = fmt(whole, frac, cur);
-        return f ? `${prefix}${f}` : _m;
-      },
-    )
-    .replace(
-      /(^|[^\w$.,])(USD|CAD|EUR|GBP)\s+(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d{1,2}))?\b/g,
-      (_m, prefix: string, cur: string, whole: string, frac: string | undefined) => {
-        const f = fmt(whole, frac, cur);
-        return f ? `${prefix}${f}` : _m;
-      },
-    );
+function learnedWhy(fit: { basis: string; work?: { name: string; records: number }[]; window_days: number } | null): string | null {
+  if (!fit || fit.basis !== "work" || !fit.work?.length) return null;
+  const weeks = Math.round(fit.window_days / 7);
+  return `Your starting cards come from the records you worked on in the last ${weeks} weeks: ${fit.work.map((w) => `${w.name} ${w.records}`).join(", ")}.`;
 }
 
-function escapeRe(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function cleanNeedCopy(raw: string, title?: string | null): string {
-  let out = decodeEscapes(raw)
-    .replace(/\s*Only you can see this\.?\s*$/i, "")
-    .replace(/\s*\(not rechecked since the rules changed[^)]*\)/gi, "")
-    .replace(
-      /This could not be re-checked\s*\(the reading of its message is gone\)\.?/gi,
-      "Original message is no longer available for re-checking.",
-    )
-    .replace(
-      /the reading of its message is gone/gi,
-      "the original message is no longer available",
-    )
-    .trim();
-  if (title && title.trim()) {
-    const dupRe = new RegExp(`\\s*\\(${escapeRe(title.trim())}\\)\\s*$`, "i");
-    out = out.replace(dupRe, "").trim();
-  }
-  return formatCurrencyMentions(out);
-}
-
-function customerImpactOf(i: HomeNeedItem): number {
-  if (i.amount?.amount != null) {
-    const n = Math.abs(Number(String(i.amount.amount).replace(/,/g, "")));
-    if (Number.isFinite(n) && n > 0) return n;
-  }
-  const text = i.line ?? "";
-  const rateMatch = /(?:run-rate\s+of|down\s+from\s+a\s+usual|against\s+a\s+usual)\s+(?:(?:CAD|USD)\s*)?\$?([\d,]+(?:\.\d{1,2})?)/i.exec(text);
-  if (rateMatch) {
-    const rate = Number(rateMatch[1].replace(/,/g, ""));
-    if (Number.isFinite(rate)) {
-      const recMatch = /(?:orders?\s+down\s+\d+%\s*:\s*|ordered\s+)(?:(?:CAD|USD)\s*)?\$?([\d,]+(?:\.\d{1,2})?)/i.exec(text);
-      const recent = recMatch ? Number(recMatch[1].replace(/,/g, "")) : 0;
-      return Math.max(0, rate - (Number.isFinite(recent) ? recent : 0));
-    }
-  }
-  return 0;
-}
-
-const lineOf = (i: HomeNeedItem) =>
-  cleanNeedCopy(i.line === "Only you can see this." ? i.quote ?? "" : i.line, i.title);
-
-export function presentNeedItem(i: HomeNeedItem): { title: string; sub: string } {
-  let sub = stripPreparedLead(lineOf(i));
-  const rawTitle = stripPreparedLead(i.title);
-  if (i.object_type === "Batch" && rawTitle) {
-    const hold = /quality hold since it was made on ([A-Z][a-z]{2} \d{1,2}, \d{4})/.exec(sub);
-    const product = /\((.+)\) is on quality hold/.exec(sub)?.[1];
-    return { title: `Batch ${rawTitle}`, sub: [product, hold ? `on hold since ${dshort(hold[1])}` : null].filter(Boolean).join(", ") || sub };
-  }
-  if (rawTitle && sub.toLowerCase().startsWith(rawTitle.toLowerCase())) {
-    sub = sub.slice(rawTitle.length).replace(/^[\s,:.-]+/, "");
-  }
-  let cleanTitle = stripPreparedLead(cleanLeadingHandle(rawTitle));
-  let cleanSub = stripPreparedLead(cleanNeedCopy(cleanLeadingHandle(sub, i.kind !== "alert" ? i.person : null), cleanTitle));
-  if (!cleanTitle) {
-    const askLine = stripPreparedLead(cleanNeedCopy(i.ask ?? ""));
-    const quoteLine = (cleanNeedCopy(i.quote ?? "") || "")
-      .split("\n")
-      .map((l) => stripPreparedLead(l))
-      .find((l) => l && !/^(hi|hello|hey|thanks|thank you)\b/i.test(l)) ?? "";
-    const firstFact = stripPreparedLead(cleanNeedCopy(i.facts?.[0] ?? ""));
-    const synthesized =
-      askLine ||
-      cleanSub ||
-      quoteLine ||
-      firstFact ||
-      (i.object_type && i.object_id ? `${typeLabel(i.object_type)} ${i.object_id}` : "") ||
-      (i.person ? `Message from ${formatPersonName(i.person)}` : "Action item");
-    cleanTitle = synthesized.length > 90 ? `${synthesized.slice(0, 88).trimEnd()}…` : synthesized;
-    if (cleanSub && cleanSub.toLowerCase() === synthesized.toLowerCase()) {
-      cleanSub = quoteLine && quoteLine.toLowerCase() !== synthesized.toLowerCase() ? quoteLine : "";
-    }
-  }
-  if (/^\d{5,}$/.test(cleanTitle)) {
-    const orderForMatch = /^Order\s+([A-Z0-9-]+)\s+for\s+(.+?)\s+(lost\b.+|billed\b.+|cost\b.+|is\b.+|has\b.+)$/i.exec(cleanSub);
-    if (orderForMatch) {
-      const [, orderNo, customer, rest] = orderForMatch;
-      const invoiceId = cleanTitle;
-      cleanTitle = `${customer.trim()} · Order ${orderNo}`;
-      cleanSub = `Invoice ${invoiceId} ${rest.charAt(0).toLowerCase()}${rest.slice(1)}`;
-    } else if (i.object_type) {
-      cleanTitle = `${typeLabel(i.object_type)} ${cleanTitle}`;
-    }
-  }
-  return { title: cleanTitle, sub: cleanSub };
-}
-const present = presentNeedItem;
-
-/** Cap pie/donut charts at top 6 slices plus an "Other" bucket so dense lists stay readable. */
-function capPieChart<T extends { kind: string; labels: string[]; series: { values: (number | null)[] }[] }>(
-  chart: T | null,
-  maxSlices = 6,
-): T | null {
-  if (!chart || (chart.kind !== "pie" && chart.kind !== "donut")) return chart;
-  if (chart.labels.length <= maxSlices + 1 || !chart.series.length) return chart;
-  const primary = chart.series[0];
-  const entries = chart.labels
-    .map((label, idx) => {
-      const v = primary.values[idx];
-      return { label, value: typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0 };
-    })
-    .filter((e) => e.value > 0)
-    .sort((a, b) => b.value - a.value);
-  if (entries.length <= maxSlices + 1) return chart;
-  const top = entries.slice(0, maxSlices);
-  const restSum = entries.slice(maxSlices).reduce((sum, e) => sum + e.value, 0);
-  const nextLabels = restSum > 0 ? [...top.map((e) => e.label), "Other"] : top.map((e) => e.label);
-  const nextValues = restSum > 0 ? [...top.map((e) => e.value), restSum] : top.map((e) => e.value);
-  return {
-    ...chart,
-    labels: nextLabels,
-    series: [{ ...primary, values: nextValues }],
-  };
+function homeSizeFromLayout(layout?: CreateInsightLayout, fallback: Size = "m"): Size {
+  if (!layout?.size) return fallback;
+  return layout.size === "full" ? "xl" : layout.size;
 }
 const curMonth = () => new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", timeZone: "America/Toronto" }).format(new Date()).slice(0, 7);
 /** A period the measures return ("2026-11-01") as people say it: "November" (or "so far" while it runs). */
@@ -252,10 +168,24 @@ function Desk() {
       publishHomeDecisions(va?.key ?? "", homeDecisionsCount);
     }
   }, [h.needs.loading, h.needs.error, h.needs.data, va?.key, homeDecisionsCount]);
+  const start = presetFor(me.roles, me.owner, {
+    accessLabel: me.accessLabel,
+    teamLeader: me.teamLeader,
+    canReadFinance: me.canReadFinance,
+    fullRead: me.fullRead,
+  });
   const insights = useLoad((s) => getInsights(s), [va?.key]);
   const catalog = useMemo(() => insights.data?.items ?? [], [insights.data]);
   const measures = useMemo(() => insights.data?.measures ?? [], [insights.data]);
-  const lay = useHomeLayout(me.who);
+  const panels = useMemo(() => insights.data?.panels ?? [], [insights.data]);
+  // the ids the server still serves: the person's tiles and the model panels; a saved layout
+  // naming any other (a removed measure or fixed list) leaves that card off, never reads it
+  const served = useMemo(() => (insights.data ? servedIds(catalog, panels) : null), [insights.data, catalog, panels]);
+  // the start learned from what the person (or the one viewed as) works on; their own saved
+  // arrangement still wins (useHomeLayout)
+  const homeFit = insights.data?.home ?? null;
+  const fitted = useMemo(() => fitLayout(homeFit, start, measures), [homeFit, start, measures]);
+  const lay = useHomeLayout(me.who, start, va ? null : fitted);
   const [editing, setEditing] = useState(false);
   const [gallery, setGallery] = useState(false);
   const [making, setMaking] = useState<{ mode: "measure" | "custom"; prompt: string; chartKind?: CreateInsightChartChoice } | null>(null);
@@ -288,7 +218,7 @@ function Desk() {
   }, []);
   const { tell } = useW();
   const visibleMods = useMemo(() => {
-    const rawBase = va ? viewAsHomeMods(lay.l.mods) : lay.l.mods;
+    const rawBase = servedMods(va ? (fitted ? fitted.mods : viewAsHomeMods(catalog, lay.l.mods)) : lay.l.mods, served, !!insights.error);
     if (editing) return rawBase;
     const base = hiddenKpiKeys.length > 0 ? rawBase.filter((m) => !(m.type === "kpi" && hiddenKpiKeys.includes(m.key))) : rawBase;
     // Balance compact View-As / small-card layouts (1-4 non-Ask cards, e.g. Connie's desk) so
@@ -370,7 +300,7 @@ function Desk() {
       out[pulseIdx] = { ...out[pulseIdx], size: "m", cols: 6 };
     }
     return out;
-  }, [va, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting, h.groups.other]);
+  }, [va, fitted, catalog, served, insights.error, lay.l.mods, editing, hiddenKpiKeys, h.needs.loading, h.needs.error, h.groups.you, h.groups.quality, h.groups.customers, h.groups.waiting, h.groups.other]);
   const kpiSiblingsByKey = useMemo(() => {
     const kpiMods = visibleMods.filter((m) => m.type === "kpi");
     const map = new Map<string, string[]>();
@@ -417,28 +347,38 @@ function Desk() {
   }, [lay, tell]);
   return (
     <div className="wn home-keep mx-auto max-w-[1360px] px-4 pt-2 pb-28 sm:px-6 md:px-8">
-      <PageBar title={va ? `Home, ${va.name}` : "Home"}>
+      <PageBar title={va ? `Home, ${va.name}` : `Home, ${PRESET_LABEL[lay.l.preset]} view`}>
         {editing
           ? <button type="button" className="btn btn-primary" onClick={() => setEditing(false)}>Done</button>
           : null}
       </PageBar>
       <header className="mt-1 flex flex-wrap items-end justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-[14px] font-medium text-[var(--w-ink-3)]">{new Intl.DateTimeFormat("en-CA", { weekday: "long", month: "long", day: "numeric", timeZone: "America/Toronto" }).format(new Date())}{va ? <><span className="mx-1.5 text-muted">/</span>{`Viewing ${va.name}'s desk`}</> : null}</p>
+          <p className="text-[14px] font-medium text-[var(--w-ink-3)]">{new Intl.DateTimeFormat("en-CA", { weekday: "long", month: "long", day: "numeric", timeZone: "America/Toronto" }).format(new Date())}<span className="mx-1.5 text-muted">/</span>{va ? `Viewing ${va.name}'s desk` : `${PRESET_LABEL[lay.l.preset]} view`}</p>
           <h1 className="hello mt-0.5 text-[30px] leading-[36px] font-semibold tracking-[-0.025em]">{hour < 12 ? "Good morning" : hour < 17 ? "Good afternoon" : "Good evening"}{displayFirst ? `, ${displayFirst}` : ""}</h1>
         </div>
         {!editing && (
           <div className="flex shrink-0 items-center gap-2">
-            <Link
+            <Link prefetch={false}
               href="/meetings?view=weekly"
               data-testid="home-weekly-review-link"
+              onMouseEnter={() => { prefetchMeetingsTab?.("weekly"); }}
+              onPointerDown={() => { prefetchMeetingsTab?.("weekly"); }}
+              onFocus={() => { prefetchMeetingsTab?.("weekly"); }}
               className="btn shrink-0"
             >
               <BookOpen className="size-4 shrink-0 text-[var(--t-meetings)] max-sm:hidden" aria-hidden />
               <span>Weekly review</span>
             </Link>
             {!va && (
-              <button type="button" className="btn shrink-0" onClick={() => setEditing(true)}>
+              <button
+                type="button"
+                className="btn shrink-0"
+                onClick={() => setEditing(true)}
+                onMouseEnter={preloadCustomize}
+                onPointerDown={preloadCustomize}
+                onFocus={preloadCustomize}
+              >
                 <LayoutGrid className="size-4 shrink-0 max-sm:hidden" />
                 Customize
               </button>
@@ -453,6 +393,15 @@ function Desk() {
             <InsightNewsList />
           </SafeBoundary>
         </div>
+      )}
+
+      {((!va && (lay.l.preset === "production" || me.roles.some((r) => /prod|sched|mfg|plant|warehouse/i.test(r)))) ||
+        (Boolean(va) &&
+          !visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_revenue") &&
+          visibleMods.some((m) => m.type === "kpi" && m.insight === "measure_batches_produced"))) && (
+        <SafeBoundary label="Production schedule summary">
+          <HomeScheduleBanner vaKey={va?.key ?? ""} />
+        </SafeBoundary>
       )}
 
       {!editing && (hiddenKpiKeys.length > 0 || Object.keys(kpiFallbacks).length > 0) && (() => {
@@ -470,19 +419,26 @@ function Desk() {
         {visibleMods.map((m, i) => (
           <Frame key={m.key} m={m} i={i} n={visibleMods.length} lay={lay} editing={editing} drag={drag} setDrag={setDrag}>
             <SafeBoundary label={m.title || MODULES.find((x) => x.type === m.type)?.title || "Module"} resetKey={m.key}>
-              <Module m={m} h={h} lay={lay} editing={editing} catalog={catalog} measures={measures} onSetAlert={(name) => setAlertTarget(name)} va={va} siblingKpiIds={kpiSiblingsByKey.get(m.key)} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />
+              <Module m={m} h={h} lay={lay} editing={editing} catalog={catalog} panels={panels} measures={measures} onSetAlert={(name) => setAlertTarget(name)} va={va} siblingKpiIds={kpiSiblingsByKey.get(m.key)} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />
             </SafeBoundary>
           </Frame>
         ))}
         {editing && (
-          <button type="button" onClick={() => setGallery(true)} className="mod mod-s add-tile" aria-label="Add a module">
+          <button
+            type="button"
+            onClick={() => setGallery(true)}
+            onMouseEnter={() => { void Gallery.preload(); void CreateInsightModal.preload(); }}
+            onPointerDown={() => { void Gallery.preload(); }}
+            className="mod mod-s add-tile"
+            aria-label="Add a module"
+          >
             <div className="mod-body grid h-[148px] place-items-center rounded-[18px] text-[15px] font-semibold text-[var(--w-accent)]"><span className="flex items-center gap-2"><Plus className="size-5" />Add a module</span></div>
           </button>
         )}
       </div>
       {lay.ready && lay.l.mods.length === 0 && !editing && <p className="t-read mt-6 text-[var(--w-ink-2)]">Home is empty. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={() => setEditing(true)}>Add modules</button> or <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={lay.reset}>go back to your starting Home</button>.</p>}
 
-      {editing && <EditBar lay={lay} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
+      {editing && <EditBar lay={lay} start={start} learned={learnedWhy(homeFit)} onAdd={() => setGallery(true)} onDone={() => setEditing(false)} />}
       {gallery && (
         <Gallery
           open={gallery}
@@ -691,22 +647,12 @@ function useMasonry(deps: unknown[]) {
 }
 
 function Frame({ m, i, n, lay, editing, drag, setDrag, children }: { m: Mod; i: number; n: number; lay: LayoutApi; editing: boolean; drag: string | null; setDrag: (k: string | null) => void; children: React.ReactNode }) {
-  const def = MODULES.find((x) => x.type === m.type);
-  const sizes: Size[] = def?.sizes ?? ["s", "m", "l", "xl"];
-  const defaultName = def?.title ?? (m.type === "kpi" ? "Metric" : m.type === "workflow" ? "Custom switch" : m.type === "assist-view" ? "Assist view" : "Saved view");
-  const name = m.title?.trim() || defaultName;
   const cols = m.cols ?? SPAN[m.size];
   const ref = useRef<HTMLDivElement | null>(null);
   const [renaming, setRenaming] = useState(false);
-  const [draftTitle, setDraftTitle] = useState(name);
   useEffect(() => {
     if (!editing) setRenaming(false);
   }, [editing]);
-  const commitRename = () => {
-    const cleaned = draftTitle.trim().slice(0, 120);
-    lay.update(m.key, { title: cleaned && cleaned !== defaultName ? cleaned : undefined });
-    setRenaming(false);
-  };
   // width and height go on through the CSS object model (the page allows no inline style attributes)
   useLayoutEffect(() => {
     const el = ref.current; if (!el) return;
@@ -715,100 +661,19 @@ function Frame({ m, i, n, lay, editing, drag, setDrag, children }: { m: Mod; i: 
     const body = el.querySelector<HTMLElement>(":scope > .mod-body");
     if (body) body.style.height = m.h ? `${m.h}px` : "";
   }, [cols, m.h]);
-  /** Drag the right edge for width (snaps to columns), the bottom edge for height (snaps to 8px), the corner for both. */
-  const resize = (axis: "e" | "s" | "se") => (e: React.PointerEvent) => {
-    e.preventDefault(); e.stopPropagation();
-    const el = ref.current; const body = el?.querySelector<HTMLElement>(":scope > .mod-body"); const grid = el?.parentElement;
-    if (!el || !body || !grid) return;
-    const gap = 20, colW = (grid.clientWidth - gap * 11) / 12;
-    const x0 = e.clientX, y0 = e.clientY, w0 = el.getBoundingClientRect().width, h0 = body.getBoundingClientRect().height;
-    let nc = cols, nh = m.h ?? Math.round(h0);
-    el.setAttribute("data-resizing", "");
-    const move = (ev: PointerEvent) => {
-      if (axis !== "s") { nc = Math.max(2, Math.min(12, Math.round((w0 + ev.clientX - x0 + gap) / (colW + gap)))); el.dataset.span = String(nc); el.style.setProperty("--span", String(nc)); }
-      if (axis !== "e") { nh = Math.max(96, Math.min(1600, Math.round((h0 + ev.clientY - y0) / 8) * 8)); body.style.height = `${nh}px`; }
-      el.dataset.size = `${nc} of 12 columns${axis !== "e" ? `, ${nh}px` : ""}`;
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
-      el.removeAttribute("data-resizing"); delete el.dataset.size;
-      lay.shape(m.key, nc, axis === "e" ? m.h : nh);
-    };
-    window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
-  };
   return (
     <div ref={ref} className={`mod mod-${m.size}`} data-type={m.type} data-fixed={m.h ? "" : undefined} data-dragging={drag === m.key ? "" : undefined}
-      draggable={editing && !renaming} onDragStart={(e) => { if ((e.target as HTMLElement).closest(".rz, input")) { e.preventDefault(); return; } e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", m.key); setDrag(m.key); }}
-      onDragEnter={() => { if (drag && drag !== m.key) lay.place(drag, m.key); }} onDragOver={(e) => { if (drag) e.preventDefault(); }} onDragEnd={() => setDrag(null)}>
+      draggable={editing && !renaming} onDragStart={editing ? (e) => { if ((e.target as HTMLElement).closest(".rz, input")) { e.preventDefault(); return; } e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", m.key); setDrag(m.key); } : undefined}
+      onDragEnter={editing ? () => { if (drag && drag !== m.key) lay.place(drag, m.key); } : undefined} onDragOver={editing ? (e) => { if (drag) e.preventDefault(); } : undefined} onDragEnd={editing ? () => setDrag(null) : undefined}>
       <div className="mod-body">
-        {editing && (
-          <div className="mod-chrome glass" role="toolbar" aria-label={`${name} module`}>
-            <span className="mod-grip" title="Drag to move" aria-hidden><GripVertical className="size-4" /></span>
-            {renaming ? (
-              <input
-                autoFocus
-                value={draftTitle}
-                onChange={(e) => setDraftTitle(e.target.value)}
-                onBlur={commitRename}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") { e.preventDefault(); commitRename(); }
-                  if (e.key === "Escape") { e.preventDefault(); setDraftTitle(name); setRenaming(false); }
-                }}
-                aria-label={`Rename ${name}`}
-                data-testid={`mod-rename-input-${m.key}`}
-                className="h-7 min-w-[110px] max-w-[180px] rounded-md border border-[var(--w-line-2)] bg-[var(--w-canvas)] px-2 text-[13px] font-medium text-[var(--w-ink)] outline-none"
-              />
-            ) : (
-              <>
-                <span className="mod-name" title={name}>{name}</span>
-                <button
-                  type="button"
-                  aria-label={`Rename ${name}`}
-                  title="Rename module"
-                  data-testid={`mod-rename-${m.key}`}
-                  onClick={() => { setDraftTitle(name); setRenaming(true); }}
-                >
-                  <Pencil className="size-3.5" />
-                </button>
-              </>
-            )}
-            {sizes.length > 1 && (
-              <div role="radiogroup" aria-label="Width" className="mod-sizes">
-                {sizes.map((sz) => (
-                  <button
-                    key={sz}
-                    type="button"
-                    role="radio"
-                    aria-checked={!m.cols && m.size === sz}
-                    aria-label={SIZE_LABEL[sz]}
-                    title={SIZE_LABEL[sz]}
-                    onClick={() => lay.resize(m.key, sz)}
-                  >
-                    {cols <= 4 ? sz.toUpperCase() : SIZE_LABEL[sz]}
-                  </button>
-                ))}
-              </div>
-            )}
-            {m.h && <button type="button" title="Fit the height to the content" onClick={() => lay.shape(m.key, cols, undefined)}>Fit</button>}
-            <button type="button" aria-label={`Move ${name} earlier`} title="Earlier" disabled={i === 0} onClick={() => lay.move(m.key, -1)}><ArrowUp className="size-4" /></button>
-            <button type="button" aria-label={`Move ${name} later`} title="Later" disabled={i === n - 1} onClick={() => lay.move(m.key, 1)}><ArrowDown className="size-4" /></button>
-            <button type="button" aria-label={`Remove ${name}`} title="Remove" className="mod-remove" onClick={() => lay.remove(m.key)}><Minus className="size-4" /></button>
-          </div>
-        )}
         <div className="mod-fill">{children}</div>
-        {editing && (
-          <>
-            <span className="rz rz-e" aria-hidden onPointerDown={resize("e")} />
-            <span className="rz rz-s" aria-hidden onPointerDown={resize("s")} />
-            <button type="button" className="rz rz-se" aria-label={`Resize ${name}: drag, or use the width buttons`} title="Drag to resize" onPointerDown={resize("se")} />
-          </>
-        )}
+        {editing && <FrameEditChrome m={m} i={i} n={n} lay={lay} frameRef={ref} renaming={renaming} setRenaming={setRenaming} />}
       </div>
     </div>
   );
 }
 
-function Module({ m, h, lay, editing, catalog, measures, onSetAlert, va, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; h: HomeData; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; va: ViewingAs | null; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
+function Module({ m, h, lay, editing, catalog, panels, measures, onSetAlert, va, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; h: HomeData; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; panels: PanelAnswer[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; va: ViewingAs | null; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
   switch (m.type) {
     case "ask": return <Composer va={va} />;
     case "needs": return <Inbox h={h} m={m} lay={lay} editing={editing} compact={lay.l.density === "compact"} va={va} />;
@@ -817,37 +682,10 @@ function Module({ m, h, lay, editing, catalog, measures, onSetAlert, va, sibling
     case "kpi": return <Kpi m={m} lay={lay} editing={editing} catalog={catalog} measures={measures} onSetAlert={onSetAlert} siblingKpiIds={siblingKpiIds} onKpiFallback={onKpiFallback} onDropRedactedKpi={onDropRedactedKpi} />;
     case "late": return <Card><Late wide={m.size !== "s"} title={m.title} onSetAlert={onSetAlert} /></Card>;
     case "assist": return <Card><AssistMod h={h} title={m.title} va={va} /></Card>;
-    case "insight": return <Card><InsightList m={m} lay={lay} editing={editing} catalog={catalog} onSetAlert={onSetAlert} /></Card>;
+    case "insight": return <Card><InsightList m={m} lay={lay} editing={editing} catalog={catalog} panels={panels} onSetAlert={onSetAlert} /></Card>;
     case "assist-view": return <Card><AssistViewMod m={m} /></Card>;
     case "workflow": return <Card><WorkflowMod m={m} /></Card>;
-    case "tiles": return <Card><HomeTiles title={m.title} /></Card>;
-    case "schedule": return <SafeBoundary label="Production schedule summary"><HomeScheduleBanner vaKey={va?.key ?? ""} /></SafeBoundary>;
   }
-}
-/** The tiles on Home: the questions suggested for the reader from what they do (the server's, from
- *  their own notes; never a department's set) and the reader's own and shared Home questions, each
- *  with its pinned answer and how it was worked out. */
-function HomeTiles({ title }: { title?: string }) {
-  const { board, error } = useTiles();
-  const tiles = useMemo(() => {
-    if (!board) return [];
-    return [...board.tiles.filter((t) => t.kind === "suggested"),
-      ...board.tiles.filter((t) => (t.kind === "mine" || t.kind === "shared") && t.place === "home")];
-  }, [board]);
-  return (
-    <div data-testid="home-tiles">
-      <Head title={title || "Tiles"} />
-      {error && !board ? <p role="alert" className="text-[13px] text-late">{plainError(error)}</p> : null}
-      {!board && !error ? <p className="text-[13px] text-[var(--w-ink-3)]">Reading your tiles</p> : null}
-      {board?.note ? <p className="mb-2 text-[12.5px] text-[var(--w-ink-3)]">{board.note}</p> : null}
-      {board?.suggested_note ? <p className="mb-2 text-[12.5px] text-[var(--w-ink-3)]" data-testid="home-tiles-suggested-note">{board.suggested_note}</p> : null}
-      <div className="grid grid-cols-1 gap-x-6 gap-y-4 md:grid-cols-2 xl:grid-cols-3">
-        {tiles.map((t) => <TileCard key={t.id} tile={t} compact />)}
-      </div>
-      {board && tiles.length === 0 ? <p className="text-[13px] text-[var(--w-ink-3)]">No tiles yet. Add one by asking a question.</p> : null}
-      {board ? <div className="mt-3"><AddTile place="home" /></div> : null}
-    </div>
-  );
 }
 const Card = ({ children }: { children: React.ReactNode }) => <section className="card group/card px-4 pt-3.5 pb-3.5">{children}</section>;
 /** A module's title in words only (12-05 owner: no icon on every card title). ``icon`` is kept in
@@ -856,54 +694,22 @@ function Head({ title, tone, children }: { title: string; tone?: string; icon?: 
   return <div className="mb-2.5 flex items-center justify-between gap-2"><h2 className="t-sec flex min-w-0 items-center gap-2" data-tone={tone ?? "home"}><span className={HEAD_TITLE_CLASS} title={title}>{title}</span></h2>{children && <div className="flex shrink-0 items-center gap-1.5">{children}</div>}</div>;
 }
 
-type HomeChartKind = "table" | "bar" | "horizontal_bar" | "line" | "area" | "pie" | "kpi";
-const HOME_CHART_OPTIONS: readonly { kind: HomeChartKind; label: string; icon: typeof BarChart3 }[] = [
-  { kind: "table", label: "Table", icon: Table2 },
-  { kind: "bar", label: "Bar", icon: BarChart3 },
-  { kind: "horizontal_bar", label: "H-Bar", icon: AlignLeft },
-  { kind: "line", label: "Line", icon: LineChart },
-  { kind: "area", label: "Area", icon: TrendingUp },
-  { kind: "pie", label: "Pie", icon: Percent },
-  { kind: "kpi", label: "KPI", icon: Hash },
-];
-const HOME_CHART_KIND_SET = new Set<string>(HOME_CHART_OPTIONS.map((o) => o.kind));
-
-function readHomeChartKind(m: Mod): HomeChartKind | undefined {
-  const raw = m.view?.chartKind;
-  return typeof raw === "string" && HOME_CHART_KIND_SET.has(raw) ? (raw as HomeChartKind) : undefined;
-}
-
-/** One small "View" menu on a Home metric or list tile (12-02 walk: eight view buttons on every
- *  card read as clutter): the current view shows, the others are one click away. */
-function HomeChartPicker({
-  modKey,
-  value,
-  options,
-  onChange,
-}: {
-  modKey: string;
-  value: HomeChartKind;
-  options: readonly { kind: HomeChartKind; label: string; icon: typeof BarChart3 }[];
-  compact?: boolean;
-  onChange: (next: HomeChartKind) => void;
-}) {
-  if (options.length <= 1) return null;
-  return (
-    <label className="inline-flex items-center gap-1 text-[11.5px] font-medium text-[var(--w-ink-3)]">
-      <span>View</span>
-      <select
-        aria-label="Switch view"
-        data-testid={`home-chart-select-${modKey}`}
-        value={value}
-        onChange={(e) => onChange(e.target.value as HomeChartKind)}
-        className="h-6 rounded-md border border-[var(--w-line)] bg-[var(--w-well)] px-1.5 text-[11.5px] font-medium text-[var(--w-ink-2)] outline-none transition-colors hover:border-[var(--w-line-2)] hover:text-[var(--w-ink)]"
-      >
-        {options.map((opt) => (
-          <option key={opt.kind} value={opt.kind}>{opt.label}</option>
-        ))}
-      </select>
-    </label>
-  );
+function customerImpactOf(i: HomeNeedItem): number {
+  if (i.amount?.amount != null) {
+    const n = Math.abs(Number(String(i.amount.amount).replace(/,/g, "")));
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  const text = i.line ?? "";
+  const rateMatch = /(?:run-rate\s+of|down\s+from\s+a\s+usual|against\s+a\s+usual)\s+(?:(?:CAD|USD)\s*)?\$?([\d,]+(?:\.\d{1,2})?)/i.exec(text);
+  if (rateMatch) {
+    const rate = Number(rateMatch[1].replace(/,/g, ""));
+    if (Number.isFinite(rate)) {
+      const recMatch = /(?:orders?\s+down\s+\d+%\s*:\s*|ordered\s+)(?:(?:CAD|USD)\s*)?\$?([\d,]+(?:\.\d{1,2})?)/i.exec(text);
+      const recent = recMatch ? Number(recMatch[1].replace(/,/g, "")) : 0;
+      return Math.max(0, rate - (Number.isFinite(recent) ? recent : 0));
+    }
+  }
+  return 0;
 }
 
 /** Quiet one-click Refine with AI, Set live alert, and Custom AI switch controls for any Home tile. */
@@ -912,7 +718,7 @@ function ModuleQuickActions({ title, alertTitle, onSetAlert }: { title: string; 
   const targetAlert = alertTitle || title;
   return (
     <div className="hidden sm:inline-flex items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/card:opacity-100 group-hover/kpi:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
-      <Link
+      <Link prefetch={false}
         href={askHref}
         title="Open in Ask or refine with AI"
         aria-label={`Refine ${title} with AI`}
@@ -929,7 +735,7 @@ function ModuleQuickActions({ title, alertTitle, onSetAlert }: { title: string; 
       >
         <Bell className="size-3.5" aria-hidden />
       </button>
-      <Link
+      <Link prefetch={false}
         href="/assist?tab=workflows"
         title="Make a routine in Assist"
         aria-label={`Make a routine in Assist for ${title}`}
@@ -942,7 +748,7 @@ function ModuleQuickActions({ title, alertTitle, onSetAlert }: { title: string; 
 }
 /** The part of the company an Insights group belongs to, for its hue. */
 const toneOf = (group?: string | null) => { const g = (group ?? "").toLowerCase(); return /financ|receiv|payab|revenue|margin/.test(g) ? "finance" : /purchas|supplier/.test(g) ? "purchasing" : /qa|qc|quality/.test(g) ? "quality" : /sales|customer/.test(g) ? "sales" : /operation|production|stock|batch/.test(g) ? "production" : /team|people|org|leader/.test(g) ? "team" : "insights"; };
-const More = ({ href, children }: { href: string; children: React.ReactNode }) => <Link href={href} className="more-link shrink-0">{children}</Link>;
+const More = ({ href, children }: { href: string; children: React.ReactNode }) => <Link prefetch={false} href={href} className="more-link shrink-0">{children}</Link>;
 
 /* ---------- ask or give Assist a job ---------- */
 function Composer({ va }: { va: ViewingAs | null }) {
@@ -961,7 +767,7 @@ function Composer({ va }: { va: ViewingAs | null }) {
   const go = async () => {
     const t = q.trim(); if (!t || readOnlyAssist) return;
     if (mode === "ask") { router.push(`/ask?q=${encodeURIComponent(t)}`); return; }
-    setBusy(true); const r = await startJob(t); setBusy(false); tell({ text: r.message });
+    setBusy(true); const { startJob } = await import("../_core/search"); const r = await startJob(t); setBusy(false); tell({ text: r.message });
     if (r.ok) { setQ(""); router.push("/assist?tab=working"); }
   };
   return (
@@ -1047,6 +853,7 @@ function Ring({ i, done, onDone, disabled }: { i: HomeNeedItem; done: boolean; o
 }
 
 function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: LayoutApi; editing: boolean; compact: boolean; va: ViewingAs | null }) {
+  const router = useRouter();
   const readOnly = Boolean(va);
   const readOnlyTip = "Read-only while viewing as someone else";
   const { tell, openRecord } = useW();
@@ -1088,7 +895,8 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
   // distinct items: a task on a batch sits in two groups but is one open item
   const total = new Set(order.flatMap((s) => groups[s].map((i) => i.id))).size;
   const byId = useMemo(() => new Map(order.flatMap((s) => groups[s]).map((i) => [i.id, i])), [order, groups]); // eslint-disable-line react-hooks/exhaustive-deps
-  const openNeedInAsk = (i: HomeNeedItem) => {
+  const openNeedInAsk = async (i: HomeNeedItem) => {
+    const { assistItemPortPayload, portToAsk } = await import("@/lib/ask-port");
     const p = present(i);
     const bodyText = [lineOf(i), i.quote && i.quote !== lineOf(i) ? i.quote : "", i.ask ? `Ask: ${i.ask}` : ""].filter(Boolean).join("\n\n");
     const factLines = (i.facts ?? []).slice(0, 10).map((f) => `- ${f}`).join("\n");
@@ -1243,7 +1051,7 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
                     )}
                     <span className="age needs-age t-meta num shrink-0 transition-opacity duration-150 group-hover:hidden group-focus-within:hidden">{ago(i.basis_at)}</span>
                     <span className="need-actions !static !z-auto !hidden shrink-0 items-center gap-1 rounded-[10px] !bg-none !p-0 !opacity-100 !pointer-events-auto group-hover:!inline-flex group-focus-within:!inline-flex">
-                      <Link href="/ask?port=1" onClick={() => openNeedInAsk(i)} className="btn btn-quiet btn-sm !px-2" title="Open in Ask" aria-label={`Open in Ask: ${p.title}`}>Ask<ArrowUpRight className="size-3.5" /></Link>
+                      <Link prefetch={false} href="/ask?port=1" onClick={(e) => { e.preventDefault(); void openNeedInAsk(i).then(() => router.push("/ask?port=1")); }} className="btn btn-quiet btn-sm !px-2" title="Open in Ask" aria-label={`Open in Ask: ${p.title}`}>Ask<ArrowUpRight className="size-3.5" /></Link>
                       <button type="button" className="btn btn-sm" onClick={() => void act.hand(i)} disabled={readOnly || !!act.busy} title={readOnly ? readOnlyTip : "Hand to Assist (A)"}><Workflow className="size-4" />{act.busy === i.id + "assist" ? "Starting..." : nextStep(i)}</button>
                       <button type="button" aria-label={`Done: ${p.title}`} title={readOnly ? readOnlyTip : "Done (E)"} className="btn btn-quiet btn-sm !px-2" onClick={() => finish(i)} disabled={readOnly || !!act.busy || gone}><Check className="size-4" /></button>
                       <button type="button" aria-label={`Tomorrow: ${p.title}`} title={readOnly ? readOnlyTip : "Tomorrow (H)"} className="btn btn-quiet btn-sm !px-2" onClick={() => void act.snooze(i)} disabled={readOnly || !!act.busy}><Clock3 className="size-4" /></button>
@@ -1262,15 +1070,21 @@ function Inbox({ h, m, lay, editing, compact, va }: { h: HomeData; m: Mod; lay: 
       )}
       </div>
       {total > 0 && !readOnly && keysOpen && <p id="needs-keys" className="keys-hint px-5 pt-2 pb-3" data-testid="needs-keys"><kbd>J</kbd><kbd>K</kbd> move <kbd>E</kbd> done <kbd>H</kbd> tomorrow <kbd>A</kbd> hand to Assist <kbd>Return</kbd> open</p>}
-      <NeedSheet item={open} onClose={() => setOpen(null)} act={act} openRecord={openRecord} h={h} readOnly={readOnly} />
+      {open && <NeedSheet item={open} onClose={() => setOpen(null)} act={act} openRecord={openRecord} h={h} readOnly={readOnly} />}
     </section>
   );
 }
 
 /* ---------- today ---------- */
 function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: string; va: ViewingAs | null }) {
+  const router = useRouter();
   const [fullWeekOpen, setFullWeekOpen] = useState(false);
   const [showBeyondWeek, setShowBeyondWeek] = useState(false);
+  const askPortRef = useRef<typeof import("@/lib/ask-port") | null>(null);
+  useEffect(() => {
+    if (!fullWeekOpen || askPortRef.current) return;
+    void import("@/lib/ask-port").then((m) => { askPortRef.current = m; });
+  }, [fullWeekOpen]);
   // the next time each meeting happens (a weekly one rolls forward past today's), soonest first;
   // meetings already over are left out
   const now = Date.now();
@@ -1297,11 +1111,11 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
     return `${wk} · ${dateLabel}`;
   };
   const iso = (t: number) => new Date(t).toISOString();
-  const openMeetingInAsk = (m: (typeof list)[number]) => {
+  const writeMeetingPort = (mod: typeof import("@/lib/ask-port"), m: (typeof list)[number]) => {
     const raw = m.raw;
     const whenText = `${dayOf(m.at)} ${clock(iso(m.at))}`;
-    portToAsk(
-      meetingPortPayload(
+    mod.portToAsk(
+      mod.meetingPortPayload(
         {
           object: raw?.object ?? { type: "CalendarEvent", object_id: m.key, label: m.title },
           when: whenText,
@@ -1321,6 +1135,29 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
         },
       ),
     );
+  };
+  const openMeetingInAsk = (m: (typeof list)[number]) => {
+    if (askPortRef.current) {
+      writeMeetingPort(askPortRef.current, m);
+      return;
+    }
+    void import("@/lib/ask-port").then((mod) => {
+      askPortRef.current = mod;
+      writeMeetingPort(mod, m);
+    });
+  };
+  const goMeetingInAsk = (e: React.MouseEvent, m: (typeof list)[number]) => {
+    e.preventDefault();
+    if (askPortRef.current) {
+      writeMeetingPort(askPortRef.current, m);
+      router.push("/ask?port=1");
+      return;
+    }
+    void import("@/lib/ask-port").then((mod) => {
+      askPortRef.current = mod;
+      writeMeetingPort(mod, m);
+      router.push("/ask?port=1");
+    });
   };
   const weekCutoff = now + 7 * 864e5;
   const weekMeetings = list.filter((m) => m.at <= weekCutoff);
@@ -1347,10 +1184,13 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
   const cardHeading = title?.trim() || (nextDayLabel && nextDayLabel !== "Today" ? "Upcoming" : "Today");
   return (
     <div aria-label={cardHeading}>
-      <Head title={cardHeading} tone="meetings" icon={PhCalendar}>
+      <Head title={cardHeading} tone="meetings">
         <button
           type="button"
           onClick={() => setFullWeekOpen(true)}
+          onMouseEnter={preloadFullWeek}
+          onPointerDown={preloadFullWeek}
+          onFocus={preloadFullWeek}
           data-testid="today-full-week-btn"
           className="more-link inline-flex shrink-0 cursor-pointer items-center gap-1"
         >
@@ -1387,9 +1227,9 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
           <p className="num mt-0.5 text-[24px] leading-8 font-bold tracking-[-0.02em]">{clock(iso(next.at))}</p>
           <p className="text-[15px] font-semibold">{next.title}</p>
           <p className="text-[14px] text-[var(--w-ink-2)]">{next.repeats ? `Every ${new Intl.DateTimeFormat("en-CA", { weekday: "long", timeZone: tz }).format(new Date(next.at))}` : `${next.people} people`}{next.where ? `, ${next.where.replace("Microsoft Teams Meeting", "Teams")}` : ""}</p>
-          <Link
+          <Link prefetch={false}
             href="/ask?port=1"
-            onClick={() => openMeetingInAsk(next)}
+            onClick={(e) => goMeetingInAsk(e, next)}
             data-testid="today-open-in-ask"
             className="btn btn-primary btn-sm mt-3 inline-flex items-center gap-1.5"
           >
@@ -1403,9 +1243,9 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
         <ul className="mt-3 divide-y divide-[var(--w-line)]">
           {list.slice(1, wide ? 7 : 4).map((m) => (
             <li key={`${m.key}-${m.at}`}>
-              <Link
+              <Link prefetch={false}
                 href="/ask?port=1"
-                onClick={() => openMeetingInAsk(m)}
+                onClick={(e) => goMeetingInAsk(e, m)}
                 className="row -mx-2 grid grid-cols-[112px_minmax(0,1fr)_auto] items-end gap-3 px-2 py-2 text-[15px]"
                 title={`Open "${m.title}" in Ask`}
               >
@@ -1421,7 +1261,7 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
         </ul>
       )}
       <div className="mt-3 flex items-center justify-between gap-2 border-t border-[var(--w-line)] pt-2.5">
-        <Link
+        <Link prefetch={false}
           href="/meetings?view=weekly"
           data-testid="today-weekly-review-link"
           className="inline-flex items-center gap-1.5 text-[13px] font-semibold text-[var(--w-accent)] hover:underline"
@@ -1432,132 +1272,30 @@ function Today({ h, wide, title, va }: { h: HomeData; wide: boolean; title?: str
         <button
           type="button"
           onClick={() => setFullWeekOpen(true)}
+          onMouseEnter={preloadFullWeek}
+          onPointerDown={preloadFullWeek}
+          onFocus={preloadFullWeek}
           className="inline-flex cursor-pointer items-center gap-1 text-[12.5px] font-medium text-[var(--w-ink-3)] transition-colors hover:text-[var(--w-ink)]"
         >
           <span>{weekMeetings.length > 0 ? `${weekMeetings.length} in the next 7 days` : "7-day schedule"}</span>
           <ChevronRight className="size-3.5" aria-hidden />
         </button>
       </div>
-      <Sheet
-        open={fullWeekOpen}
-        onOpenChange={setFullWeekOpen}
-        title="Full week schedule"
-        description="Your upcoming 7-day calendar with one-click Ask meeting prep."
-        icon={<CalendarDays className="size-4 shrink-0 text-[var(--t-meetings)]" aria-hidden />}
-        footer={
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <Link
-              href="/meetings?view=weekly"
-              onClick={() => setFullWeekOpen(false)}
-              data-testid="full-week-weekly-review"
-              className="btn btn-primary btn-sm inline-flex items-center gap-1.5"
-            >
-              <BookOpen className="size-3.5" aria-hidden />
-              <span>Open Weekly review</span>
-            </Link>
-            <Link
-              href="/meetings"
-              onClick={() => setFullWeekOpen(false)}
-              className="btn btn-quiet btn-sm inline-flex items-center gap-1"
-            >
-              <span>Full meetings &amp; follow-ups</span>
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-          </div>
-        }
-      >
-        <div className="space-y-4" data-testid="full-week-sheet-body">
-          {va && (
-            <p className="rounded-[12px] border border-[var(--w-line)] bg-[var(--w-well)] px-3.5 py-2.5 text-[13.5px] text-[var(--w-ink-2)]">
-              Calendar stays private while viewing as someone else.
-            </p>
-          )}
-          {!va && calBlocked && (
-            <div
-              role="status"
-              data-testid="full-week-calendar-banner"
-              className="rounded-[12px] border border-[var(--w-line)] bg-[var(--w-amber-tint)]/70 px-3.5 py-2.5 text-[13px] leading-5 text-[var(--w-ink)]"
-            >
-              {h.calendarNote ?? "Your own calendar isn't connected yet."} Only meetings from connected calendars are shown.
-            </div>
-          )}
-          {h.meetings.loading && (
-            <div className="space-y-2.5">
-              {[0, 1, 2, 3].map((k) => (
-                <div key={k} className="h-14 rounded-[12px] bg-[var(--w-well)]" />
-              ))}
-            </div>
-          )}
-          {h.meetings.error && (
-            <p className="text-[14px] text-[var(--w-red)]">
-              Meetings could not be read.{" "}
-              <button type="button" className="underline" onClick={h.meetings.retry}>
-                Try again
-              </button>
-            </p>
-          )}
-          {!va && !h.meetings.loading && !h.meetings.error && groupedSheetDays.length === 0 && (
-            <p className="py-4 text-[14px] text-[var(--w-ink-2)]">
-              {calBlocked
-                ? "Connect your calendar to see upcoming meetings here."
-                : h.calendarStatus === "no_calendar"
-                  ? "No calendar found for your account."
-                  : "No upcoming meetings in the next 7 days."}
-            </p>
-          )}
-          {groupedSheetDays.map((group) => (
-            <section key={group.key} className="space-y-2">
-              <h3 className="text-[12px] font-semibold tracking-[0.03em] text-[var(--w-ink-3)] uppercase">
-                {group.heading}
-              </h3>
-              <ul className="divide-y divide-[var(--w-line)] rounded-[12px] border border-[var(--w-line)] bg-[var(--w-canvas)]">
-                {group.items.map((m) => (
-                  <li key={`${m.key}-${m.at}`} className="flex items-start justify-between gap-3 px-3.5 py-2.5">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-baseline gap-2">
-                        <span className="num shrink-0 text-[13px] font-semibold text-[var(--w-ink)]">
-                          {clock(iso(m.at))}
-                        </span>
-                        <span className="min-w-0 truncate text-[14px] font-semibold text-[var(--w-ink)]" title={m.title}>
-                          {m.title}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 truncate text-[12.5px] text-[var(--w-ink-3)]">
-                        {m.repeats
-                          ? `Every ${new Intl.DateTimeFormat("en-CA", { weekday: "long", timeZone: tz }).format(new Date(m.at))}`
-                          : `${m.people} ${m.people === 1 ? "person" : "people"}`}
-                        {m.where ? ` · ${m.where.replace("Microsoft Teams Meeting", "Teams")}` : ""}
-                      </p>
-                    </div>
-                    <Link
-                      href="/ask?port=1"
-                      onClick={() => {
-                        openMeetingInAsk(m);
-                        setFullWeekOpen(false);
-                      }}
-                      data-testid="full-week-open-ask"
-                      className="btn btn-sm shrink-0 inline-flex items-center gap-1"
-                      title={`Prep "${m.title}" in Ask`}
-                    >
-                      <span>Open in Ask</span>
-                      <ArrowUpRight className="size-3.5" aria-hidden />
-                    </Link>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          ))}
-          {!va && beyondWeekCount > 0 && (
-            <button
-              type="button"
-              onClick={() => setShowBeyondWeek((v) => !v)}
-              className="text-[13px] font-semibold text-[var(--w-accent)] hover:underline cursor-pointer"
-            >
-              {showBeyondWeek ? "Show next 7 days only" : `Show ${beyondWeekCount} more in days 8–14`}
-            </button>
-          )}
-        </div>
-      </Sheet>
+      {fullWeekOpen && (
+        <TodayFullWeekSheet
+          open={fullWeekOpen}
+          onOpenChange={setFullWeekOpen}
+          h={h}
+          va={va}
+          calBlocked={calBlocked}
+          groupedSheetDays={groupedSheetDays}
+          beyondWeekCount={beyondWeekCount}
+          showBeyondWeek={showBeyondWeek}
+          setShowBeyondWeek={setShowBeyondWeek}
+          tz={tz}
+          openMeetingInAsk={openMeetingInAsk}
+        />
+      )}
     </div>
   );
 }
@@ -1593,7 +1331,7 @@ function measureIsPercent(item: InsightInfo, currency: string | null, measures?:
     const info = measures.find((m) => m.id === bareId);
     if (info) return info.unit.toLowerCase() === "percent";
   }
-  return isPercentageMetric(item, null, currency);
+  return isHomePercentMetric(item, currency);
 }
 /** A catalogue measure that counts records (unit "count", or a count(...) value): the only kind an
  *  empty read makes 0. A tile with no catalogue measure behind it is never one. */
@@ -1656,7 +1394,7 @@ function figure(item: InsightInfo, r: InsightResult, measures?: readonly Measure
       return { value: firstVal, currency: null, isPercent: measureIsPercent(item, null, measures), period: "", running: false, prev: null, delta: null, series: [], others: [] };
     }
   }
-  const k = extractKpiSummary(item, r);
+  const k = extractHomeKpiFallback(item, r);
   if (!k) return null;
   const p = monthName(k.label);
   const prevLabel = k.sparkLabels?.at(-2), prevVal = k.sparkline.at(-2);
@@ -1664,7 +1402,6 @@ function figure(item: InsightInfo, r: InsightResult, measures?: readonly Measure
 }
 const fmt = (v: number, cur: string | null, explicitCad = false, isPercent = false) =>
   formatHomeMetric(v, cur, explicitCad, isPercent, money);
-const short = (t: string) => t.replace(/^Measures?:\s*/i, "").replace(/,? last \d+ days?$/i, "");
 
 function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
   if (signal.aborted) return Promise.resolve(false);
@@ -1757,7 +1494,6 @@ function isAllRedacted(r: InsightResult | null | undefined): boolean {
   return r.rows.every((row) => row[vi] == null);
 }
 
-const LIST_READABLE_FALLBACK = ["stock_vs_open_orders", "supplier_lead_time", "approvals_waiting", "planner_open"] as const;
 const PULSE_READABLE_FALLBACK = ["measure_open_orders", "measure_late_orders", "measure_invoices_issued", "measure_late_purchase_orders"] as const;
 
 function Spark({ vals, h = 28, w = 80, fill = false }: { vals: number[]; h?: number; w?: number; fill?: boolean }) {
@@ -1806,81 +1542,6 @@ function preserveMainScroll(action: () => void) {
   });
 }
 
-const HOME_PIE_PALETTE = [
-  "#2B6CB0", "#2F855A", "#C05621", "#B7791F", "#C53030", "#2C7A7B", "#6B8E23",
-  "#4A5568", "#2B4C7E", "#8B5E3C",
-];
-
-/** Compact editorial pie chart for Home list cards with explicit middle-dot legend separator (e.g. "11.0% · 18"). */
-function HomePieChart({ chart }: { chart: { labels: string[]; series: { values: (number | null)[] }[] } }) {
-  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
-  const values = (chart.series[0]?.values ?? []).map((v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0));
-  const total = values.reduce((a, b) => a + b, 0);
-  if (total <= 0 || chart.labels.length === 0) return null;
-  const hasFractional = values.some((v) => Math.round((v / total) * 1000) % 10 !== 0);
-  const fmtPct = (v: number) => `${((v / total) * 100).toFixed(hasFractional ? 1 : 0)}%`;
-  const fmtVal = (v: number) => new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(v);
-  const cx = 104;
-  const cy = 104;
-  const r = 92;
-  let angle = -Math.PI / 2;
-  const slices = chart.labels.map((label, i) => {
-    const val = values[i] ?? 0;
-    const sweep = (val / total) * Math.PI * 2;
-    const start = angle;
-    const end = angle + sweep;
-    angle = end;
-    const x1 = cx + r * Math.cos(start);
-    const y1 = cy + r * Math.sin(start);
-    const x2 = cx + r * Math.cos(end);
-    const y2 = cy + r * Math.sin(end);
-    const large = sweep > Math.PI ? 1 : 0;
-    const d = sweep >= Math.PI * 1.999
-      ? `M ${cx} ${cy - r} A ${r} ${r} 0 1 1 ${cx - 0.01} ${cy - r} Z`
-      : `M ${cx} ${cy} L ${x1.toFixed(2)} ${y1.toFixed(2)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(2)} ${y2.toFixed(2)} Z`;
-    return { label, val, d, color: HOME_PIE_PALETTE[i % HOME_PIE_PALETTE.length] };
-  });
-  return (
-    <div className="flex flex-col items-center gap-4 py-2 sm:flex-row sm:items-center sm:gap-6" data-testid="home-pie-chart">
-      <svg viewBox="0 0 208 208" className="size-[196px] shrink-0" role="img" aria-label="Pie chart">
-        {slices.map((s, i) => (
-          <path
-            key={`${s.label}-${i}`}
-            d={s.d}
-            fill={s.color}
-            stroke="#ffffff"
-            strokeWidth={1.75}
-            opacity={hoverIdx !== null && hoverIdx !== i ? 0.45 : 1}
-            className="transition-opacity duration-150"
-            onMouseEnter={() => setHoverIdx(i)}
-            onMouseLeave={() => setHoverIdx(null)}
-          >
-            <title>{`${s.label}: ${fmtPct(s.val)} · ${fmtVal(s.val)}`}</title>
-          </path>
-        ))}
-      </svg>
-      <ul className="w-full min-w-0 flex-1 space-y-1.5 text-[13px]">
-        {slices.map((s, i) => (
-          <li
-            key={`${s.label}-${i}`}
-            onMouseEnter={() => setHoverIdx(i)}
-            onMouseLeave={() => setHoverIdx(null)}
-            className={`flex items-center justify-between gap-3 rounded-md px-1.5 py-0.5 transition-opacity duration-150 ${hoverIdx !== null && hoverIdx !== i ? "opacity-50" : ""}`}
-          >
-            <span className="flex min-w-0 items-center gap-2">
-              <span className="size-2.5 shrink-0 rounded-[3px]" style={{ backgroundColor: s.color }} aria-hidden />
-              <span className="truncate text-[var(--w-ink)]" title={s.label}>{s.label}</span>
-            </span>
-            <span className="num shrink-0 whitespace-nowrap text-[var(--w-ink-2)]">
-              {fmtPct(s.val)} · {fmtVal(s.val)}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </div>
-  );
-}
-
 function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpiIds, onKpiFallback, onDropRedactedKpi }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void; siblingKpiIds?: readonly string[]; onKpiFallback?: (key: string, id: string | undefined) => void; onDropRedactedKpi?: (key: string, drop: boolean) => void }) {
   const nonScalar = isNonScalarMeasure(m.insight, measures);
   const primary = useFigure(nonScalar ? undefined : m.insight, catalog, measures);
@@ -1916,61 +1577,21 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
   const displayTitle = (!effectiveFallbackId && m.title?.trim()) || (item ? short(item.title) : missing ? "Not in your metrics" : "Reading...");
   const tone = toneOf((item as (InsightInfo & { group?: string }) | null)?.group);
   const chartKind = readHomeChartKind(m) ?? "kpi";
-  const drawn = useMemo(() => (item && r.data ? rowsToDrawnChart(item, r.data) : null), [item, r.data]);
-  const chartOptions = useMemo(() => {
-    if (!drawn && !r.data?.rows?.length) return HOME_CHART_OPTIONS.filter((o) => o.kind === "kpi");
-    const compat = new Set(compatibleChartKinds(drawn, r.data).map((c) => c.kind));
-    compat.add("kpi");
-    compat.add("table");
-    return HOME_CHART_OPTIONS.filter((o) => compat.has(o.kind));
-  }, [drawn, r.data]);
   const setKind = (next: HomeChartKind) => preserveMainScroll(() => lay.update(m.key, { view: { ...(m.view ?? {}), chartKind: next } }));
 
   if (chartKind !== "kpi" && item && r.data) {
-    const cols = r.data.columns ?? [];
-    const rows = r.data.rows ?? [];
-    const shownChart = drawn && chartKind !== "table" ? capPieChart(applyChartKindOverride(drawn, chartKind as TileChartKind)) : null;
     return (
       <section className="card px-4 pt-3.5 pb-3.5">
         {editing && <div className="-mx-5 -mt-1 mb-2"><MetricPick value={effectiveFallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /></div>}
-        <Head title={displayTitle} tone={tone} icon={PhChart}>
+        <Head title={displayTitle} tone={tone}>
           <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
           <More href={`/insights?i=${encodeURIComponent(item.id)}`}>Open</More>
         </Head>
         <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
-          {editing ? <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} /> : <span />}
+          {editing ? <HomeChartPicker modKey={m.key} item={item} data={r.data} mode="kpi" value={chartKind} onChange={setKind} /> : <span />}
           {f && <span className="num text-[13px] font-semibold text-[var(--w-ink-2)]">{fmt(f.value, f.currency, f.others.length > 0 || !!f.combined, !!f.isPercent)}</span>}
         </div>
-        <div key={chartKind} className="chart-view-swap">
-          {shownChart ? (
-            shownChart.kind === "pie" || shownChart.kind === "donut" ? (
-              <HomePieChart chart={shownChart} />
-            ) : (
-              <Suspense fallback={<div className="h-[240px] rounded-[12px] bg-[var(--w-well)]" />}>
-                <ChartView chart={shownChart} />
-              </Suspense>
-            )
-          ) : rows.length > 0 ? (
-            <div className="chart-table-enter max-h-[240px] overflow-auto">
-              <table className="w-full text-[13.5px]">
-                <thead>
-                  <tr className="border-b border-[var(--w-line)] text-left">
-                    {cols.slice(0, 4).map((c, j) => <th key={c} className={`pb-1.5 text-[12px] font-medium text-[var(--w-ink-3)] ${j ? "pl-3 text-right" : ""}`}>{colLabel(c)}</th>)}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.slice(0, 7).map((row, ri) => (
-                    <tr key={ri} className="border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0">
-                      {cols.slice(0, 4).map((c, j) => <td key={c} className={`py-1.5 ${j ? "num pl-3 text-right whitespace-nowrap" : "max-w-0 truncate font-medium"}`}>{row[j] == null ? "–" : cellText(String(row[j]))}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          ) : (
-            <p className="text-[14px] text-[var(--w-ink-2)]">No data available for this view.</p>
-          )}
-        </div>
+        <HomeChartBody item={item} data={r.data} chartKind={chartKind} />
       </section>
     );
   }
@@ -2000,7 +1621,7 @@ function MeasureKpi({ m, lay, editing, catalog, measures, onSetAlert, siblingKpi
       pick={editing ? <MetricPick value={effectiveFallbackId ?? m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={
         <div className="flex items-center gap-1">
-          {editing && chartOptions.length > 1 && <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact onChange={setKind} />}
+          {editing && item && r.data && <HomeChartPicker modKey={m.key} item={item} data={r.data} mode="kpi" value={chartKind} onChange={setKind} />}
           {item && <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
         </div>
       }
@@ -2027,8 +1648,8 @@ function LateKpi({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: Layout
   return (
     <KpiFrame tone="purchasing" href="/?show=late" pick={editing ? <MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /> : null}
       controls={<ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />}
-      title={displayTitle} loading={late.loading || late.reading} figure={String(late.total)} deltas={[]} series={[]}
-      period="Right now" detail={late.dating ? late.dating.words : null} note={late.rows[0] ? `Latest: ${late.rows[0].label}${late.rows[0].days_late != null ? `, ${late.rows[0].days_late} days` : ""}` : null} />
+      title={displayTitle} loading={late.loading || late.reading} figure={late.answer && late.answer.status !== "ready" && late.rows.length === 0 ? "–" : String(late.total)} deltas={[]} series={[]}
+      period={late.answer?.status === "ready" && late.answer.asked_at ? `Worked out ${at(late.answer.asked_at) || "earlier"}` : "Right now"} detail={null} note={late.answer && late.answer.status !== "ready" ? late.answer.note ?? null : late.rows[0] ? `First: ${late.rows[0].label}` : null} />
   );
 }
 /** One figure, read at a glance: the title, the number, one plain comparison ("Down 4% on
@@ -2046,7 +1667,7 @@ function KpiFrame({ tone, href, pick, controls, title, loading, figure, deltas, 
             {controls}
           </div>
         )}
-        <Link href={href} className="kpi-body chart-kpi-enter">
+        <Link prefetch={false} href={href} className="kpi-body chart-kpi-enter">
           <p className="kpi-title" title={title}>{title}</p>
           <div className="kpi-fig">
             {loading ? <span className="inline-block h-7 w-24 rounded-[6px] bg-[var(--w-well)] align-middle" /> : <span className="num kpi-num">{figure}</span>}
@@ -2065,169 +1686,10 @@ function KpiFrame({ tone, href, pick, controls, title, loading, figure, deltas, 
   );
 }
 
-function MetricPick({ value, catalog, onPick }: { value?: string; catalog: InsightInfo[]; onPick: (id: string) => void }) {
-  const groups = useMemo(() => { const g = new Map<string, InsightInfo[]>(); for (const it of catalog) { const k = (it as InsightInfo & { group?: string }).group ?? "Other"; g.set(k, [...(g.get(k) ?? []), it]); } return [...g.entries()]; }, [catalog]);
-  return (
-    <label className="block px-5 pt-3">
-      <span className="sr-only">Metric</span>
-      <select className="pick-select" value={value ?? ""} onChange={(e) => onPick(e.target.value)}>
-        {!value && <option value="">Pick a metric</option>}
-        {groups.map(([g, its]) => <optgroup key={g} label={short(g)}>{its.map((it) => <option key={it.id} value={it.id}>{short(it.title)}</option>)}</optgroup>)}
-      </select>
-    </label>
-  );
-}
-
-const PULSE_DOMAIN_ORDER = ["Finance", "Sales", "Purchasing", "Operations", "Quality", "Customers", "Team"];
-
-function pulseDomainOf(item: InsightInfo): string {
-  const base = ((item as InsightInfo & { group?: string }).group || "").replace(/^Measures:\s*/i, "").trim();
-  if (!base) return "Other";
-  if (/^(?:qa\/qc|qa|qc|quality)$/i.test(base)) return "Quality";
-  if (/^(?:customer\s+service|customers|service)$/i.test(base)) return "Customers";
-  if (/^(?:operations|production|manufacturing|warehouse|plant)$/i.test(base)) return "Operations";
-  if (/^(?:team|org|waiting|decisions|people|leadership|company)$/i.test(base)) return "Team";
-  return base;
-}
-
-/** Home-specific metric picker for the Pulse module: zero dynamic suspension, zero scroll jump,
- *  and Home-specific wording ("N shown on Home" / "Reset Pulse defaults"). */
-function PulseMetricsDrawer({
-  open,
-  onClose,
-  allItems,
-  selectedIds,
-  onToggle,
-  onReset,
-}: {
-  open: boolean;
-  onClose: () => void;
-  allItems: InsightInfo[];
-  selectedIds: Set<string>;
-  onToggle: (item: InsightInfo) => void;
-  onReset: () => void;
-}) {
-  const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 26, blur: 14 });
-  const [query, setQuery] = useState("");
-  const [domain, setDomain] = useState("All");
-  const domains = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const it of allItems) {
-      const d = pulseDomainOf(it);
-      counts.set(d, (counts.get(d) ?? 0) + 1);
-    }
-    const sorted = [...counts.keys()].sort((a, b) => {
-      const ia = PULSE_DOMAIN_ORDER.indexOf(a);
-      const ib = PULSE_DOMAIN_ORDER.indexOf(b);
-      if (ia >= 0 && ib >= 0) return ia - ib;
-      if (ia >= 0) return -1;
-      if (ib >= 0) return 1;
-      return a.localeCompare(b);
-    });
-    return [{ name: "All", count: allItems.length }, ...sorted.map((name) => ({ name, count: counts.get(name) ?? 0 }))];
-  }, [allItems]);
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    return allItems.filter((it) => {
-      if (domain !== "All" && pulseDomainOf(it) !== domain) return false;
-      if (!q) return true;
-      return `${it.title} ${it.about ?? ""} ${(it as InsightInfo & { group?: string }).group ?? ""}`.toLowerCase().includes(q);
-    });
-  }, [allItems, domain, query]);
-  return (
-    <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[var(--w-scrim)] backdrop-blur-[2px]" />
-        <Dialog.Content
-          ref={glass}
-          data-dir="w"
-          data-testid="pulse-metrics-drawer"
-          onOpenAutoFocus={(e) => e.preventDefault()}
-          className="wn glass sheet fixed inset-y-3 right-3 z-50 flex w-[480px] max-w-[calc(100%-24px)] flex-col overflow-clip rounded-[var(--r-sheet)]"
-        >
-          <div className="flex items-start justify-between gap-3 border-b border-[var(--w-line)] px-5 py-4">
-            <div className="min-w-0">
-              <Dialog.Title className="t-page">Pulse metrics</Dialog.Title>
-              <Dialog.Description className="mt-0.5 text-[12.5px] text-[var(--w-ink-3)] tabular-nums">
-                {selectedIds.size} shown on Home · {allItems.length} available
-              </Dialog.Description>
-            </div>
-            <Dialog.Close aria-label="Close Pulse metrics" className="btn btn-quiet btn-sm !px-2"><X className="size-5" /></Dialog.Close>
-          </div>
-          <div className="space-y-2.5 border-b border-[var(--w-line)] px-5 py-3">
-            <label className="flex h-9 items-center gap-2 rounded-[10px] border border-[var(--w-line)] bg-[var(--w-canvas)] px-3 text-[13.5px]">
-              <Search className="size-3.5 shrink-0 text-[var(--w-ink-3)]" aria-hidden />
-              <input
-                type="search"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-                placeholder="Search measures and metrics"
-                aria-label="Search Pulse metrics"
-                className="min-w-0 flex-1 bg-transparent outline-none placeholder:text-[var(--w-ink-3)]"
-              />
-            </label>
-            <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter metrics by area">
-              {domains.map((d) => (
-                <button
-                  key={d.name}
-                  type="button"
-                  aria-pressed={domain === d.name}
-                  onClick={() => setDomain(d.name)}
-                  className={`inline-flex h-6 shrink-0 cursor-pointer items-center gap-1 rounded-md px-2 text-[11.5px] font-medium whitespace-nowrap transition-colors ${
-                    domain === d.name
-                      ? "bg-[var(--w-accent)] text-[var(--w-on-accent)]"
-                      : "bg-[var(--w-well)] text-[var(--w-ink-2)] hover:text-[var(--w-ink)]"
-                  }`}
-                >
-                  <span>{d.name}</span>
-                  <span className="num opacity-75">{d.count}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-3">
-            <ul className="card overflow-hidden">
-              {filtered.slice(0, 60).map((it, idx) => {
-                const active = selectedIds.has(it.id);
-                return (
-                  <li key={it.id} className={`flex items-center gap-3 px-4 py-2.5 ${idx ? "border-t border-[var(--w-line)]" : ""}`}>
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-2 block text-[14px] leading-5 font-medium">{short(it.title)}</span>
-                      <span className="block text-[12px] text-[var(--w-ink-3)]">{pulseDomainOf(it)}</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onToggle(it)}
-                      className={`btn btn-sm shrink-0 ${active ? "btn-soft" : ""}`}
-                    >
-                      {active ? <Check className="size-3.5" aria-hidden /> : <Plus className="size-3.5" aria-hidden />}
-                      <span>{active ? "Shown" : "Add"}</span>
-                    </button>
-                  </li>
-                );
-              })}
-              {filtered.length === 0 && (
-                <li className="px-4 py-4 text-[14px] text-[var(--w-ink-2)]">No metrics match that filter.</li>
-              )}
-            </ul>
-          </div>
-          <div className="flex items-center justify-between gap-3 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-5 py-3">
-            <button type="button" onClick={onReset} className="btn btn-quiet btn-sm">
-              <RotateCcw className="size-3.5" aria-hidden />
-              <span>Reset Pulse defaults</span>
-            </button>
-            <button type="button" onClick={onClose} className="btn btn-primary btn-sm">Done</button>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
 function Pulse({ m, lay, catalog, measures, onSetAlert }: { m: Mod; lay: LayoutApi; catalog: InsightInfo[]; measures: MeasureInfo[]; onSetAlert: (name: string) => void }) {
   const [library, setLibrary] = useState(false);
   const scalarCatalog = useMemo(() => catalog.filter((c) => !isNonScalarMeasure(c.id, measures)), [catalog, measures]);
-  const baseIds = (m.metrics ?? pickDefaultCanvasIds(scalarCatalog, 4)).filter((id) => !isNonScalarMeasure(id, measures));
+  const baseIds = (m.metrics ?? pickDefaultPulseIds(scalarCatalog, 4)).filter((id) => !isNonScalarMeasure(id, measures));
   const ids = useMemo(() => {
     const out = [...baseIds];
     if (out.length < 3 && scalarCatalog.length > 0) {
@@ -2244,9 +1706,16 @@ function Pulse({ m, lay, catalog, measures, onSetAlert }: { m: Mod; lay: LayoutA
   const alertMetricTitle = picked[0] ? short(picked[0].title) : displayTitle;
   return (
     <div aria-label={displayTitle}>
-      <Head title={displayTitle} tone="insights" icon={PhChart}>
+      <Head title={displayTitle} tone="insights">
         <ModuleQuickActions title={displayTitle} alertTitle={alertMetricTitle} onSetAlert={onSetAlert} />
-        <button type="button" onClick={() => preserveMainScroll(() => setLibrary(true))} className="inline-flex cursor-pointer items-center gap-1 text-[14px] font-semibold text-[var(--w-accent)] hover:underline"><Plus className="size-4" />Metrics</button>
+        <button
+          type="button"
+          onClick={() => preserveMainScroll(() => setLibrary(true))}
+          onMouseEnter={() => { void PulseMetricsDrawer.preload(); }}
+          onPointerDown={() => { void PulseMetricsDrawer.preload(); }}
+          onFocus={() => { void PulseMetricsDrawer.preload(); }}
+          className="inline-flex cursor-pointer items-center gap-1 text-[14px] font-semibold text-[var(--w-accent)] hover:underline"
+        ><Plus className="size-4" />Metrics</button>
       </Head>
       {catalog.length === 0 && <div className="space-y-2">{[0, 1, 2].map((k) => <div key={k} className="h-12 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {catalog.length > 0 && picked.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Pick the measures you want to watch.</p>}
@@ -2258,7 +1727,7 @@ function Pulse({ m, lay, catalog, measures, onSetAlert }: { m: Mod; lay: LayoutA
           allItems={scalarCatalog}
           selectedIds={new Set(picked.map((p) => p.id))}
           onToggle={(it) => lay.update(m.key, { metrics: ids.includes(it.id) ? ids.filter((x) => x !== it.id) : [...ids, it.id] })}
-          onReset={() => lay.update(m.key, { metrics: pickDefaultCanvasIds(scalarCatalog, 3) })}
+          onReset={() => lay.update(m.key, { metrics: pickDefaultPulseIds(scalarCatalog, 3) })}
         />
       )}
     </div>
@@ -2279,7 +1748,7 @@ function MetricRow({ item, catalog, measures, tile, allowHideRedacted = false }:
   const sub = f ? [f.period ? (f.running ? `So far in ${f.period}` : f.period) : null, prevSummary].filter(Boolean).join(" · ") || asOfWords(r.data?.as_of) : stuck ? "Not available now: still being prepared" : updating ? "Updating, it fills in shortly" : r.loading ? "Reading..." : r.error ? "Not available now" : "Open metric";
   return (
     <li>
-      <Link href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
+      <Link prefetch={false} href={`/insights?i=${encodeURIComponent(item.id)}`} className={`row -mx-2 grid items-center gap-x-3 px-2 py-2.5 ${tile ? "grid-cols-[minmax(0,1fr)_auto]" : "grid-cols-[minmax(0,1fr)_auto]"}`}>
         <span className="min-w-0"><span className="line-clamp-2 text-[15px] leading-5 font-semibold">{short(item.title)}</span><span className="mt-0.5 block text-[13px] leading-[18px] text-[var(--w-ink-3)]">{sub}</span>{leftOutNote && <span className="block text-[12px] leading-[16px] text-[var(--w-ink-3)]" data-testid="pulse-left-out" title={leftOutLines(excluded).join("\n")}>{leftOutNote}</span>}</span>
         <span className="flex flex-col items-end gap-0.5">
           <span className="num text-[16px] font-bold">{f ? fmt(f.value, f.currency, hasDualCur, !!f.isPercent) : "–"}</span>
@@ -2294,34 +1763,44 @@ function MetricRow({ item, catalog, measures, tile, allowHideRedacted = false }:
 }
 
 /* ---------- a list or custom chart on Home ---------- */
-function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; onSetAlert: (name: string) => void }) {
+function InsightList({ m, lay, editing, catalog, panels, onSetAlert }: { m: Mod; lay: LayoutApi; editing: boolean; catalog: InsightInfo[]; panels: PanelAnswer[]; onSetAlert: (name: string) => void }) {
   const router = useRouter();
-  const resolvedId = useMemo(() => {
-    if (!m.insight) return undefined;
-    if (catalog.length === 0 || catalog.some((x) => x.id === m.insight)) return m.insight;
-    return LIST_READABLE_FALLBACK.find((id) => catalog.some((x) => x.id === id)) ?? m.insight;
-  }, [m.insight, catalog]);
+  // the module's own id: one of the person's tiles or a model panel (Home's layout shim drops
+  // ids that are neither); never swapped for another list
+  const resolvedId = m.insight;
   const item = catalog.find((x) => x.id === resolvedId) ?? null;
+  const panel = panels.find((p) => p.panel === resolvedId) ?? null;
   const vaKey = viewingAs()?.key ?? "";
   const [filling, setFilling] = useState(0);
-  useEffect(() => { setFilling(0); }, [resolvedId, vaKey]);
+  // a panel the person has not asked, or whose run gave nothing: said with Ask, never "loading"
+  const [refused, setRefused] = useState<string | null>(null);
+  useEffect(() => { setFilling(0); setRefused(null); }, [resolvedId, vaKey]);
+  // a panel the person has not asked is said from the list's own state: nothing is read for it
+  const [askedHere, setAskedHere] = useState(false);
+  const unasked = panel?.status === "not_asked" && !askedHere;
   const r = useLoad(async (s) => {
-    if (!resolvedId || (catalog.length > 0 && !item)) return null;
+    if (!resolvedId || unasked) return null;
     const onStored = Object.assign(() => undefined, {
       onFilling: () => { if (!s.aborted) setFilling((n) => Math.max(n, 1)); },
     });
     try {
       const got = await getInsight(resolvedId, s, false, onStored);
-      if (!s.aborted) setFilling(0);
+      if (!s.aborted) { setFilling(0); setRefused(null); }
       return got;
     } catch (e) {
       if (isFilling(e) && !s.aborted) {
         setFilling((n) => n + 1);
         return null;
       }
+      if (e instanceof ApiError && (e.code === "panel_not_asked" || e.code === "panel_not_answered" || e.code === "insight_retired") && !s.aborted) {
+        setRefused(e.detail ?? e.code);
+        return null;
+      }
       throw e;
     }
-  }, [resolvedId, vaKey, catalog.length > 0 && !item]);
+  }, [resolvedId, vaKey, unasked]);
+  const shownRefusal = refused ?? (unasked ? panel?.note ?? "Not asked yet." : null);
+  const onAskedList = () => { setAskedHere(true); setRefused(null); setFilling(1); r.retry(); };
   const unknownId = resolvedId === "customers_waiting" && catalog.some((x) => x.id === "customers_reply_unknown") ? "customers_reply_unknown" : null;
   const unknownRead = useLoad(async (s) => (unknownId ? getInsight(unknownId, s) : null), [unknownId, vaKey]);
   const unknownNote = unknownId && unknownRead.data ? replyUnknownNote(unknownRead.data.columns ?? [], unknownRead.data.rows ?? []) : null;
@@ -2336,36 +1815,11 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
   const cols = r.data?.columns ?? [];
   const rawRows = r.data?.rows ?? [];
   const rows = useMemo(() => orderInsightListRows(resolvedId, cols, rawRows), [resolvedId, cols, rawRows]);
-  const displayTitle = (resolvedId === m.insight && m.title?.trim()) || (item ? short(item.title).replace(/:.*$/, "") : "Saved view");
-  const drawn = useMemo(() => (item && r.data ? rowsToDrawnChart(item, r.data) : null), [item, r.data]);
-  const chartOptions = useMemo(() => {
-    if (!drawn) return HOME_CHART_OPTIONS.filter((o) => o.kind === "table");
-    const compat = new Set(compatibleChartKinds(drawn, r.data).map((c) => c.kind));
-    compat.add("table");
-    const xName = (drawn.x ?? "").trim();
-    const isTimeAxis =
-      /(^|_)(date|day|week|month|quarter|year|period)s?$/i.test(xName) ||
-      (drawn.labels.length >= 2 && drawn.labels.every((l) => /^\d{4}-\d{2}|^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/i.test(l.trim())));
-    if (!isTimeAxis) {
-      // Discrete entity lists (e.g. Customers waiting on us, Supplier lead time) are not continuous series.
-      compat.delete("line");
-      compat.delete("area");
-      const firstSeries = (drawn.series[0]?.name ?? "").toLowerCase();
-      const nonAdditiveMetric = /(?:days?|late|waiting|overdue|lead_time|age|hours?|rate|pct|percent|avg|median)/i.test(firstSeries);
-      if (nonAdditiveMetric || drawn.labels.length > 8 || resolvedId === "customers_waiting") {
-        compat.delete("pie");
-      }
-    }
-    return HOME_CHART_OPTIONS.filter((o) => compat.has(o.kind));
-  }, [drawn, r.data, resolvedId]);
-  const requestedKind = readHomeChartKind(m) ?? "table";
-  const chartKind = chartOptions.some((o) => o.kind === requestedKind) ? requestedKind : "table";
+  const displayTitle = (resolvedId === m.insight && m.title?.trim()) || (item ? short(item.title).replace(/:.*$/, "") : panel?.title ?? "Saved view");
+  const chartKind = readHomeChartKind(m) ?? "table";
   const setKind = (next: HomeChartKind) => preserveMainScroll(() => lay.update(m.key, { view: { ...(m.view ?? {}), chartKind: next } }));
-  const kpiFig = useMemo(() => (item && r.data ? figure(item, r.data) : null), [item, r.data]);
-  const activeDrawn = useMemo(
-    () => (drawn && chartKind !== "table" && chartKind !== "kpi" ? capPieChart(applyChartKindOverride(drawn, chartKind as TileChartKind)) : null),
-    [drawn, chartKind],
-  );
+  const kpiFig = useMemo(() => (chartKind === "kpi" && item && r.data ? figure(item, r.data) : null), [chartKind, item, r.data]);
+  const isCustomChart = Boolean(item && r.data && chartKind !== "table" && chartKind !== "kpi");
   // the first column names the row; then primary chart-y figures before secondary figures and dates
   const pick = useMemo(
     () => pickInsightListColumns(cols, rows, item?.chart?.y, m.size === "xl" ? 4 : 2),
@@ -2379,7 +1833,7 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
   return (
     <div>
       {editing && <div className="-mx-5 -mt-1 mb-2"><MetricPick value={m.insight} catalog={catalog} onPick={(id) => lay.update(m.key, { insight: id })} /></div>}
-      <Head title={displayTitle} tone={toneOf((item as (InsightInfo & { group?: string }) | null)?.group)} icon={PhChart}>
+      <Head title={displayTitle} tone={toneOf((item as (InsightInfo & { group?: string }) | null)?.group)}>
         <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
         {item && <More href={`/insights?i=${encodeURIComponent(item.id)}`}>{rows.length > listCap ? `All ${rows.length}` : "Open"}</More>}
       </Head>
@@ -2387,30 +1841,28 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
         const sub = item.title.replace(/^[^:]*:\s*/, "");
         return <p className="-mt-2 mb-2 text-[14px] text-[var(--w-ink-3)]">{sub ? sub.charAt(0).toUpperCase() + sub.slice(1) : ""}</p>;
       })()}
-      {editing && !r.loading && !r.error && rows.length > 0 && chartOptions.length > 1 && (
+      {editing && !r.loading && !r.error && rows.length > 0 && item && r.data && (
         <div className="mb-2.5 flex items-center justify-between gap-2">
-          <HomeChartPicker modKey={m.key} value={chartKind} options={chartOptions} compact={m.size === "s"} onChange={setKind} />
+          <HomeChartPicker modKey={m.key} item={item} data={r.data} mode="list" resolvedId={resolvedId} value={chartKind} onChange={setKind} />
         </div>
       )}
       {(r.loading || (listUpdating && askingList)) && <div className="space-y-2">{[0, 1, 2, 3].map((k) => <div key={k} className="h-9 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {listUpdating && !askingList && <p className="text-[15px] text-[var(--w-ink-2)]">Updating, it fills in shortly. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
       {r.error && <p className="text-[15px] text-[var(--w-ink-2)]">This list is still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={r.retry}>Try again</button></p>}
-      {!r.loading && !listUpdating && !r.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing in this list right now.</p>}
+      {shownRefusal && !r.loading && (panel
+        ? <PanelAsk answer={{ ...panel, status: unasked && !refused ? "not_asked" : panel.status, note: shownRefusal }} onAsked={onAskedList} />
+        : <p className="text-[15px] text-[var(--w-ink-2)]">{shownRefusal}</p>)}
+      {!shownRefusal && !r.loading && !listUpdating && !r.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing in this list right now.</p>}
+      {!shownRefusal && panel && r.data && <PanelAsk answer={panel} onAsked={onAskedList} />}
       {unknownNote && (
         <p className="mb-2 text-[13px] text-[var(--w-ink-3)]" data-testid="reply-unknown-note">
-          <Link href={`/insights?i=${unknownId}`} className="font-semibold hover:underline">{unknownNote.text}</Link>
+          <Link prefetch={false} href={`/insights?i=${unknownId}`} className="font-semibold hover:underline">{unknownNote.text}</Link>
         </p>
       )}
       {!r.loading && !r.error && rows.length > 0 && (
-        <div key={chartKind} className={`chart-view-swap ${activeDrawn ? "min-h-[220px]" : ""}`}>
-          {activeDrawn ? (
-            activeDrawn.kind === "pie" || activeDrawn.kind === "donut" ? (
-              <HomePieChart chart={activeDrawn} />
-            ) : (
-              <Suspense fallback={<div className="h-[240px] rounded-[12px] bg-[var(--w-well)]" />}>
-                <ChartView chart={activeDrawn} />
-              </Suspense>
-            )
+        <div key={chartKind} className={`chart-view-swap ${isCustomChart ? "min-h-[220px]" : ""}`}>
+          {isCustomChart && item && r.data ? (
+            <HomeChartBody item={item} data={r.data} chartKind={chartKind} fallbackTable={false} />
           ) : chartKind === "kpi" && kpiFig ? (
             <div className="chart-kpi-enter space-y-2 py-2" data-testid={`home-list-kpi-${m.key}`}>
               <div className="flex items-baseline gap-2.5">
@@ -2457,7 +1909,7 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
                         className={`border-b border-[var(--w-line)] transition-colors hover:bg-[var(--w-hover)] last:border-0 ${rowHref ? "cursor-pointer" : ""}`}
                       >
                         {pick.map(({ c, j }, x) => { const raw = row[j]; const n = NUM(raw); const cur = curCol >= 0 ? String(row[curCol] ?? "") : ""; const isDaysCol = /(?:^|_)days?$/i.test(c); return <td key={c} className={`py-2 ${x ? "num pl-4 text-right whitespace-nowrap" : "w-[56%] max-w-0 truncate font-medium"}`} title={x ? undefined : String(raw ?? "")}>{raw == null ? "–" : !x && rowHref ? (
-                          <Link href={rowHref} className="block truncate hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
+                          <Link prefetch={false} href={rowHref} className="block truncate hover:underline" data-testid={`home-list-row-${m.key}-${i}`}>{cellText(String(raw))}</Link>
                         ) : x && n != null ? (MONEY_COL.test(c) && cur ? fmt(n, cur, hasMixedCurrencies) : isDaysCol ? `${Math.round(n)}d` : new Intl.NumberFormat("en-CA", { maximumFractionDigits: 1 }).format(n)) : cellText(String(raw))}</td>; })}
                       </tr>
                     );
@@ -2485,10 +1937,10 @@ function InsightList({ m, lay, editing, catalog, onSetAlert }: { m: Mod; lay: La
 /* ---------- late purchase orders ---------- */
 /** The live late-PO list, read once for everything on Home that shows it (the module and the tile),
  *  so the two never disagree. While the server is still reading it says so and reads again. */
-function useLate() {
+function useLate(limit = 8) {
   const late = useLoad(async (s) => {
     try {
-      return await getLateList(0, s, 8);
+      return await getLateList(0, s, limit);
     } catch (e) {
       if (s.aborted) throw e;
       await new Promise<void>((ok) => {
@@ -2496,28 +1948,55 @@ function useLate() {
         s.addEventListener("abort", () => { clearTimeout(timer); ok(); }, { once: true });
       });
       if (s.aborted) throw e;
-      return getLateList(0, s, 8, true);
+      return getLateList(0, s, limit, true);
     }
-  });
-  const reading = !!late.data?.reading && (late.data?.items ?? []).length === 0;
-  useEffect(() => { if (!reading) return; const t = setTimeout(late.retry, 4000); return () => clearTimeout(t); }, [reading, late.retry]);
-  return { ...late, reading, rows: late.data?.items ?? [], total: late.data?.total ?? 0, dating: late.data?.dating ?? null, buckets: late.data?.buckets ?? [] };
+  }, [limit]);
+  // the model's answer this list is (operator_api/panel_answers.py): asked only when the person asks
+  const answer = late.data?.answer ?? null;
+  const asking = answer?.status === "asking";
+  const reading = (!!late.data?.reading && (late.data?.items ?? []).length === 0);
+  useEffect(() => { if (!asking) return; const t = setTimeout(late.retry, 4000); return () => clearTimeout(t); }, [asking, late.data, late.retry]);
+  return { ...late, reading, answer, rows: late.data?.items ?? [], total: late.data?.total ?? 0, dating: late.data?.dating ?? null, buckets: late.data?.buckets ?? [] };
 }
-function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSetAlert: (name: string) => void }) {
-  const late = useLate();
+
+/** What a model panel says under its rows: not asked (Ask), being worked out, or when its pinned
+ *  answer was worked out (Ask again). Asking is the person's click only; a page load asks nothing. */
+function PanelAsk({ answer, onAsked, openHref }: { answer: PanelAnswer | null; onAsked: () => void; openHref?: string }) {
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  if (!answer) return null;
+  const ask = async () => {
+    setBusy(true);
+    setFailed(null);
+    try { await askPanel(answer.panel); onAsked(); } catch (e) { setFailed(e instanceof Error ? e.message : "Could not ask just now."); } finally { setBusy(false); }
+  };
+  const label = answer.status === "not_asked" ? "Ask" : "Ask again";
+  const said = answer.status === "ready" ? (answer.asked_at ? `Worked out ${at(answer.asked_at) || "earlier"}` : null) : answer.note;
+  return (
+    <p className="mt-2 text-[13px] leading-[18px] text-[var(--w-ink-3)]" data-testid={`panel-ask-${answer.panel}`} title={answer.question}>
+      {said && <span>{said} </span>}
+      {answer.status === "unlisted" && openHref && <Link prefetch={false} href={openHref} className="font-semibold text-[var(--w-accent)] hover:underline">Open the answer</Link>}
+      {answer.status !== "asking" && <>{answer.status === "unlisted" && openHref ? " · " : ""}<button type="button" disabled={busy} className="font-semibold text-[var(--w-accent)] hover:underline disabled:opacity-60" onClick={() => void ask()}>{busy ? "Asking…" : label}</button></>}
+      {failed && <span className="block text-[var(--w-bad,#b42318)]">{failed}</span>}
+    </p>
+  );
+}
+function Late({ wide, all = false, title, onSetAlert }: { wide: boolean; all?: boolean; title?: string; onSetAlert: (name: string) => void }) {
+  const late = useLate(all ? 100 : 8);
   const rows = late.rows;
   const displayTitle = title?.trim() || "Late purchase orders";
-  const shownRows = rows.slice(0, wide ? 8 : 5);
+  const shownRows = all ? rows : rows.slice(0, wide ? 8 : 5);
+  const answered = late.answer?.status === "ready" || (late.answer?.status === "asking" && rows.length > 0);
   const total = Math.max(late.total, rows.length);
   return (
     <div aria-label={displayTitle}>
-      <Head title={displayTitle} tone="purchasing" icon={PhCart}>
+      <Head title={displayTitle} tone="purchasing">
         <ModuleQuickActions title={displayTitle} onSetAlert={onSetAlert} />
-        <More href="/?show=late">{shownOfTotal(shownRows.length, total) ? `${shownOfTotal(shownRows.length, total)}, see all` : "All"}</More>
+        {answered && <More href="/?show=late">{shownOfTotal(shownRows.length, total) ? `${shownOfTotal(shownRows.length, total)}, see all` : "All"}</More>}
       </Head>
       {(late.loading || late.reading) && <div className="space-y-2" aria-label="Reading late purchase orders">{[0, 1, 2].map((k) => <div key={k} className="h-10 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
       {late.error && <p className="text-[15px] text-[var(--w-ink-2)]">Late orders are still loading on the server. <button className="font-semibold text-[var(--w-accent)] hover:underline" onClick={late.retry}>Try again</button></p>}
-      {!late.loading && !late.reading && !late.error && rows.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">{(late.dating?.undated ?? 0) > 0 ? "None of the dated purchase orders are late." : "No purchase orders are late."}</p>}
+      {!late.loading && !late.reading && !late.error && rows.length === 0 && late.answer?.status === "ready" && <p className="text-[15px] text-[var(--w-ink-2)]">The answer lists no purchase orders worth chasing.</p>}
       <ul className="divide-y divide-[var(--w-line)]">
         {shownRows.map((p) => {
           const cleanPoLabel = p.label.replace(/^PO(?=\d)/i, "PO ");
@@ -2528,10 +2007,10 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           const poHref = safeHref(p.open_url) ?? "/?show=late";
           return (
             <li key={p.object_id}>
-              <Link href={poHref} className="row -mx-2 flex items-center gap-3 px-2 py-2.5">
+              <Link prefetch={false} href={poHref} className="row -mx-2 flex items-center gap-3 px-2 py-2.5">
                 <span className="min-w-0 flex-1">
                   <span className="row-title">{cleanPoLabel}</span>
-                  <span className="row-sub">{p.supplier ?? p.reason}</span>
+                  <span className="row-sub">{[p.supplier, p.reason].filter(Boolean).join(" · ")}</span>
                 </span>
                 <span className="flex shrink-0 flex-col items-end gap-0.5 text-right">
                   {amtText && <span className="num text-[13px] font-semibold text-[var(--w-ink)]" data-testid="late-po-amount" title={p.amount_suspect ?? (p.open_lines ? `Still to receive on ${p.open_lines} unreceived ${p.open_lines === 1 ? "line" : "lines"}` : undefined)}>{p.amount_suspect ? `${amtText} (whole order)` : amtText}</span>}
@@ -2559,6 +2038,7 @@ function Late({ wide, title, onSetAlert }: { wide: boolean; title?: string; onSe
           {bucketParts(late.buckets).map((b) => <li key={b.id} title={b.title}>{b.text}</li>)}
         </ul>
       )}
+      {!late.loading && !late.error && <PanelAsk answer={late.answer} onAsked={late.retry} openHref={late.answer ? `/insights?i=${encodeURIComponent(late.answer.panel)}` : undefined} />}
       {late.dating && late.dating.open > 0 && late.dating.undated > 0 && (
         <p className="mt-2 text-[13px] leading-[18px] text-[var(--w-ink-3)]" data-testid="late-po-dating" title={late.dating.words}>
           {`Only POs with an expected date can be late: ${Math.max(0, late.dating.open - late.dating.undated)} of ${late.dating.open} open POs have one.`}
@@ -2578,14 +2058,23 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
   const vaPossessive = vaFirst ? (/s$/i.test(vaFirst) ? `${vaFirst}'` : `${vaFirst}'s`) : "your";
   return (
     <div aria-label={displayTitle}>
-      <Head title={displayTitle} tone="assist" icon={PhTray}><More href="/assist">{h.ready.length > 3 ? `All ${h.ready.length} jobs` : "Open"}</More></Head>
+      <Head title={displayTitle} tone="assist"><More href="/assist">{h.ready.length > 3 ? `All ${h.ready.length} jobs` : "Open"}</More></Head>
       {!h.jobs.loading && h.ready.length === 0 && working.length === 0 && <p className="text-[15px] text-[var(--w-ink-2)]">Nothing waiting for {vaPossessive} approval.</p>}
       <ul className="divide-y divide-[var(--w-line)]">
         {h.ready.slice(0, 3).map((j) => (
           <li key={j.job_id}>
             {/* a short title (the one piece's own title, else the job's on one line, whole on hover)
                 and one action; how many wait only when more than one does (12-05 owner walk) */}
-            <button type="button" onClick={() => setPeek(j.job_id)} className="row -mx-2 flex w-[calc(100%+16px)] items-center gap-3 px-2 py-2 text-left" title={jobTitle(j.text)} data-testid="assist-mod-row">
+            <button
+              type="button"
+              onClick={() => setPeek(j.job_id)}
+              onMouseEnter={() => { void JobPeek.preload(); }}
+              onPointerDown={() => { void JobPeek.preload(); }}
+              onFocus={() => { void JobPeek.preload(); }}
+              className="row -mx-2 flex w-[calc(100%+16px)] items-center gap-3 px-2 py-2 text-left"
+              title={jobTitle(j.text)}
+              data-testid="assist-mod-row"
+            >
               <span className="row-title min-w-0 flex-1 truncate">{j.pieces.length === 1 && j.pieces[0].title?.trim() ? j.pieces[0].title : jobTitle(j.text)}</span>
               {readyCount(j) > 1 && <span className="num shrink-0 text-[13px] text-[var(--w-ink-3)]">{readyCount(j)} pieces to approve</span>}
               <span className="more-link shrink-0">Review</span>
@@ -2604,7 +2093,7 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
         </button>
       )}
       {working.length > 1 && (
-        <Link
+        <Link prefetch={false}
           href="/assist?tab=working"
           className="row -mx-2 mt-3 flex items-center justify-between gap-2 border-t border-[var(--w-line)] px-2 pt-3 pb-1 text-[14px] text-[var(--w-ink-2)]"
         >
@@ -2612,1418 +2101,7 @@ function AssistMod({ h, title, va }: { h: HomeData; title?: string; va: ViewingA
           <span className="more-link shrink-0">View all</span>
         </Link>
       )}
-      <JobPeek job={job} onClose={() => setPeek(null)} onJob={() => h.jobs.retry()} />
-    </div>
-  );
-}
-
-/** One Assist job, opened over Home: what it read, the checklist, and each prepared change with
- *  its real approve and confirm, without leaving the page or losing your place. */
-function JobPeek({ job, onClose, onJob }: { job: AssistJob | null; onClose: () => void; onJob: () => void }) {
-  const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 26, blur: 14 });
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const pendingPieces = job ? job.pieces.filter((pc) => pc.status === "prepared" && !pc.decision) : [];
-  const triggerFooterApprove = () => {
-    const root = bodyRef.current;
-    if (!root) return;
-    const primaryBtn = root.querySelector<HTMLButtonElement>("article footer button.btn-primary:not(:disabled)");
-    if (primaryBtn) {
-      primaryBtn.scrollIntoView({ behavior: "smooth", block: "center" });
-      primaryBtn.focus();
-      primaryBtn.click();
-    } else {
-      root.scrollTo({ top: root.scrollHeight, behavior: "smooth" });
-    }
-  };
-  const openJobInAsk = (j: AssistJob) => {
-    const piecesSummary = j.pieces
-      .slice(0, 4)
-      .map((pc) => `- **${pc.title}**: ${pc.summary || pc.reply || pc.status}`)
-      .join("\n");
-    portToAsk(
-      assistItemPortPayload(
-        {
-          id: j.job_id,
-          title: jobTitle(j.text),
-          kind: "Assist job",
-          status: j.status,
-          when: j.requested_at ? at(j.requested_at) : undefined,
-          summary: [j.summary || j.message, piecesSummary].filter(Boolean).join("\n\n"),
-        },
-        { isJob: true, backHref: `/assist?job=${encodeURIComponent(j.job_id)}` },
-      ),
-    );
-  };
-  return (
-    <Dialog.Root open={!!job} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[var(--w-scrim)] backdrop-blur-[2px]" />
-        <Dialog.Content ref={glass} data-dir="w" className="wn glass sheet fixed inset-y-3 right-3 z-50 flex w-[620px] max-w-[calc(100%-24px)] flex-col overflow-clip rounded-[var(--r-sheet)]">
-          {job && (
-            <>
-              <div className="px-6 pt-5 pb-3">
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0 flex-1">
-                    <p className="t-meta">Assist, asked {ago(job.requested_at)}</p>
-                    <Dialog.Title className="t-page mt-0.5">{jobTitle(job.text)}</Dialog.Title>
-                  </div>
-                  <Dialog.Close aria-label="Close" className="btn btn-quiet btn-sm shrink-0 !px-2"><X className="size-5" /></Dialog.Close>
-                </div>
-                <div className="mt-3 flex flex-wrap items-center gap-2">
-                  <Link href="/ask?port=1" onClick={() => openJobInAsk(job)} data-testid="job-peek-open-ask" className="btn btn-sm inline-flex items-center gap-1">Open in Ask<ArrowUpRight className="size-3.5" aria-hidden /></Link>
-                  <Link href={`/assist?job=${encodeURIComponent(job.job_id)}`} className="btn btn-sm">Open in Assist</Link>
-                </div>
-              </div>
-              <Dialog.Description className="sr-only">The job's checklist and each prepared change, with approve and confirm.</Dialog.Description>
-              <div ref={bodyRef} className="min-h-0 flex-1 space-y-5 overflow-y-auto overscroll-contain px-6 pb-6">
-                {(job.status === "running" || job.status === "queued") && (
-                  <p className="flex items-center gap-2 rounded-[12px] bg-[var(--w-well)] px-4 py-3 text-[14px] text-[var(--w-ink-2)]">
-                    <Loader2 className="size-4 shrink-0 animate-spin" aria-hidden />
-                    <span>{job.progress || "Working on this draft..."}</span>
-                  </p>
-                )}
-                {job.summary && <Rich text={job.summary} />}
-                {job.checklist.length > 0 && (
-                  <section className="well px-5 py-4">
-                    <h3 className="t-sec">Check before you approve</h3>
-                    <ul className="mt-3 space-y-2.5">{job.checklist.map((c, k) => <li key={k}><label className="grid cursor-pointer grid-cols-[22px_1fr] gap-3 text-[15px] leading-[23px]"><input type="checkbox" className="check" /><span><Rich text={c.text} className="!text-[15px] !leading-[23px]" /></span></label></li>)}</ul>
-                  </section>
-                )}
-                {job.pieces.filter((pc) => pc.status === "prepared" || pc.status === "outdated").map((pc) => <Piece key={pc.n} job={job} piece={pc} onJob={onJob} onStep={() => {}} />)}
-              </div>
-              {pendingPieces.length > 0 && (
-                <div data-testid="job-peek-footer" className="flex items-center justify-between gap-3 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5">
-                  <span className="text-[13.5px] font-medium text-[var(--w-ink-2)]">
-                    <span className="num font-semibold text-[var(--w-green)]">{pendingPieces.length}</span> ready to approve
-                  </span>
-                  <div className="flex items-center gap-2">
-                    <button type="button" onClick={onClose} className="btn btn-quiet btn-sm">Close</button>
-                    <button type="button" onClick={triggerFooterApprove} className="btn btn-primary btn-sm">
-                      <Check className="size-4" aria-hidden />
-                      Approve
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-/* ---------- pinned from Assist: a saved view of the queues, and a workflow ---------- */
-function AssistViewMod({ m }: { m: Mod }) {
-  const items = useLoad((s) => (viewingAs() ? (Promise.resolve({ items: [] }) as ReturnType<typeof getAutopilotDrafts>) : getAutopilotDrafts(s)));
-  const v = (m.view ?? {}) as { q?: string; sources?: string[]; ages?: string[] };
-  const age = (iso: string | null | undefined) => { const hh = iso ? (Date.now() - new Date(iso).getTime()) / 36e5 : 1e9; return hh < 24 ? "Today" : hh < 168 ? "This week" : "Older"; };
-  const rows = (items.data?.items ?? []).filter((i) => {
-    if (isEmptyPreparedShell(i)) return false;
-    const src = i.channel === "teams" ? "teams" : i.channel === "system" ? "system" : "mail";
-    const text = `${itemTitle(i)} ${i.subject} ${i.summary ?? ""} ${i.sender}`.toLowerCase();
-    return (!v.q || text.includes(String(v.q).toLowerCase())) && (!v.sources?.length || v.sources.includes(src)) && (!v.ages?.length || v.ages.includes(age(i.created_at)));
-  });
-  return (
-    <div>
-      <Head title={m.title || "Assist view"} tone="assist" icon={PhFlow}><More href="/assist?tab=tasks">Open in Assist</More></Head>
-      {items.loading && <div className="space-y-2">{[0, 1, 2].map((k) => <div key={k} className="h-9 rounded-[10px] bg-[var(--w-well)]" />)}</div>}
-      {!items.loading && rows.length === 0 && <p className="text-[14px] text-[var(--w-ink-2)]">Nothing in this view right now.</p>}
-      <ul className="divide-y divide-[var(--w-line)]">
-        {rows.slice(0, m.size === "s" ? 5 : 8).map((i) => (
-          <li key={i.item_id}><Link href={`/assist?item=${encodeURIComponent(i.item_id)}`} className="row -mx-2 flex items-center gap-3 px-2 py-2"><Who name={i.sender} channel={i.channel === "teams" ? "teams" : i.channel === "system" ? "system" : "mail"} /><span className="min-w-0 flex-1"><span className="row-title">{cleanLeadingHandle(itemTitle(i)) || itemTitle(i)}</span><span className="row-sub">{formatPersonName(i.sender)}</span></span><span className="t-meta num shrink-0">{ago(i.created_at)}</span></Link></li>
-        ))}
-      </ul>
-      {rows.length > 0 && <p className="mt-2 text-[13px] text-[var(--w-ink-3)]">{rows.length} in this view</p>}
-    </div>
-  );
-}
-function WorkflowMod({ m }: { m: Mod }) {
-  const { tell } = useW();
-  const wf = useLoad((s) => (viewingAs() ? (Promise.resolve({ status: "ok", reason: "", workflows: [], templates: [], routines: [] }) as ReturnType<typeof getAssistWorkflows>) : getAssistWorkflows(s)));
-  const w = wf.data?.workflows?.find((x) => x.workflow_id === m.workflow) ?? null;
-  const [busy, setBusy] = useState(false);
-  // Auto is not offered (nothing runs without a confirm): a switch saved as auto reads as Confirm, like the builder
-  const modeLabel = w ? (w.status === "paused" || w.autonomy_mode === "off" ? "Off" : "Confirm") : "";
-  return (
-    <div>
-      <Head title={w?.name || m.title || "Custom switch"} tone="assist" icon={PhFlow}><More href="/assist?tab=switches">Manage switches</More></Head>
-      {wf.loading && <div className="h-16 rounded-[10px] bg-[var(--w-well)]" />}
-      {!wf.loading && !w && (
-        <div className="space-y-2 text-[14px] text-[var(--w-ink-2)]">
-          <p>No routine picked yet. Pick one of your routines with Add to Home, or make one in Assist.</p>
-          <Link href="/assist?tab=workflows" className="more-link inline-block">Make a routine in Assist</Link>
-        </div>
-      )}
-      {w && (
-        <>
-          <div className="flex flex-wrap items-center gap-2 text-[13px] text-[var(--w-ink-2)]">
-            <span className="rounded-md border border-[var(--w-line)] bg-[var(--w-well)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--w-ink)]">{modeLabel}</span>
-            <span>{w.status === "active" ? (w.next_run_at ? `Next run ${at(w.next_run_at)}` : w.trigger_summary) : w.status === "paused" ? "Paused" : "Stopped"}</span>
-          </div>
-          <ul className="mt-2 divide-y divide-[var(--w-line)]">
-            {(w.runs ?? []).slice(0, 3).map((r) => <li key={r.job_id} className="flex items-center justify-between gap-3 py-2 text-[14px]"><span className="row-title">{r.kind === "run_now" ? "Run by hand" : r.trigger_note || "Fired on its trigger"}</span><Link href={`/assist?job=${r.job_id}`} className="more-link shrink-0">{at(r.triggered_at)}</Link></li>)}
-            {(w.runs ?? []).length === 0 && <li className="py-2 text-[14px] text-[var(--w-ink-3)]">No runs yet.</li>}
-          </ul>
-          <button type="button" className="btn btn-sm mt-3" disabled={busy} onClick={async () => { setBusy(true); try { await runAssistWorkflow(w.workflow_id); tell({ text: "Running now. Its work lands in Assist for you to approve; nothing is sent." }); wf.retry(); } catch { tell({ text: "It could not start just now." }); } finally { setBusy(false); } }}>Run now</button>
-        </>
-      )}
-    </div>
-  );
-}
-
-/* ---------- customize: the bar and the gallery ---------- */
-/** Why the starting cards are these: the kinds of record the person worked on, with counts. */
-function EditBar({ lay, onAdd, onDone }: { lay: LayoutApi; onAdd: () => void; onDone: () => void }) {
-  const glass = useGlass<HTMLDivElement>({ bezel: 14, depth: 28, blur: 8, dispersion: 0.12 });
-  const bar = (
-    <div ref={glass} className="edit-bar glass" role="toolbar" aria-label="Customize Home">
-      <span className="pl-2 text-[15px] font-semibold">Customizing</span>
-      <button type="button" className="btn btn-sm" onClick={onAdd}><Plus className="size-4" />Add</button>
-      <button type="button" className="btn btn-quiet btn-sm" onClick={lay.reset} title="Go back to your starting Home"><RotateCcw className="size-4" />Reset</button>
-      <button type="button" className="btn btn-primary btn-sm" onClick={onDone}>Done</button>
-    </div>
-  );
-  return typeof document !== "undefined" ? createPortal(<div data-dir="w">{bar}</div>, document.body) : bar;
-}
-
-function homeSizeFromLayout(layout?: CreateInsightLayout, fallback: Size = "m"): Size {
-  if (!layout?.size) return fallback;
-  return layout.size === "full" ? "xl" : layout.size;
-}
-
-function Gallery({
-  open,
-  onClose,
-  lay,
-  catalog,
-  onStartCreate,
-  onStartAlert,
-}: {
-  open: boolean;
-  onClose: () => void;
-  lay: LayoutApi;
-  catalog: InsightInfo[];
-  onStartCreate: (spec: { mode: "measure" | "custom"; prompt: string; chartKind?: CreateInsightChartChoice }) => void;
-  onStartAlert: (seed: string) => void;
-}) {
-  const [tab, setTab] = useState<"workflows" | "basics">("workflows");
-  const customSwitches = useLoad(
-    (s) => (open && !viewingAs() ? getAssistWorkflows(s) : (Promise.resolve({ status: "ok", reason: "", workflows: [], templates: [], routines: [] }) as ReturnType<typeof getAssistWorkflows>)),
-    [open],
-  );
-  const mySwitches = useMemo(() => (customSwitches.data?.workflows ?? []).filter((w) => w.status !== "stopped"), [customSwitches.data]);
-  const { tell } = useW();
-  const has = (t: ModType) => lay.l.mods.some((m) => m.type === t);
-  const add = useCallback((m: Omit<Mod, "key">, what: string) => { lay.add(m); tell({ text: `${what} added to Home` }); }, [lay, tell]);
-  const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 26, blur: 14 });
-  return (
-    <Dialog.Root open={open} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[var(--w-scrim)] backdrop-blur-[2px]" />
-        <Dialog.Content ref={glass} data-dir="w" className="wn glass sheet fixed inset-y-3 right-3 z-50 flex w-[520px] max-w-[calc(100%-24px)] flex-col overflow-clip rounded-[var(--r-sheet)]">
-          <div className="flex items-center justify-between px-6 pt-5 pb-3"><Dialog.Title className="t-page">Add to Home</Dialog.Title><Dialog.Close aria-label="Close" className="btn btn-quiet btn-sm !px-2"><X className="size-5" /></Dialog.Close></div>
-          <Dialog.Description className="sr-only">Ask a question to add as a tile or chart on Home, or pick a workflow or desk module.</Dialog.Description>
-          <div className="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 pb-6">
-            {/* owner 12-08: a Home tile is a question answered from the data, never a formula */}
-            <section className="space-y-2" data-testid="home-add-tile">
-              <h3 className="text-[15px] font-semibold">Add a tile or a chart</h3>
-              <p className="text-[13px] leading-[18px] text-[var(--w-ink-2)]">Ask a question in plain words, and say if you want a chart. It is answered from the data with how it was worked out, and worked out again when that data changes.</p>
-              <AddTile place="home" onAdded={() => { if (!has("tiles")) lay.add({ type: "tiles", size: "xl" }); tell({ text: "Tile added to Home" }); }} />
-            </section>
-
-            {/* Tabbed catalog: Metrics & lists | Workflows & queues | Desk basics */}
-            <SlideSeg
-              small
-              label="Catalog section"
-              value={tab}
-              onChange={setTab}
-              options={[["workflows", "Workflows & queues"], ["basics", "Desk basics"]] as const}
-            />
-
-            {tab === "workflows" && (
-              <section className="space-y-4">
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <h3 className="t-sec">Your routines</h3>
-                    <Link href="/assist?tab=workflows" onClick={onClose} className="btn btn-primary btn-sm">
-                      <Sparkles className="size-3.5" aria-hidden />
-                      Make a routine
-                    </Link>
-                  </div>
-                  <p className="mt-1 text-[13px] text-[var(--w-ink-2)]">Put one of your Assist routines on Home to see when it runs and what it did.</p>
-                  {mySwitches.length > 0 ? (
-                    <ul className="card mt-2.5 overflow-hidden">
-                      {mySwitches.map((sw, i) => (
-                        <li key={sw.workflow_id} className={`flex items-center gap-3 px-4 py-2.5 ${i ? "border-t border-[var(--w-line)]" : ""}`}>
-                          <span className="min-w-0 flex-1">
-                            <span className="block truncate text-[14px] font-medium">{sw.name}</span>
-                            <span className="block truncate text-[12.5px] text-[var(--w-ink-3)]">{sw.trigger_summary}</span>
-                          </span>
-                          <button
-                            type="button"
-                            className="btn btn-sm shrink-0"
-                            onClick={() => add({ type: "workflow", size: "m", workflow: sw.workflow_id, title: sw.name }, sw.name)}
-                          >
-                            Pin to Home
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="mt-2 text-[13px] text-[var(--w-ink-3)]">No custom switches yet. Create one from plain English in Assist.</p>
-                  )}
-                </div>
-                <div>
-                  <h3 className="t-sec">Focused queues</h3>
-                  <p className="mt-0.5 text-[13px] text-[var(--w-ink-2)]">Pin any single queue directly onto Home so you can work it in place.</p>
-                  <div className="mt-2.5 flex flex-wrap gap-2">
-                    {SECTIONS.map((sec) => <button key={sec} type="button" className="btn btn-sm" onClick={() => add({ type: "needs", size: "m", sections: [sec] }, SECTION_LABEL[sec])}><Plus className="size-4" />{SECTION_LABEL[sec]}</button>)}
-                  </div>
-                </div>
-                <div>
-                  <h3 className="t-sec">Assist &amp; live workflows</h3>
-                  <p className="mt-0.5 text-[13px] text-[var(--w-ink-2)]">Pin a live filtered inbox or open the full Workflow Studio.</p>
-                  <div className="mt-2.5 flex flex-wrap gap-2">
-                    <button type="button" className="btn btn-sm" onClick={() => add({ type: "assist-view", size: "m", title: "Assist inbox" }, "Assist inbox")}><InboxIcon className="size-4" />Assist view</button>
-                    <Link href="/assist?tab=workflows" onClick={onClose} className="btn btn-quiet btn-sm">Open Workflow Studio</Link>
-                  </div>
-                </div>
-              </section>
-            )}
-
-            {tab === "basics" && (
-              <section>
-                <div className="grid grid-cols-2 gap-2.5">
-                  {MODULES.map((d) => {
-                    const already = has(d.type);
-                    return (
-                      <div key={d.type} className="card flex flex-col justify-between gap-3 p-3.5">
-                        <div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-[14px] font-semibold">{d.title}</span>
-                            {already && <span className="text-[11px] font-medium text-[var(--w-green)]">On Home</span>}
-                          </div>
-                          <p className="mt-1 text-[12.5px] leading-[17px] text-[var(--w-ink-2)]">{d.about}</p>
-                        </div>
-                        <button type="button" className="btn btn-sm self-start" onClick={() => add({ type: d.type, size: d.size }, d.title)}>{already ? "Add another" : "Add"}</button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-/* ---------- one item, opened ---------- */
-/** The few facts that matter for an item, in a fixed order, instead of burying everything
- *  behind a collapsed "All fields" toggle: covers Batch, Customer, Orders/Invoices, Mail/Teams,
- *  and falls back to the top clean fields so key context is always visible inline by default. */
-function curatedFacts(item: HomeNeedItem, all: [string, string][]): [string, string][] {
-  const title = item.title.trim().toLowerCase();
-  const isBodyField = (k: string) => /^(?:body|body preview|message|text|content|html|excerpt|snippet)$/i.test(k.trim());
-  const cleanAll = all.filter(([k, v]) => !isBodyField(k) && v.trim() && v.trim().toLowerCase() !== title);
-  const pick = (re: RegExp, not?: RegExp) =>
-    cleanAll.find(([k]) => re.test(k) && !(not && not.test(k)))?.[1];
-  const day = (v?: string) => {
-    if (!v) return v;
-    const d = new Date(v);
-    return /^\d{4}-\d{2}-\d{2}/.test(v) && !Number.isNaN(d.getTime())
-      ? d.toLocaleDateString("en-CA", { month: "short", day: "numeric", year: "numeric" })
-      : v;
-  };
-  const qty = (v?: string) => {
-    if (!v) return v;
-    const n = Number(v.replace(/,/g, ""));
-    return Number.isFinite(n) ? n.toLocaleString("en-US", { maximumFractionDigits: 2 }) : v;
-  };
-  const out: [string, string][] = [];
-  const seenLabels = new Set<string>();
-  const add = (label: string, val: string | undefined | null) => {
-    const v = (val ?? "").trim();
-    if (!v || v.toLowerCase() === title) return;
-    const key = label.toLowerCase();
-    if (seenLabels.has(key)) return;
-    seenLabels.add(key);
-    out.push([label, v]);
-  };
-
-  if (item.object_type === "Batch") {
-    const product = pick(/product|description|item name|article/i, /code|id$/i);
-    const code = pick(/item (code|no|number)|sku|product code/i);
-    if (product) add("Product", code && !product.includes(code) ? `${product} (${code})` : product);
-    else if (code) add("Item", code);
-    const status = pick(/^(status|state)$|batch status/i);
-    const made = pick(/realiz/i, /qty|quantity/i) ?? pick(/manufactur|produced on|made/i, /qty|quantity/i);
-    const since = made ?? item.basis_at ?? undefined;
-    const days = since ? Math.max(0, Math.floor((Date.now() - new Date(since).getTime()) / 86400000)) : null;
-    add("Hold", days !== null && Number.isFinite(days) ? `On hold ${days} ${days === 1 ? "day" : "days"}, since ${day(since)}` : "On hold");
-    if (status && !/hold/i.test(status)) add("Status", status);
-    const actual = pick(/(actual|produced|realized) (qty|quantity)/i);
-    const planned = pick(/planned (qty|quantity)/i);
-    if (actual || planned) add("Made / planned", `${qty(actual) ?? "not recorded"} of ${qty(planned) ?? "not planned"}`);
-    if (made) add("Made on", day(made));
-    const tested = pick(/tested/i);
-    if (tested) add("Tested on", day(tested));
-    const orders = pick(/oe ?list|customer order|order list|work ?order/i, /date|qty|quantity/i);
-    if (orders) add("Orders waiting", [...new Set(orders.split(/[\r\n,]+/).map((x) => x.trim()).filter(Boolean))].join(", "));
-  } else if (item.object_type === "Customer") {
-    const dropMatch = /(?:orders?\s+down\s+\d+%[^.;]*|down\s+\d+%[^.;]*)/i.exec(item.line ?? "");
-    if (dropMatch) add("90-day trend", cleanNeedCopy(dropMatch[0], item.title));
-    add("Balance due", pick(/balance due|open balance|balance/i, /currency/i));
-    add("Overdue AR", pick(/overdue|past due|ar overdue/i, /currency/i));
-    add("Credit limit", pick(/credit limit/i, /currency/i));
-    add("Last order", day(pick(/last order|order date|latest order/i)));
-    add("Payment terms", pick(/payment terms|terms/i));
-    add("Status", pick(/^(?:status|blocked|bc blocked)$/i));
-    add("Contact", pick(/email|bc email|contact|phone/i));
-    add("ERP code", pick(/erp code|customer (?:code|no|number)|^code$/i));
-  } else if (item.source === "mail" || item.source === "teams" || item.object_type === "Email" || item.object_type === "Message") {
-    const from = pick(/^(?:from|sender|author)$/i) ?? (item.person ? formatPersonName(item.person) : undefined);
-    add("From", from ? cleanSenderName(from) || from : undefined);
-    add("Subject", pick(/^subject$/i));
-    add("Channel", pick(/channel|chat topic|chat name|team name/i));
-    add("To", pick(/^(?:to|to addresses|recipients?)$/i));
-    add("Date", day(pick(/sent at|received at|created at|date/i) ?? item.basis_at ?? undefined));
-  } else {
-    // Orders, Suppliers, Invoices, Products, and general records
-    add("Status", pick(/^(?:status|state|blocked)$/i));
-    add("Supplier", pick(/supplier|vendor name|buy from vendor/i, /code|number|id$/i));
-    add("Customer", pick(/customer name|sell to customer/i, /code|number|id$/i));
-    add("Total", pick(/total|amount|balance/i, /currency|qty|quantity/i));
-    add("Order date", day(pick(/order date|document date|posting date/i)));
-    add("Due / needed by", day(pick(/due date|needed by|expected receipt|promised|requested receipt/i)));
-    add("Currency", pick(/^currency(?: code)?$/i));
-    add("Reference", pick(/reference|po number|order number|erp code/i));
-  }
-
-  // Fallback: guarantee key fields surface inline rather than hiding everything under "All fields"
-  if (out.length < 4) {
-    for (const [k, v] of cleanAll) {
-      if (out.length >= 6) break;
-      if (seenLabels.has(k.toLowerCase())) continue;
-      if (out.some(([, ev]) => ev.toLowerCase() === v.trim().toLowerCase())) continue;
-      add(k, v);
-    }
-  }
-
-  return out;
-}
-const RECORD_SHEET_TYPES = new Set([
-  "Batch", "PurchaseOrder", "SalesOrder", "Customer", "Supplier", "Product",
-  "SalesInvoice", "SupplierInvoice", "PurchaseInvoice", "Shipment", "Receipt",
-  "Item", "FgItem", "Lot", "Chain", "AssemblyOrder",
-]);
-
-function parseNeedObjectRef(item: HomeNeedItem): { type: string | null; id: string | null; sourceHandle: string | null; appHref: string | null } {
-  const rawHref = safeHref(item.href) ?? null;
-  let sourceHandle: string | null = null;
-  let type: string | null = item.object_type ?? null;
-  let id: string | null = item.object_id ?? null;
-
-  const tryExtractFromHref = (href: string | null) => {
-    if (!href) return;
-    try {
-      const u = new URL(href, "http://x");
-      const h = u.searchParams.get("h");
-      if (h && !sourceHandle) sourceHandle = h;
-      const m = /^\/object\/([^/?#]+)\/([^/?#]+)/.exec(u.pathname);
-      if (m) {
-        const t = decodeURIComponent(m[1]);
-        const oid = decodeURIComponent(m[2]);
-        if (!type) type = t;
-        if (!id) id = oid;
-      }
-    } catch { /* ignore malformed href */ }
-  };
-
-  tryExtractFromHref(rawHref);
-  for (const lk of item.links ?? []) {
-    tryExtractFromHref(safeHref(lk.href) ?? null);
-  }
-  if (!type && id && id.includes(":") && !id.includes("://")) {
-    type = id.split(":", 1)[0] || null;
-  }
-  const appHref =
-    rawHref ||
-    (type && id ? `/object/${encodeURIComponent(type)}/${encodeURIComponent(id)}` : null) ||
-    (item.matter_id ? `/assist?item=${encodeURIComponent(item.matter_id)}` : null);
-  return { type, id, sourceHandle, appHref };
-}
-
-/**
- * Renders the prepared Assist content + ONE unified bottom action bar using `useItem`,
- * so `Mark done` / `Tomorrow` / `Not mine` or `Approve and send` are NEVER duplicated
- * between a middle card and a bottom footer.
- */
-function PreparedNeedLayout({
-  prepared,
-  item,
-  assistItemHref,
-  readOnly,
-  onClose,
-  onGone,
-  bodyBefore,
-  bodyAfter,
-}: {
-  prepared: PreparedItem;
-  item: HomeNeedItem;
-  assistItemHref: string;
-  readOnly: boolean;
-  onClose: () => void;
-  onGone: (id: string, what: string) => void;
-  bodyBefore: React.ReactNode;
-  bodyAfter: React.ReactNode;
-}) {
-  const r = useItem(prepared, () => {}, onGone);
-  const readOnlyTip = readOnly ? "Read-only while viewing as someone else" : undefined;
-  const isMail = item.source === "mail" || item.object_type === "Email";
-  const isTeams = item.source === "teams";
-
-  return (
-    <>
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-6 pb-6">
-        {bodyBefore}
-        <section className="space-y-3 rounded-[14px] border border-[var(--w-line)] bg-[var(--w-canvas)] p-4" data-testid="need-prepared-assist">
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-[14px] font-semibold">
-              {isTeams ? (
-                <MessageSquareText className="size-4 text-[var(--w-accent)]" aria-hidden />
-              ) : (
-                <Mail className="size-4 text-[var(--w-accent)]" aria-hidden />
-              )}
-              Prepared in Assist
-            </span>
-            <Link href={assistItemHref} onClick={onClose} className="more-link inline-flex items-center gap-1 text-[13px]">
-              Open in Assist
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-          </div>
-          {(prepared.message || prepared.summary) && (
-            <div className="well px-4 py-3">
-              <p className="t-meta mb-1">{messageHeading(prepared)}</p>
-              <CleanMessageBody
-                text={prepared.message || prepared.summary || ""}
-                isEmail={isMail}
-                isTeams={isTeams}
-              />
-            </div>
-          )}
-          {prepared.facts?.length > 0 && (
-            <ul className="space-y-1.5 text-[14px] text-[var(--w-ink-2)]">
-              {prepared.facts.map((f, idx) => (
-                <li key={idx} className="flex gap-2">
-                  <span className="text-[var(--w-ink-3)]">•</span>
-                  <span className="min-w-0 flex-1 break-words"><Inline text={cleanNeedCopy(f, item.title)} /></span>
-                </li>
-              ))}
-            </ul>
-          )}
-          {r.isReply && (
-            <div className="card overflow-clip">
-              <p className="flex flex-wrap items-center gap-2 px-4 pt-3.5 text-[14px]">
-                <span className="text-[var(--w-ink-3)]">Reply to</span>
-                {(prepared.to.length ? prepared.to : [prepared.sender]).filter(Boolean).map((a) => (
-                  <span key={a} className="inline-flex items-center gap-1.5 font-medium">
-                    <Avatar name={cleanSenderName(a) || a} size={20} />
-                    {cleanSenderName(a) || a}
-                  </span>
-                ))}
-              </p>
-              {(prepared.options ?? []).length > 0 && (
-                <div className="space-y-1.5 px-4 pt-2.5">
-                  {(prepared.options ?? []).length > 1 && <p className="t-meta">Swap option</p>}
-                  <div role="radiogroup" aria-label="Choose a reply" className="seg">
-                    {(prepared.options ?? []).map((o) => (
-                      <button
-                        key={o.label}
-                        type="button"
-                        role="radio"
-                        aria-checked={r.text === o.reply}
-                        aria-selected={r.text === o.reply}
-                        onClick={() => r.edit(o.reply)}
-                      >
-                        {o.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-              <label htmlFor={`wr-need-${prepared.item_id}`} className="sr-only">Reply</label>
-              <textarea
-                id={`wr-need-${prepared.item_id}`}
-                name="reply"
-                value={r.text}
-                onChange={(e) => r.edit(e.target.value)}
-                rows={5}
-                placeholder={prepared.plan_status === "stale" ? "Writing the reply from everything they shared. It shows here when it is ready." : "Write the reply..."}
-                className="t-read block w-full resize-y bg-transparent px-4 py-3 outline-none placeholder:text-[var(--w-ink-3)]"
-              />
-            </div>
-          )}
-          {r.error && (
-            <p role="alert" className="rounded-[10px] bg-[var(--w-red-tint)] px-3 py-2 text-[14px] font-medium text-[var(--w-red)]">
-              {r.error}
-            </p>
-          )}
-        </section>
-        {bodyAfter}
-      </div>
-      <div
-        className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5 max-sm:flex-wrap"
-        data-testid="need-sheet-footer"
-      >
-        {r.isReply ? (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary min-w-0 shrink"
-              disabled={readOnly || !r.text.trim() || !!r.busy}
-              title={readOnlyTip}
-              onClick={r.send}
-            >
-              <Send className="size-4 shrink-0" />
-              <span className="truncate">{r.busy ? "Working..." : r.token ? "Confirm and send" : "Approve and send"}</span>
-            </button>
-            <span className="flex shrink-0 items-center gap-1.5">
-              <button type="button" className="btn btn-quiet-line" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>
-                <Clock3 className="size-4" />
-                Tomorrow
-              </button>
-              <button type="button" className="btn btn-quiet" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>
-                Not needed
-              </button>
-            </span>
-          </>
-        ) : (
-          <>
-            <button
-              type="button"
-              className="btn btn-primary min-w-0 shrink"
-              disabled={readOnly || !!r.busy}
-              title={readOnlyTip}
-              onClick={r.done}
-            >
-              <Check className="size-4 shrink-0" />
-              <span className="truncate">{r.busy ? "Working..." : "Mark done"}</span>
-            </button>
-            <span className="flex shrink-0 items-center gap-1.5">
-              <button type="button" className="btn btn-quiet-line" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.later}>
-                <Clock3 className="size-4" />
-                Tomorrow
-              </button>
-              <button type="button" className="btn btn-quiet" disabled={readOnly || !!r.busy} title={readOnlyTip} onClick={r.drop}>
-                Not mine
-              </button>
-            </span>
-          </>
-        )}
-      </div>
-    </>
-  );
-}
-
-function NeedSheet({
-  item,
-  onClose,
-  act,
-  openRecord,
-  h,
-  readOnly = false,
-}: {
-  item: HomeNeedItem | null;
-  onClose: () => void;
-  act: ReturnType<typeof useNeedActions>;
-  openRecord: (h: string, page?: string | null) => void;
-  h: HomeData;
-  readOnly?: boolean;
-}) {
-  const router = useRouter();
-  const { tell } = useW();
-  const [finding, setFinding] = useState(false);
-  const [copiedDraft, setCopiedDraft] = useState(false);
-  const [liveJobId, setLiveJobId] = useState<string | null>(null);
-  const [fallbackJob, setFallbackJob] = useState<AssistJob | null>(null);
-  const [preparedMatch, setPreparedMatch] = useState<PreparedItem | null>(null);
-  const [fullMessage, setFullMessage] = useState<string | null>(null);
-  const [resolvedHandle, setResolvedHandle] = useState<string | null>(null);
-  const [threadPreview, setThreadPreview] = useState(false);
-  const glass = useGlass<HTMLDivElement>({ bezel: 18, depth: 26, blur: 14 });
-
-  const ref = useMemo(() => (item ? parseNeedObjectRef(item) : null), [item]);
-  const liveJob = useMemo(() => {
-    if (!liveJobId) return null;
-    return h.jobs.data?.jobs?.find((j) => j.job_id === liveJobId) ?? fallbackJob;
-  }, [liveJobId, h.jobs.data, fallbackJob]);
-
-  const p = item ? present(item) : null;
-  const { suspended } = useHostDrawer(Boolean(item), p?.title ?? "Item", onClose);
-
-  // Reset per-item local state when switching items
-  useEffect(() => {
-    setLiveJobId(null);
-    setFallbackJob(null);
-    setPreparedMatch(null);
-    setFullMessage(null);
-    setResolvedHandle(null);
-    setThreadPreview(false);
-    setCopiedDraft(false);
-  }, [item?.id]);
-
-  // Poll live Assist job inside NeedSheet while it is running so the user sees what Assist did immediately
-  useEffect(() => {
-    if (!liveJob || (liveJob.status !== "queued" && liveJob.status !== "running")) return;
-    const ctl = new AbortController();
-    const t = setInterval(() => {
-      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
-      getAssistJobs(ctl.signal, true).then((d) => {
-        if (ctl.signal.aborted) return;
-        h.jobs.set(d);
-        const found = d.jobs.find((j) => j.job_id === liveJob.job_id);
-        if (found) setFallbackJob(found);
-      }, () => {});
-    }, 3000);
-    return () => {
-      clearInterval(t);
-      ctl.abort();
-    };
-  }, [liveJob?.job_id, liveJob?.status]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Look up matching PreparedItem in Assist drafts (gives full uncut email + editable approve/send!)
-  useEffect(() => {
-    if (!item || viewingAs()) return;
-    if (!item.matter_id && !item.draft_ready && item.source !== "mail" && item.source !== "teams") return;
-    const c = new AbortController();
-    getAutopilotDrafts(c.signal)
-      .then((res) => {
-        if (c.signal.aborted) return;
-        const rows = res.items ?? [];
-        const match =
-          (item.matter_id ? rows.find((x) => x.item_id === item.matter_id) : null) ??
-          rows.find((x) => item.id === `matter:${x.item_id}`) ??
-          null;
-        if (match) setPreparedMatch(match);
-        // a draft the server withheld as stale (written without what the sender shared first) is
-        // written again now that the item is opened, then read again; the old draft is never shown
-        if (match?.plan_status === "stale") {
-          requestDraft(match.item_id)
-            .then(() => { invalidateAssistCaches(); return getAutopilotDrafts(c.signal, true); })
-            .then((again) => {
-              if (c.signal.aborted) return;
-              const fresh = (again.items ?? []).find((x) => x.item_id === match.item_id);
-              if (fresh) setPreparedMatch(fresh);
-            })
-            .catch((e) => {
-              if (c.signal.aborted) return;
-              // the server says why no reply was written; the box goes back to the person's own
-              setPreparedMatch({ ...match, plan_status: null, note: plainError(e) });
-            });
-        }
-      })
-      .catch(() => {});
-    return () => c.abort();
-  }, [item?.id, item?.matter_id, item?.draft_ready, item?.source]);
-
-  const isCommsItem = Boolean(
-    item && (item.source === "mail" || item.source === "teams" || item.object_type === "Email" || item.object_type === "Message"),
-  );
-  const previewHandle = resolvedHandle || ref?.sourceHandle || null;
-
-  const record = async (i: HomeNeedItem) => {
-    // For Mail / Teams items, open the actual thread preview cleanly inline inside this drawer (with ← Back)!
-    if (isCommsItem && (previewHandle || uncutMessage)) {
-      setThreadPreview(true);
-      return;
-    }
-    const info = parseNeedObjectRef(i);
-    if (info.sourceHandle) {
-      // Do NOT close NeedSheet — RecordSheet claims the slot and shows ← Back to return here!
-      openRecord(info.sourceHandle, info.appHref);
-      return;
-    }
-    if (info.id && info.type && RECORD_SHEET_TYPES.has(info.type)) {
-      openRecord(info.id, info.appHref);
-      return;
-    }
-    if (info.appHref) {
-      onClose();
-      router.push(info.appHref);
-      return;
-    }
-    setFinding(true);
-    try {
-      const r = await suggest(i.title, undefined, 3);
-      const hit = r.suggestions.find((s) => s.match === "exact") ?? r.suggestions[0];
-      if (hit) {
-        openRecord(hit.object_id, hit.open_url);
-      } else {
-        tell({ text: "No linked record found for this item. Try Open in Ask." });
-      }
-    } catch {
-      tell({ text: "Could not open the record right now." });
-    } finally {
-      setFinding(false);
-    }
-  };
-
-  // Read record facts + uncut email/message body from either getSource (capture handles) or getObjectCore (Email/Batch/PO/etc.)
-  const [facts, setFacts] = useState<[string, string][] | null>(null);
-  useEffect(() => {
-    setFacts(null);
-    if (!item) return;
-    const c = new AbortController();
-    (async () => {
-      const info = parseNeedObjectRef(item);
-      if (info.sourceHandle) {
-        setResolvedHandle(info.sourceHandle);
-        try {
-          const v = await getSource(info.sourceHandle, 0, c.signal);
-          if (!c.signal.aborted) {
-            const fields = readableFields(v).map(([k, v2]) => [String(k), String(v2)] as [string, string]);
-            setFacts(fields);
-            if (v.text && v.text.trim().length > (item.quote?.length ?? 0)) {
-              setFullMessage(v.text.trim());
-            } else {
-              const bodyField = fields.find(([k]) => /^(body|message|text|content|body preview)$/i.test(k.trim()));
-              if (bodyField && bodyField[1].trim().length > (item.quote?.length ?? 0)) {
-                setFullMessage(bodyField[1].trim());
-              }
-            }
-          }
-          return;
-        } catch { /* fall through */ }
-      }
-      if (info.type && info.id) {
-        try {
-          const obj = await getObjectCore(info.type, info.id, c.signal);
-          if (!c.signal.aborted) {
-            const fields: [string, string][] = [];
-            const seenLabels = new Set<string>();
-            const pushField = (rawKey: string, rawVal: string) => {
-              const v = rawVal.trim();
-              if (!v || isInternalField(rawKey) || isUnsetDate(v)) return;
-              if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(v.replace(/^\{|\}$/g, ""))) return;
-              if (/^c[a-z0-9]{20,}$/.test(v) || /^[\[{][\s\S]*[\]}]$/.test(v)) return;
-              const label = fieldLabel(rawKey);
-              const val = fieldValue(rawKey, v);
-              if (!label || !val) return;
-              const dedupeKey = `${label.toLowerCase()}::${val.toLowerCase()}`;
-              if (seenLabels.has(dedupeKey)) return;
-              seenLabels.add(dedupeKey);
-              fields.push([label, val]);
-            };
-            let firstHandle: string | null = null;
-            for (const f of obj.facts ?? []) {
-              const colon = f.text.indexOf(":");
-              if (colon > 0 && colon < 48) {
-                pushField(f.text.slice(0, colon).trim(), f.text.slice(colon + 1).trim());
-              } else if (f.text.trim()) {
-                pushField("Fact", f.text.trim());
-              }
-              for (const s of f.sources ?? []) {
-                if (!firstHandle && s.handle) firstHandle = s.handle;
-                if (s.quote && s.quote.trim().length > (item.quote?.length ?? 0)) {
-                  setFullMessage(s.quote.trim());
-                }
-                for (const [fk, fv] of Object.entries(s.fields ?? {})) {
-                  if (fv && String(fv).trim()) {
-                    if (/^(body|message|text|content|body preview|excerpt)$/i.test(fk.trim()) && String(fv).trim().length > (item.quote?.length ?? 0)) {
-                      setFullMessage(String(fv).trim());
-                    }
-                    pushField(fk, String(fv));
-                  }
-                }
-              }
-            }
-            if (firstHandle && !c.signal.aborted) {
-              setResolvedHandle(firstHandle);
-              try {
-                const v = await getSource(firstHandle, 0, c.signal);
-                if (!c.signal.aborted) {
-                  const srcFields = readableFields(v).map(([k, v2]) => [String(k), String(v2)] as [string, string]);
-                  if (v.text && v.text.trim().length > (item.quote?.length ?? 0)) {
-                    setFullMessage(v.text.trim());
-                  } else {
-                    const bodyField = srcFields.find(([k]) => /^(body|message|text|content|body preview)$/i.test(k.trim()));
-                    if (bodyField && bodyField[1].trim().length > (item.quote?.length ?? 0)) {
-                      setFullMessage(bodyField[1].trim());
-                    }
-                  }
-                  setFacts(srcFields.length > 0 ? srcFields : fields);
-                  return;
-                }
-              } catch { /* keep object facts */ }
-            }
-            setFacts(fields);
-          }
-          return;
-        } catch { /* fall through */ }
-      }
-      // Fallback suggest only for non-conversation records
-      if (item.source !== "mail" && item.source !== "teams") {
-        try {
-          const r = await suggest(item.title, c.signal, 3);
-          const hd = (r.suggestions.find((x) => x.match === "exact") ?? r.suggestions[0])?.object_id ?? null;
-          if (hd && !c.signal.aborted) {
-            setResolvedHandle(hd);
-            const v = await getSource(hd, 0, c.signal);
-            if (!c.signal.aborted) {
-              setFacts(readableFields(v).map(([k, v2]) => [String(k), String(v2)]));
-              return;
-            }
-          }
-        } catch { /* fall through */ }
-      }
-      if (!c.signal.aborted) setFacts([]);
-    })();
-    return () => c.abort();
-  }, [item]);
-
-  const uncutMessage = useMemo(() => {
-    const candidates = [fullMessage, preparedMatch?.message, item?.quote]
-      .map((s) => (s ? cleanNeedCopy(s, item?.title) : ""))
-      .filter(Boolean)
-      .sort((a, b) => b.length - a.length);
-    return candidates[0] ?? null;
-  }, [fullMessage, preparedMatch?.message, item?.quote, item?.title]);
-
-  const draftText = (preparedMatch?.body || item?.body || "").trim();
-  const assistItemHref = preparedMatch?.item_id
-    ? `/assist?item=${encodeURIComponent(preparedMatch.item_id)}`
-    : item?.matter_id
-      ? `/assist?item=${encodeURIComponent(item.matter_id)}`
-      : "/assist";
-  const hasOpenInAssistAbove = Boolean(preparedMatch || draftText);
-
-  const openInAsk = () => {
-    if (!item || !p) return;
-    const summaryParts = [
-      lineOf(item),
-      uncutMessage && uncutMessage !== lineOf(item) ? uncutMessage : "",
-      item.ask ? `Ask: ${item.ask}` : "",
-      ...(item.facts ?? []).slice(0, 10).map((f) => `- ${f}`),
-    ].filter(Boolean);
-    const liveDraft = liveJob?.pieces?.find((pc) => pc.reply)?.reply || draftText || undefined;
-    portToAsk(
-      assistItemPortPayload(
-        {
-          id: item.matter_id || item.id,
-          title: p.title,
-          kind: item.source_label || item.kind,
-          status: item.action_label || item.state,
-          when: item.basis_at ? at(item.basis_at) : undefined,
-          who: item.person ? formatPersonName(item.person) : undefined,
-          summary: summaryParts.join("\n\n"),
-          draft: liveDraft,
-        },
-        {
-          isJob: false,
-          backHref: "/",
-          objectId: ref?.id ?? undefined,
-        },
-      ),
-    );
-  };
-
-  const handleAssist = async () => {
-    if (!item) return;
-    const started = await act.hand(item);
-    if (started) {
-      setLiveJobId(started.job_id);
-      setFallbackJob(started);
-    }
-  };
-
-  const openActionLabel = isCommsItem
-    ? previewHandle || uncutMessage
-      ? "Preview thread"
-      : item?.source === "teams"
-        ? "Open Teams"
-        : "Open email"
-    : ref?.appHref?.startsWith("/assist")
-      ? "Open in Assist"
-      : "Open the record";
-
-  const dedupedLinks = useMemo(() => {
-    const raw = item?.links ?? [];
-    const seen = new Set<string>();
-    const out: { label: string; href: string; external: boolean }[] = [];
-    for (const lk of raw) {
-      const dest = safeHref(lk.href);
-      if (!dest || seen.has(dest)) continue;
-      if (ref?.appHref && dest === ref.appHref) continue;
-      if (hasOpenInAssistAbove && dest === assistItemHref) continue;
-      seen.add(dest);
-      const external = /^https?:\/\//i.test(dest);
-      out.push({ label: external ? externalOpenLabel(dest, lk.label) : lk.label, href: dest, external });
-    }
-    return out;
-  }, [item?.links, ref?.appHref, hasOpenInAssistAbove, assistItemHref]);
-
-  const needExternalAction = useMemo(() => {
-    if (!item) return null;
-    const extMc = dedupedLinks.find((l) => l.external && l.href.toLowerCase().includes("mc.plxcustomer.io"));
-    if (extMc) return { label: extMc.label, href: extMc.href };
-    const blob = `${item.title ?? ""} ${item.line ?? ""} ${item.ask ?? ""}`;
-    const taskMatch = /\b(TASK-\d{2,7})\b/i.exec(blob);
-    if (item.source === "mc" || taskMatch) {
-      return {
-        label: "Open in Mission Control",
-        href: taskMatch ? `${MC_TASKS}${taskMatch[1].toUpperCase()}` : MC_TASKS.replace(/\/+$/, ""),
-      };
-    }
-    return null;
-  }, [item, dedupedLinks]);
-  const curated = useMemo(() => (item && facts ? curatedFacts(item, facts) : []), [item, facts]);
-  const extraFacts = useMemo(() => {
-    if (!facts) return [];
-    const shownKeys = new Set(curated.map(([k]) => k.toLowerCase()));
-    const shownVals = new Set(curated.map(([, v]) => v.toLowerCase()));
-    return facts.filter(([k, v]) => {
-      if (/^(?:body|body preview|message|text|content|html|excerpt|snippet)$/i.test(k.trim())) return false;
-      if (shownKeys.has(k.toLowerCase())) return false;
-      if (shownVals.has(v.trim().toLowerCase())) return false;
-      return true;
-    });
-  }, [facts, curated]);
-
-  const factsCard = item ? (
-    <div className="card overflow-hidden" data-testid="need-facts">
-      <div
-        role="button"
-        tabIndex={0}
-        onClick={() => void record(item)}
-        onKeyDown={(e) => {
-          if (e.key === "Enter" || e.key === " ") {
-            e.preventDefault();
-            void record(item);
-          }
-        }}
-        data-testid="need-record-card-header"
-        className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 transition-colors hover:bg-[var(--w-hover)]"
-      >
-        <span className="min-w-0">
-          <span className="block text-[15px] font-semibold">
-            {item.object_type ? typeLabel(item.object_type) : item.source_label} record
-          </span>
-          <span className="t-meta">Noticed {at(item.basis_at)}</span>
-        </span>
-        {!(hasOpenInAssistAbove && openActionLabel === "Open in Assist") && (
-          <span className="inline-flex shrink-0 items-center gap-1 text-[13px] font-medium text-[var(--w-accent)]">
-            {finding ? "Finding..." : openActionLabel}
-            <ChevronRight className="size-4" aria-hidden />
-          </span>
-        )}
-      </div>
-      {facts === null ? (
-        <div className="space-y-1.5 border-t border-[var(--w-line)] px-4 py-3">
-          {[0, 1, 2].map((k) => <div key={k} className="h-5 rounded-[6px] bg-[var(--w-well)]" />)}
-        </div>
-      ) : (curated.length > 0 || extraFacts.length > 0) && (
-        <>
-          {curated.length > 0 && (
-            <dl className="border-t border-[var(--w-line)]" data-testid="need-curated-facts">
-              {curated.map(([k, v], i) => (
-                <div
-                  key={`${k}-${i}`}
-                  className={`grid grid-cols-[minmax(112px,144px)_minmax(0,1fr)] gap-3 px-4 py-2.5 text-[14px] ${i ? "border-t border-[var(--w-line)]" : ""}`}
-                >
-                  <dt className="text-[var(--w-ink-3)]">{k}</dt>
-                  <dd className="min-w-0 break-words [overflow-wrap:anywhere] font-medium tabular-nums">{v}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-          {extraFacts.length > 0 && (
-            <details className="need-all border-t border-[var(--w-line)]">
-              <summary className="cursor-pointer px-4 py-2.5 text-[13.5px] font-medium text-[var(--w-ink-2)]">
-                More fields <span className="font-normal text-[var(--w-ink-3)]">{extraFacts.length}</span>
-              </summary>
-              <dl>
-                {extraFacts.map(([k, v], i) => (
-                  <div
-                    key={`${k}-${i}`}
-                    className="grid grid-cols-[minmax(112px,144px)_minmax(0,1fr)] gap-3 border-t border-[var(--w-line)] px-4 py-2 text-[13.5px]"
-                  >
-                    <dt className="text-[var(--w-ink-3)]">{k}</dt>
-                    <dd className="min-w-0 break-words [overflow-wrap:anywhere] whitespace-pre-wrap">{v}</dd>
-                  </div>
-                ))}
-              </dl>
-            </details>
-          )}
-        </>
-      )}
-    </div>
-  ) : null;
-
-  const askerName = item?.person ? cleanSenderName(item.person) || formatPersonName(item.person) : "";
-  const sourceBlock = item && (dedupedLinks.length > 0 || needExternalAction || item.matter_id || (isCommsItem && previewHandle && !uncutMessage)) ? (
-    <section className="space-y-2" data-testid="need-source">
-      {isCommsItem && previewHandle && !uncutMessage && (
-        <button type="button" className="btn btn-sm" onClick={() => void record(item)} data-testid="need-read-thread">
-          {finding ? "Finding..." : "Read the message"}
-        </button>
-      )}
-      {item.matter_id && <CardEvidencePanel itemId={item.matter_id} open />}
-      {(dedupedLinks.length > 0 || safeHref(needExternalAction?.href)) && (
-        <div className="flex flex-wrap items-center gap-2" data-testid="need-source-links">
-          {needExternalAction && safeHref(needExternalAction.href) && !dedupedLinks.some((l) => l.href === needExternalAction.href) && (
-            <a
-              href={safeHref(needExternalAction.href)!}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="btn btn-sm inline-flex items-center gap-1"
-              data-testid="need-open-external"
-            >
-              <span>{needExternalAction.label}</span>
-              <ExternalLink className="size-3.5" aria-hidden />
-            </a>
-          )}
-          {dedupedLinks.map((lk, idx) => {
-            const linkHref = safeHref(lk.href);
-            if (!linkHref) return null;
-            return lk.external ? (
-              <a
-                key={`${lk.href}-${idx}`}
-                href={linkHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="btn btn-sm inline-flex items-center gap-1"
-              >
-                <span>{lk.label}</span>
-                <ExternalLink className="size-3.5" aria-hidden />
-              </a>
-            ) : (
-              <Link key={`${lk.href}-${idx}`} href={linkHref} onClick={onClose} className="btn btn-sm inline-flex items-center gap-1">
-                <span>{lk.label}</span>
-                <ArrowUpRight className="size-3.5" aria-hidden />
-              </Link>
-            );
-          })}
-        </div>
-      )}
-    </section>
-  ) : null;
-
-  const summaryBlock = item ? (
-    <>
-      {isCommsItem && (askerName || item.basis_at) && (
-        <p className="t-meta" data-testid="need-from">
-          {askerName ? <span className="font-semibold text-[var(--w-ink-2)]">{askerName}</span> : null}
-          {askerName && item.basis_at ? " · " : ""}
-          {item.basis_at ? at(item.basis_at) : null}
-        </p>
-      )}
-      {item.line && item.line !== "Only you can see this." && (
-        <p className="t-read whitespace-pre-wrap"><Inline text={lineOf(item)} /></p>
-      )}
-      {item.ask && item.ask !== lineOf(item) && (
-        <div className="rounded-[12px] border border-[var(--w-line)] bg-[var(--w-well)] px-4 py-3 text-[14px] leading-[21px]">
-          <span className="font-semibold text-[var(--w-ink)]">What is asked: </span>
-          <span className="text-[var(--w-ink-2)]">{cleanNeedCopy(item.ask, item.title)}</span>
-        </div>
-      )}
-      {(item.facts ?? []).length > 0 && !preparedMatch && (
-        <ul className="space-y-1.5 rounded-[12px] bg-[var(--w-well)] px-4 py-3 text-[14px] leading-[20px] text-[var(--w-ink-2)]">
-          {(item.facts ?? []).map((f, idx) => (
-            <li key={idx} className="flex gap-2">
-              <span className="text-[var(--w-ink-3)]">•</span>
-              <span className="min-w-0 flex-1 break-words"><Inline text={cleanNeedCopy(f, item.title)} /></span>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  ) : null;
-
-  const afterBlock = (
-    <>
-      {liveJob && (
-        <section className="space-y-3 rounded-[14px] border border-[var(--w-accent)]/30 bg-[var(--w-canvas)] p-4" data-testid="need-live-assist-job">
-          <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-[14px] font-semibold">
-              {liveJob.status === "queued" || liveJob.status === "running" ? (
-                <Loader2 className="size-4 animate-spin text-[var(--w-accent)]" aria-hidden />
-              ) : (
-                <Check className="size-4 text-[var(--w-green)]" aria-hidden />
-              )}
-              {liveJob.status === "queued" || liveJob.status === "running"
-                ? "Assist is working on this"
-                : liveJob.status === "failed"
-                  ? "Assist could not finish"
-                  : "Prepared by Assist"}
-            </span>
-            <Link
-              href={`/assist?job=${encodeURIComponent(liveJob.job_id)}`}
-              onClick={onClose}
-              className="more-link inline-flex items-center gap-1 text-[13px]"
-            >
-              Open in Assist
-              <ArrowUpRight className="size-3.5" aria-hidden />
-            </Link>
-          </div>
-          {(liveJob.status === "queued" || liveJob.status === "running") && (
-            <p className="text-[14px] text-[var(--w-ink-2)]">{liveJob.progress || "Reading context and preparing the draft..."}</p>
-          )}
-          {liveJob.summary && <Rich text={liveJob.summary} />}
-          {liveJob.pieces.filter((pc) => pc.status === "prepared" || pc.status === "outdated").map((pc) => (
-            <Piece
-              key={pc.n}
-              job={liveJob}
-              piece={pc}
-              onJob={(updated) => {
-                setFallbackJob(updated);
-                h.jobs.retry();
-              }}
-              onStep={() => {}}
-            />
-          ))}
-        </section>
-      )}
-      {sourceBlock}
-      {!isCommsItem && factsCard}
-    </>
-  );
-
-  return (
-    <Dialog.Root open={Boolean(item) && !suspended} onOpenChange={(o) => !o && onClose()}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="w-scrim fixed inset-0 z-50 bg-[var(--w-scrim)] backdrop-blur-[2px]" />
-        <Dialog.Content
-          ref={glass}
-          data-dir="w"
-          data-testid="need-sheet"
-          className="wn glass sheet fixed inset-0 z-50 flex h-[100dvh] max-h-[100dvh] flex-col overflow-clip sm:inset-y-auto sm:top-3 sm:right-3 sm:left-auto sm:h-auto sm:min-h-[300px] sm:max-h-[calc(100dvh-24px)] sm:w-[min(600px,calc(100vw-24px))] sm:rounded-[var(--r-sheet)]"
-        >
-          {item && p && (
-            <>
-              <div className="flex items-start gap-2.5 border-b border-[var(--w-line)] px-6 pt-5 pb-4">
-                <div className="min-w-0 flex-1">
-                  {threadPreview ? (
-                    <button
-                      type="button"
-                      onClick={() => setThreadPreview(false)}
-                      data-testid="need-sheet-back"
-                      className="-ml-1.5 mb-1 inline-flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[12.5px] font-medium text-[var(--w-ink-2)] transition-colors hover:bg-[var(--w-hover)] hover:text-[var(--w-ink)]"
-                    >
-                      <ArrowLeft className="size-3.5" aria-hidden />
-                      <span>Back</span>
-                    </button>
-                  ) : null}
-                  <p className="t-meta">{threadPreview ? (item.source === "teams" ? "Teams thread" : "Email thread") : `${item.source_label}, ${ago(item.basis_at)}`}</p>
-                  <Dialog.Title className="t-page mt-0.5">{p.title}</Dialog.Title>
-                </div>
-                {!threadPreview && (
-                  <Link
-                    href="/ask?port=1"
-                    onClick={openInAsk}
-                    data-testid="need-sheet-open-ask"
-                    className="btn btn-sm inline-flex shrink-0 items-center gap-1"
-                  >
-                    <span>Open in Ask</span>
-                    <ArrowUpRight className="size-3.5" aria-hidden />
-                  </Link>
-                )}
-                <Dialog.Close aria-label="Close" className="btn btn-quiet btn-sm !px-2"><X className="size-5" /></Dialog.Close>
-              </div>
-              <Dialog.Description className="sr-only">What this item is, where it comes from, what Assist prepared, and what you can do next.</Dialog.Description>
-
-              {threadPreview ? (
-                <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-6 py-4" data-testid="need-thread-preview">
-                  {previewHandle ? (
-                    <SourceLoader handle={previewHandle} headingLevel={2} />
-                  ) : uncutMessage ? (
-                    <CleanMessageBody
-                      text={uncutMessage}
-                      isEmail={item.source === "mail" || item.object_type === "Email"}
-                      isTeams={item.source === "teams"}
-                    />
-                  ) : (
-                    <p className="text-[13.5px] text-[var(--w-ink-2)]">No thread body available to preview.</p>
-                  )}
-                </div>
-              ) : preparedMatch ? (
-                <PreparedNeedLayout
-                  prepared={preparedMatch}
-                  item={item}
-                  assistItemHref={assistItemHref}
-                  readOnly={readOnly}
-                  onClose={onClose}
-                  onGone={(_id, what) => {
-                    h.hide(item.id);
-                    tell({ text: `${what}.` });
-                    onClose();
-                  }}
-                  bodyBefore={summaryBlock}
-                  bodyAfter={afterBlock}
-                />
-              ) : (
-                <>
-                  <div className="min-h-0 flex-1 space-y-4 overflow-y-auto overscroll-contain px-6 py-4">
-                    {summaryBlock}
-                    {uncutMessage && (
-                      <blockquote className="well px-5 py-4" data-testid="need-full-message">
-                        <CleanMessageBody
-                          text={uncutMessage}
-                          isEmail={item.source === "mail" || item.object_type === "Email"}
-                          isTeams={item.source === "teams"}
-                        />
-                      </blockquote>
-                    )}
-                    {draftText && (
-                      <section className="space-y-3 rounded-[14px] border border-[var(--w-line)] bg-[var(--w-canvas)] p-4" data-testid="need-prepared-draft">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="flex items-center gap-2 text-[14px] font-semibold">
-                            <Mail className="size-4 text-[var(--w-accent)]" aria-hidden />
-                            Prepared reply in Assist
-                          </span>
-                          <Link href={assistItemHref} onClick={onClose} className="more-link inline-flex items-center gap-1 text-[13px]">
-                            Open in Assist
-                            <ArrowUpRight className="size-3.5" aria-hidden />
-                          </Link>
-                        </div>
-                        {(item.to ?? []).length > 0 && (
-                          <p className="text-[13px] text-[var(--w-ink-3)]">
-                            To: <span className="font-medium text-[var(--w-ink-2)]">{(item.to ?? []).join(", ")}</span>
-                          </p>
-                        )}
-                        <div className="rounded-[10px] bg-[var(--w-well)] px-4 py-3 text-[14.5px] leading-[22px] whitespace-pre-wrap break-words">
-                          <Rich text={draftText} />
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Link href={assistItemHref} onClick={onClose} className="btn btn-primary btn-sm">Review &amp; send in Assist</Link>
-                          <button
-                            type="button"
-                            className="btn btn-quiet btn-sm"
-                            onClick={() => {
-                              void navigator.clipboard?.writeText(draftText);
-                              setCopiedDraft(true);
-                              setTimeout(() => setCopiedDraft(false), 1500);
-                            }}
-                          >
-                            {copiedDraft ? <Check className="size-3.5" /> : <Copy className="size-3.5" />}
-                            {copiedDraft ? "Copied" : "Copy draft"}
-                          </button>
-                        </div>
-                      </section>
-                    )}
-                    {afterBlock}
-                  </div>
-                  <div
-                    className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--w-line)] bg-[var(--w-canvas)] px-6 py-3.5 max-sm:flex-wrap"
-                    data-testid="need-sheet-footer"
-                  >
-                    {needExternalAction && safeHref(needExternalAction.href) && item.action === "approve" ? (
-                      <a
-                        href={safeHref(needExternalAction.href)!}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="btn btn-primary inline-flex min-w-0 shrink items-center gap-1.5"
-                        data-testid="need-footer-open-external"
-                      >
-                        <span className="truncate">{needExternalAction.label}</span>
-                        <ExternalLink className="size-3.5 shrink-0" aria-hidden />
-                      </a>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-primary min-w-0 shrink"
-                        onClick={() => void handleAssist()}
-                        disabled={readOnly || !!act.busy}
-                        title={readOnly ? "Read-only while viewing as someone else" : undefined}
-                      >
-                        <Workflow className="size-4 shrink-0" />
-                        <span className="truncate">{act.busy === item.id + "assist" ? "Starting..." : liveJob ? "Run Assist again" : nextStep(item)}</span>
-                      </button>
-                    )}
-                    <span className="flex shrink-0 items-center gap-1.5">
-                      <button
-                        type="button"
-                        className="btn btn-quiet-line"
-                        onClick={() => { if (readOnly) return; void act.close(item); onClose(); }}
-                        disabled={readOnly || !!act.busy}
-                        title={readOnly ? "Read-only while viewing as someone else" : undefined}
-                      >
-                        <Check className="size-4" />
-                        Mark done
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-quiet-line"
-                        onClick={() => { if (readOnly) return; void act.snooze(item); onClose(); }}
-                        disabled={readOnly || !!act.busy}
-                        title={readOnly ? "Read-only while viewing as someone else" : undefined}
-                      >
-                        <Clock3 className="size-4" />
-                        Tomorrow
-                      </button>
-                    </span>
-                  </div>
-                </>
-              )}
-            </>
-          )}
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
-  );
-}
-
-type HomeScheduleQuick = {
-  throughput?: {
-    production?: { open_batches?: number | null; active_holds?: number | null };
-  };
-  open_backlog?: {
-    /** the governed late_orders measure, read through the reader's door (null: not read) */
-    late_active_count?: number | null;
-    open_orders_count?: number | null;
-  };
-  blocker_summary?: { total_blockers?: number | null };
-};
-
-function HomeScheduleBanner({ vaKey }: { vaKey: string }) {
-  const sched = useLoad((signal) => readPath<HomeScheduleQuick>("/api/schedule/overview?limit=1", signal), [vaKey]);
-  const prod = sched.data?.throughput?.production;
-  const backlog = sched.data?.open_backlog;
-  const blockers = sched.data?.blocker_summary?.total_blockers;
-  return (
-    <div
-      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-[10px] border border-[var(--w-line)] bg-surface px-4 py-3 text-[13px]"
-      data-testid="home-schedule-banner"
-    >
-      <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
-        <span className="font-semibold text-[var(--w-ink)]">Schedule &amp; Production</span>
-        {sched.data ? (
-          <span className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[12.5px] text-[var(--w-ink-2)] tabular-nums">
-            {prod?.open_batches != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.open_batches.toLocaleString("en-US")}</strong> open batches</span>}
-            {prod?.active_holds != null && <span><strong className="font-semibold text-[var(--w-ink)]">{prod.active_holds.toLocaleString("en-US")}</strong> on hold</span>}
-            {/* the one late figure (measure late_orders), the same as Pulse and Insights: 12-05 the
-                strip counted its own "past due" (73, with stale orders and copies) beside Pulse's 48 */}
-            {backlog?.late_active_count != null && (
-              <span><strong className="font-semibold text-late">{backlog.late_active_count.toLocaleString("en-US")}</strong> late sales orders</span>
-            )}
-            {blockers != null && <span><strong className="font-semibold text-[var(--w-ink)]">{blockers.toLocaleString("en-US")}</strong> active blockers</span>}
-          </span>
-        ) : sched.error ? (
-          <span className="text-[12.5px] text-[var(--w-ink-2)]" role="status">Not available now. <button type="button" className="font-semibold text-[var(--w-accent)] hover:underline" onClick={sched.retry}>Try again</button></span>
-        ) : (
-          <span className="text-[12.5px] text-[var(--w-ink-3)]">Reading...</span>
-        )}
-      </div>
-      <Link
-        href="/assist"
-        data-testid="home-open-schedule-hub"
-        className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--w-accent)] hover:underline"
-      >
-        <span>Open Schedule Hub</span>
-        <ArrowUpRight className="size-3.5" aria-hidden />
-      </Link>
+      {job && <JobPeek job={job} onClose={() => setPeek(null)} onJob={() => h.jobs.retry()} />}
     </div>
   );
 }

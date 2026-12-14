@@ -1,0 +1,15 @@
+{
+  "note": "Service users of host units (RUNBOOK.md, before the handover switch). deploy/render.py renders a unit named here with this user as @PLX_USER@/@PLX_GROUP@ and its home as @PLX_HOME@. Add a unit only after it was moved on the host and verified (MASTER log), so install.py reproduces the host.",
+  "homes": {
+    "plx-ops": "/var/lib/plx-ops-home"
+  },
+  "units": {
+    "ops-unit-alarm@.service": "plx-ops",
+    "plx-portal-replica-tunnel.service": "plx-spark-ops",
+    "ops-watch.service": "plx-ops",
+    "ops-daily-summary.service": "plx-ops",
+    "plx-numbers-check.service": "plx-ops",
+    "plx-ops-memory.service": "plx-ops",
+    "plx-spark-health.service": "plx-spark-ops"
+  }
+}

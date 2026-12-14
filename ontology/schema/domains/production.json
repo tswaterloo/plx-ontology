@@ -307,6 +307,37 @@
      ]
     }
    ]
+  },
+  {
+   "id": "Product.final_formula",
+   "from": "Product",
+   "to": "RelPublicFormula",
+   "name": "final_formula",
+   "reverse_name": "final_formula_of",
+   "cardinality": "N:1",
+   "description": "The formula a FileMaker bulk product card names as its final formula (public.bulk_product.finalformula = public.formula.id), as FileMaker states it. Read beside the formula records' own statuses (a Portal copy of the formula may state another), never instead of them.",
+   "bindings": [
+    {
+     "kind": "fk",
+     "tier_ceiling": "verified",
+     "from_binding": "portal.fm_bulk_product",
+     "to_binding": "gen.public.formula",
+     "pairs": [
+      {
+       "from": "finalformula",
+       "to": "id",
+       "compare": "integer_id"
+      }
+     ],
+     "evidence": [
+      {
+       "kind": "workbench_code",
+       "path": "ontology/schema/generated/meta/portal_catalog.json",
+       "note": "public.bulk_product.finalformula and public.formula.id in the pinned reporting-API catalog: the bulk product card's final formula is a FileMaker formula id (read-only probe 2026-12-08: a bulk card's finalformula names a formula FileMaker states Final whose Portal copy states DRAFT)."
+      }
+     ]
+    }
+   ]
   }
  ],
  "event_types": [

@@ -190,7 +190,7 @@ def ap_open_docs(rd: Reader) -> tuple[dict[str, Rec], dict[str, Thing],
              PO_INVOICE),
       memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open", "supplier_parties",
              "po_invoice_vendors"),
-      version=8, classed=True,
+      version=9, classed=True,
       grain=("supplier_code", "document_number", "document_type"))
 def _supplier_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, vendors, owner = ap_open_docs(rd)
@@ -367,7 +367,7 @@ def supplier_parties(rd: Reader) -> tuple[dict[str, list[str]], dict[str, list[s
                   f"({', '.join(VENDOR_SUPPLIER_LINKS)}); a BC invoice's "
                   "PurchaseInvoice.billed_by link")],
       reads=(AP_OPEN, "RelSageApVendor", "Supplier", *GL_CHART),
-      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=4,
+      memos=("suppliers", "vendor_suppliers", "gl_chart", "ap_open"), covers=False, version=5,
       classed=True,
       grain=("supplier_code", "document_number", "document_type"))   # the open documents only
 def _supplier_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:

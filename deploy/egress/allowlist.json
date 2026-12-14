@@ -1,0 +1,25 @@
+{
+ "schema": "plx-egress-allowlist/v1",
+ "why": "The only destinations the API, Ask/Assist and ingest services reach (security plan v3 L4). The egress proxy (deploy/egress/egress_proxy.py) admits a CONNECT only to these names; operating.taint lets a tainted session reach them without a query string. A name ending in a dot-prefixed entry matches that domain and its subdomains. Add a destination here, reviewed, never in code.",
+ "hosts": [
+  "graph.microsoft.com",
+  "login.microsoftonline.com",
+  "api.businesscentral.dynamics.com",
+  ".sharepoint.com",
+  "outlook.office365.com",
+  "api.anthropic.com",
+  "mc.plxcustomer.io",
+  "brain.plxcustomer.io"
+ ],
+ "record_hosts": [
+  "outlook.office365.com",
+  "outlook.office.com",
+  "teams.microsoft.com",
+  "teams.cloud.microsoft",
+  "planner.cloud.microsoft",
+  "businesscentral.dynamics.com",
+  ".sharepoint.com",
+  "mc.plxcustomer.io"
+ ],
+ "why_record_hosts": "Where the company's own records open (mail, Teams, Planner, BC, SharePoint, Mission Control): a link to one of them in an answer or draft stays a link (operating.taint.inert_links). The Portal's and BC's configured web hosts count too (PLX_PORTAL_WEB_URL, PLX_BC_WEB_URL)."
+}

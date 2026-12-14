@@ -33,7 +33,9 @@ SUMMARY_CHARS = 1000   # the to-do card's summary line (was 300)
 
 
 def h_message_work(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
-    """The to-do the triage reading named for the message's reader (module doc)."""
+    """A to-do for the work a message leaves its reader beyond a reply, in the model's words
+    (its ``why``), with the records the message names and their current state. Nothing is
+    written or sent (module doc)."""
     from .autopilot_work import _current, _status_lines, body_text
     work = " ".join(str(event.get("triage_work") or "").split())[:WORK_CHARS]
     if not work:

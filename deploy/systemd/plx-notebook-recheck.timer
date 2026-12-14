@@ -1,0 +1,10 @@
+[Unit]
+Description=PLX notebook re-check nightly (04:17 ET): every fact's evidence re-run
+
+[Timer]
+OnCalendar=*-*-* 04:17:00 America/New_York
+Persistent=true
+RandomizedDelaySec=300
+
+[Install]
+WantedBy=timers.target

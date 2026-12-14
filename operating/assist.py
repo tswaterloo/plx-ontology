@@ -361,7 +361,7 @@ def resolve(intent: Intent, *, me: str, people: Any, sent: Sequence[Mapping[str,
         offered: an address the directory maps to an excluded person (or cannot decide)."""
         address = address.lower()
         oid = oid if oid is not None else directory.get(address)
-        if people.identity_clear(oid if oid is not None else address):
+        if people.participant_clear(oid if oid is not None else address):
             return True
         if address not in barred:
             barred.add(address)
@@ -694,7 +694,7 @@ def resolve_reply(*, sender: Any, to: Sequence[Any] = (), cc: Sequence[Any] = ()
         return found[0] if len(found) == 1 and found[0] == str(raw).strip().lower() else ""
 
     def clear(address: str) -> bool:
-        if people.identity_clear(address):
+        if people.participant_clear(address):
             return True
         if address not in barred:
             barred.add(address)

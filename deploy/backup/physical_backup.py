@@ -484,6 +484,41 @@ def restore_test(env: Env, name: str) -> dict[str, Any]:
     return out
 
 
+def restore_newest(env: Env, p: Policy, name: str) -> dict[str, Any]:
+    """Prune with room for the restore test, then restore ``name`` on the backup host; the
+    result (ok, failed, error or no_room) is marked on the base when it ran and written to
+    the status either way."""
+    need = int(env.db_bytes() * RESTORE_FACTOR)
+    g = guard(env, p, apply=True, reserve=need)
+    disk = backup_disk(g.get("inventory") or {})
+    rec: dict[str, Any] = {"at": datetime.now(timezone.utc).isoformat(), "base": name,
+                           "need_bytes": need}
+    if disk is None or disk["avail"] < need or \
+            100.0 * (disk["used"] + need) / (disk["used"] + disk["avail"]) > p.limit_pct:
+        rec.update(result="no_room", problems=[
+            f"restore needs {need / 1e9:.0f} GB and must keep the disk under {p.limit_pct:g}%;"
+            f" {(disk or {}).get('avail', 0) / 1e9:.0f} GB free"])
+    else:
+        out = restore_test(env, name)
+        if out.get("restorable"):
+            line = f"restore_ok {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} seconds={out.get('seconds')}"
+            rec.update(result="ok", seconds=out.get("seconds"))
+        elif out["exit"] == 1:
+            probs = ",".join(out.get("problems") or []) or "unknown"
+            line = f"restore_failed {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {probs}"
+            # where the restored server's log tail was kept (the copy itself is deleted)
+            rec.update(result="failed", problems=out.get("problems"),
+                       **({"log": out["log"]} if out.get("log") else {}))
+        else:
+            line = ""
+            rec.update(result="error", problems=[out.get("error") or f"exit {out['exit']}"])
+        if line:
+            env.remote(env.backup_host, ["mark", "--root", env.root, "--base", name,
+                                         "--line", line])
+    update_status(env, restore=rec)
+    return rec
+
+
 def cycle(env: Env, p: Policy, force: bool = False,
           sleep: Callable[[float], None] = time.sleep) -> int:
     env.state.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -517,6 +552,17 @@ def cycle(env: Env, p: Policy, force: bool = False,
     inv = env.inventory()
     pl = plan(inv, started, p)
     if not (force or pl["due"]):
+        newest = next((b for b in inv["bases"] if b["name"] == pl["newest_usable"]), None)
+        if newest is not None and not (newest.get("restore_ok") or newest.get("restore_failed")):
+            # its restore test never ran (no room on the backup host, 12-08): tried on every
+            # cycle until it has, not only when the next base is taken days later
+            rec = restore_newest(env, p, newest["name"])
+            guard(env, p, apply=True)
+            if rec["result"] != "ok":
+                return done("failed", f"base {newest['name']} verified; restore test "
+                                      f"{rec['result']}: {rec.get('problems')}", 1, newest["name"])
+            return done("ok", f"base {newest['name']} restore-tested (not due for a new base)",
+                        0, newest["name"])
         guard(env, p, apply=True)
         return done("not_due", f"newest verified {pl['newest_usable']}", 0)
     # the source must be quiet: the shared heavy-work lock (when configured) and its load
@@ -569,33 +615,7 @@ def cycle(env: Env, p: Policy, force: bool = False,
     if not res.get("ok"):
         guard(env, p, apply=True)
         return done("failed", f"base {name} failed its check: {res.get('problems')}", 1, name)
-    # prune with room for the restore test, then test the new base
-    need = int(env.db_bytes() * RESTORE_FACTOR)
-    g = guard(env, p, apply=True, reserve=need)
-    disk = backup_disk(g.get("inventory") or {})
-    rec: dict[str, Any] = {"at": datetime.now(timezone.utc).isoformat(), "base": name,
-                           "need_bytes": need}
-    if disk is None or disk["avail"] < need or \
-            100.0 * (disk["used"] + need) / (disk["used"] + disk["avail"]) > p.limit_pct:
-        rec.update(result="no_room", problems=[
-            f"restore needs {need / 1e9:.0f} GB and must keep the disk under {p.limit_pct:g}%;"
-            f" {(disk or {}).get('avail', 0) / 1e9:.0f} GB free"])
-    else:
-        out = restore_test(env, name)
-        if out.get("restorable"):
-            line = f"restore_ok {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} seconds={out.get('seconds')}"
-            rec.update(result="ok", seconds=out.get("seconds"))
-        elif out["exit"] == 1:
-            probs = ",".join(out.get("problems") or []) or "unknown"
-            line = f"restore_failed {datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ} {probs}"
-            rec.update(result="failed", problems=out.get("problems"))
-        else:
-            line = ""
-            rec.update(result="error", problems=[out.get("error") or f"exit {out['exit']}"])
-        if line:
-            env.remote(env.backup_host, ["mark", "--root", env.root, "--base", name,
-                                         "--line", line])
-    update_status(env, restore=rec)
+    rec = restore_newest(env, p, name)
     guard(env, p, apply=True)
     if rec["result"] != "ok":
         return done("failed", f"base {name} verified; restore test {rec['result']}: "

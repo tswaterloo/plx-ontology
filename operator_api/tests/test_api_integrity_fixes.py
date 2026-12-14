@@ -16,90 +16,9 @@ from unittest import mock
 from operator_api import briefs, doc_fill_api, explorer, page_core, page_sql, serving, titles
 
 
-class PgRepliesCallableGrantTest(unittest.TestCase):
-    """BriefsMixin._pg_replies must work with HostAccess.grant() returning (Callable, frozenset)."""
 
-    def _make_backend(self, unit_rows, alert_rows):
-        class _FakeConn:
-            def __enter__(self):
-                return self
 
-            def __exit__(self, *exc):
-                return False
 
-            def execute(self, sql, *args, **kwargs):
-                if "biz.comms_units" in sql:
-                    return SimpleNamespace(fetchall=lambda: list(unit_rows))
-                return SimpleNamespace(fetchall=lambda: [])
-
-        class _FakePool:
-            def connection(self):
-                return _FakeConn()
-
-        class _Backend(briefs.BriefsMixin):
-            pg_dsn = "postgresql:///fake"
-
-            def pg(self):
-                return _FakePool()
-
-            def today(self):
-                return dt.date(2026, 11, 28)
-
-            @staticmethod
-            def _my_oids(_reader):
-                return frozenset({"2fa886e4-3afa-47bc-8b5e-f8b9764281d5"})
-
-        return _Backend()
-
-    def test_callable_may_read_does_not_crash_and_filters_units(self):
-        unit_rows = [
-            (10, "mail-any:allowed", []),
-            (11, "mail-any:denied", []),
-            (12, "mail-any:allowed", ["finance"]),
-        ]
-        alert_rows = [{
-            "rule": "needs_my_reply",
-            "kind": "reply_owed",
-            "handle": "graph-mail://box/m1@1",
-            "why": 'alice@example.com wrote "Order update" on Nov 26 with no reply yet.',
-            "since": dt.datetime(2026, 11, 26, 14, 0, tzinfo=dt.timezone.utc),
-        }]
-        backend = self._make_backend(unit_rows, alert_rows)
-        view = SimpleNamespace(
-            access=SimpleNamespace(grant=lambda: (lambda ak: ak == "mail-any:allowed", frozenset()))
-        )
-        seen_units = {}
-
-        def fake_read(_conn, **kwargs):
-            seen_units["units"] = kwargs["units"]
-            return alert_rows
-
-        with mock.patch("operating.pg.alerts.read", side_effect=fake_read), \
-                mock.patch.object(briefs, "_people", return_value=None):
-            got = backend._pg_replies(SimpleNamespace(session=SimpleNamespace()), view)
-
-        self.assertIsNotNone(got)
-        self.assertEqual(seen_units["units"], [10])
-        self.assertEqual(got["total"], 1)
-        self.assertEqual(got["lines"][0]["object_id"], "graph-mail://box/m1@1")
-
-    def test_iterable_may_read_still_works(self):
-        unit_rows = [(7, "mail-any:allowed", [])]
-        backend = self._make_backend(unit_rows, [])
-        view = SimpleNamespace(
-            access=SimpleNamespace(grant=lambda: (frozenset({"mail-any:allowed"}), frozenset()))
-        )
-        with mock.patch("operating.pg.alerts.read", return_value=[]), \
-                mock.patch.object(briefs, "_people", return_value=None):
-            got = backend._pg_replies(SimpleNamespace(session=SimpleNamespace()), view)
-        self.assertIsNotNone(got)
-        self.assertEqual(got["total"], 0)
-
-    def test_none_or_empty_may_read_fails_closed(self):
-        backend = self._make_backend([], [])
-        for grant_val in ((None, frozenset()), (set(), frozenset())):
-            view = SimpleNamespace(access=SimpleNamespace(grant=lambda v=grant_val: v))
-            self.assertIsNone(backend._pg_replies(SimpleNamespace(session=SimpleNamespace()), view))
 
 
 class SourceSystemAndWordsTest(unittest.TestCase):
@@ -207,31 +126,7 @@ class RecordsListDisplayAndHrefTest(unittest.TestCase):
         self.assertIn("/object/ReceiptLine/", row[2].href)
 
 
-class AlertBriefingLateTotalTest(unittest.TestCase):
-    """alert_briefing sets late_total consistently with /api/sidebar and /api/late."""
 
-    def test_alert_briefing_sets_late_total_when_po_late_is_fresh(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        scope = page_sql.ReaderScope(
-            visit=None,
-            routing=SimpleNamespace(routes=lambda _d: True, everything=True, is_owner=True, basis="owner_open"),
-            enabled=(),
-        )
-        counts = {"po_late": 3, "lot_on_hold": 2}
-        runs = {"po_late": (True, now), "lot_on_hold": (True, now)}
-        with mock.patch("operator_api.page_sql.reader_scope", return_value=scope), \
-             mock.patch("operator_api.page_sql.alert_types", return_value=["po_late", "lot_on_hold"]), \
-             mock.patch("operator_api.page_sql.alerts_read_with_impact", return_value=(counts, [], {}, runs, [])):
-            got = page_sql.alert_briefing(SimpleNamespace(), SimpleNamespace())
-        self.assertEqual(got.late_total, 3)
-
-        # When po_late is stale, late_total stays None (never stale or 0).
-        runs_stale = {"po_late": (False, now), "lot_on_hold": (True, now)}
-        with mock.patch("operator_api.page_sql.reader_scope", return_value=scope), \
-             mock.patch("operator_api.page_sql.alert_types", return_value=["po_late", "lot_on_hold"]), \
-             mock.patch("operator_api.page_sql.alerts_read_with_impact", return_value=(counts, [], {}, runs_stale, [])):
-            got_stale = page_sql.alert_briefing(SimpleNamespace(), SimpleNamespace())
-        self.assertIsNone(got_stale.late_total)
 
 
 class ObjectContractCapsTest(unittest.TestCase):

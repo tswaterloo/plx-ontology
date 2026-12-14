@@ -62,6 +62,8 @@ Trim per employee on every view.
 
 ## Commands
 - Land through the batch lander: queue `branch|sha|modules|message`.
+  Without one it waits in
+  `landq-batch.needs-review` with a "needs review" line in `landq-batch.log`.
   Mock demo `tools/demo.sh` (demo data, prints the URL, Ctrl-C stops it). Load flakes: `tools/FLAKY.md`.
 - Spark runs: `deploy/spark/spark_test.sh <sha> --affected <base> [-t <module>]...` (selection computed once per
   tree; an id that passed on the same tree is not re-run; no smoke set unless `SPARK_SMOKE=1`); `--status` shows

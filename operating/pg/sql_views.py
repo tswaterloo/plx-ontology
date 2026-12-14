@@ -87,6 +87,13 @@ INTERNAL_OF = {ROLE: INTERNAL_ROLE, PAGE_ROLE: PAGE_INTERNAL_ROLE}
 # person's saved page statements only. The AI's reader reads them through the door
 # (migration 0118_model_reads_all).
 RAW_INTERNAL_ONLY = frozenset({PAGE_ROLE})
+# A statement naming one of ``FULL_SCHEMAS`` reads as ``FULL_ROLE``
+# (SELECT-only, a member of ``ROLE``, so the guarded views still read through the door). No
+# other reader sets it: the people rule keeps the partners' items the owner's alone, and the
+# raw tables carry them (``ontology_tools_sql.SqlTool._owner``).
+FULL_ROLE = "plx_ask_full"
+FULL_SCHEMAS = ("ontology", "search", "assist", "biz", "insights", "memory", "templates",
+                "plx_meta")
 # a raw relation named after FROM or JOIN, bare or schema-qualified (``reads_raw``)
 _RAW_READ = re.compile(r'\b(?:FROM|JOIN)\s+(?:[\w"{}]+\.)?"?(?:' + "|".join(RAW) + r')"?\b',
                        re.IGNORECASE)
@@ -546,6 +553,11 @@ def install(dsn: str, schema: str | None = None) -> list[str]:
         from operating.pg import capture_coverage
         if step(write, lambda w: capture_coverage.make_view(w, schema), f"{dst}.mail_coverage"):
             made.append(f"{dst}.{capture_coverage.VIEW}")
+        # when each source binding last confirmed its records (``source_checked``)
+        from operating.pg import source_checked
+        if step(write, lambda w: source_checked.make_view(w, schema),
+                f"{dst}.{source_checked.VIEW}"):
+            made.append(f"{dst}.{source_checked.VIEW}")
         # plx.sql's index lookups over the communications views (``sql_narrow``)
         from operating.pg import sql_narrow
         if step(write, lambda w: sql_narrow.install(w, schema), f"{dst} narrow/mentions"):

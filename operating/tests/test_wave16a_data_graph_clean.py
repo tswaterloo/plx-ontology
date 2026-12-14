@@ -21,7 +21,7 @@ def _cell(value, *, num=None, currency="CAD", handle="api://portal.app_purchase_
         num=num if num is not None else value,
         currency=currency,
         field_path="row.x",
-        rank=1,
+        recorded_at=None,
         marks="[]",
         handle=handle,
     )
@@ -290,7 +290,7 @@ class MigratedPoLinesPricedByTheirOriginTests(unittest.TestCase):
                          Counter({i: 1 for i in line_ids}), prices=prices)
         return row
 
-    def test_the_orders_lines_total_uses_the_origin_and_has_no_sum_over_an_unverified_line(self):
+    def test_the_orders_lines_total_uses_the_origin_and_sums_an_unverified_line_as_stated(self):
         priced = _migrated(10, "10000", "4630", "46300000")
         fm = _fm(10, "10000", "0.463")
         frac = _migrated(12, "1", "100", "100")   # one unit: nothing to tell apart
@@ -298,21 +298,23 @@ class MigratedPoLinesPricedByTheirOriginTests(unittest.TestCase):
         got = self._lines_total(both, {priced.object_id: fm}, priced, frac).values
         self.assertEqual((got["lines_total"], got["lines_basis"]),
                          (Decimal("4730.00"), "verified"))
-        # no origin line: the sum would be the migration's multiplied figure; there is none
+        # no origin line: the sum is the source's stated figure (the migration's possibly
+        # multiplied one), kept and said beside it: lines_basis unverified
         row = self._lines_total([priced.object_id], {}, priced)
         self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"],
-                          row.values["lines_basis"]), (None, None, "unverified"))
+                          row.values["lines_basis"]), (Decimal("46300000.00"), "CAD", "unverified"))
         self.assertTrue(row.cites["lines_basis"])
-        # one unverified line among trusted ones: still no partial sum
+        # one unverified line among trusted ones: the sum of what every line states, unverified
         row = self._lines_total(both, {}, priced, frac)
         self.assertEqual((row.values["lines_total"], row.values["lines_basis"]),
-                         (None, "unverified"))
+                         (Decimal("46300100.00"), "unverified"))
         self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 13)
         self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 13)
 
     def test_a_total_built_from_lines_is_stated_only_when_every_line_is_trusted(self):
-        """No header states a price: the lines are the only source. Trusted lines make the
-        total; an unverified line leaves it unknown and says why, never a false 'agree'."""
+        """No header states a price: the lines are the only source. Their stated sum is the
+        total; an unverified line is kept with its basis (lines_unverified), never a false
+        'agree' (header_lines_differ unknown)."""
         thing = bv.Thing([bv.Rec("PurchaseOrder:x:1", "PurchaseOrder", "portal.app_purchase_order",
                                  "all", handles={"api://x/1@v1": "[]"})])
 
@@ -372,28 +374,3 @@ class AssistNextStepAndNeedsYouPrecisionTests(unittest.TestCase):
         ):
             self.assertFalse(aw.is_ephemeral_promise(real), real)
 
-    def test_stage_rail_and_blank_reply_and_ephemeral_promise_filtered_in_home_needs(self):
-        self.assertTrue(ar.is_automated_system_alert(
-            summary="COS requests signature to approve the Stage Rail Route B promotion, which expires after 72 hours",
-        ))
-        self.assertTrue(ar.is_noop_model_summary(
-            "The reply is blank, and the earlier question is not restated.",
-        ))
-        self.assertTrue(hn._filtered_reply_matter({
-            "kind_of_matter": "promise",
-            "subject": "You said: come talk in person",
-            "summary": "come talk in person",
-            "next_act": "nothing",
-            "due_at": "2026-12-05T00:00:00Z",
-        }))
-        self.assertFalse(hn._filtered_reply_matter({
-            "kind_of_matter": "promise",
-            "subject": "You said: Share the testing spreadsheet",
-            "summary": "Share the testing spreadsheet",
-            "next_act": "nothing",
-            "due_at": "2026-12-05T00:00:00Z",
-        }))
-
-
-if __name__ == "__main__":
-    unittest.main()

@@ -302,95 +302,9 @@ class CheckTest(unittest.TestCase):
         self.assertIsNone(re.search(r"[0-9]", al.PROMPT_LINE))
 
 
-class ReplayShapeTest(unittest.TestCase):
-    """The shape of a held answer that missed (a casual question in several parts that
-    asked for a short answer; the late order's status, date and lines read but not said, the
-    other orders' missing dates read but not said, and a long answer): synthetic content in
-    that structure. The check finds each dropped item and the form not kept."""
-
-    def test_the_check_finds_each_dropped_item(self):
-        orders = sql([["PO-T0001", "Open", "2026-07-15", "2", "2", "12,500.00"],
-                      ["PO-T0002", "Open", None, "1", "0", "800.00"]],
-                     ("po", "status", "requested", "lines", "half_received", "total"),
-                     rid="sql://aaaaaaaaaaaaaaaaaaaa")
-        mail = sql([["2026-11-10", "complaint about a delay"], ["2026-12-01", "routine"]],
-                   ("sent", "subject"), rid="sql://bbbbbbbbbbbbbbbbbbbb")
-        r, m = "sql://aaaaaaaaaaaaaaaaaaaa", "sql://bbbbbbbbbbbbbbbbbbbb"
-        parts = [
-            {"part": "orders stuck: the late one, its status, requested date, lines and total",
-             "found": ["{{%s#row=0.po}}" % r, "{{%s#row=0.status}}" % r,
-                       "{{%s#row=0.requested}}" % r,
-                       "both lines half received", "{{%s#row=0.total}}" % r]},
-            {"part": "the other open orders", "found": ["no requested date"]},
-            {"part": "mail lately", "found": ["{{%s#row=0.subject}}" % m]},
-            {"part": "chat lately", "found": [], "not_found": "no chat source was read"}]
-        prose = ("{{%s#row=0.po}} is the late one, at {{%s#row=0.total}}. "
-                 "Mail: a {{%s#row=0.subject}} came in. " % (r, r, m)) + "More detail. " * 120
-        reply = ledger(parts, {"says": "keep it short", "most_words": 120}) + prose
-        ran = ask(reply, events=(orders, mail), question="the supplier lately? keep it short")
-        self.assertNotIn("ledger", ran.text)
-        self.assertNotIn("half received", ran.text)
-        # each dropped fact is printed under the answer (``ask_extras``), so the panel keeps
-        # the form not kept and says how many are listed
-        date = sa.ask_refs.print_refs("{{%s#row=0.requested}}" % r, [orders], answer=True)[0]
-        self.assertEqual(ran.extras["also_found"],
-                         ["Open", date, "both lines half received", "no requested date"])
-        found = ran.inspect["not_stated"]
-        self.assertRegex(found[0], r"^Asked for “keep it short” \(at most 120 "
-                                   r"words\): the answer is [0-9,]+ words\.$")
-        self.assertEqual(found[1:], ["Also found lists 4 facts found but not stated in the "
-                                     "answer."])
-
-
 class RunTest(unittest.TestCase):
     """Through ``simple_ask.run`` and the answer payload: one turn, the ledger never in the
     answer, the panel says what was dropped, the log counts it, memory never gets it."""
-
-    def test_a_dropped_fact_reaches_the_check_and_the_log_never_the_text(self):
-        parts = [{"part": "the CAD total", "found": ["{{%s#row=0.total}}" % RID]},
-                 {"part": "the USD total", "found": ["{{%s#row=1.total}}" % RID]}]
-        reply = ledger(parts) + "October was {{%s#row=0.total}} CAD." % RID
-        with self.assertLogs("operator_api.ask", "INFO") as logs:
-            ran = ask(reply)
-        self.assertEqual(ran.text, "October was 703,058.44 CAD.")
-        self.assertNotIn("ledger", ran.agent_text)
-        self.assertEqual(ran.extras["also_found"], ["701,688.25"])
-        self.assertEqual(ran.inspect["not_stated"],
-                         ["Also found lists 1 fact found but not stated in the answer."])
-        self.assertEqual(ran.inspect["coverage"],
-                         "Coverage: 1 of 2 facts found for the 2 parts asked is not stated.")
-        line = [json.loads(r.getMessage()) for r in logs.records
-                if '"simple_ask"' in r.getMessage()][-1]
-        self.assertEqual((line["ledger"], line["ledger_facts"], line["ledger_not_stated"]),
-                         ("recorded", 2, 1))
-        # counts only: never a part or a value
-        self.assertNotIn("USD", json.dumps(line))
-        payload = sa.answer_payload(ran, "q", "c1", 10, "a" * 24)
-        self.assertEqual(payload.direct_answer, "October was 703,058.44 CAD.")
-        self.assertEqual(payload.inspect.not_stated, ran.inspect["not_stated"])
-        self.assertEqual(payload.inspect.coverage, ran.inspect["coverage"])
-
-    def test_no_ledger_goes_out_as_written_and_says_coverage_not_recorded(self):
-        ran = ask("It was 703,058.44 CAD.")
-        self.assertEqual(ran.text, "It was 703,058.44 CAD.")
-        self.assertEqual((ran.inspect["coverage"], ran.inspect["not_stated"]),
-                         ("Coverage not recorded: the answer listed no parts of the question "
-                          "to check.", []))
-        # a ledger whose JSON does not read stays as written: nothing of the answer is lost
-        ran = ask("```ledger\n{not json}\n```\n\nIt was 703,058.44 CAD.")
-        self.assertTrue(ran.text.startswith("```ledger\n{not json}\n```"), ran.text)
-        self.assertTrue(ran.text.endswith("It was 703,058.44 CAD."), ran.text)
-        self.assertTrue(ran.inspect["coverage"].startswith("Coverage not recorded"))
-
-    def test_a_check_that_breaks_never_breaks_the_answer_and_is_said(self):
-        from unittest import mock
-        reply = ledger([{"part": "the CAD total", "found": ["x"]}]) + "It was 703,058.44 CAD."
-        with mock.patch.object(al, "_check", side_effect=RuntimeError("boom")), \
-                self.assertLogs("operator_api.ask", "ERROR"):
-            ran = ask(reply)
-        self.assertEqual(ran.text, "It was 703,058.44 CAD.")
-        self.assertEqual(ran.inspect["coverage"],
-                         "Coverage not recorded: the check of what was asked could not run.")
 
     def test_the_ledger_never_reaches_memory_or_the_conversation_read_back(self):
         from operator_api import memory as mem
@@ -398,7 +312,7 @@ class RunTest(unittest.TestCase):
         ran = ask(ledger(parts) + "October was {{%s#row=0.total}} CAD." % RID)
         payload = sa.answer_payload(ran, "October?", "c1", 10, "b" * 24)
         kept = []
-        store = mem.Memory(lambda: None, guard=lambda: None, sync=True, names=frozenset)
+        store = mem.Memory(lambda: None, guard=lambda: None, sync=True)
         store.log_event = lambda reader, **kw: kept.append(kw.get("text")) or len(kept)
         reader = SimpleNamespace(key="plx:staff:ann", session=SimpleNamespace(
             identities=frozenset(), subject_oid=None, view_as=False))
@@ -410,12 +324,19 @@ class RunTest(unittest.TestCase):
         for raw in ("ledger", "secret-sounding", "701,688.25", "not stated", "```"):
             self.assertNotIn(raw, said)
 
-    def test_only_the_asks_answer_is_asked_for_a_ledger(self):
+    def test_no_prompt_asks_for_a_ledger_and_one_written_is_taken_out_unchecked(self):
+        """No checker (owner 12-08): no session is asked for a ledger; one a session still
+        writes is taken out of the answer and checks nothing (no panel, no extras)."""
         from operator_api import autopilot_context as ac
-        self.assertIn(al.PROMPT_LINE, sa.system_prompt())
-        for prompt in (sa.system_prompt(blocks=False), ac.system_prompt(),
+        for prompt in (sa.system_prompt(), sa.system_prompt(blocks=False), ac.system_prompt(),
                        ac.job_system_prompt(), ac.agent_system_prompt()):
             self.assertNotIn("```ledger", prompt)
+        parts = [{"part": "the CAD total", "found": ["{{%s#row=0.total}}" % RID]},
+                 {"part": "the USD total", "found": ["{{%s#row=1.total}}" % RID]}]
+        ran = ask(ledger(parts) + "October was {{%s#row=0.total}} CAD." % RID)
+        self.assertEqual(ran.text, "October was 703,058.44 CAD.")
+        self.assertNotIn("ledger", ran.agent_text)
+        self.assertEqual((ran.inspect, ran.extras, ran.coverage), (None, None, []))
 
 
 class LimitsTest(unittest.TestCase):
@@ -468,29 +389,10 @@ class LimitsTest(unittest.TestCase):
         self.assertEqual([s.split(":")[0] for s in got.payload()["not_stated"]],
                          ["Found but not stated", "Limit found but not stated", "Asked for \u201cshort\u201d (at most 3 words)"])
 
-    def test_the_host_prints_no_limit_and_sends_nothing_back(self):
-        reply = ledger(self.PO) + "It was 703,058.44 CAD."
-        ran = ask(reply)
-        self.assertEqual(ran.text, "It was 703,058.44 CAD.")
-        self.assertNotIn("no requested date", json.dumps([ran.text, ran.agent_text]))
-        lines = ran.inspect["not_stated"]
-        # the limits stay in the panel; the fact ("9 late": a figure no read holds) is not
-        # printed under the answer (``ask_extras``), and the panel says so
-        self.assertEqual([s.split(":")[0] for s in lines],
-                         ["Limit found but not stated", "Limit found but not stated",
-                          "Fact not listed under Also found (a figure no read holds (9))"])
-
     def test_an_unreadable_ledger_stays_byte_for_byte(self):
         broken = "```ledger\n{\"asked\":[{\"part\":\"a\",\"limits\":[1,}\n```\n\nIt was 5."
         out, got = al.take(broken)
         self.assertEqual((out, got.status), (broken, al.UNREADABLE))
-
-    def test_the_prompt_asks_for_limits_and_stays_one_line(self):
-        self.assertIn('"limits"', al.PROMPT_LINE)
-        self.assertIn("what the data could not tell", al.PROMPT_LINE)
-        # a format, never a method (owner 12-08)
-        self.assertNotIn("Then write the answer", al.PROMPT_LINE)
-        self.assertNotIn("\n", al.PROMPT_LINE)
 
     def test_the_empty_cells_line_never_reaches_cited_kept_or_printed_output(self):
         from operator_api import ask_refs, ask_rerender

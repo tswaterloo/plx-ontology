@@ -164,6 +164,58 @@ class RouteAndServerShutdownTests(unittest.TestCase):
             server.should_exit = True
             thread.join(timeout=3.0)
 
+    def test_an_ask_still_running_at_the_end_of_the_grace_is_told_the_restart_cut_it(self):
+        """12-09: a deploy's stop cut an Ask stream at the end of the grace with no answer
+        and no error. Just before the grace ends the run is ended said: an ``error`` with
+        code stream_interrupted (the app looks for the answer in the work log), reason
+        restart and the run's id; then the server exits."""
+        import json
+        from unittest import mock
+        from operator_api import ask_runs, models as m, server as srv
+
+        class Endless(_Backend):
+            def ask(self, reader, request):
+                yield "status", m.StatusEvent(step="reading", message="Reading", elapsed_ms=1)
+                cancel = ask_runs.current_cancel()
+                while cancel is not None and not cancel.wait(0.05):
+                    pass
+
+        app = create_app(Endless(), DevAuth(fixture_identity("plx", ["staff:demo"]),
+                                            mode="mock"), secure_cookie=False)
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        sock.close()
+        with mock.patch.object(srv, "GRACE_SECONDS", 2.0), \
+                mock.patch.object(srv, "ASK_CUT_MARGIN_SECONDS", 1.0):
+            server = _make_server(uvicorn.Config(app, host="127.0.0.1", port=port,
+                                                 log_level="error", access_log=False,
+                                                 timeout_graceful_shutdown=2.0))
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            deadline = time.monotonic() + 5.0
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            conn.request("POST", "/api/auth/dev-login", body="{}",
+                         headers={"Content-Type": "application/json"})
+            login = conn.getresponse()
+            login.read()
+            cookie = login.getheader("set-cookie").split(";", 1)[0]
+            conn.request("POST", "/api/ask", body=json.dumps({"question": "q"}),
+                         headers={"Content-Type": "application/json", "Cookie": cookie})
+            resp = conn.getresponse()
+            self.assertEqual(resp.readline().decode().strip(), "event: status")
+            server.should_exit = True
+            body = resp.read().decode()
+            thread.join(5.0)
+        self.assertFalse(thread.is_alive())
+        frames = [b for b in body.split("\n\n") if b.startswith("event: error")]
+        self.assertEqual(len(frames), 1, body)
+        err = json.loads(frames[0].split("data: ", 1)[1])
+        self.assertEqual((err["code"], err["reason"]), ("stream_interrupted", "restart"))
+        self.assertTrue(err["run_id"])
+
 
 if __name__ == "__main__":
     unittest.main()

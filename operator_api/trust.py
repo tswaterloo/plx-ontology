@@ -14,6 +14,8 @@ the stores that already hold it, nothing measured here.
   of the autopilot area as this reader may see them (``AutopilotAreaMixin``).
 * What is live, gated and pending, and the write switch of each system, from the
   server's own flags.
+* The plaintext meter's latest reading (``operating.crypto.plaintext_meter``): progress toward
+  0 plaintext sensitive values, shown as a number, never as an alarm before encryption is on.
 
 The owner and the Team readers only (``app.ops_reader``); anyone else gets 404. Counts,
 times and switch states only: no record, message or person's data.
@@ -32,6 +34,7 @@ from typing import Any, Mapping, Optional
 from operating import eval_results as results_file
 from operating import alert_kinds
 from operating import autopilot_write as aw
+from operating.crypto import plaintext_meter
 
 from . import models as m
 from .autopilot_area import _instant, _iso  # one copy of the time helpers
@@ -631,6 +634,22 @@ def lines(fresh: list[m.TrustFreshness], sets: list[m.TrustAnswerSet],
     return out
 
 
+def plaintext(state_dir: Optional[Path]) -> m.TrustPlaintext:
+    """The plaintext meter's latest reading (progress toward 0, never an alarm)."""
+    got = plaintext_meter.read(Path(state_dir) if state_dir else None)
+    val = got.value if isinstance(got.value, dict) else {}
+    copies = val.get("copies_by_host") or {}
+    return m.TrustPlaintext(
+        status=got.status if got.status in ("ok", "partial", "unknown", "not_run", "failed") else "failed",
+        values=got.total if got.status in ("ok", "partial") else None,
+        target=plaintext_meter.TARGET,
+        by_class=[m.TrustPlaintextClass(data_class=k, values=int(v))
+                  for k, v in (val.get("by_class") or {}).items()],
+        copies=sum(int(v) for v in copies.values()) if copies else None,
+        copies_by_host={k: int(v) for k, v in copies.items()},
+        as_of=got.as_of, why=got.why)
+
+
 def build(backend: Any, reader: Any, environ: Optional[Mapping[str, str]] = None,
           now: Optional[datetime] = None) -> m.TrustPage:
     if environ is None:
@@ -679,7 +698,8 @@ def build(backend: Any, reader: Any, environ: Optional[Mapping[str, str]] = None
                        answers=sets, alert_rule=rule, alerts=kinds, autopilot=rows,
                        autopilot_note=note, autopilot_gate=g,
                        lines=lines(fresh, sets, kinds, rows, sw, g,
-                                   frozenset(aw.approved_kinds(env))), switches=sw)
+                                   frozenset(aw.approved_kinds(env))), switches=sw,
+                       plaintext=plaintext(state_dir))
 
 
 # person-approved write kinds (``autopilot_write`` approved kinds) in plain words

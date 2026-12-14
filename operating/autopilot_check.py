@@ -399,11 +399,11 @@ class Checker:
                 "--system-prompt", system_prompt or SYSTEM_PROMPT,
                 "--exclude-dynamic-system-prompt-sections",
                 "--model", self.model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"] = self.home
-        env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"] = self.home
+            env["CLAUDE_CONFIG_DIR"] = os.path.join(self.home, ".claude")
             done = self.call(argv, input=text, capture_output=True, text=True,
                              timeout=SECONDS, env=env, cwd=humanize.neutral_dir(),
                              start_new_session=True)

@@ -305,11 +305,19 @@ def _types_bound(compiled: Any, source: str, relation: str, generated: Iterable[
     return out
 
 
+@functools.lru_cache(maxsize=2)
+def _compiled(digest: str) -> Any:
+    """The committed schema compiled once per digest (``load_schema`` re-reads and unpickles
+    every file on each call: 70 ms, paid per relation by a read listing 955 of them)."""
+    from ontology import schema as ontology_schema
+    return ontology_schema.load_schema()
+
+
 @functools.lru_cache(maxsize=4096)
 def _markings_for(digest: str, profiles: tuple, source: str, relation: str,
                   state_dirs: tuple[str, ...]) -> RelationMarkings:
     from ontology import schema as ontology_schema
-    compiled = ontology_schema.load_schema()
+    compiled = _compiled(digest)
     return _compute(compiled, source, relation, str(ontology_schema.GENERATED_DIR),
                     str(ontology_schema.META_DIR), state_dirs)
 
@@ -386,6 +394,28 @@ def _compute(compiled: Any, source: str, relation: str, generated_dir: str, meta
                             frozenset(keys), sensitive,
                             {c: k for c, k in tripwire.items() if c not in keys},
                             dict(typed_by_row))
+
+
+@functools.lru_cache(maxsize=4)
+def _bound_set(digest: str) -> frozenset[tuple[str, str]]:
+    """Every (source, relation) a compiled or generated type binds (``_types_bound``'s
+    rule), read once per schema digest."""
+    from ontology import schema as ontology_schema
+    out: set[tuple[str, str]] = set()
+    for type_def in list(_compiled(digest).object_types.values()) + list(
+            _generated_types(str(ontology_schema.GENERATED_DIR))):
+        for binding in type_def.get("bindings") or ():
+            if isinstance(binding.get("source"), str) and isinstance(binding.get("relation"), str):
+                out.add((binding["source"], binding["relation"]))
+    return frozenset(out)
+
+
+def bound(source: str, relation: str) -> bool:
+    """Whether an object type binds ``relation`` of ``source`` (compiled or generated, a
+    shadowed one included): its records carry access classes and markings, which this
+    module's markings are read from. A relation no type binds has none of its own
+    (``operating.source_rows`` reads it by ``ontology/source_classes.json`` instead)."""
+    return (str(source), str(relation)) in _bound_set(_committed_digest())
 
 
 # The committed schema's digest, re-read at most this often: ``load_schema`` re-reads and
@@ -707,6 +737,6 @@ def handle_relation(handle: str) -> tuple[str, str] | None:
 
 
 __all__ = ["BC", "MONEY_MARKINGS", "NOT_MONEY", "PORTAL", "RelationMarkings",
-           "SENSITIVE_DOMAINS", "column_markings", "handle_relation", "mark_row",
+           "SENSITIVE_DOMAINS", "bound", "column_markings", "handle_relation", "mark_row",
            "mark_view", "numbers", "relation_markings",
            "withheld_columns"]

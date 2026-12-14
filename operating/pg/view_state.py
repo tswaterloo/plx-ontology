@@ -24,9 +24,10 @@ this one function), ``lock`` (55P03, 40P01), ``memory`` (MemoryError, 53200, a w
 Signature = class + exception type + the first 80 characters with digits as ``#``.
 
 The run is watched (``Heartbeat``): every 30 s it pings systemd's watchdog only when the
-refresh moved (one of its database sessions started or finished a statement, or a view
-finished); a run with no progress for ``WatchdogSec`` is stopped by systemd instead of
-holding the advisory lock for hours.
+refresh moved (one of its database sessions started or finished a statement or used CPU on a
+statement, one of its processes computed, or a view finished: ``RunProgress``); a run with no
+progress for ``WatchdogSec`` is stopped by systemd instead of holding the advisory lock for
+hours.
 
 ``python3 -m operating.pg.view_state status`` prints every row; ``release <view>`` ends a
 hold now.
@@ -331,9 +332,12 @@ def alarm_checks(dsn: str | None, schema: str = "biz") -> list[dict[str, Any]]:
             return [_check("view_behind", None, 0, None, "views",
                            "biz.view_state missing (migration 0060 not applied)")]
         out = []
+        now = dt.datetime.now(dt.timezone.utc)
         for row in read(conn, schema, live_newest(conn)):
             behind = row["behind_minutes"]
-            if row["quarantined_until"] is not None:
+            # held only until its time (as ``runnable`` decides); an expired hold whose view
+            # has not built since is failing, not held (12-10: "held" 1 day after it ended)
+            if row["quarantined_until"] is not None and row["quarantined_until"] > now:
                 breach, detail = True, f"held ({row['fail_class']}): {row['reason']}"
             elif row["failing_since"] is not None:
                 breach, detail = True, (f"failing since {row['failing_since']:%H:%M} UTC "
@@ -425,26 +429,109 @@ def notify(message: str, environ: Mapping[str, str] = os.environ) -> bool:
     return False
 
 
-# The run moved: a statement of its sessions started or ended, or one is running and not
-# waiting on a lock (then the clock: a single INSERT or read that works for more than
-# WatchdogSec is not stuck). 12-05: the records refresh's one-statement inserts of ~215k rows
-# ran past 600 s on a loaded box, the watchdog stopped them, the transaction rolled back after
-# writing ~0.8 GB of WAL (shipped off AWS all the same), and the next run read even more: three
-# aborts in two hours. A session waiting on a lock, idle in a transaction or gone does not move
-# it; RuntimeMaxSec and each build's statement_timeout still bound a working statement.
-PROGRESS_SQL = ("SELECT CASE WHEN bool_or(state = 'active' AND wait_event_type IS DISTINCT FROM "
-                "'Lock') THEN clock_timestamp() ELSE coalesce(max(greatest(state_change, "
-                "query_start)), 'epoch') END "
+# The run moved (``RunProgress``): a statement of its sessions started or ended, a session's
+# server process used CPU while running a statement, or the main thread of one of the run's own
+# processes (the refresh and the view workers it spawned) used CPU. Work that computes moves it
+# whether it is SQL or Python; a statement waiting on a lock, a client or a sleep, a worker
+# blocked on a socket and a session idle in a transaction use no CPU and do not.
+# 12-05: the records refresh's one-statement inserts of ~215k rows ran past 600 s on a loaded
+# box; the watchdog stopped them and the rollback's ~0.8 GB of WAL was shipped for nothing (a
+# working statement uses CPU: it moves). 12-09/10: the view workers spent 10+ min in Python
+# between statements (product clusters, line derivation) and the watchdog stopped nine runs in
+# a row, each losing its views in progress (computing Python uses CPU: it moves). The earlier
+# rule (the clock while any statement was active and not on a lock) also kept a statement that
+# waited forever on its client (COPY FROM STDIN, ClientRead) alive. RuntimeMaxSec and each
+# build's statement_timeout still bound work that computes without end.
+PROGRESS_SQL = ("SELECT coalesce(max(greatest(state_change, query_start)), 'epoch'), "
+                "coalesce(array_agg(pid ORDER BY pid) FILTER (WHERE state = 'active'), "
+                "'{}'), inet_server_addr() IS NULL "
                 "FROM pg_stat_activity WHERE application_name = %s AND pid <> pg_backend_pid()")
+# a server that is not this host's (its pids are not ours to read): the earlier rule, said once
+FALLBACK_SQL = ("SELECT bool_or(state = 'active' AND wait_event_type IS DISTINCT FROM 'Lock') "
+                "FROM pg_stat_activity WHERE application_name = %s AND pid <> pg_backend_pid()")
+_PROC = "/proc"
+
+
+def cpu_ticks(pid: int, tid: int | None = None, proc: str = _PROC) -> int | None:
+    """utime + stime (clock ticks) of a process, or of one of its threads; None when it is
+    gone or unreadable."""
+    path = f"{proc}/{pid}/stat" if tid is None else f"{proc}/{pid}/task/{tid}/stat"
+    try:
+        with open(path, "rb") as f:
+            raw = f.read().decode("ascii", "replace")
+    except OSError:
+        return None
+    fields = raw[raw.rfind(")") + 2:].split()   # after "pid (comm) ": state is field 3
+    try:
+        return int(fields[11]) + int(fields[12])
+    except (IndexError, ValueError):
+        return None
+
+
+def descendants(pid: int, proc: str = _PROC) -> list[int]:
+    """Every process below ``pid`` (``/proc/<pid>/task/<tid>/children``, recursively)."""
+    out: list[int] = []
+    todo = [pid]
+    while todo:
+        p = todo.pop()
+        try:
+            tids = os.listdir(f"{proc}/{p}/task")
+        except OSError:
+            continue
+        for tid in tids:
+            try:
+                with open(f"{proc}/{p}/task/{tid}/children") as f:
+                    kids = [int(k) for k in f.read().split()]
+            except (OSError, ValueError):
+                continue
+            out.extend(kids)
+            todo.extend(kids)
+    return out
+
+
+class RunProgress:
+    """``Heartbeat``'s ``progress`` for a run whose sessions carry ``app``: a tuple that
+    changes only when the run moved (the rule above ``PROGRESS_SQL``). ``query(sql, params)``
+    returns one row from the heartbeat's own connection."""
+
+    def __init__(self, query: Callable[[str, Sequence[Any]], Any], app: str, *,
+                 pid: int | None = None, main_tid: int | None = None, proc: str = _PROC):
+        self._query, self._app, self._proc = query, app, proc
+        self._pid = os.getpid() if pid is None else pid
+        self._main_tid = threading.main_thread().native_id if main_tid is None else main_tid
+        self._said: set[str] = set()
+
+    def _say(self, key: str, text: str) -> None:
+        if key not in self._said:
+            self._said.add(key)
+            print(json.dumps({key: text}), file=sys.stderr, flush=True)
+
+    def processes(self) -> dict[int, int | None]:
+        """CPU ticks of the main thread of this process and of each process below it (a
+        worker's own idle threads, the parent watch and the pool reaper, are not counted)."""
+        out = {self._pid: cpu_ticks(self._pid, self._main_tid, self._proc)}
+        for p in descendants(self._pid, self._proc):
+            out[p] = cpu_ticks(p, p, self._proc)
+        return out
+
+    def __call__(self) -> tuple[Any, ...]:
+        newest, active, local = self._query(PROGRESS_SQL, (self._app,))
+        if local:
+            backends = tuple((p, cpu_ticks(p, proc=self._proc)) for p in active or ())
+        else:
+            self._say("heartbeat_fallback", "server not on this host: a statement active and "
+                      "not waiting on a lock counts as moving (its CPU is not readable)")
+            moving = self._query(FALLBACK_SQL, (self._app,))[0]
+            backends = (("clock", dt.datetime.now(dt.timezone.utc)),) if moving else ()
+        return newest, backends, tuple(sorted(self.processes().items()))
 
 
 class Heartbeat:
     """Every ``BEAT_SECONDS`` while the refresh runs: when it moved (``progress()`` returned
     something new, or ``moved()`` was called), ``WATCHDOG=1`` and ``beat`` of the current
     step's views; when it did not, nothing (systemd's ``WatchdogSec`` then stops a stuck
-    run). ``progress``: the newest statement start or finish of the refresh's own database
-    sessions, or the clock while one of them runs a statement not waiting on a lock
-    (``PROGRESS_SQL`` on its ``application_name``)."""
+    run). ``progress``: ``RunProgress`` (the run's statements and the CPU its sessions' server
+    processes and its own processes' main threads used)."""
 
     def __init__(self, progress: Callable[[], Any], on_beat: Callable[[Sequence[str], str], None],
                  environ: Mapping[str, str] = os.environ, every: float = BEAT_SECONDS):

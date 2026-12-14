@@ -31,6 +31,7 @@ import { HandedBanner, PassToTeammate } from "@/components/autopilot/pass-to-tea
 import { markDraftDirty } from "@/lib/unsaved-draft";
 import type { Entry } from "../_core/trail";
 import { Avatar, useW } from "./shell";
+import { useLater } from "@/lib/use-later";
 
 /* ---------- record numbers in text become chips that open the record ---------- */
 export const ENTITY = /\b(BC-\d{5}[A-Z]?|AO-\d{5}[A-Z]?|OR\d{10}|QT\d{10}|SO[- ]?\d{5,7}|IN\d{10}|PO[- ]?\d{3,7}|TASK-\d{2,7})\b/g;
@@ -379,7 +380,6 @@ export function Trail({ entries }: { entries: Entry[] }) {
                     <li key={i} className="text-[15px]">
                       <span className="font-medium text-[var(--w-ink-2)]">{r.label}</span>{r.failed && <span className="badge ml-2 g-red">Failed</span>}
                       {r.legs.map((l, j) => <p key={j} className="text-[14px] text-[var(--w-ink-3)]">{l.part}{l.sources.length ? `: ${l.sources.join(", ")}` : ""}</p>)}
-                      {r.sql && <details className="mt-1"><summary className="text-[14px] font-semibold text-[var(--w-accent)]">Show the query</summary><pre className="mt-1.5 max-h-48 overflow-auto rounded-[10px] bg-[var(--w-well)] p-3 font-mono text-[13px] leading-5 whitespace-pre-wrap text-[var(--w-ink-2)]">{r.sql}</pre></details>}
                     </li>
                   ))}
                 </ul>
@@ -831,6 +831,7 @@ export function Piece({
   onShowTrail?: () => void;
   hideWhyTrace?: boolean;
 }) {
+  const later = useLater();
   const { tell, openRecord } = useW();
   const r = usePiece(job, piece, onStep, onJob, tell);
   const [readOnly, setReadOnly] = useState(false);
@@ -971,7 +972,7 @@ export function Piece({
     void navigator.clipboard?.writeText(draftText);
     setCopied(true);
     tell({ text: `Copied draft: ${piece.title}` });
-    setTimeout(() => setCopied(false), 1500);
+    later(() => setCopied(false), 1500);
   };
 
   const applyCustomNote = () => {
@@ -1923,6 +1924,7 @@ export function Item({
   onShowTrail?: () => void;
   hideWhyTrace?: boolean;
 }) {
+  const later = useLater();
   const { tell } = useW();
   const itemDirtyKey = `item:${item.item_id}`;
   // a decided item leaves the list: its reply is no longer an unsaved draft
@@ -2010,7 +2012,7 @@ export function Item({
     void navigator.clipboard?.writeText(r.text);
     setCopied(true);
     tell({ text: `Copied draft: ${cleanTitle}` });
-    setTimeout(() => setCopied(false), 1500);
+    later(() => setCopied(false), 1500);
   };
   const portItemToAsk = () => {
     const factLines = (item.facts ?? []).slice(0, 8).map((f) => `- ${f}`).join("\n");

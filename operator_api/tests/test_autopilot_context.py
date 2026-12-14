@@ -247,7 +247,7 @@ class ForDraft(unittest.TestCase):
     def test_the_real_memory_with_the_exclusion_unavailable_reads_nothing(self):
         def never():
             raise AssertionError("no connection may be opened")
-        closed = mem.Memory(never, guard=lambda: None, sync=True, names=lambda: frozenset())
+        closed = mem.Memory(never, guard=lambda: None, sync=True)
         p = ac.DraftContext(closed, None, keys=lambda oid: KEY)
         self.assertEqual(p.for_draft(OURS_OID, "customer_po", WORK, EVENT), (WORK, None))
 
@@ -378,8 +378,7 @@ class Cycle(Fixture):
 
 class Prepared(unittest.TestCase):
     def test_a_prepared_item_goes_into_its_owners_log_once_without_finance(self):
-        store = mem.Memory(lambda: None, guard=lambda: None, sync=True,
-                           names=lambda: frozenset())
+        store = mem.Memory(lambda: None, guard=lambda: None, sync=True)
         logged = []
         store.log_event = lambda reader, **kw: logged.append(kw) or len(logged)
         reader = mem.KeyReader(KEY)
@@ -524,6 +523,12 @@ class SharedPrompt(unittest.TestCase):
         events = [{"type": "tool_call", "name": "plx.sql", "result": json.dumps(result)}]
         self.assertEqual(ac.session_text(SimpleNamespace(
             final_text=f"You have {{{{count({rid})}}}} open.", events=events)), "You have 3 open.")
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

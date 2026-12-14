@@ -98,12 +98,13 @@ class Accounts(unittest.TestCase):
             ["TorontoWH", "40", "10", wh_oid],
             ["SharedBox", "20", "0", "s-1"],
         ]
-        b = ti.Backend(ti.sql_out(rows, ti.OUTPUT), everyone=True)
+        # a person's pinned people chart (the built-in catalogue is retired, owner 12-09)
+        b = ti.saved_backend(ti.sql_out(rows, ti.OUTPUT), everyone=True)
         b.state_dir = state
         with mock.patch("integrations.capture_org.current_rows", return_value={}), \
                 mock.patch.dict("os.environ", {ta.CONFIRMED_ENV: wh_oid}):
             ta._CACHE.clear()
-            got = b.insight_result(ti.person("employee:owner"), "team_output")
+            got = b.insight_result(ti.person("employee:owner"), ti.TEAM)
         self.assertEqual([r[0] for r in got.rows], ["Ana"])
 
 

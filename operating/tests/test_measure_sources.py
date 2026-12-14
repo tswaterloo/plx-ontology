@@ -149,8 +149,11 @@ class Statements(unittest.TestCase):
         self.assertEqual(M.version(m), m["version"])
         moved = {**m, "source": {**m["source"], "view": "sales_history"}}
         self.assertNotEqual(M.version(moved), m["version"])
+        # moved onto their sources 12-06; purchases_by_category restated 12-09 (no estimated
+        # line date, 0264096a9b / a1867b7c62)
+        restated = {"purchases_by_category": "2026-12-09"}
         for name in MOVED:
-            self.assertEqual(M.defined_on(SOURCES[name]), "2026-12-06", name)
+            self.assertEqual(M.defined_on(SOURCES[name]), restated.get(name, "2026-12-06"), name)
         # a view measure's version has no source term: the older versions stand
         self.assertEqual(M.version(M.measures()["revenue"]), M.measures()["revenue"]["version"])
 

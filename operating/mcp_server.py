@@ -1070,6 +1070,12 @@ class MCPServer(CallsMixin, CaseMixin):
             if not host_code and "id" not in message:
                 self._peer_import(message.get("params"))
             return None   # never answered, never a tool call
+        if message.get("method") == host_peers.LOCAL_METHOD:
+            # the gate's notice of the session's app tools channel (its client's is never
+            # forwarded): what the workspace's broker reaches them by (``local_channel``)
+            if not host_code and "id" not in message:
+                self._told_local(message.get("params"))
+            return None
         if message.get("method") == host_peers.QUESTION_METHOD:
             # the gate's own notice (its client's is never forwarded): never answered
             if not host_code and "id" not in message and self.ready:
@@ -1192,6 +1198,11 @@ class MCPServer(CallsMixin, CaseMixin):
                     # time less it is how long the call waited for a host
                     with call_phases.phase(call_phases.HOST_CALL):
                         built = self._call(name, arguments)
+                # the pictures a workspace command showed (``ask_shell.IMAGES_KEY``) go to
+                # the model as image content after the text, never inside it, outside the
+                # text's size bound
+                images = built.pop(ask_shell.IMAGES_KEY, None) \
+                    if name == ask_shell.TOOL_NAME and isinstance(built, dict) else None
                 if name == "plx.find" and not host_code:
                     self._kept_find(arguments, built)
                 escalation = run.record(name, error=False, host_code=host_code,
@@ -1268,6 +1279,8 @@ class MCPServer(CallsMixin, CaseMixin):
                                     cur_payload["_meta"][host_peers.EXPORT_KEY] = exported
                             if phases:   # where the call's time went (never the model's text)
                                 cur_payload["_meta"][call_phases.META_KEY] = phases
+                            if images:
+                                cur_payload["content"] = [*cur_payload["content"], *images]
                             return _result(request_id, cur_payload)
                     return None
 

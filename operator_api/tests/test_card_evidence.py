@@ -229,8 +229,37 @@ class QueryRowsTest(unittest.TestCase):
                                           answer=ask_evidence.Answered("", answer))
         row = next(g for g in got if g["handle"].startswith("record://"))
         self.assertIsNone(row["open_url"])
-        self.assertIn("so_number: PO-00197", row["excerpt"])
+        # the row in words: no column names, no repeat of the title's number and party
+        self.assertEqual(row["excerpt"], "Total 54000.00 · Currency USD")
         self.assertTrue(row["no_link"])
+
+    def test_one_record_read_as_header_and_lines_is_one_card_in_words(self) -> None:
+        """12-09 walk: PO5483 was listed twice (its header row and its line row) with
+        "po_number: ... verdict: late" dumps."""
+        def result(rid, view, columns, cells):
+            return {"type": "tool_result", "name": "plx.sql", "args": {"sql": "select ..."},
+                    "result": {"result": rid, "views": [view], "columns": columns, "rows": [
+                        {"cite": f"{rid}#row=0", "cells": cells}]}}
+        events = [
+            result("sql://aaaaaaaaaaaaaaaaaaa1", "purchase_orders",
+                   ["po_number", "supplier", "promised_date", "verdict", "total",
+                    "total_currency"],
+                   ["PO-5483", "Azelis", "2026-11-27", "late", "9006.67", "CAD"]),
+            result("sql://aaaaaaaaaaaaaaaaaaa2", "purchase_order_lines",
+                   ["po_number", "supplier", "item_code", "received_quantity"],
+                   ["PO-5483", "Azelis", "R-0869", "1"])]
+        answer = "PO-5483 from Azelis is late."
+
+        def find(view, col, num, party=None):
+            return ["api://public.app_purchase_order/po-5483@v1"] if num == "PO-5483" else []
+        got = ask_evidence.evidence_items(events, answer_text=answer,
+                                          answer=ask_evidence.Answered("", answer),
+                                          find_rows=find)
+        cards = [g for g in got if "po-5483" in g["handle"]]
+        self.assertEqual(len(cards), 1, got)
+        self.assertEqual(cards[0]["excerpt"],
+                         "Promised date 27 Nov 2026 · Verdict late · Total 9006.67 CAD; "
+                         "Item code R-0869 · Received quantity 1")
 
     def test_a_query_result_shows_what_it_covers(self) -> None:
         ev = [{"type": "tool_result", "name": "plx.sql", "args": {"sql": "select ..."}, "result": {
@@ -242,7 +271,7 @@ class QueryRowsTest(unittest.TestCase):
                                           answer=ask_evidence.Answered("{{sum(sql://aaaaaaaaaaaaaaaaaaaa.total, CAD)}}", "Revenue was 316,000.00 CAD."))
         self.assertEqual(len(got), 1)
         self.assertIn("Nov 2026", got[0]["excerpt"])
-        self.assertIn("total: 316000.00", got[0]["excerpt"])
+        self.assertIn("Total 316000.00", got[0]["excerpt"])
         # it opens as how it was worked out (``ask_queries``), never a dead end
         self.assertEqual(got[0]["open_url"], "/source?handle=sql%3A%2F%2Faaaaaaaaaaaaaaaaaaaa")
         self.assertIn("it opens here", got[0]["no_link"])

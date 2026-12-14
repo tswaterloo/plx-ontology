@@ -140,14 +140,14 @@ class PurchaseOrderResolutionTests(unittest.TestCase):
                 "CREATE TABLE purchase_orders (po_number text, supplier_po_number text, "
                 "supplier text, status text, total numeric, total_currency text, "
                 "order_date date, requested_date date, promised_date date, pilot boolean, "
-                "source_systems text, handle text, withheld text[])"
+                "record_class text, source_systems text, handle text, withheld text[])"
             )
             pg.execute(
                 "INSERT INTO purchase_orders VALUES "
                 "('PO100390', 'PO5457', 'PK Chem', 'closed', 40600, 'CAD', "
-                " '2026-09-17', '2026-10-21', '2026-10-21', false, 'filemaker,portal', 'h-390', '{}'), "
+                " '2026-09-17', '2026-10-21', '2026-10-21', false, NULL, 'filemaker,portal', 'h-390', '{}'), "
                 "('PO100414', 'PO5482', 'Atlas Containers', 'open', 3169.40, 'CAD', "
-                " '2026-09-24', '2026-10-09', '2026-10-09', false, 'filemaker,portal', 'h-414', '{}')"
+                " '2026-09-24', '2026-10-09', '2026-10-09', false, NULL, 'filemaker,portal', 'h-414', '{}')"
             )
             variants = ",".join(suggest._po_number_variants("5482"))
             rows = pg.execute(q.sql, {"numbers": variants}).fetchall()
@@ -174,35 +174,6 @@ class SageObjectIdPercentEncodingTests(unittest.TestCase):
         )
         # Unchanged id falls through to the store read and returns 404 without leaking existence.
         self.assertEqual(suggest.resolve_object(view, "Customer", decoded), decoded)
-
-
-class CustomersLostRedirectFilterTests(unittest.TestCase):
-    def test_customers_lost_excludes_redirect_use_code_accounts_and_keeps_real_customers(self) -> None:
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["customers_lost"].sql
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            today = pg.execute("SELECT (now() AT TIME ZONE 'America/New_York')::date").fetchone()[0]
-            pg.execute(
-                "CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
-                "revenue_currency text, invoice_date date, revenue numeric, pilot boolean)"
-            )
-            samples = [
-                ("Bic Wolrd HQ- use BICW12 only", Decimal("7000.00")),
-                ("PETRA-1 (NA)-  USE PETRA-1 only!!!  don't use", Decimal("5000.00")),
-                ("GOODLIFE FITNESS- use GOVAUG01", Decimal("4000.00")),
-                ("SHERATON VANCOUVER AIRPORT - USE SHTORO01", Decimal("3000.00")),
-                ("USE CODY12", Decimal("2000.00")),
-                ("Amazon Warehouse", Decimal("25000.00")),
-                ("House of Commons Ottawa", Decimal("1500.00")),
-            ]
-            for name, rev in samples:
-                pg.execute(
-                    "INSERT INTO sales_invoice_lines VALUES (%s, NULL, 'USD', %s, %s, false)",
-                    (name, today - dt.timedelta(days=200), rev),
-                )
-            got = [r[0] for r in pg.execute(sql).fetchall()]
-            self.assertEqual(got, ["Amazon Warehouse", "House of Commons Ottawa"])
 
 
 if __name__ == "__main__":

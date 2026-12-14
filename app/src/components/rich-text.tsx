@@ -4,9 +4,10 @@ import dynamic from "next/dynamic";
 import { Fragment, useState, type ReactNode } from "react";
 import { Check, Copy, Workflow } from "@/lib/icons";
 import { inlines, type Block, type Inline } from "@/lib/markdown";
-import { openRecordByNumber } from "@/components/answer-format";
+import { RecordChip } from "@/components/answer-format";
 import { recordIndexKeys } from "@/lib/record-match";
-import { withCites } from "@/lib/citations";
+import { CITE_RE, FIGURE_MARK_RE, withCites, withFigures } from "@/lib/citations";
+import { useLater } from "@/lib/use-later";
 
 function DiagramSkeleton() {
   return (
@@ -25,9 +26,10 @@ function DiagramSkeleton() {
   );
 }
 
-const AskDiagramCard = dynamic(
+import { fastLazy } from "@/lib/fast-lazy";
+const AskDiagramCard = fastLazy(
   () => import("./ask-diagram-card").then((m) => m.AskDiagramCard),
-  { loading: () => <DiagramSkeleton /> },
+  () => <DiagramSkeleton />,
 );
 
 function diagramKind(lang: string, code: string): "svg" | "mermaid" | null {
@@ -39,13 +41,14 @@ function diagramKind(lang: string, code: string): "svg" | "mermaid" | null {
 }
 
 function CodeBlockCard({ lang, code }: { lang: string; code: string }) {
+  const later = useLater();
   const [copied, setCopied] = useState(false);
   const copy = async () => {
     try {
       if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(code);
         setCopied(true);
-        window.setTimeout(() => setCopied(false), 1800);
+        later(() => setCopied(false), 1800);
         return;
       }
     } catch {
@@ -137,15 +140,12 @@ function renderTextWithRecords(
           ? "Sales order"
           : "Purchase order";
     out.push(
-      <button
+      <RecordChip
         key={`${keyPrefix}-r-${idx}`}
-        type="button"
+        value={token}
+        kind={kind}
         className="rec-link inline font-medium underline decoration-border-strong underline-offset-2 hover:decoration-fg cursor-pointer"
-        title={`Open ${kind} ${token}`}
-        onClick={() => openRecordByNumber(token, kind)}
-      >
-        {token}
-      </button>,
+      />,
     );
     last = idx + match[0].length;
   }
@@ -154,15 +154,50 @@ function renderTextWithRecords(
   return out;
 }
 
+const MD_LINK_RE = /\[([^\]\n]+)\]\(([^)\s]*)\)/g;
+
+/** Where a link target goes: a web link as written; a source handle is a mark the server resolves (``ask_refs.marked``), so one that is still here never resolved: label only. */
+function handleHref(target: string): string | null {
+  return /^https?:\/\/[^\s]+$/i.test(target) ? target : null;
+}
+
 function renderCodeAware(
   text: string,
   linkRecords: boolean,
   keyPrefix: string,
   knownRecords?: ReadonlySet<string>,
 ): ReactNode {
-  if (text.includes("\u27e6")) {
+  // Recursion must consume a complete token. An unmatched delimiter is plain text.
+  if (text.search(CITE_RE) >= 0) {
     // the answer's citation numbers, each a small marker pointing at its source
     return withCites(text, (part, key) => renderCodeAware(part, linkRecords, `${keyPrefix}-${key}`, knownRecords));
+  }
+  if (text.search(FIGURE_MARK_RE) >= 0) {
+    // the answer's figures a source holds, each opening where it came from
+    return withFigures(text, (part, key) => renderCodeAware(part, linkRecords, `${keyPrefix}-${key}`, knownRecords));
+  }
+  if (MD_LINK_RE.test(text)) {
+    MD_LINK_RE.lastIndex = 0;
+    // a Markdown link: a web link opens; any other target (an unresolved handle) shows its label only
+    const out: ReactNode[] = [];
+    let at = 0;
+    for (const m of text.matchAll(MD_LINK_RE)) {
+      const i = m.index ?? 0;
+      out.push(<Fragment key={`${keyPrefix}-l${i}`}>{renderCodeAware(text.slice(at, i), linkRecords, `${keyPrefix}-l${i}`, knownRecords)}</Fragment>);
+      const href = handleHref(m[2]);
+      out.push(
+        href ? (
+          <a key={`${keyPrefix}-a${i}`} href={href} className="rec-link inline font-medium underline decoration-border-strong underline-offset-2 hover:decoration-fg" {...(/^https?:/i.test(m[2]) ? { target: "_blank", rel: "noopener noreferrer" } : {})}>
+            {m[1]}
+          </a>
+        ) : (
+          <Fragment key={`${keyPrefix}-a${i}`}>{m[1]}</Fragment>
+        ),
+      );
+      at = i + m[0].length;
+    }
+    out.push(<Fragment key={`${keyPrefix}-lend`}>{renderCodeAware(text.slice(at), linkRecords, `${keyPrefix}-lend`, knownRecords)}</Fragment>);
+    return out;
   }
   const fixed = normalizeCurrencyTrailingZeros(text);
   if (!fixed.includes("`")) return renderTextWithRecords(fixed, linkRecords, keyPrefix, knownRecords);
@@ -418,7 +453,8 @@ export function RichText({
           ) : b.kind === "hr" ? (
             <hr key={i} className="my-5 border-border/60" />
           ) : b.kind === "p" ? (
-            <p key={i} className={i > 0 ? "mt-3.5" : undefined}>
+            <p key={i} className={i > 0 ? "mt-3.5" : undefined}
+              data-standalone-bold={b.inlines.length === 1 && b.inlines[0].bold || undefined}>
               <Inlines xs={b.inlines} map={map} linkRecords={linkRecords} knownRecords={knownRecords} />
             </p>
           ) : b.kind === "code" ? (
@@ -448,7 +484,13 @@ export function RichText({
               ))}
             </ol>
           ) : (
-            <ul key={i} className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1.5 pl-5`}>
+            <ul
+              key={i}
+              className={`${i > 0 ? "mt-3 " : ""}list-disc space-y-1.5 pl-5`}
+              data-sentence-leads={b.items.every(({ level, inlines: [lead, body] }) =>
+                level === 0 && lead?.bold && body?.text.trim() && /\p{Sentence_Terminal}$/u.test(lead.text.trimEnd())
+              ) || undefined}
+            >
               {b.items.map((it, j) => (
                 <li
                   key={j}

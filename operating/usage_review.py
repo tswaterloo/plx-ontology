@@ -117,6 +117,8 @@ def _answers(conn: sqlite3.Connection, since: str, guard: Any, text: Text,
             "sources": sources, "not_found": [text(n.get("what"), 200)
                                               for n in data.get("not_found") or ()],
             "hidden": (data.get("hidden") or {}).get("count", 0),
+            # figures the trace could not tie to a read: their own flag, never an outcome
+            "untraced": len(data.get("untraced") or ()),
             "steps": [s.get("step") for s in review.get("steps") or ()],
             "latency_ms": data.get("latency_ms"), "stream_ms": review.get("stream_ms"),
             "answer_id": answer_id, "conversation": row["thread"].partition(":")[2],
@@ -207,7 +209,7 @@ def review(state_dir: Optional[Path], *, since: datetime, latency_log: Optional[
     for (who, kind), n in sorted(used.items()):
         people[who][kind] = n
     flagged = [a for a in answers if a["outcome"] in LOW_OUTCOMES or a["outcome"] == "error"
-               or (a["outcome"] == "answered" and not a["sources"])
+               or (a["outcome"] == "answered" and not a["sources"]) or a.get("untraced")
                or (a["latency_ms"] or 0) >= slow_ms
                or any((r.get("rating") or 0) < 0 or r.get("verdict") in ("wrong", "not_useful")
                       for r in a["feedback"])]
@@ -225,6 +227,8 @@ def _why(a: Mapping[str, Any], slow_ms: float) -> str:
         why.append(a["outcome"].replace("_", " "))
     if a["outcome"] == "answered" and not a["sources"]:
         why.append("no citations")
+    if a.get("untraced"):
+        why.append(f"{a['untraced']} untraced")
     if (a["latency_ms"] or 0) >= slow_ms:
         why.append(f"{a['latency_ms'] / 1000:.1f}s")
     if any((r.get("rating") or 0) < 0 for r in a["feedback"]):

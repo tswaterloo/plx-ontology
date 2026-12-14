@@ -172,14 +172,12 @@ def _steps_said(item: Any) -> list[str]:
     return out
 
 
-def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]], *,
-                pilot_handles: Sequence[str] | set[str] | frozenset[str] = ()) -> list[Finding]:
+def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]]) -> list[Finding]:
     """The PO checks of a lifecycle report (``purchasing_loop.load_lifecycle_all``) with the
     events' copies (``purchasing_events.events_all_sql`` rows)."""
     from operating import governed_truth as gt
     from operating.purchasing_loop import ETA_GRACE_DAYS, _fmt_po, lifecycle_groups
     copies, key_of = _copies(event_rows)
-    pilot_set = set(pilot_handles)
     from operating.purchasing_events import READ_VER
     # messages whose reading is at this code's version (an older one may still read a
     # proforma invoice as the bill: its invoice check waits for the new reading, counted)
@@ -187,8 +185,6 @@ def po_findings(report: Any, event_rows: Sequence[Mapping[str, Any]], *,
                if int(r.get("read_ver") or READ_VER) >= READ_VER}
     out: list[Finding] = []
     for item in report.items:
-        if bool(getattr(item, "pilot", False)) or item.po_handle in pilot_set:
-            continue
         by_po = copies.get(item.po_handle, {})
         po_label = _fmt_po(item.po_number)
         ident = gt.canonical_record_identity(
@@ -422,16 +418,7 @@ def read_findings(pg: Any, *, today: Optional[dt.date] = None
         raise RuntimeError(f"PO mail steps not readable: {report.events_status}")
     handles = [i.po_handle for i in report.items]
     rows = _rows_as_dicts(pg.execute(pe.events_all_sql(), {"po": handles})) if handles else []
-    from operating.po_pilot import bc_pilot_po_sql
-    from operating.pg import row_reads
-    pilot_handles = (
-        {str(r[0]) for r in pg.execute(
-            row_reads.resolve_on(pg, f"SELECT handle FROM biz.purchase_orders WHERE handle = ANY(%s) AND {bc_pilot_po_sql('purchase_orders')}"),
-            (handles,),
-        ).fetchall() if r and r[0]}
-        if handles else set()
-    )
-    found = po_findings(report, rows, pilot_handles=pilot_handles)
+    found = po_findings(report, rows)
     holds_rows = _rows_as_dicts(pg.execute(sp.qc_hold_sql("biz")))
     orders = {str(r["order_number"]).strip(): str(r.get("customer") or "").strip()
               for r in _rows_as_dicts(pg.execute(

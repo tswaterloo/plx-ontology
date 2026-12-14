@@ -33,8 +33,8 @@ class ThrottledScheduleTests(tct.CaptureCase):
 
     def capture_with(self, workers: int = 1, sleep=lambda s: None) -> TeamsCapture:
         api, _transport = graph_read.build_graph(
-            ENV, sender=self.graph, retry=BoundedBackoff(sleep=lambda s: None,
-                                                         jitter=lambda: 0.0))
+            ENV, sender=self.graph, capture=True,
+            retry=BoundedBackoff(sleep=lambda s: None, jitter=lambda: 0.0))
         return TeamsCapture(self.store, api, self.audience, CAPTURE, workers=workers,
                             sleep=sleep)
 

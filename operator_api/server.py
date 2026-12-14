@@ -42,6 +42,10 @@ HOLD_MAX_SECONDS = 180        # held longer (the deploy gives up at 240 s): open
 GRACE_SECONDS = 180           # SIGTERM: the longest the requests under way may still run
 # (an Ask answer streams on its request for up to minutes: p90 ~70 s; 60 s cut the long ones
 # at every deploy, while the other API already took the new requests)
+# SIGTERM: the Ask runs still under way this long after it are ended "restart", said to
+# their readers (``ask_runs.AskRunRegistry.closing``), before uvicorn cuts their streams at
+# ``GRACE_SECONDS`` (12-09: a stream cut there closed with no answer and no error)
+ASK_CUT_MARGIN_SECONDS = 15
 HOLD_POLL_SECONDS = 0.5
 HOLD_SAY_SECONDS = 60         # while held, a line this often
 # once warm and before the held port opens, the kept pages' checks and the insights' copies get
@@ -66,21 +70,6 @@ def held(name: str, now: Optional[float] = None) -> bool:
     return age <= HOLD_MAX_AGE_SECONDS
 
 
-def _insight_copies(backend: Any, seconds: Optional[float] = None) -> None:
-    """Insights' shared copies made at start (``insights_fast``), before the port opens when
-    it is held."""
-    make = getattr(backend, "prewarm_insight_copies", None)
-    if callable(make):
-        try:
-            made = make(seconds) if seconds is not None else make()
-            logging.getLogger("operator_api").info("insights copies made at start: %s", made)
-        except Exception:  # noqa: BLE001 - the first visit makes them
-            logging.getLogger("operator_api").exception("insights copies failed")
-
-
-NAMES_WAIT_SECONDS = 60.0   # at most this long for the first read of the excluded names (the Graph listing)
-
-
 def hold_until_ready(backend: Any, stop: Any = None, poll: float = HOLD_POLL_SECONDS,
                      limit: float = HOLD_MAX_SECONDS) -> bool:
     """Start the warm-up now and wait until the backend is ready (``WorkspaceBackend.ready``:
@@ -94,19 +83,6 @@ def hold_until_ready(backend: Any, stop: Any = None, poll: float = HOLD_POLL_SEC
     begin = getattr(backend, "start_warm_now", None)
     if callable(begin):
         begin()
-    # the excluded people's names (the Graph directory listing every memory, template and work-log
-    # read is closed without) are read now, in the background, so the first reader does not meet a
-    # "not available yet" and wait for the page to ask again (scoreboard 11-23: templates 4.3 s)
-    names = getattr(getattr(backend, "memory", None), "names", None)
-    if callable(names):
-        try:
-            settle = getattr(names, "settle", None)
-            if callable(settle):
-                settle(NAMES_WAIT_SECONDS)   # the port opens after the first read, so the first answer is final
-            else:
-                names()
-        except Exception as error:  # noqa: BLE001 - the names are then read by the first use
-            log.warning("excluded names warm-up failed: %s", type(error).__name__)
     check = getattr(backend, "ready", None)
     started = time.monotonic()
     log.info("holding the port until warm (deploy)")
@@ -174,17 +150,28 @@ def mock_ticket(expected: str, identity: Any) -> Any:
     return check
 
 
+def _stopping(app: Any) -> None:
+    """Shutdown began: long-lived SSE streams close now, and the Ask runs still under way
+    just before the grace ends are said cut by the restart (never a silent close)."""
+    state = getattr(app, "state", None)
+    center = getattr(state, "event_center", None)
+    if center is not None:
+        center.shutdown()
+    runs = getattr(state, "ask_runs", None)
+    if runs is not None:
+        runs.closing(GRACE_SECONDS - ASK_CUT_MARGIN_SECONDS)
+
+
 def _make_server(config: Any) -> Any:
     """A uvicorn Server that signals ``app.state.event_center`` to close long-lived SSE
     streams as soon as shutdown starts (before uvicorn waits ``GRACE_SECONDS`` for
-    in-flight requests like streaming Ask answers to drain)."""
+    in-flight requests like streaming Ask answers to drain), and the Ask runs still under
+    way just before that grace ends are said cut by the restart (``_stopping``)."""
     import uvicorn
 
     class _Server(uvicorn.Server):
         async def shutdown(self, sockets: Any = None) -> None:
-            center = getattr(getattr(self.config.app, "state", None), "event_center", None)
-            if center is not None:
-                center.shutdown()
+            _stopping(self.config.app)
             await super().shutdown(sockets=sockets)
 
     return _Server(config)
@@ -238,6 +225,9 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
         server = _make_server(config)
         from .feedback import start_nightly   # yesterday's feedback digest, once a night
         start_nightly(app.state.feedback)
+        warm_known = getattr(backend, "warm_known_domains", None)
+        if callable(warm_known):   # the known-domain set, read in the background at start
+            warm_known()
         owner_loop = getattr(backend, "loop", None)
         if ready is not None:
             if owner_loop is None:
@@ -262,10 +252,6 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
                         after(AFTER_WARM_SECONDS)
                     except Exception:  # noqa: BLE001 - the port opens; each visit decides
                         logging.getLogger("operator_api").exception("kept checks failed")
-                _insight_copies(backend, AFTER_WARM_SECONDS)
-        else:
-            threading.Thread(target=_insight_copies, args=(backend,), daemon=True,
-                             name="insights-prewarm").start()
         if not args.unix_socket and owner_loop is not None:
             start = getattr(backend, "start_recurring", None)
             if callable(start):   # the standby never runs them: one process runs each
@@ -283,7 +269,7 @@ def main(argv: list[str] | None = None, *, ready: Any = None, fixtures: Any = No
             # closes long-lived SSE streams at once, closes the port and lets real
             # in-flight requests (e.g. streaming Ask answers) drain, then returns
             def _on_sigterm(*_: Any) -> None:
-                app.state.event_center.shutdown()
+                _stopping(app)
                 server.should_exit = True
             signal.signal(signal.SIGTERM, _on_sigterm)
         from .zombie_reaper import ZombieReaper, backend_protected_pids

@@ -54,6 +54,15 @@ def wrap(command: Sequence[str], *, unit: str, cores: float, mem_mb: int,
     return argv + ["--", *command]
 
 
+def place(command: Sequence[str], *, unit: str, slice_name: str = WORKSPACES_SLICE) -> list[str]:
+    """The argv running `command` in its own scope in `slice_name` with no limits of its own: a
+    test run outside the queue (tools/testslot.py) takes the slice's low CPU and IO weight and its
+    caps, so those runs yield to the agents'
+    sessions and, by the root slices' weights, to Postgres and the API."""
+    return ["systemd-run", "--user", "--scope", "--quiet", "--collect",
+            f"--slice={slice_name}", f"--unit={unit}", "--", *command]
+
+
 def thread_env(cores: float) -> dict[str, str]:
     """What a job's libraries read for their worker counts: its declared cores."""
     n = str(max(1, int(cores)))

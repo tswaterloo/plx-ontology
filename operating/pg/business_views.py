@@ -14,13 +14,22 @@ What every build holds to:
 - Only records their source still holds: each type's records are listed with the store's
   own removal predicate (``ontology.store.removed_ids_sql``, the one
   ``proactive_engine._Store`` reads through: removed, source-deleted or missing from the
-  source), PLX's own documents held as supplier documents left out
-  (``own_issued.hidden_ids``); a link counts only when both of its ends are held.
+  source); a document a model reading types as another type than the stored one is read
+  as that type, not the stored one (``document_readings.retyped_ids``); a link counts only
+  when both of its ends are held.
 - One row per real thing: records of one type joined by an identity link
   (``identity_link_type``) at an identity tier, every evidence handle a business system's,
-  neither end of a never-authority lineage, are one cluster; its representative copy is
-  the most authoritative system's (BC, Portal app, Sage, FileMaker); each column is the
-  representative's value, else the first copy (in that order) holding one.
+  neither end of a never-authority lineage, are one cluster. No copy outranks another: a
+  column holds a value only when every copy stating it states the same (``shown``); where
+  they differ none is picked: a text column (name, code, status) shows every copy's text
+  joined, "Croda Canada / CRODA" (``every_text``), a number, day, flag or currency is
+  empty, never a silent blank: each such column is listed in the row's ``value_disputes``
+  with every copy's value and system (``row_disputes``), so a reader says "Portal: On-Hold;
+  FileMaker: Released" beside it. Every copy's statement of a property (its system,
+  record handle, field, value and capture time) is in the row's ``value_copies`` (a marked
+  copy in ``value_copies_marked``) whenever two or more copies state it, so a reader sees
+  them all. The copies are listed by record id, a staging copy last (``listing_key``); the
+  first names the row (``handle``).
 - Money is never mixed: every money column has its currency column beside it.
 - Door v2 (ARCH-FINAL section 14): a view table holds its business columns, ``handle``, its
   keys (``customer_handle``, ...) and three permission columns decided once here:
@@ -54,12 +63,15 @@ from decimal import Decimal
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from operating.pg import party_keys
+# between the texts of a text column whose copies state different ones (``every_text``;
+# a reader matches a code on any of them with ``copies_sql.one_of``)
+from operating.pg.copies_sql import JOIN_SEP
 from operating.pg.order_state import last_activity, open_state, settle_days_of
 from operating.pg.record_class import (CLASS_COLS, CLASS_INHERIT, bc_only, classed_rows, classify,
                                        default_rule)
 from operating.pg.business_views_contract import (  # noqa: F401  (split out: the contract)
     BLANKS, BUSINESS_TZ, MISSING_TEXT, RECORD_GRAIN, _CUR, _ISO, _XML_ESCAPE, _YMD, _text, cents,
-    clear_money, contract_rows, declared_blank, grain_of, money, paired_currency_rows,
+    clear_money, contract_rows, grain_of, money, paired_currency_rows,
     stated_rows, to_currency, to_date, to_decimal, union_marks)
 
 SERVED_SCHEMA = "biz"   # migration 0041's schema, the one Ask reads when nothing else is set
@@ -90,17 +102,20 @@ _NEVER_AUTHORITY_SET = frozenset(NEVER_AUTHORITY_LINEAGES)
 STRUCTURAL_POSTING_SUFFIX = ".bc_posted_as"
 
 
+def listing_key(rec: "Rec") -> tuple[bool, str]:
+    """The order a thing lists its copies in (which names the row, never which value shows):
+    by record id, a staging copy (a ``NEVER_AUTHORITY_LINEAGES`` lineage: a record the
+    Portal's migration minted, e.g. its ``fm-bulk-<id>`` item under a code of its own beside
+    FileMaker's) after the others."""
+    return (not _NEVER_AUTHORITY_SET.isdisjoint(rec.lineages), rec.object_id)
+
+
 def _is_structural_posting_link(link_type: str) -> bool:
     """Structural ERP posting identity links (e.g. ``Product.bc_posted_as``) written by
     the BC entity map."""
     return link_type.endswith(STRUCTURAL_POSTING_SUFFIX)
 
 
-def _member_sort_key(rec: "Rec") -> tuple[bool, int, str]:
-    """Authoritative copies always precede ``NEVER_AUTHORITY_LINEAGES`` copies so
-    non-authoritative Portal staging records never overwrite authoritative BC/Sage/FM
-    values when clustered together; within each tier, ``binding_rank`` and ``object_id``."""
-    return (bool(rec.lineages & _NEVER_AUTHORITY_SET), binding_rank(rec.binding), rec.object_id)
 # the common columns every view carries after its own
 COMMON = (("handle", "text"), ("access_class", "integer"), ("col_class", "integer"),
           ("ai_ok", "boolean"))
@@ -122,6 +137,7 @@ NUMBER_COLS = ("order_number", "customer_po", "po_number", "supplier_po_number",
 CLASS_MAX = 2**31 - 1   # integer ids (the canonical classes contract, migration 0041)
 EXCLUDED_TABLE = "ontology.people_excluded_objects"
 STREAM_BATCH = 20_000   # rows per server-cursor batch of a whole-type read
+ID_BATCH = 1000         # record ids one read of named records carries (statement size)
 UNRESOLVED = "*unresolved*"   # a read whose record is not known: never readable
 SQL_TYPES = {"text": "text", "money": "numeric", "numeric": "numeric", "date": "date",
              "integer": "integer", "boolean": "boolean", "currency": "text",
@@ -331,7 +347,7 @@ class Cell:
     num: Any
     currency: str | None
     field_path: str
-    rank: int
+    recorded_at: Any   # when the store recorded the statement (value_sources.recorded_at)
     marks: str
     handle: str
     unit: str | None = None
@@ -365,20 +381,6 @@ class Rec:
         return {p: [c.row(self, p) for c in self.cells[p]] for p in props if p in self.cells}
 
 
-def binding_rank(binding: str) -> int:
-    """Which copy of a thing speaks for it: BC, the Portal app, Sage, FileMaker, others."""
-    b = binding or ""
-    if b.startswith("bc."):
-        return 0
-    if b.startswith("portal.app_"):
-        return 1
-    if "sage" in b:
-        return 2
-    if "fm_" in b or b.startswith("portal.fm"):
-        return 3
-    return 4
-
-
 def system_of(binding: str) -> str:
     from operating.order_value import record_system   # the one system rule
     return record_system(binding)
@@ -401,6 +403,50 @@ def _binds(prefix: str, values: Sequence[str]) -> dict[str, str]:
     return {f"{prefix}{i}": v for i, v in enumerate(values)}
 
 
+def cells_sql(props: Sequence[str], extra: str = "") -> str:
+    """Every current cell of ``props`` of the records of type ``:t``, with its source's
+    capture time (``value_sources.recorded_at``) and lineage; ``extra``: more selected
+    columns. The one cell read of the business views (``Reader.records`` and the readers
+    that keep other handle schemes). No precedence column: no copy or source outranks
+    another."""
+    return ("SELECT o.object_id, o.binding_id, o.audience_key, " + extra
+            + "v.l1_handle, v.markings AS vm, COALESCE(s.lineage, v.lineage) AS lineage, "
+            "f.property, f.field_path, c.value, c.value_num, c.currency, s.recorded_at, "
+            "k.markings AS km, k.unit, k.tax_basis "
+            "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
+            "AND v.superseded_at IS NULL "
+            "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
+            # per source its own cells by the (src, field) key: a plain join let the
+            # planner hash-join a whole-table scan of value_cells (30 GB served; 14+ min
+            # for 122k Sage AR documents on a loaded box, 23 s this way)
+            "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
+            "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
+            "JOIN value_fields f ON f.field = c.field "
+            "JOIN value_kinds k ON k.kind = c.kind "
+            f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})")
+
+
+def add_cell(rec: "Rec", row: Mapping[str, Any], handle: str, lineage: str | None,
+             same: Callable[[Any, Any], Any]) -> None:
+    """``row`` of ``cells_sql`` as a cell of ``rec`` (``same``: the build's text pool)."""
+    rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
+        row["value"], row["value_num"], same(row["currency"], row["currency"]),
+        same(row["field_path"] or "", row["field_path"] or ""),
+        same(row["recorded_at"], row["recorded_at"]),
+        same(row["km"] or "[]", row["km"] or "[]"), handle,
+        same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]), lineage))
+
+
+def order_cells(recs: Iterable["Rec"]) -> None:
+    """Each record's cells of a property in one fixed order: of two versions holding one,
+    the less marked version's first, then by field path, handle and value (no source
+    outranks another; every cell is listed in ``value_copies``)."""
+    for rec in recs:
+        for cells in rec.cells.values():
+            cells.sort(key=lambda c: (_marks_size(rec.handles.get(c.handle, "")),
+                                      c.field_path, c.handle, str(c.value)))
+
+
 class Reader:
     """Read-only reads of the served ontology for a build, over a ``PgCompatConnection``
     (the store's own SQL dialect: the removal predicate is the store's, as written)."""
@@ -411,6 +457,9 @@ class Reader:
         self._removed: dict[str, frozenset[str]] = {}
         self._hidden: frozenset[str] | None = None
         self._memo: dict[str, Any] = {}
+        from operating.pg.raw_cells import RawCells
+        # the Rel* records' cells come from the source systems' own rows (``raw_cells``)
+        self.raw = RawCells(getattr(conn, "dsn", None), schema)
 
     def memo(self, key: str, make: Callable[[], Any]) -> Any:
         """What two views of one build share (read once per build)."""
@@ -427,21 +476,51 @@ class Reader:
         return self._removed[object_type]
 
     def hidden(self) -> frozenset[str]:
+        """The objects a typed read leaves out of their stored type because a model reading
+        of their document types them otherwise (``document_readings.retyped_ids``: the
+        reading supersedes the title rule's type). Each stays readable as itself everywhere
+        (records, search, opening it); only a view of its stored type no longer counts it."""
         if self._hidden is None:
-            try:
-                from operating.pg import own_issued
-                self._hidden = frozenset(own_issued.hidden_ids())
-            except Exception:   # noqa: BLE001 - no set built: nothing to hide by it
-                self._hidden = frozenset()
+            from operating import document_readings
+            from operating.pg import own_issued
+            # the hide list's rows no reading has retired yet stay out, as before readings
+            self._hidden = document_readings.retyped_ids(self.conn) | own_issued.hidden_ids()
         return self._hidden
 
     def records(self, object_type: str, props: Sequence[str], *,
                 include_empty: bool = False) -> dict[str, Rec]:
         """The held records of a type with their current cells of ``props`` (each record's
-        cells per property, authority first; of two versions holding one, the less marked
-        version's cell first). When ``props`` is empty or ``include_empty`` is true, held
+        cells per property in ``order_cells``'s order, each with its capture time). When ``props`` is empty or ``include_empty`` is true, held
         records carrying none of ``props`` are still returned (handles and lineages filled,
         cells empty) so link traversals never silently drop records lacking optional cells."""
+        raw = self.raw.plan(object_type, props)   # a generated raw type with a raw copy
+        if raw is not None:
+            from operating.pg.raw_cells import SeveralSources
+            try:
+                return self._raw_records(raw, props, include_empty)
+            except SeveralSources as exc:
+                self.raw.refuse(object_type, str(exc))
+        return self.stored_records(object_type, props, include_empty=include_empty)
+
+    def stored_records(self, object_type: str, props: Sequence[str], *,
+                       include_empty: bool = False,
+                       ids: Sequence[str] | None = None) -> dict[str, Rec]:
+        """``records`` read from the stored cells (``value_cells``); ``ids``: only these
+        records (read a batch at a time)."""
+        if ids is not None:
+            out: dict[str, Rec] = {}
+            wanted = sorted(set(ids))
+            for i in range(0, len(wanted), ID_BATCH):
+                out.update(self._stored(object_type, props, include_empty,
+                                        wanted[i:i + ID_BATCH]))
+            order_cells(out.values())
+            return out
+        return self._stored(object_type, props, include_empty, None)
+
+    def _stored(self, object_type: str, props: Sequence[str], include_empty: bool,
+                ids: Sequence[str] | None) -> dict[str, Rec]:
+        only = "" if ids is None else f" AND o.object_id IN ({_marks('oi', ids)})"
+        id_binds = _binds("oi", ids or ())
         gone = self.removed(object_type) | self.hidden()
         out: dict[str, Rec] = {}
         # one copy of each repeated text (a handle on each of its cells, field paths,
@@ -449,22 +528,8 @@ class Reader:
         pool: dict[Any, Any] = {}
         same = pool.setdefault
         if props:
-            rows = self._rows(
-                "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
-                "COALESCE(s.lineage, v.lineage) AS lineage, f.property, f.field_path, c.value, "
-                "c.value_num, c.currency, k.authority_rank, k.markings AS km, k.unit, k.tax_basis "
-                "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
-                "AND v.superseded_at IS NULL "
-                "JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
-                # per source its own cells by the (src, field) key: a plain join let the
-                # planner hash-join a whole-table scan of value_cells (30 GB served; 14+ min
-                # for 122k Sage AR documents on a loaded box, 23 s this way)
-                "CROSS JOIN LATERAL (SELECT c.value, c.value_num, c.currency, c.field, c.kind "
-                "FROM value_cells c WHERE c.src = s.src OFFSET 0) c "
-                "JOIN value_fields f ON f.field = c.field "
-                "JOIN value_kinds k ON k.kind = c.kind "
-                f"WHERE o.object_type = :t AND f.property IN ({_marks('p', props)})",
-                {"t": object_type, **_binds("p", props)})
+            rows = self._rows(cells_sql(props) + only,
+                              {"t": object_type, **_binds("p", props), **id_binds})
             for row in rows:
                 oid = row["object_id"]
                 if oid in gone:
@@ -482,25 +547,16 @@ class Reader:
                 if lineage:
                     lineage = same(lineage, lineage)
                     rec.lineages.add(lineage)
-                rec.cells.setdefault(same(row["property"], row["property"]), []).append(Cell(
-                    row["value"], row["value_num"], same(row["currency"], row["currency"]),
-                    same(row["field_path"] or "", row["field_path"] or ""),
-                    row["authority_rank"] if row["authority_rank"] is not None else 1 << 30,
-                    same(row["km"] or "[]", row["km"] or "[]"), handle,
-                    same(row["unit"], row["unit"]), same(row["tax_basis"], row["tax_basis"]),
-                    lineage))
-            for rec in out.values():
-                for cells in rec.cells.values():
-                    cells.sort(key=lambda c: (c.rank, _marks_size(rec.handles.get(c.handle, "")),
-                                              c.field_path, c.handle, str(c.value)))
+                add_cell(rec, row, handle, lineage, same)
+            order_cells(out.values())
         if not props or include_empty:
             shell_rows = self._rows(
                 "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
                 "v.lineage AS lineage "
                 "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
                 "AND v.superseded_at IS NULL "
-                "WHERE o.object_type = :t",
-                {"t": object_type})
+                "WHERE o.object_type = :t" + only,
+                {"t": object_type, **id_binds})
             for row in shell_rows:
                 oid = row["object_id"]
                 if oid in gone:
@@ -517,6 +573,102 @@ class Reader:
                 lineage = row["lineage"]
                 if lineage:
                     rec.lineages.add(same(lineage, lineage))
+        return out
+
+    def _raw_records(self, raw: Any, props: Sequence[str], include_empty: bool
+                     ) -> dict[str, Rec]:
+        """``records`` of a ``Rel*`` type whose cells are made from its raw rows
+        (``operating.pg.raw_cells``): the same records, handles, lineages and cells, in the
+        same order, as the stored read makes from ``value_cells``. A record of the store
+        whose raw row is gone has no cells (its row's values are no longer served)."""
+        from ontology.project import native_key_of
+        from operating.pg.raw_cells import SeveralSources, after, cell_of, citation
+        object_type = raw.type
+        gone = self.removed(object_type) | self.hidden()
+        out: dict[str, Rec] = {}
+        pool: dict[Any, Any] = {}
+        same = pool.setdefault
+        wanted = [raw.props[p] for p in dict.fromkeys(props) if p in raw.props]
+        # the raw copy holds the source as of its refresh: a record the store recorded later
+        # is newer in the store than in the copy, and keeps its stored cells
+        refreshed = self.raw.refreshed(raw)
+        newer: list[str] = []
+        rows = self.raw.rows(raw, dict.fromkeys(p.column for p in wanted)) if wanted else {}
+        # a row: its capture id (None: the copy does not say), then the columns asked
+        at = {c: i + 1 for i, c in enumerate(dict.fromkeys(p.column for p in wanted))}
+        shells = self._rows(
+            "SELECT o.object_id, o.binding_id, o.audience_key, v.l1_handle, v.markings AS vm, "
+            "v.lineage AS vl, s.lineage AS sl, s.recorded_at, s.src "
+            "FROM objects o JOIN object_versions v ON v.object_id = o.object_id "
+            "AND v.superseded_at IS NULL "
+            "LEFT JOIN value_sources s ON s.ver = v.ver AND s.superseded_at IS NULL "
+            "WHERE o.object_type = :t", {"t": object_type})
+        sourced: set[tuple[str, str]] = set()
+        for row in shells:
+            oid = row["object_id"]
+            if oid in gone:
+                continue
+            handle = row["l1_handle"]
+            if handle is None or handle.split("://", 1)[0] not in BUSINESS_SCHEMES:
+                continue
+            if row["src"] is not None:
+                if (oid, handle) in sourced:
+                    # which of its sources held which cell only value_cells says
+                    raise SeveralSources(f"{oid} has a version with several statement "
+                                         "sources")
+                sourced.add((oid, handle))
+            vm = row["vm"] or "[]"
+            cells: list[tuple[Any, tuple[Any, Any, str]]] = []
+            cites = handle
+            if row["src"] is not None and wanted and after(row["recorded_at"], refreshed):
+                newer.append(oid)
+            elif row["src"] is not None and wanted:
+                key = native_key_of(oid)
+                served = rows.get(key)
+                if served is not None:
+                    cites = citation(raw, key, served[0], handle)
+                    for p in wanted:
+                        got = cell_of(p, served[at[p.column]], vm)
+                        if got is not None:
+                            cells.append((p, got))
+            rec = out.get(oid)
+            if cells:
+                if rec is None:
+                    rec = out[oid] = Rec(oid, object_type, row["binding_id"] or "",
+                                         row["audience_key"] or "")
+                handle = same(handle, handle)
+                rec.handles[handle] = same(vm, vm)
+                if cites != handle:   # the raw row's own version, newer than the store's
+                    cites = same(cites, cites)
+                    rec.handles.setdefault(cites, same(vm, vm))
+                else:
+                    cites = handle
+                lineage = row["sl"] or row["vl"]
+                if lineage:
+                    lineage = same(lineage, lineage)
+                    rec.lineages.add(lineage)
+                for p, (value, num, marks) in cells:
+                    rec.cells.setdefault(same(p.name, p.name), []).append(Cell(
+                        value, num, None, same("row." + p.column, "row." + p.column),
+                        same(row["recorded_at"], row["recorded_at"]), same(marks, marks),
+                        cites, None, None, lineage))
+            if not props or include_empty:
+                if rec is None:
+                    rec = out[oid] = Rec(oid, object_type, row["binding_id"] or "",
+                                         row["audience_key"] or "")
+                handle = same(handle, handle)
+                rec.handles.setdefault(handle, same(vm, vm))
+                if row["vl"]:
+                    rec.lineages.add(same(row["vl"], row["vl"]))
+        order_cells(out.values())
+        if newer:
+            stored = self.stored_records(object_type, props, include_empty=include_empty,
+                                         ids=newer)
+            for oid in set(newer):
+                out.pop(oid, None)
+                if oid in stored:
+                    out[oid] = stored[oid]
+        self.raw.note(object_type, refreshed, len(set(newer)))
         return out
 
     def _rows(self, sql: str, params: Any) -> Iterable[Any]:
@@ -609,9 +761,9 @@ class Reader:
                 continue   # an end removed, missing or of another type: no twin
             if recs[a].lineages & never or recs[b].lineages & never:
                 # Verified/reviewed structural posting identity links (e.g. Product.bc_posted_as)
-                # still cluster endpoints while value precedence demotes NEVER_AUTHORITY_LINEAGES
-                # behind authoritative copies via _member_sort_key. Unverified/lead and
-                # non-posting links touching NEVER_AUTHORITY_LINEAGES remain excluded.
+                # still cluster endpoints (the staged copy is listed with the others, its
+                # values in value_copies). Unverified/lead and non-posting links touching
+                # NEVER_AUTHORITY_LINEAGES remain excluded.
                 if not (tier in IDENTITY_TIERS and _is_structural_posting_link(link_type)):
                     continue
             if tier in IDENTITY_TIERS or spec is not None:
@@ -643,8 +795,13 @@ class Reader:
         for oid in sorted(recs):
             groups[find(oid)].append(recs[oid])
         things = []
+        # an order's FileMaker order-entry form after its other copies: it is the customer's
+        # PO as it was taken in (no order number, date or value), never the order it became,
+        # so it never names the row; any other thing as ``listing_key`` lists it
+        form = object_type == "SalesOrder"
         for members in groups.values():
-            members.sort(key=_member_sort_key)
+            members.sort(key=lambda r: (form and system_of(r.binding) == "filemaker",
+                                        *listing_key(r)))
             marks = set().union(*(link_marks.get(r.object_id, set()) for r in members))
             rules = set().union(*(rule_of.get(r.object_id, set()) for r in members))
             things.append(Thing(members, marks, rules))
@@ -669,17 +826,18 @@ class Thing:
     members: list[Rec]
     link_marks: set[str] = dc_field(default_factory=set)
     merged_by: set[str] = dc_field(default_factory=set)   # the merge rules that joined it
+    # copies that are plumbing, not copies of their own (a BC posting of an order another
+    # system issued, ``business_views_supply.issued``): listed, speaking only where no
+    # other copy states a value (``shown``), as a staging copy does
+    plumbing: frozenset[str] = frozenset()
 
     @property
     def rep(self) -> Rec:
         return self.members[0]
 
     def cell(self, prop: str) -> Cell | None:
-        for rec in self.members:
-            got = rec.cell(prop)
-            if got is not None and got.value not in (None, ""):
-                return got
-        return None
+        """The thing's statement of ``prop`` when its copies agree (``shown``), else None."""
+        return shown(self, prop)[0]
 
 
 # --------------------------------------------------------------------------- rows
@@ -710,6 +868,22 @@ class Row:
         # chart's manager): no permission of theirs joins the column; the cell is emptied
         # when one is an excluded person's (build and ``door.exclude``, ``col_objects``)
         self.col_names: dict[str, set[str]] = {}
+        # the columns whose copies state different values (left empty, ``fill``); the
+        # properties listing copies and those whose copies state more than one value
+        # (plain counts, ``business_views_access.count_copies``)
+        self.contested: set[str] = set()
+        # per contested column filled as text, every copy's text joined (``every_text``)
+        # and the cells it joins (cell, record id): shown at the end of the build where the
+        # view declares the column text and the builder left it empty (``joined_rows``);
+        # the builder's own logic reads the column as empty
+        self.joined_text: dict[str, tuple[str, tuple[tuple[Cell, str], ...]]] = {}
+        self.copies_listed: tuple[str, ...] = ()
+        self.copies_differ: tuple[str, ...] = ()
+        # per column that holds no one copy's value because the copies it is read from
+        # state different values (``fill``, ``contest``; carried by ``derive``): the
+        # property and every stating cell (cell, record). Listed in ``value_disputes``
+        # (``row_disputes``) so a reader states each copy's value beside the empty cell
+        self.disputes: dict[str, tuple[str, tuple[tuple[Cell, Rec], ...]]] = {}
         if thing is not None:
             self.add_thing(thing, primary=True)
 
@@ -779,6 +953,8 @@ class Row:
             self.reads[oid] |= handles
         for col, src in columns:
             self.values[col] = head.values.get(src)
+            if src in head.joined_text:
+                self.joined_text[col] = head.joined_text[src]
             if src in head.cites:
                 self.cites[col] = head.cites[src]
             if src in head.col_marks:
@@ -789,9 +965,22 @@ class Row:
         """``column`` is computed from ``src_row``'s column ``src``: its column marks (joined
         to the column's own, ``mark``) and the records only it was read from carry over."""
         self.mark(column, src_row.col_marks.get(src))
+        if src in src_row.disputes:   # computed from a column whose copies disagree
+            self.disputes.setdefault(column, src_row.disputes[src])
         for oid, handles in src_row.col_reads.get(src, {}).items():
             self.col_reads[column][oid] |= handles
         self.col_link_marks[column] |= src_row.col_link_marks.get(src, set())
+
+    def contest(self, column: str, thing: "Thing", prop: str,
+                conv: Callable[[Any], Any] | None = None) -> bool:
+        """Whether ``thing``'s copies state different values of ``prop`` (``shown``); then
+        ``column``, read from it by ``pick``, holds no one copy's value and every stating
+        copy is listed for it (``disputes``). For a builder that reads ``pick`` (no
+        ``fill``): ``fill`` records its own."""
+        _cell, _rec, contested = shown(thing, prop, conv)
+        if contested:
+            self.disputes.setdefault(column, (prop, tuple(stating(thing, prop))))
+        return contested
 
     def used(self, rec: Rec, cell: Cell | None) -> None:
         if cell is not None:
@@ -803,22 +992,116 @@ def _rep_handle(rec: Rec) -> str:
     return sorted(rec.handles, key=lambda h: (_marks_size(rec.handles[h]), h))[0]
 
 
+def staged(rec: Rec) -> bool:
+    """A staging copy (a ``NEVER_AUTHORITY_LINEAGES`` lineage: a record the Portal's migration
+    minted beside the system's own): plumbing, never a copy of its own."""
+    return not _NEVER_AUTHORITY_SET.isdisjoint(rec.lineages)
+
+
+def _states(cell: Cell) -> bool:
+    value = cell.value
+    return value not in (None, "") and (not isinstance(value, str) or _text(value) is not None)
+
+
+def _said(cell: Cell, conv: Callable[[Any], Any] | None = None) -> Any:
+    """What a cell states, as two copies are compared: the view's own reading of it
+    (``conv``) when it has one, else a number by its value (800.00 is 800), a day by its
+    day, any other text with runs of whitespace as one and case folded; beside its currency
+    and unit (800 CAD is not 800 USD)."""
+    got: Any = None
+    if conv is not None:
+        try:
+            got = conv(cell.value)
+        except Exception:  # noqa: BLE001 - compared by its text below
+            got = None
+    if got is None and cell.num is not None:
+        got = to_decimal(cell.num)
+        got = got.normalize() if got is not None else None
+    if got is None and isinstance(cell.value, str) and _ISO.match(cell.value.strip()):
+        got = to_date(cell.value)
+    if got is None:
+        got = " ".join(str(cell.value).split()).casefold()
+    return (got, cell.currency or None, cell.unit or None)
+
+
+def stating(thing: Thing, prop: str) -> list[tuple[Cell, Rec]]:
+    """The thing's copies' cells stating ``prop`` that speak for it (``shown``): every
+    stating cell, a staging or plumbing copy's only when no other copy states it."""
+    cells = [(c, r) for r in thing.members for c in r.cells.get(prop, ())
+             if _states(c)]
+    real = [x for x in cells if not staged(x[1]) and x[1].object_id not in thing.plumbing]
+    return real or cells
+
+
+
+
+def every_text(use: Sequence[tuple[Cell, Rec]]) -> str | None:
+    """Every distinct text the copies ``use`` state, as each states it, joined with
+    ``JOIN_SEP`` in one fixed order (by system, then text): "Croda Canada / CRODA". No copy
+    is chosen and none is merged into another by a sameness rule (two texts that differ
+    only in case are both shown); None when no copy states a text."""
+    out: list[str] = []
+    for _system, text in sorted({(system_of(r.binding), t) for c, r in use
+                                 if (t := _text(c.value)) is not None}):
+        if text not in out:
+            out.append(text)
+    return JOIN_SEP.join(out) or None
+
+
+def shown(thing: Thing, prop: str, conv: Callable[[Any], Any] | None = None
+          ) -> tuple[Cell | None, Rec | None, bool]:
+    """(cell, record, contested): the thing's one statement of ``prop`` when every copy
+    stating it states the same (``_said``); contested when two state different values:
+    then no cell, none picked (the column stays empty, every copy is in ``value_copies``).
+    A blank (BC's encoded blank ``_x0020_``) states nothing, a stated 0 is stated; a staging copy (``staged``) or a plumbing copy
+    (``Thing.plumbing``) speaks only when no other copy states it."""
+    use = stating(thing, prop)
+    if not use:
+        return None, None, False
+    if len({_said(c, conv) for c, _r in use}) > 1:
+        return None, None, True
+    return use[0][0], use[0][1], False
+
+
 def pick(thing: Thing, prop: str) -> tuple[Cell | None, Rec | None]:
-    """The first copy stating ``prop``: a blank (BC's encoded blank ``_x0020_`` too, and a
-    source's declared blank, ``declared_blank``: BC's 0 item price) is stated by none, so
-    the next copy's value is read."""
-    for rec in thing.members:
-        got = rec.cell(prop)
-        if got is not None and got.value not in (None, "") and (
-                not isinstance(got.value, str) or _text(got.value) is not None) and (
-                declared_blank(rec.binding, got, rec) is None):
-            return got, rec
-    return None, None
+    """The thing's statement of ``prop`` (``shown``): (None, None) when no copy states it or
+    its copies state different values."""
+    cell, rec, _contested = shown(thing, prop)
+    return cell, rec
 
 
 def fill(row: Row, thing: Thing, column: str, prop: str,
-         conv: Callable[[Any], Any] | None = None) -> Any:
-    cell, rec = pick(thing, prop)
+         conv: Callable[[Any], Any] | None = None, *, settle: bool = True) -> Any:
+    """``column`` from ``prop`` (``shown``). Contested: the builder reads the column as
+    empty (None is returned) and, ``settle`` (the default), no later fill of it (another
+    property tried when this one states nothing) gives it a value; ``name_linked`` neither
+    settles nor heeds a settled column (as it always read: a linked record's code may still
+    come from its agreed ``erp_code``, a certificate's supplier from its link). A column
+    filled as text (no ``conv``) that the builder leaves empty then shows every copy's text
+    joined (``every_text``) once the row is built, where its view declares it text
+    (``joined_rows``): a name, code or status keeps every system's label. A number, day,
+    flag or currency (``conv``), or a value every copy states as a number (the store's
+    numeric kinds), stays empty: joined it would break a sum or compare. Either
+    way every copy is in ``value_copies`` and, for this column, in ``value_disputes``
+    (``row_disputes``: an empty cell is never a silent blank); a joined text's column is
+    read from every copy it joins (their records and markings join the column's class)."""
+    if settle and column in row.contested:
+        return None
+    cell, rec, contested = shown(thing, prop, conv)
+    if contested:
+        if settle:
+            row.contested.add(column)
+        row.values[column] = None
+        row.disputes.setdefault(column, (prop, tuple(stating(thing, prop))))
+        use = stating(thing, prop) if conv is None else []
+        # numbers the store holds as numbers (every copy's value of a numeric kind,
+        # ``Cell.num``) stay empty like a ``conv`` column: a joined "6.10 / 6.20" pH
+        # would break a cast, a compare or a sum
+        if use and column not in row.joined_text and any(c.num is None for c, _r in use):
+            text = every_text(use)
+            if text is not None:
+                row.joined_text[column] = (text, tuple((c, r.object_id) for c, r in use))
+        return None
     value = None
     if cell is not None:
         value = conv(cell.value) if conv else _text(cell.value)
@@ -826,6 +1109,170 @@ def fill(row: Row, thing: Thing, column: str, prop: str,
             cell = None
     row.read(cell, column, value, rec=rec)
     return value
+
+
+COPIES_COL = "value_copies"
+MARKED_COPIES_COL = "value_copies_marked"
+COPIES_DOC = ("every copy's statement of each property two or more statements of the row's own "
+              "copies give: {property: [{system, binding, handle, field, value, captured_at, "
+              "lineage, currency, unit}, ...]} (lineage, currency and unit when stated; "
+              "captured_at: when the store recorded the statement), the copies listed by "
+              "record id, a staging copy last. A column shows a value only when every copy "
+              "stating it states the same; where they differ a text column shows every "
+              "copy's text joined with ' / ' in a fixed order (by system, then text: "
+              "'Croda Canada / CRODA', not a value of its own: match a code on any copy's "
+              "here), a number, date, flag or currency column is empty; the copies are "
+              "here: read them all, and value_disputes names each such column with its "
+              "copies. A copy whose cell or record carries a marking "
+              "is in value_copies_marked instead. NULL when no property has two statements")
+MARKED_COPIES_DOC = ("the copies of value_copies whose cell or record carries a marking "
+                     "(finance, purchasing prices, ...): same shape, shown only to a reader "
+                     "holding those markings")
+
+
+DISPUTES_COL = "value_disputes"
+MARKED_DISPUTES_COL = "value_disputes_marked"
+DISPUTES_DOC = ("each column of this row that holds no one copy's value because the copies "
+                "it is read from state different values, with every copy's statement: "
+                "{column: [{system, binding, handle, field, property, value, captured_at, "
+                "lineage, currency, unit}, ...]} (a column computed from such a column, "
+                "on_hold from quality_status, lists the copies it was computed from). The "
+                "column is then NULL (a number, date, flag or currency: never one copy's "
+                "value, never a sum of them) or every copy's text joined (a text column): "
+                "read the values here and say each with its system, e.g. 'Portal: On-Hold; "
+                "FileMaker: Released'; count such a row apart in a sum or a filter, never "
+                "under one copy's value. A copy whose cell or record carries a marking is in "
+                "value_disputes_marked instead. NULL when no column is disputed")
+MARKED_DISPUTES_DOC = ("the copies of value_disputes whose cell or record carries a marking "
+                       "(finance, purchasing prices, ...): same shape, shown only to a reader "
+                       "holding those markings")
+
+
+def _plain(value: Any) -> Any:
+    return value if isinstance(value, (str, int, float, bool)) or value is None else str(value)
+
+
+def _unmarked(marks: str | None) -> bool:
+    return marks in (None, "", "[]")
+
+
+def _copy_entry(rec: Rec, c: Cell) -> dict[str, Any]:
+    """One copy's statement as ``value_copies`` and ``value_disputes`` list it."""
+    entry = {"system": system_of(rec.binding), "binding": rec.binding,
+             "handle": c.handle, "field": c.field_path, "value": _plain(c.value),
+             "captured_at": _plain(c.recorded_at)}
+    for key, val in (("lineage", c.lineage), ("currency", c.currency), ("unit", c.unit)):
+        if val:
+            entry[key] = val
+    return entry
+
+
+def _open_copy(rec: Rec, c: Cell) -> bool:
+    """No marking on the cell or its record version: listed in the plain column."""
+    return _unmarked(c.marks) and _unmarked(rec.handles.get(c.handle))
+
+
+def _json(got: dict[str, Any]) -> str | None:
+    return json.dumps(got, ensure_ascii=False, sort_keys=True) if got else None
+
+
+def row_disputes(row: Row, columns: Iterable[str]) -> tuple[str | None, str | None]:
+    """The row's ``value_disputes`` and ``value_disputes_marked`` (``DISPUTES_DOC``) as JSON
+    text: each of the view's ``columns`` the builder recorded as disputed (``Row.disputes``)
+    that holds no one copy's value now (NULL, or every copy's text joined), with every
+    stating copy. A column a later read gave a value is not listed. Like ``row_copies`` an
+    unmarked copy goes in the first, a marked one in the second, each joining only that
+    column's class: a reader without a marking loses only the copies carrying it."""
+    plain: dict[str, list[dict[str, Any]]] = {}
+    marked: dict[str, list[dict[str, Any]]] = {}
+    own = frozenset(columns)
+    for column, (prop, use) in sorted(row.disputes.items()):
+        if column not in own:
+            continue
+        have = row.values.get(column)
+        joined = row.joined_text.get(column)
+        if have is not None and (joined is None or have != joined[0]):
+            continue
+        for c, rec in use:
+            open_ = _open_copy(rec, c)
+            entry = _copy_entry(rec, c)
+            entry["property"] = prop
+            (plain if open_ else marked).setdefault(column, []).append(entry)
+            row.read_cell(DISPUTES_COL if open_ else MARKED_DISPUTES_COL, c, rec.object_id)
+    return _json(plain), _json(marked)
+
+
+def disputes_rows(fn: Callable, columns: Iterable[str]) -> Callable:
+    """``fn``'s rows, each with its ``value_disputes`` and ``value_disputes_marked``
+    (``row_disputes`` over the view's ``columns``). Runs last of the row steps, after the
+    joined texts are in place."""
+    import functools
+    cols = tuple(columns)
+
+    @functools.wraps(fn)
+    def rows(rd: Any, as_of: dt.date) -> Iterator[Row]:
+        for row in fn(rd, as_of):
+            row.values[DISPUTES_COL], row.values[MARKED_DISPUTES_COL] = row_disputes(row, cols)
+            yield row
+    return rows
+
+
+def row_copies(row: Row) -> tuple[str | None, str | None]:
+    """The row's ``value_copies`` and ``value_copies_marked`` (``COPIES_DOC``) as JSON text:
+    for each property its own copies (``Row.members``; a joined record's copies are on its
+    own row) state two or more times, every stating cell raw as the source states it. A cell
+    with no marking on it or its record version is listed in the first, any other in the
+    second, and each joins only that column's class (``Row.read_cell``): a reader without a
+    marking loses only the copies carrying it."""
+    plain: dict[str, list[dict[str, Any]]] = {}
+    marked: dict[str, list[dict[str, Any]]] = {}
+    listed, differ = [], []
+    for prop in sorted({p for rec in row.members for p in rec.cells}):
+        stated = [(rec, c) for rec in row.members for c in rec.cells.get(prop, ())
+                  if _states(c)]
+        if len(stated) < 2:
+            continue
+        for rec, c in stated:
+            open_ = _open_copy(rec, c)
+            (plain if open_ else marked).setdefault(prop, []).append(_copy_entry(rec, c))
+            row.read_cell(COPIES_COL if open_ else MARKED_COPIES_COL, c, rec.object_id)
+        listed.append(prop)
+        if len({_said(c) for _r, c in stated}) > 1:
+            differ.append(prop)
+    row.copies_listed, row.copies_differ = tuple(listed), tuple(differ)
+    return _json(plain), _json(marked)
+
+
+def copies_rows(fn: Callable) -> Callable:
+    """``fn``'s rows, each with its ``value_copies`` and ``value_copies_marked``."""
+    import functools
+
+    @functools.wraps(fn)
+    def rows(rd: Any, as_of: dt.date) -> Iterator[Row]:
+        for row in fn(rd, as_of):
+            row.values[COPIES_COL], row.values[MARKED_COPIES_COL] = row_copies(row)
+            yield row
+    return rows
+
+
+def joined_rows(fn: Callable, text_cols: Iterable[str]) -> Callable:
+    """``fn``'s rows, each contested column filled as text (``fill``) showing every copy's
+    text joined (``Row.joined_text``) where ``text_cols`` (the view's text columns) holds
+    it and the builder left it empty. Runs after the record class is set, so a class rule
+    reads the column as the builder did."""
+    import functools
+    text = frozenset(text_cols)
+
+    @functools.wraps(fn)
+    def rows(rd: Any, as_of: dt.date) -> Iterator[Row]:
+        for row in fn(rd, as_of):
+            for column, (joined, cells) in row.joined_text.items():
+                if column in text and row.values.get(column) is None:
+                    row.values[column] = joined
+                    for cell, oid in cells:
+                        row.read_cell(column, cell, oid)
+            yield row
+    return rows
 
 
 def numbers_copy(line: Rec, twins: Sequence[tuple[Rec, str]],
@@ -853,21 +1300,15 @@ def numbers_copy(line: Rec, twins: Sequence[tuple[Rec, str]],
     return found[0] if len(found) == 1 else None
 
 
-CATEGORY_DOC = ("the item's category, read from Sage's item master first (its codes are "
-                "product lines such as PLABEL, LIQUID, VCARE; no Sage category table is "
-                "captured, so the code stands), "
-                "else from BC's item category (PACK, FG, DIST, RAW: a different, coarser list)")
+CATEGORY_DOC = ("the item's category as its copies state it, every copy's joined with ' / ' "
+                "where they differ: Sage's "
+                "item master codes are product lines (PLABEL, LIQUID, VCARE; no Sage category "
+                "table is captured, so the code stands), BC's item category a different, "
+                "coarser list (PACK, FG, DIST, RAW); every copy's is in value_copies")
 
 
 def fill_category(row: Row, thing: Thing, column: str = "category") -> str | None:
-    """``column`` from the item's category: the Sage copy's when it states one, else the
-    first copy that does (``CATEGORY_DOC``)."""
-    sage = [r for r in thing.members if "sage" in (r.binding or "")]
-    for rec in sage:
-        cell = rec.cell("item_category")
-        if cell is not None and _text(cell.value) is not None:
-            row.read(cell, column, _text(cell.value), rec=rec)
-            return row.values[column]
+    """``column`` from the item's category (``CATEGORY_DOC``)."""
     return fill(row, thing, column, "item_category")
 
 
@@ -980,6 +1421,62 @@ SYSTEMS_DOC = ("the systems holding a copy of this row, sorted and comma separat
                "Central and the Portal")
 
 
+# Each system's own statement of a property, side by side (owner 12-08 and 12-10: a view
+# carries the source systems' values with the system named, never a choice between them, a
+# ranking of the systems or one system's word mapped onto another's). Which systems hold a
+# copy of the row at all is ``source_systems``.
+SYSTEM_LABELS = {"portal": "the Portal", "filemaker": "FileMaker", "sage": "Sage",
+                 "bc": "Business Central"}
+
+
+@dataclass(frozen=True)
+class Stated:
+    """A column per system: ``<system>_<column>``, read from ``props[system]`` of that
+    system's copies only."""
+    column: str
+    kind: str                    # text | money | date | numeric
+    props: Mapping[str, str]     # system -> the property its copies state it in
+    doc: str                     # what the value is, said after the system's name
+
+
+def stated_cols(specs: Sequence[Stated]) -> list[tuple[str, str, str]]:
+    """The view columns of ``specs`` (``fill_stated``), each documented with its system."""
+    return [(f"{system}_{spec.column}", spec.kind,
+             f"{SYSTEM_LABELS[system]}'s {spec.doc}, exactly as {SYSTEM_LABELS[system]} "
+             f"states it (property {prop}); NULL when no {SYSTEM_LABELS[system]} copy of "
+             "this row states it (source_systems says which systems hold a copy). Never "
+             "another system's value")
+            for spec in specs for system, prop in spec.props.items()]
+
+
+def fill_stated(row: Row, thing: Thing, specs: Sequence[Stated]) -> None:
+    """Each ``Stated`` column from its own system's copies of ``thing`` only (``fill`` /
+    ``money_of`` over them: their cites, markings and, where two copies of one system
+    differ, ``value_disputes``); a system holding no copy leaves its columns NULL."""
+    own: dict[str, list[Rec]] = defaultdict(list)
+    for rec in thing.members:
+        own[system_of(rec.binding)].append(rec)
+    for spec in specs:
+        if spec.kind not in ("text", "money", "date", "numeric"):
+            raise ValueError(f"Stated {spec.column}: kind {spec.kind!r} is not read")
+        for system, prop in spec.props.items():
+            column = f"{system}_{spec.column}"
+            if not own.get(system):
+                row.values[column] = None
+                if spec.kind == "money":
+                    row.values[column + "_currency"] = None
+                continue
+            part = Thing(own[system], thing.link_marks, thing.merged_by, thing.plumbing)
+            if spec.kind == "money":
+                money_of(row, part, column, prop)
+            elif spec.kind == "date":
+                fill(row, part, column, prop, to_date)
+            elif spec.kind == "numeric":
+                fill(row, part, column, prop, to_decimal)
+            else:
+                fill(row, part, column, prop)
+
+
 def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Sequence[str],
          memos: Sequence[str] = (), covers: bool = True,
          version: int = 1, reads_links: bool = True,
@@ -1012,13 +1509,22 @@ def view(name: str, doc: str, cols: Sequence[tuple[str, str, str]], reads: Seque
             if kind == "money":
                 made.append(Col(cname + "_currency", "currency",
                                 f"ISO currency of {cname}; sums never mix currencies"))
+        if classed:   # a business record view: every copy's statements beside its columns
+            made.append(Col(COPIES_COL, "jsonb", COPIES_DOC))
+            made.append(Col(MARKED_COPIES_COL, "jsonb", MARKED_COPIES_DOC))
+            made.append(Col(DISPUTES_COL, "jsonb", DISPUTES_DOC))
+            made.append(Col(MARKED_DISPUTES_COL, "jsonb", MARKED_DISPUTES_DOC))
         made.append(Col(SYSTEMS_COL, "text", SYSTEMS_DOC))
         own = {c.name for c in made}
         vouched = tuple((b, tuple(cs)) for b, cs in (stated or {}).items())
         unknown = [c for b, cs in vouched for c in (b, *cs) if c not in own]
         if unknown:
             raise ValueError(f"view {name}: stated names no column {unknown}")
-        build = classed_rows(name, fn) if classed else fn
+        build = classed_rows(name, copies_rows(fn)) if classed else fn
+        if classed:   # contested text columns show every copy's text (``fill``)
+            build = joined_rows(build, (c.name for c in made if c.kind == "text"))
+            # then every column holding no one copy's value lists the copies (``fill``)
+            build = disputes_rows(build, (c.name for c in made))
         money_cols = tuple(c.name for c in made if c.kind == "money")
         build = contract_rows(name, build, vouched, money_cols)
         VIEWS[name] = View(name, doc, made, build, tuple(reads), tuple(memos), covers=covers,
@@ -1058,14 +1564,15 @@ CUSTOMER_PROPS = ("name", "erp_code", "code", "currency", "email", "bc_email",
       "copies joined by identity links and the party merge rule (merged_by says which); "
       "a chain's store accounts stay separate customers under one chain.",
       [("name", "text", "customer name"),
-       ("customer_code", "text", "the customer's ERP code: its Sage account's code when it "
-        "has one (erp_code, else code), else another copy's"),
+       ("customer_code", "text", "the customer's ERP code (erp_code, else code) when its "
+        "copies state the same; where they differ every copy's code joined with ' / ' (codes "
+        "and value_copies list each)"),
        ("codes", "text", "every copy's code as 'system:code' (Customer erp_code, else "
         "code, per copy), comma separated: any system's code finds the customer"),
        ("merged_by", "text", MERGE_RULES_DOC),
-       ("currency", "text", "the customer's billing currency: its Sage account's "
-        "(Customer.currency of the Sage copy, the account its invoices and balances are "
-        "booked on), else the first other copy's"),
+       ("currency", "text", "the customer's billing currency when its copies state the "
+        "same; empty where they differ (the Sage account's, the one its invoices and "
+        "balances are booked on, is in value_copies with the others)"),
        ("email", "text", "main email"), ("phone", "text", "main phone"),
        ("contact_person", "text", "main contact"),
        ("salesperson", "text", "salesperson code"),
@@ -1080,7 +1587,7 @@ CUSTOMER_PROPS = ("name", "erp_code", "code", "currency", "email", "bc_email",
        ("chain_basis", "text", "national_account, bill_to or name_prefix (store accounts "
         "named '<chain> - <store>', at least 3 of them)"),
        ("party_handles", "list", party_keys.HANDLES_DOC.format(kind="customer"))],
-      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"), version=6,
+      reads=("Customer", NATIONAL_TYPE), memos=("customers", "chains"), version=9,
       grain=("customer_code",), master=("customer_code", "party_handles"))
 def _customers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     chains = customer_chains(rd)
@@ -1100,12 +1607,6 @@ def _customers(rd: Reader, as_of: dt.date) -> Iterator[Row]:
 def unique_things(things: Mapping[str, Thing]) -> list[Thing]:
     """Each real thing of a record id -> thing map once, by its representative id."""
     return sorted({id(t): t for t in things.values()}.values(), key=lambda t: t.rep.object_id)
-
-
-def of_record_first(thing: Thing, system: str) -> Thing:
-    """The thing with its system-of-record copies first (whose code speaks for it)."""
-    return Thing(sorted(thing.members, key=lambda r: system_of(r.binding) != system),
-                 thing.link_marks, thing.merged_by)
 
 
 def party_codes(row: Row, thing: Thing, column: str, props: Sequence[str]) -> None:
@@ -1128,15 +1629,12 @@ def party_codes(row: Row, thing: Thing, column: str, props: Sequence[str]) -> No
 def customer_row(thing: Thing) -> Row:
     row = Row(thing)
     fill(row, thing, "name", "name")
-    first = of_record_first(thing, PARTY_MERGE["Customer"].record_system)
-    code = fill(row, first, "customer_code", "erp_code")
+    code = fill(row, thing, "customer_code", "erp_code")
     if code is None:
-        fill(row, first, "customer_code", "code")
+        fill(row, thing, "customer_code", "code")
     party_codes(row, thing, "codes", PARTY_MERGE["Customer"].code_props)
     row.values["merged_by"] = ", ".join(sorted(thing.merged_by)) or None
-    # Sage is AR's system of record: its account's currency (the one its invoices and
-    # balances are in) speaks for the customer, never a Portal or FileMaker default
-    fill(row, first, "currency", "currency", to_currency)
+    fill(row, thing, "currency", "currency", to_currency)
     if fill(row, thing, "email", "email") is None:
         fill(row, thing, "email", "bc_email")
     fill(row, thing, "phone", "bc_phone_number")
@@ -1207,7 +1705,7 @@ def doc_type_doc(kinds: Mapping[str, str], money: str) -> str:
        ("as_of", "date", "the day the aging was computed"), CHAIN_COL,
        handle_col("customer", f"the document's {AR_OPEN}.customer link")],
       reads=(AR_OPEN, "Customer"), memos=("customers", "chains", "ar_open"),
-      covers=False, version=3, classed=True,
+      covers=False, version=5, classed=True,
       grain=("customer_code", "document_number", "document_type"))   # the open documents only: every AR document stays in records
 def _customer_balances(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     docs, things, chains, owner = ar_open_docs(rd)
@@ -1265,8 +1763,7 @@ def name_linked(row: Row, ends: Sequence[tuple[str, str]], things: Mapping[str, 
         row.marks.add(marks)
     thing = things[held[0][0]]
     row.add_thing(thing)
-    cell, rec = pick(thing, prop)
-    row.read(cell, column, _text(cell.value) if cell else None, rec=rec)
+    fill(row, thing, column, prop, settle=False)
     return thing
 
 
@@ -1278,14 +1775,13 @@ def party_handle(row: Row, party: str, thing: Thing | None) -> Thing | None:
 
 
 def code_from_party(row: Row, column: str, thing: Thing | None,
-                    props: Sequence[str], system: str) -> None:
-    """``column`` from the linked party's own code (its system-of-record copy first) when
-    the record itself states none (Sage orders and invoices carry no customer code)."""
+                    props: Sequence[str]) -> None:
+    """``column`` from the linked party's own code (``fill``: empty where its copies differ)
+    when the record itself states none (Sage orders and invoices carry no customer code)."""
     if thing is None or row.values.get(column) is not None:
         return
-    first = of_record_first(thing, system)
     for prop in props:
-        if fill(row, first, column, prop) is not None:
+        if fill(row, thing, column, prop) is not None:
             return
 
 
@@ -1444,6 +1940,7 @@ def money_of(row: Row, thing: Thing, column: str, prop: str,
              currency_prop: str = "currency") -> None:
     """Money column ``column`` from the first copy stating ``prop``, in that copy's own
     currency (the cell's, else that record's ``currency_prop``): never another copy's."""
+    row.contest(column, thing, prop)
     cell, rec = pick(thing, prop)
     cur = (rec.cell(currency_prop), rec) if rec is not None else None
     money(row, column, cell, rec, cur)
@@ -1469,7 +1966,7 @@ DOCUMENT_KIND_COL = ("document_kind", "text", "invoice or credit_note (a Sage cr
        DOCUMENT_KIND_COL,
        ("customer", "text", "customer name (the billed customer)"),
        ("customer_code", "text", "customer code on the invoice (customer_number), else the "
-        "billed customer's own code (its Sage account's first)"),
+        "billed customer's own code (every copy's joined with ' / ' where its copies differ)"),
        ("invoice_date", "date", "invoice date"),
        ("due_date", "date", "due date"),
        ("order_number", "text", "the sales order it bills"),
@@ -1490,7 +1987,7 @@ DOCUMENT_KIND_COL = ("document_kind", "text", "invoice or credit_note (a Sage cr
         handle_col("customer", "the invoice's SalesInvoice.billed_to link")],
       reads=("SalesInvoice", "Customer", "SalesOrder", "Shipment", "SalesInvoiceLine", AR_OPEN),
       memos=("customers", "chains", "invoices", "ar_open", "credit_notes", "ar_invoices"),
-      version=8, classed=True, grain=("invoice_number", "document_kind"))
+      version=10, classed=True, grain=("invoice_number", "document_kind"))
 def _sales_invoices(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating.pg.business_views_credits import ar_invoices, credit_notes
     seen: set[int] = set()
@@ -1597,8 +2094,7 @@ def _invoice_heads(rd: Reader, *, include_test: bool = False) -> dict[str, Row]:
         customer = customer_link(row, thing, billed, things, ORDER_RECORD_SYSTEM)
         add_chain(row, customer, chains)
         fill(row, thing, "customer_code", "customer_number")
-        code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props,
-                        PARTY_MERGE["Customer"].record_system)
+        code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props)
         fill(row, thing, "invoice_date", "invoice_date", to_date)
         fill(row, thing, "due_date", "due_date", to_date)
         fill(row, thing, "order_number", "order_number")
@@ -1972,7 +2468,7 @@ def line_economics(rec: Rec, fx: Rate | None = None,
                   "is the code the line states, which the product row may carry differently)")],
       reads=("SalesInvoiceLine", "SalesInvoice", "Customer", "Product", AR_OPEN),
       memos=("customers", "chains", "invoices", "products", "ar_open", "credit_notes", "ar_invoices"),
-      version=9, classed=True, grain=RECORD_GRAIN)
+      version=12, classed=True, grain=RECORD_GRAIN)
 def _sales_invoice_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     heads = invoice_heads(rd)
     recs = rd.records("SalesInvoiceLine", INVOICE_LINE_PROPS)
@@ -2099,6 +2595,17 @@ ORDER_LINK = "SalesOrder.ordered_by"
 ORDER_RECORD_SYSTEM = "sage"
 OF_RECORD_DOC = ("true: a Sage order header carries the order; false: held only in "
                  "FileMaker order entry, the Portal or BC")
+COPY_OF_RECORD = "copy_of_record"
+ORDER_ENTRY_FORM = "order_entry_form"
+COPY_OF_RECORD_DOC = ("true: an order held only outside Sage that is the SAME order as one order "
+                      "of record (same customer and customer PO, that pair held by exactly one "
+                      "order of record and one other order; whatever its status): the order of "
+                      "record is the one counted, so a count or sum over orders leaves this "
+                      "row out; false otherwise")
+ORDER_ENTRY_FORM_DOC = ("true: a FileMaker order-entry form held by no other system (the "
+                        "customer's PO as it was taken in: no order number, date or value; "
+                        "the order is its Sage order), left out of a count or sum over orders "
+                        "like copy_of_record; false otherwise")
 ITEM_LINK = "SalesOrderLine.for_item"
 # The systems whose order copies state the order's currency (``order_value``: the one
 # rule of an order's currency of record, every surface's)
@@ -2387,28 +2894,13 @@ def _activity(order: "Order", group: Sequence[str], props: Mapping[str, Any],
     order.activity = tuple(sorted({d for d in (*days, *billed, *shipped) if d}))
 
 
-_ORDER_NUMBER_PREFIX_RX = re.compile(r"^(?:OR|SO|DSO)\d+", re.IGNORECASE)
-
-
-def _fill_order_customer_code(row: Row, order_thing: Thing | None,
-                              customer: Thing | None) -> None:
-    """Fill ``customer_code`` from the linked ``Customer`` entity first (its Sage/record
-    system copy first), falling back to order-level ``erp_code`` / ``fm_erp_code`` only
-    when empty AND the candidate value does not look like an ERP order number
-    (``OR...``, ``SO...``, ``DSO...``)."""
-    code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props,
-                    PARTY_MERGE["Customer"].record_system)
-    if row.values.get("customer_code") is not None or order_thing is None:
-        return
-    for prop in ("erp_code", "fm_erp_code"):
-        cell, _ = pick(order_thing, prop)
-        if cell is None:
-            continue
-        val = _text(cell.value)
-        if val is None or _ORDER_NUMBER_PREFIX_RX.match(val):
-            continue
-        if fill(row, order_thing, "customer_code", prop) is not None:
-            return
+def _fill_order_customer_code(row: Row, customer: Thing | None) -> None:
+    """``customer_code`` from the linked ``Customer`` entity's own code (its Sage/record
+    system copy first). An order's own ``erp_code`` / ``fm_erp_code`` is the ERP order
+    number the schema declares it (``so_number``), never a customer code: it stays on the
+    order record with its origin and is not read into this column (12-09: a regex used to
+    guess which of those values were customer codes by their shape)."""
+    code_from_party(row, "customer_code", customer, PARTY_MERGE["Customer"].code_props)
 
 
 def _order_row(rd: Reader, order: Order, things: Mapping[str, Thing],
@@ -2423,7 +2915,7 @@ def _order_row(rd: Reader, order: Order, things: Mapping[str, Thing],
     fill(row, thing, "customer_po", "customer_po")
     customer = customer_link(row, thing, ordered_by, things, ORDER_RECORD_SYSTEM)
     add_chain(row, customer, customer_chains(rd))
-    _fill_order_customer_code(row, thing, customer)
+    _fill_order_customer_code(row, customer)
     row.values["of_record"] = any(system_of(r.binding) == ORDER_RECORD_SYSTEM
                                   for r in thing.members)
     classify(row, rd, pilot=bc_only(thing.members), labels=("order_number", "customer_po"),
@@ -2461,18 +2953,21 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
       "may be derived from the invoices that bill it or its lines: value_basis says which).",
       [("order_number", "text", "order number"),
        ("customer", "text", "customer name (the ordering customer)"),
-       ("customer_code", "text", "customer's ERP code on the order (erp_code, else "
-        "fm_erp_code), else the ordering customer's own code (its Sage account's first)"),
+       ("customer_code", "text", "the ordering customer's own ERP code (every copy's joined "
+        "with ' / ' where its copies differ); empty when no customer is linked (the order's "
+        "own erp_code is its ERP order number, kept on the order record)"),
        ("customer_po", "text", "customer PO"),
        ("order_date", "date", "order date"),
        ("required_date", "date", "the date the customer asked for: SalesOrder.required_date "
-        "of the copy whose source ranks first, empty when that date is no request (see "
-        "required_date_note); when no copy holds an entered date, the one covering "
+        "of the copy whose source ranks first, kept as the source states it even when it "
+        "equals the order day (see required_date_note); empty only when no copy states a "
+        "usable date; when no copy holds an entered date, the one covering "
         "submission's (required_date_basis covered_by)"),
-       ("required_date_note", "text", "why required_date is empty: required_date_own_day "
-        "(the source's date equals the order's own day, order_date or the day the record "
-        "was written: an entry default, so the order has no promised date and is never "
-        "late), required_date_default (a day the source stamps on many orders at once), "
+       ("required_date_note", "text", "a reading of required_date: required_date_own_day "
+        "(the date is KEPT; it equals the order's own day, order_date or the day the record "
+        "was written, which is often an entry default and sometimes a same-day order: the "
+        "reader judges whether it is a promise), and, when required_date is empty, "
+        "required_date_default (a day the source stamps on many orders at once), "
         "no_required_date, required_date_unreadable or required_date_disputed (two "
         "top-ranked copies state different days)"),
        ("required_date_basis", "text", "own: the order's own copies state required_date; "
@@ -2494,27 +2989,31 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        ("order_type", "text", "Sage order type: order, quote or other (empty: not a Sage "
         "order)"),
        ("days_late", "integer", "as_of - required_date in days, for status open orders "
-        "with a required_date; above 0 is late, 0 or less not yet due; empty when the "
-        "order is not open or has no required_date"),
-       ("open_state", "text", "for an open order: live (still going: counted open, and late "
-        "when days_late is above 0), stale (neither last_activity nor its required_date "
-        "within settle_days, or no dated activity and no required date at all: nobody is "
-        "working it; decided the same way whether or not it has a required date), "
-        "nothing_outstanding (every line states nothing left to ship: the header is open, "
-        "nothing is owed) or copy_of_record (held only outside Sage and the very order of "
-        "record of the same customer and customer PO, one of each: the order of record is "
-        "the one counted). Empty when the order is not open. Only live orders are counted "
-        "open or late; an undated order is never live by default (see undated)"),
+        "with a required_date: arithmetic, no verdict (above 0: the date has passed, 0 or "
+        "less: not yet reached); whether the order is really late is judged from the facts "
+        "beside it (open_state, last_activity, invoices and shipments). Empty when the order "
+        "is not open or has no required_date, and when required_date_note is required_date_own_day: "
+        "the date equals the order day, so no lateness is asserted from it (read required_date and "
+        "judge)"),
+       ("open_state", "text", "for an open order, what its own records say is owed (a fact, "
+        "never whether anyone is working it): outstanding (no line states nothing left to "
+        "ship), nothing_outstanding (every line states nothing left to ship: the header is "
+        "open, nothing is owed) or copy_of_record (held only outside Sage and the very order "
+        "of record of the same customer and customer PO, one of each: the order of record is "
+        "the one counted). Empty when the order is not open. No open order is hidden or "
+        "called stale: how long it has been quiet is last_activity / days_since_activity"),
        ("undated", "boolean", "for an open order: true when it has no usable required date "
-        "(required_date empty: required_date_note says why), so it can never be late and its "
-        "open_state is decided by its activity alone; false when it has one; empty when the "
-        "order is not open"),
-       ("settle_days", "integer", "the days within which 99% of closed orders were fully "
-        "invoiced after their order date (the build's own measure of all closed orders that "
-        "state both; empty when too few do): the line between live and stale"),
+        "(required_date empty: required_date_note says why), so no days_late can be worked "
+        "out; false when it has one; empty when the order is not open"),
+       ("settle_days", "integer", "reference statistic, decides nothing: the days within "
+        "which 99% of closed orders were fully invoiced after their order date (the build's "
+        "own measure of all closed orders that state both; empty when too few do). Compare "
+        "days_since_activity with it when judging whether an open order is still going"),
        ("last_activity", "date", "the newest day (up to as_of) the records show work on the "
         "order: its order date, the date of an invoice billing it or of a shipment shipping "
         "it (record edit stamps are not work)"),
+       ("days_since_activity", "integer", "as_of - last_activity in days (empty when no "
+        "dated activity): a fact for judging an old open order, never a cut"),
        ("value", "money", "the order's value (see value_basis)"),
        ("value_basis", "text", "source_total (its own total), invoices (sum of the invoices "
         "billing it, before tax) or order_lines (sum of its lines)"),
@@ -2523,6 +3022,8 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        ("line_count", "integer", "order lines (of the copy that holds them)"),
        ("as_of", "date", "the day days_late was computed"),
        ("of_record", "boolean", OF_RECORD_DOC),
+       (COPY_OF_RECORD, "boolean", COPY_OF_RECORD_DOC),
+       (ORDER_ENTRY_FORM, "boolean", ORDER_ENTRY_FORM_DOC),
        ("linked_systems", "text", "comma-separated sorted list of every system holding this "
         "order or a solid-linked (verified/reviewed/corroborated) cross-system twin copy "
         "(e.g. 'filemaker,portal,sage')"),
@@ -2533,7 +3034,7 @@ def _order_covers(orders: Mapping[str, Order], things: Mapping[str, Thing],
        CHAIN_COL,
        handle_col("customer", f"the order's {ORDER_LINK} link")],
       reads=("SalesOrder", "SalesOrderLine", "SalesInvoice", "Shipment", "Customer"),
-      memos=("customers", "sales_orders", "chains"), version=5, classed=True,
+      memos=("customers", "sales_orders", "chains"), version=8, classed=True,
       grain=("order_number",))
 def _sales_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     rows = list(_sales_order_rows(rd, as_of))
@@ -2545,22 +3046,33 @@ def mark_copies(rows: Sequence[Row]) -> None:
     """An order only FileMaker, the Portal or BC hold that is the SAME order as an order of
     record is its copy: same customer, same customer PO, and that pair held by exactly one
     order of record and exactly one copy-only order (a generic PO such as "NA" or one held
-    twice proves nothing). The copy's ``open_state`` is ``copy_of_record`` and the order of
-    record's row is cited (its records join the column's class); the order of record is the
-    one counted. Measured 11-23: 21 of 100 open FileMaker-only and 31 of 73 BC-only orders."""
+    twice proves nothing; a FileMaker order-entry form beside that one order is no second
+    order, it is ``order_entry_form``). Whatever its status the copy's ``copy_of_record`` is
+    true (a count or sum over orders counts the order of record only, never both); an open
+    copy's ``open_state`` is ``copy_of_record`` too. The order of record's records are read
+    into both columns (their class). Measured 11-23: 21 of 100 open FileMaker-only and 31 of
+    73 BC-only orders."""
     def key(row: Row) -> tuple[str, str] | None:
         po = _norm_name(row.values.get("customer_po"))
         owner = row.values.get("customer_handle")
         return (owner, po) if po and owner else None
     held: dict[tuple[str, str], tuple[list[Row], list[Row]]] = defaultdict(lambda: ([], []))
     for row in rows:
+        form = not row.values.get("of_record") and list(row.systems) == ["filemaker"]
+        row.values[ORDER_ENTRY_FORM] = form
+        row.values[COPY_OF_RECORD] = False
         k = key(row)
         if k is not None:
             held[k][0 if row.values.get("of_record") else 1].append(row)
-    for record, copies in held.values():
+    for record, others in held.values():
+        orders = [r for r in others if not r.values[ORDER_ENTRY_FORM]]
+        copies = orders or others
         if len(record) != 1 or len(copies) != 1:
             continue
         copy = copies[0]
+        copy.values[COPY_OF_RECORD] = True
+        for oid in record[0].objects:
+            copy.read_record(oid, "*", column=COPY_OF_RECORD)
         if copy.values.get("status") == "open" and copy.values.get("open_state") is not None:
             copy.values["open_state"] = "copy_of_record"
             for oid in record[0].objects:
@@ -2605,13 +3117,11 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
         fill(row, thing, "order_date", "order_date", to_date)
         day = order.wanted.day if order.wanted is not None else None
         note = order.wanted.reason if order.wanted else None
-        if note == so.OWN_DAY:
-            # the date-defaults rule: a required date equal to the order's own day is the
-            # entry form's default (Sage OE's expected-ship), no date the customer asked
-            # for: the order has no promised date and is never late by it
-            day = None
+        # a required date equal to the order's own day is KEPT (the source's stated date);
+        # required_date_note says "required_date_own_day" as a reading (often an entry
+        # default, sometimes a same-day order): the reader judges whether it is a promise
         wanted, basis = order.wanted, "own"
-        if day is None and len(subs) == 1 and (note in CARRIED_FROM_COVER or note == so.OWN_DAY):
+        if day is None and len(subs) == 1 and note in CARRIED_FROM_COVER:
             # no entered date of its own: the one covering submission's entered date (a
             # real request, not its own day nor a default) is the date the customer asked
             # for; two covering submissions, or none with a real date, carry nothing
@@ -2630,14 +3140,20 @@ def _sales_order_rows(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                 row.col_marks["required_date"] = first["markings"]
         row.values["status"], row.values["status_reason"] = order.status, order.reason
         row.values["status_basis"], row.values["order_type"] = order.basis, order.order_type
-        row.values["days_late"] = (as_of - day).days if day and order.status == "open" else None
+        # the stated date is kept, but a date equal to the order's own day asserts no lateness
+        # (days_late is the readers' "past a date the customer asked for"): the reader reads
+        # required_date and required_date_note and judges the arithmetic itself
+        row.values["days_late"] = ((as_of - day).days if day and order.status == "open"
+                                   and note != so.OWN_DAY else None)
         row.derive("days_late", row, "required_date")
-        row.values["open_state"] = open_state(
-            order, day if order.status == "open" else None, as_of, model["settle_days"])
+        row.values["open_state"] = open_state(order)
         # (as before, the state carries the row's class only: a measure filters on it)
         row.values["undated"] = (day is None) if order.status == "open" else None
         row.values["settle_days"] = model["settle_days"]
-        row.values["last_activity"] = last_activity(order, as_of)
+        active = last_activity(order, as_of)
+        row.values["last_activity"] = active
+        row.values["days_since_activity"] = (as_of - active).days if active else None
+        row.derive("days_since_activity", row, "last_activity")
         value = order.value
         if value is not None and value.amount is not None:
             row.values["value"] = cents(value.amount)
@@ -2765,7 +3281,12 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
         "(short-shipped, cancelled, or clerical origqty overstatement), false when shipped in "
         "full; null for non-closed orders or unstated quantities"),
        ("line_type", "text", "source line type"),
-       ("of_record", "boolean", "the order's of_record (sales_orders.of_record)"), CHAIN_COL,
+       ("of_record", "boolean", "the order's of_record (sales_orders.of_record)"),
+       (COPY_OF_RECORD, "boolean", "the order's copy_of_record (sales_orders.copy_of_record): "
+        "true, the line is a line of a copy of an order of record, whose own lines are "
+        "counted"),
+       (ORDER_ENTRY_FORM, "boolean", "the order's order_entry_form "
+        "(sales_orders.order_entry_form)"), CHAIN_COL,
        ("order_handle", "text", "the sales_orders row it is a line of (join sales_orders "
         "on handle)"),
        ("customer_code", "text", "the order's customer_code (sales_orders)"),
@@ -2775,7 +3296,7 @@ def _money_of_record(row: Row, column: str, cell: Cell | None, rec: Rec | None,
                   "on (item_code is also canonicalized from this linked product; raw ERP code "
                   "stays in source_item_code)")],
       reads=("SalesOrderLine", "SalesOrder", "Product", "Customer"),
-      memos=("customers", "sales_orders", "products", "chains"), version=8, classed=True,
+      memos=("customers", "sales_orders", "products", "chains"), version=11, classed=True,
       grain=RECORD_GRAIN)
 def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     from operating import order_value as ov
@@ -2787,11 +3308,16 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     products, pthings = product_things(rd)
     item_of = rd.linked(ITEM_LINK, lines, products)
     held = Counter(ln for o in model["orders"].values() for ln in o.lines)
+    # every order's head, so a line of a copy of an order of record says so (``mark_copies``
+    # pairs over all orders, those without lines too)
+    heads = {top: _order_row(rd, order, things, ordered_by)
+             for top, order in model["orders"].items()}
+    mark_copies(list(heads.values()))
     for top in sorted(model["orders"]):
         order = model["orders"][top]
         if not order.lines:
             continue
-        head = _order_row(rd, order, things, ordered_by)
+        head = heads[top]
         odate = pick(order.thing, "order_date")
         carrier = order.carrier
         ocur = (carrier.cell("currency"), carrier) if carrier is not None else (None, None)
@@ -2809,6 +3335,7 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row = Row(lthing)
             row.inherit(head, (*((c, c) for c in ("order_number", "customer_po", "customer",
                                                   "customer_chain", "of_record",
+                                                  COPY_OF_RECORD, ORDER_ENTRY_FORM,
                                                   "customer_handle", "customer_code")),
                                *CLASS_INHERIT))
             row.values["order_handle"] = head.handle
@@ -2818,14 +3345,14 @@ def _sales_order_lines(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             raw_code = fill(row, lthing, "source_item_code", "sage_item_code")
             product = name_linked(row, item_of.get(ln, []), pthings, "item_code", "code")
             if product is not None and row.values.get("item_code") is None:
-                cell, prec = pick(product, "erp_code")
-                row.read(cell, "item_code", _text(cell.value) if cell else None, rec=prec)
+                # as it always read: a contested erp_code still lets the line's own Sage
+                # code fill the column (it does not settle it)
+                fill(row, product, "item_code", "erp_code", settle=False)
             if row.values.get("item_code") is None and raw_code is not None:
                 fill(row, lthing, "item_code", "sage_item_code")
             party_handle(row, "product", product)
             if product is not None:
-                cell, prec = pick(product, "name")
-                row.read(cell, "item_name", _text(cell.value) if cell else None, rec=prec)
+                fill(row, product, "item_name", "name", settle=False)
             else:
                 row.values["item_name"] = None
             fill(row, lthing, "description", "description")
@@ -3172,6 +3699,9 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         # side by side (``business_views_parallel``): 29 min one after the other
         from operating.pg import business_views_parallel as parallel
         seconds = dict(meta.execute(f"SELECT view, seconds FROM {SCHEMA}.state"))
+        peaks = {v: int(p) for v, p in meta.execute(
+            f"SELECT view, notes->>'{parallel.PEAK_NOTE}' FROM {SCHEMA}.state")
+            if p is not None and str(p).isdigit()}
         # the order views first, and the precomputed order pages made from them at
         # once (the door serves a page only while it is as new as these views: made
         # at the end of the whole refresh they were stale most of the time); the
@@ -3187,7 +3717,7 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
             step(f"build {', '.join(group)}", group)
             try:
                 got, errors = parallel.build(dsn, group, schema=schema, as_of=when,
-                                             digest=now, seconds=seconds)
+                                             digest=now, seconds=seconds, peaks=peaks)
             except Exception as exc:  # noqa: BLE001 - the whole call failed: each view did
                 got, errors = [], {n: f"{type(exc).__name__}: {str(exc)}"
                                    for n in group}
@@ -3231,11 +3761,9 @@ def _refresh_locked(dsn: str, meta: Any, schema: Any, when: dt.date, force: bool
         out["number_indexes_failed"] = f"{type(exc).__name__}: {exc}"
     if made:
         out["number_indexes"] = made
-    from operating.pg import generic_records   # records/record_links, once built
-    generic = _follow(meta, vs, tracked, failures, "records", step,
-                      lambda: generic_records.follow(dsn, when, on_progress=lambda: step("records", ["records"])))
-    if generic:
-        out["generic"] = generic
+    # records/record_links follow in their own job (plx-generic-records.service,
+    # ``generic_records.follow_run``), never here: 12-06..12-11 that follower, run inside this
+    # refresh under its lock, took hours over five days of changes and 42 views fell behind
     if "record_pages" not in out and "record_pages_early" not in out:
         from operating.pg import record_pages   # the precomputed pages, once built
         pages = _follow(meta, vs, tracked, failures, "record_page_items", step,
@@ -3429,9 +3957,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 def _heartbeat(dsn: str) -> Any:
-    """The refresh's ``view_state.Heartbeat``: progress = the newest statement start or end
-    of the run's own sessions (they carry the unit's ``PGAPPNAME``); each beat stamps the
-    current step's views. Its own connection (the run's connections are busy)."""
+    """The refresh's ``view_state.Heartbeat``: progress = ``view_state.RunProgress`` over the
+    run's own sessions (they carry the unit's ``PGAPPNAME``) and its own processes; each beat
+    stamps the current step's views. Its own connection (the run's connections are busy)."""
     import psycopg
     from operating.pg import view_state
     app = os.environ.get("PGAPPNAME") or "business_views"
@@ -3443,8 +3971,8 @@ def _heartbeat(dsn: str) -> Any:
                                          application_name=f"{app}-heartbeat")
         return state["c"]
 
-    def progress() -> Any:
-        return conn().execute(view_state.PROGRESS_SQL, (app,)).fetchone()[0]
+    progress = view_state.RunProgress(lambda sql, params: conn().execute(sql, params)
+                                      .fetchone(), app)
 
     def on_beat(views: Sequence[str], phase: str) -> None:
         if view_state.ready(conn(), SCHEMA):

@@ -2,7 +2,9 @@
 the door from memory and reads on its own thread; a door is never shared between two
 readers, never served past its age or across a stamp move, and a failed decision is never
 served."""
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
+import threading
 import time
 import unittest
 from datetime import datetime, timezone
@@ -35,6 +37,73 @@ class DoorsAhead(unittest.TestCase):
         got = d.Doors(SimpleNamespace(access_worker=worker))
         got._stamp = 7
         return got
+
+    def test_backend_stop_releases_queued_and_running_deciders(self):
+        from operator_api.backend_warm import WarmMixin
+
+        queued, running = Future(), Future()
+        running.set_running_or_notify_cancel()
+        both_submitted = threading.Event()
+        jobs = {"a": queued, "b": running}
+        seen = set()
+        lock = threading.Lock()
+
+        def submit(who, job):
+            key, = who.session.principals
+            with lock:
+                seen.add(key)
+                if len(seen) == 2:
+                    both_submitted.set()
+            return jobs[key]
+
+        doors = self.doors(SimpleNamespace(submit=submit))
+        for name in jobs:
+            doors.want(reader({name}))
+        backend = SimpleNamespace(doors=doors, reads=mock.Mock(), warmer=None, warm_process=None,
+                                  ask_stopped=threading.Event(), ask_jobs=mock.Mock(),
+                                  sections=None, _pool=None)
+        backend.reads.stop.side_effect = lambda: self.assertTrue(doors._stopping.done())
+        with mock.patch.object(d, "DECIDERS", 2), ThreadPoolExecutor(1) as pool:
+            refresh = pool.submit(doors.run_once)
+            try:
+                self.assertTrue(both_submitted.wait(5))
+                WarmMixin.stop(backend)
+                self.assertEqual(refresh.result(timeout=5), 0)
+                self.assertTrue(queued.cancelled())
+                self.assertTrue(running.running())
+                self.assertFalse(doors._inflight)
+                self.assertFalse(doors.decide(reader({"late"})))
+                self.assertEqual(seen, set(jobs))
+            finally:
+                for future in jobs.values():
+                    if not future.done():
+                        future.set_exception(LookupError("test cleanup"))
+
+    def test_stop_during_submit_cannot_strand_a_late_future(self):
+        queued = Future()
+
+        def submit(who, job):
+            doors.stop()  # stop after the decision started but before submit returns
+            return queued
+
+        doors = self.doors(SimpleNamespace(submit=submit))
+        with ThreadPoolExecutor(1) as pool:
+            result = pool.submit(doors.decide, reader({"a"}))
+            try:
+                self.assertFalse(result.result(timeout=5))
+                self.assertTrue(queued.cancelled())
+                self.assertFalse(doors._inflight)
+            finally:
+                if not queued.done():
+                    queued.set_exception(LookupError("test cleanup"))
+
+    def test_submitted_access_decision_still_publishes_normally(self):
+        who = reader({"a"})
+        result = Future()
+        result.set_result(Worker().run(who, None))
+        doors = self.doors(SimpleNamespace(submit=lambda *_: result))
+        self.assertTrue(doors.decide(who))
+        self.assertEqual(doors.get(who)[0].grant.digest, "a")
 
     def test_unknown_reader_is_read_the_old_way_and_decided_next(self):
         w = Worker()
@@ -192,3 +261,49 @@ class DoorsAhead(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WalkEqualsOwn(unittest.TestCase):
+    """A walk session reads under the person's own door mark only when proven identical."""
+
+    def setUp(self):
+        self.doors = d.Doors(SimpleNamespace(access_worker=Worker()))
+        self.doors._stamp = 7
+
+    def hold(self, who, mark):
+        held = d.Held(SimpleNamespace(decided={"access_mark": mark}), "dsn", 7, who)
+        self.doors._held[d.reader_key(who)] = held
+
+    def person(self, service=None, **kw):
+        who = reader({"owner"}, access="full", **kw)
+        who.session.service = service
+        return who
+
+    def mark(self, who):
+        from operator_api.door_value import door_value
+        with mock.patch("operator_api.door_value._rule_stamp", return_value="r"):
+            return door_value(who, "m", as_own=self.doors.walk_equals_own(who))
+
+    def test_same_permissions_share_the_owners_mark(self):
+        own, walk = self.person(), self.person("ops_walk")
+        self.hold(own, "m"); self.hold(walk, "m")
+        self.assertTrue(self.doors.walk_equals_own(walk))
+        self.assertEqual(self.mark(walk), self.mark(own))
+
+    def test_anything_else_keeps_a_separate_mark(self):
+        own = self.person(); self.hold(own, "m")
+        for service in ("ops_canary", "ops_measure"):
+            who = self.person(service); self.hold(who, "m")
+            self.assertFalse(self.doors.walk_equals_own(who)); self.assertNotEqual(self.mark(who), self.mark(own))
+        walk = self.person("ops_walk")
+        self.assertFalse(self.doors.walk_equals_own(walk))      # walk door not held
+        self.hold(walk, "other")
+        self.assertFalse(self.doors.walk_equals_own(walk))      # different access mark
+        self.hold(walk, "m")
+        walk.session.access = "narrower"; self.hold(walk, "m")  # different grant: other key
+        self.assertFalse(self.doors.walk_equals_own(walk))
+        view = self.person("ops_walk", view_as=True); self.hold(view, "m")
+        self.assertFalse(self.doors.walk_equals_own(view))
+        stale = self.person("ops_walk"); self.hold(stale, "m")
+        self.doors._held[d.reader_key(stale)].decided_at -= 10 ** 6
+        self.assertFalse(self.doors.walk_equals_own(stale))

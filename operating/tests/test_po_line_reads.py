@@ -2,7 +2,8 @@
 holding ``biz.purchase_order_lines``, ``biz.purchase_orders`` and the permission classes: it states
 what the definitions state (price, quantities, expected date, the order's status and total, each
 with the cell to cite), an unverified line has no price but still states its quantities, a column
-a reader may not open is not stated, and rows that disagree state nothing.
+a reader may not open is not stated, and rows that state a figure differently are still
+answered: that figure None, every row's figures in ``copies``.
 
 SYNTHETIC rows only; evidence label: isolated-fixture."""
 from __future__ import annotations
@@ -112,14 +113,22 @@ class PoLineReads(unittest.TestCase):
         self.assertIsNone(row["po_total"])
         self.assertIsNone(row["handles"]["po_total"])
 
-    def test_rows_of_one_line_that_disagree_on_any_figure_state_nothing(self):
+    def test_rows_of_one_line_that_differ_are_answered_with_every_copy(self):
         self.order()
-        self.line(LINE + "x", received="4")
-        self.line(LINE + "x", received="7")
+        h1 = self.line(LINE + "x", received="4")
+        h2 = self.line(LINE + "x", received="7")
         self.line(LINE + "same", received="4")
         self.line(LINE + "same", received="4.000")
         got = po_line_reads.stated(self.conn, [LINE + "x", LINE + "same"])
-        self.assertEqual(list(got), [LINE + "same"])
+        self.assertEqual(sorted(got), [LINE + "same", LINE + "x"])   # never dropped (D10)
+        self.assertNotIn("copies", got[LINE + "same"])
+        row = got[LINE + "x"]
+        # the figure the rows differ on: none chosen, each listed with its row; the rest stand
+        self.assertIsNone(row["received_quantity"])
+        self.assertIsNone(row["handles"]["received_quantity"])
+        self.assertEqual(row["ordered_quantity"], "10")
+        self.assertEqual(sorted((c["handle"], c["received_quantity"]) for c in row["copies"]),
+                         sorted([(h1, "4"), (h2, "7")]))
 
     def test_a_store_without_the_views_and_no_ids_state_nothing(self):
         self.assertEqual(po_line_reads.stated(sqlite3.connect(":memory:"), [LINE + "a"]), {})

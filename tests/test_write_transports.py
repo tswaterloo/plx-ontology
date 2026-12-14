@@ -216,10 +216,7 @@ class Transports(Base):
 
 
 class FakePortal:
-    """The Portal's staff routes that take a workbench_write key (TASK-5101), in memory as
-    the handlers at plx-customer-portal staging a8b4b92 behave: a ``Bearer plx_`` key, the
-    route's own body, no version check and no Idempotency-Key replay (both asked of the
-    Portal team). Answers like ``urllib_sender``."""
+    """In-memory subset of the TASK-5405 Portal API. No network calls."""
 
     KEY = "plx_synthetic_workbench_key"
 
@@ -231,6 +228,10 @@ class FakePortal:
         self.calls.append((method, url, dict(headers), body))
         if headers.get("Authorization") != f"Bearer {self.KEY}":
             return 401, {}, b'{"error":"Unauthorized"}'
+        if headers.get("X-Workbench-Confirmed-By") != OWNER or (
+                headers.get("X-Workbench-Confirmed-At") != aw._iso(NOW)
+                or headers.get("X-Workbench-Change-Id") != headers.get("Idempotency-Key")):
+            return 400, {}, b"{}"
         path = url.split("https://portal-write.test", 1)[1]
         data = json.loads(body) if body else {}
         parts = path.strip("/").split("/")
@@ -270,14 +271,16 @@ class Portal(Base):
 
     def setUp(self) -> None:
         super().setUp()
+        self.flag("portal")
         self.portal = FakePortal()
         self.env = dict(PORTAL)
         self.transport = wt.PortalWriteTransport(self.env, send=self.portal)
         self.ex = self.executor(self.env, portal_write=wa.PortalAdapter(
             self.transport, environ=self.env))
-        self.approval = aw.Approval(by=(OWNER,), confirmed_live=True)
+        self.approval = aw.Approval(by=(OWNER,), confirmed_live=True,
+                                    portal_current=lambda action: True)
 
-    def test_an_order_edit_a_note_and_a_release_go_to_the_routes_and_the_edit_undoes(self):
+    def test_an_order_edit_a_note_and_a_release_use_confirmed_identity(self):
         edit = portal_item("p1", "sales-order.update", {"id": "so_9"},
                            {"poReference": "PO-1"},
                            {"updated_at": SEEN, "prior": {"poReference": None}})
@@ -289,11 +292,14 @@ class Portal(Base):
                                          "https://portal-write.test/api/mrp/sales-orders/so_9"))
         self.assertEqual(headers["Idempotency-Key"], row["key"])
         self.assertNotIn("If-Match", headers)
-        # the version as read goes along (the Portal is asked to check it)
-        self.assertEqual(json.loads(body), {"poReference": "PO-1", "expectedUpdatedAt": SEEN})
+        self.assertEqual(headers["X-Workbench-Confirmed-By"], OWNER)
+        self.assertEqual(headers["X-Workbench-Confirmed-At"], aw._iso(NOW))
+        self.assertEqual(headers["X-Workbench-Change-Id"], row["key"])
+        self.assertEqual(json.loads(body), {"poReference": "PO-1"})
         self.assertEqual(self.portal.orders["so_9"]["poReference"], "PO-1")
-        self.assertEqual(self.ex.undo(row["key"], NOW)["status"], "done")
-        self.assertIsNone(self.portal.orders["so_9"]["poReference"])
+        with self.assertRaises(ValueError):
+            self.ex.undo(row["key"], NOW)
+        self.assertEqual(len(self.portal.calls), 1)
         note = portal_item("p2", "activity.note", {"record_type": "sales_order",
                                                    "record_id": "so_9"},
                            {"content": "Customer confirmed the dock time."})
@@ -302,7 +308,7 @@ class Portal(Base):
                                               "Customer confirmed the dock time.")])
         # a quantity travels as an exact JSON number, never a float or a string
         release = portal_item("p3", "ship-release.create", {"order_id": "fm_1"},
-                              {"customerLocationId": "loc_1", "lines": [
+                              {"customerLocationId": "loc_1", "releaseImmediately": False, "lines": [
                                   {"orderLineRef": "ol_1", "productId": "p_1",
                                    "qtyAuthorized": "12.5", "uom": "CS"}]})
         shown = self.ex.run(release, NOW, self.approval)[0]
@@ -329,7 +335,19 @@ class Portal(Base):
                 self.assertEqual(t({"method": "PATCH", "url": route[25:],
                                     "body": {"notes": "x"}}, "k" * 64)[0], 403)
         self.assertEqual(self.portal.calls, [])
-        key = {"Idempotency-Key": "k" * 64}
+        key = {"Idempotency-Key": "k" * 64, "X-Workbench-Change-Id": "k" * 64,
+               "X-Workbench-Confirmed-By": OWNER, "X-Workbench-Confirmed-At": aw._iso(NOW)}
+        for removed in key:
+            with self.assertRaises(guard.ReadOnlyGuardError):
+                guard.check_write_request("PATCH", route,
+                                          {k: v for k, v in key.items() if k != removed},
+                                          b"{}", environ=self.env)
+        for extra in ({"x-workbench-confirmed-by": "another@example.org"},
+                      {"X-Workbench-Confirmed-At": "yesterday"},
+                      {"X-Workbench-Change-Id": "other_change"},
+                      {"X-Workbench-Confirmed-By": "not an email"}):
+            with self.assertRaises(guard.ReadOnlyGuardError):
+                guard.check_write_request("PATCH", route, {**key, **extra}, b"{}", environ=self.env)
         base = "https://portal-write.test"
         bad = [(("PATCH", route), {}),                                # no idempotency key
                (("PATCH", route), {**key, "If-Match": '"1"'}),
@@ -373,6 +391,34 @@ class Portal(Base):
                 **ids), {**opened, guard.PORTAL_ROUTES_ENV: ",".join(wa.PORTAL_ROUTES)}),
                 "portal", op)
         self.assertTrue(adapter.operations)
+
+    def test_unverified_edits_and_unconfirmed_notes_cannot_leave(self):
+        edit = portal_item("blocked", "purchase-order.update", {"id": "po_1"},
+                           {"notes": "ETA requested"},
+                           {"updated_at": SEEN, "prior": {"notes": None}})
+        missing = aw.Approval(by=(OWNER,), confirmed_live=True)
+        self.assertEqual(self.ex.run(edit, NOW, missing)[0]["status"], "refused")
+        note = portal_item("pending", "activity.note",
+                           {"record_type": "sales_order", "record_id": "so_9"},
+                           {"content": "Ready for review."})
+        self.assertEqual(self.ex.run(note, NOW, aw.Approval(by=(OWNER,)))[0]["status"],
+                         "needs_confirm")
+        self.assertEqual(self.ex.run(note, NOW, aw.Approval(
+            by=("other@example.org",), confirmed_live=True))[0]["status"], "refused")
+        (aw.control_dir(self.state, {}) / "live-portal").unlink()
+        self.assertEqual(self.ex.live_kinds(note), [])
+        self.assertEqual(self.ex.run(note, NOW, self.approval)[0]["status"], "dry_run")
+        self.assertEqual(self.portal.calls, [])
+
+    def test_indeterminate_conflict_cannot_be_retried_blindly(self):
+        note = portal_item("conflict", "activity.note",
+                           {"record_type": "sales_order", "record_id": "so_9"},
+                           {"content": "Original note."})
+        send = mock.Mock(return_value=(409, {}, b"{}"))
+        self.transport._send = send
+        self.assertEqual(self.ex.run(note, NOW, self.approval)[0]["status"], "unknown")
+        self.assertEqual(self.ex.run(note, NOW, self.approval)[0]["status"], "duplicate")
+        self.assertEqual(send.call_count, 1)
 
     def test_cardinality_and_a_contacts_address_is_cleared(self):
         # every note written once or held by the approver's rate limit: none lost or doubled

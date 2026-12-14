@@ -7,8 +7,9 @@ import { answerToMarkdown, portToAssist, portToInsights } from "@/lib/ask-port";
 import { isSpeechSynthesisSupported, speakText, stopSpeaking } from "@/lib/voice";
 import type { Answer } from "@/lib/types";
 import type { AskChart } from "./answer-chart";
+import { useLater } from "@/lib/use-later";
 
-async function copyTextSafe(text: string): Promise<boolean> {
+export async function copyTextSafe(text: string): Promise<boolean> {
   if (!text) return false;
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
@@ -50,6 +51,7 @@ export function CopyMarkdownButton({
   copiedLabel?: string;
   testId?: string;
 }) {
+  const later = useLater();
   const [copied, setCopied] = useState(false);
   const md = answerToMarkdown(answer, question);
   if (!md) return null;
@@ -58,7 +60,7 @@ export function CopyMarkdownButton({
     const ok = await copyTextSafe(md);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      later(() => setCopied(false), 1800);
     }
   };
 
@@ -111,6 +113,7 @@ export function ShareAnswerButton({
   question?: string | null;
   className: string;
 }) {
+  const later = useLater();
   const [copied, setCopied] = useState(false);
 
   const handleShare = async () => {
@@ -123,7 +126,7 @@ export function ShareAnswerButton({
     const ok = await copyTextSafe(shareText);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1800);
+      later(() => setCopied(false), 1800);
     }
   };
 

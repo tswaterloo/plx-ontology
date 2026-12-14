@@ -272,7 +272,7 @@ def _person_ids(st: Any, link_types: Sequence[str], settled: Sequence[str] | Non
 
 def _cleared(people: Any, ids: Iterable[str]) -> bool:
     for value in ids:
-        if not value or not people.identity_clear(value):
+        if not value or not people.participant_clear(value):
             return False
     return True
 

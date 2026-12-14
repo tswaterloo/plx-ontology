@@ -80,7 +80,8 @@ class Studio(unittest.TestCase):
         self.assertIn("customer_po", doc["autopilots"])
         self.assertEqual(doc["trigger"]["kind"], "message.received")
         self.assertEqual([a["kind"] for a in doc["actions"]], ["order_entry"])
-        self.assertTrue(doc["conditions"])
+        # no when-conditions: the model pass decides (9d9c918ed6, 12-09, registry step 2)
+        self.assertEqual(doc["conditions"], [])
         self.assertEqual((doc["gate"]["judged"], doc["gate"]["matched"], doc["gate"]["percent"],
                           doc["gate"]["fresh"], doc["gate"]["passed"]),
                          (40, 37, 92.5, False, False))

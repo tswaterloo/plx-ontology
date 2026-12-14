@@ -16,14 +16,14 @@ from typing import Iterator, Mapping, Sequence
 
 from operating.pg.record_class import bc_only, classify
 from operating.pg.business_views import (
-    Cell, Reader, Rec, Row, Thing, _rep_handle, _text, fill, handle_col,
-    name_linked, party_handle, pick, to_currency, to_date, to_decimal, view)
+    Cell, Reader, Rec, Row, Stated, Thing, _rep_handle, _text, fill, fill_stated, handle_col,
+    name_linked, party_handle, pick, stated_cols, to_currency, to_date, to_decimal, view)
 from operating.pg.business_views_links import (
     resolve_two_hop_po, set_col_handle, single_linked_with_marks,
 )
 from operating.pg.business_views_supply import (
     ORDER_SUPPLIER_DOC, ORDER_SUPPLIER_MEMOS, ORDER_SUPPLIER_READS, PO_PROPS, billed_suppliers,
-    hold_of, order_supplier, product_things, purchase_model, record_first, supplier_things)
+    hold_of, order_supplier, product_things, purchase_model, issued, supplier_things)
 
 # --------------------------------------------------------------------------- shared helpers
 
@@ -50,6 +50,7 @@ def _single_linked(row: Row, ends: Sequence[tuple[str, str]],
 
 def _fill_num(row: Row, thing: Thing, col: str, prop: str) -> Decimal | None:
     """Fill a numeric column from ``prop`` (using ``cell.num`` when present, else ``to_decimal``)."""
+    row.contest(col, thing, prop)
     cell, crec = pick(thing, prop)
     val = to_decimal(cell.num if cell is not None and cell.num is not None
                      else cell.value if cell is not None else None)
@@ -132,7 +133,7 @@ def _po_of_lines(row: Row, line_oids: Sequence[str], rl_to_pol: Mapping[str, Seq
       reads=("Receipt", "ReceiptLine", "PurchaseOrder", "PurchaseOrderLine", "Supplier",
              *ORDER_SUPPLIER_READS),
       memos=("suppliers", "purchase_orders", *ORDER_SUPPLIER_MEMOS),
-      covers=False, version=6, classed=True,
+      covers=False, version=8, classed=True,
       grain=("receipt_number",))   # keep Receipt in generic records too so source measures keep working
 def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("Receipt", RECEIPT_PROPS)
@@ -177,7 +178,7 @@ def _receipts(rd: Reader, as_of: dt.date) -> Iterator[Row]:
                                     rl_to_pol, pol_to_po, po_by_id, pol_recs)
         if po_thing is not None:
             row.values["po_handle"] = _rep_handle(po_thing.rep)
-            numbered_po = Thing(record_first(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False)))
+            numbered_po = issued(po_thing, po_pilot_by_rep.get(po_thing.rep.object_id, False))
             if fill(row, numbered_po, "po_number", "po_number") is None:
                 if fill(row, numbered_po, "po_number", "sage_po_number") is None:
                     fill(row, numbered_po, "po_number", "fm_po_number")
@@ -240,14 +241,34 @@ ASSEMBLY_ORDER_PROPS = (
     "code", "mo_code", "ao_code", "status", "pick_request_status",
     "scheduled_date", "realized_date", "start_date",
     "expected_quantity", "ordered_pieces", "ordered_boxes", "sample_quantity",
-    "lot_number", "created_by_account",
+    "lot_number", "created_by_account", "final_quantity", "quality_status", "deleted_at",
+)
+_AO_SYSTEMS = ("filemaker", "portal")
+# each system's own statements of an assembly / manufacturing order (``fill_stated``): a
+# Portal planning order no FileMaker order is linked to says so by its source_systems and
+# shows no FileMaker value; a Portal order's soft delete (deleted_at) is the Portal's own
+AO_STATED = (
+    Stated("status", "text", {s: "status" for s in _AO_SYSTEMS}, "order status word"),
+    Stated("scheduled_date", "date", {s: "scheduled_date" for s in _AO_SYSTEMS},
+           "scheduled production date"),
+    Stated("realized_date", "date", {s: "realized_date" for s in _AO_SYSTEMS},
+           "realized (completed) date"),
+    Stated("expected_quantity", "numeric", {s: "expected_quantity" for s in _AO_SYSTEMS},
+           "expected quantity"),
+    Stated("final_quantity", "numeric", {s: "final_quantity" for s in _AO_SYSTEMS},
+           "final (actual) quantity"),
+    Stated("quality_status", "text", {"filemaker": "quality_status"}, "QC status word"),
+    Stated("start_date", "date", {"portal": "start_date"}, "scheduled start date"),
+    Stated("deleted_at", "date", {"portal": "deleted_at"},
+           "day the order was deleted in the Portal (a soft delete: the record is kept)"),
 )
 AO_PRODUCT_LINK = "AssemblyOrder.makes"
 AO_BATCH_LINKS = ("AssemblyOrder.fills_from", "AssemblyOrder.for_batch")
 
 
 @view("assembly_orders", "Every assembly / manufacturing order once (Portal and FileMaker "
-      "copies joined by settled identity links), with the finished product it makes, status, "
+      "copies joined by settled identity links; source_systems says which hold one: a Portal-only "
+      "order has no FileMaker counterpart linked), with the finished product it makes, status, "
       "scheduled and realized dates, quantities (expected, pieces, boxes, samples), and "
       "linked bulk batch / lot.",
       [("order_number", "text", "assembly order code (code, else mo_code, else ao_code)"),
@@ -266,10 +287,11 @@ AO_BATCH_LINKS = ("AssemblyOrder.fills_from", "AssemblyOrder.for_batch")
        ("lot_number", "text", "lot number (order lot_number, else linked batch's lot_number)"),
        ("created_by", "text", "account that created the assembly order (FileMaker)"),
        ("product_handle", "text", "handle of the linked finished product (join products on handle)"),
-       ("batch_handle", "text", "handle of the linked bulk batch (join batches on handle)")],
+       ("batch_handle", "text", "handle of the linked bulk batch (join batches on handle)"),
+       *stated_cols(AO_STATED)],
       reads=("AssemblyOrder", "Product", "Batch"),
       memos=("products",),
-      covers=False, version=4,
+      covers=False, version=8,
       grain=("order_number",))   # keep AssemblyOrder in generic records too so source measures keep working
 def _assembly_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs = rd.records("AssemblyOrder", ASSEMBLY_ORDER_PROPS)
@@ -349,6 +371,7 @@ def _assembly_orders(rd: Reader, as_of: dt.date) -> Iterator[Row]:
             row.values.setdefault("lot_number", None)
 
         fill(row, thing, "created_by", "created_by_account")
+        fill_stated(row, thing, AO_STATED)
         yield row
 
 
@@ -565,7 +588,7 @@ def _fill_receipt(row: Row, rec_thing: Thing, link_marks: set[str]) -> None:
       reads=("Lot", "Product", "Receipt", "ReceiptLine", "PurchaseOrderLine", "PurchaseOrder",
              "RelPublicInventoryItem"),
       memos=("products", "lots", "lot_ledgers"),
-      covers=False, version=7, classed=True,
+      covers=False, version=9, classed=True,
       grain=("lot_number", "item_code"))   # keep Lot in generic records too so source measures keep working
 def _lots(rd: Reader, as_of: dt.date) -> Iterator[Row]:
     recs, collapsed_things, _ = lot_things(rd)

@@ -376,7 +376,9 @@ def briefing_model(found: Mapping[str, Any], top: list[m.BriefingItem], *, diges
         new_since_visit=int(found.get("new_since_visit") or 0),
         since_visit=bool(found.get("since_visit")),
         acknowledged=int(found.get("acknowledged") or 0),
-        late_total=found.get("late_total"),
+        # the one late count is the model's pinned answer (Home, the sidebar, the late view:
+        # ``panel_answers.late_count``); the briefing states none of its own
+        late_total=None,
         other_teams=int(found.get("other_teams") or 0), hidden=found.get("hidden"),
         hidden_by_type=dict(found.get("hidden_by_type") or {}),
         rank_basis=str(found.get("rank_basis") or bf.RANK_BASIS),

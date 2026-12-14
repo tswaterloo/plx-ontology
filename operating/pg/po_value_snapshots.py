@@ -7,7 +7,7 @@ POs whose history predates this table hold ``NULL`` total (never ``0``). Each ru
 ``total`` and ``total_currency``, a snapshot row on ``snapshot_date`` when either:
 
 * the PO has no earlier snapshot (``snapshot_date < day``), or
-* its ``(total, total_currency, total_basis, status, record_class)`` changed since its latest
+* its ``(total, total_currency, status, record_class)`` changed since its latest
   earlier snapshot.
 
 Re-running on the same ``snapshot_date`` replaces only that day's rows idempotently, keeping
@@ -45,7 +45,7 @@ SOURCE = "purchase_orders"
 ZONE = "America/New_York"
 _IDENT = re.compile(r"^[a-z_][a-z0-9_]*$")
 SNAP_COLS = ("po_number", "supplier", "vendor_number", "status", "total", "total_currency",
-             "total_basis", "source_systems", "record_class")
+             "source_systems", "record_class")
 
 DOC = (
     "Change-tracked purchase order value snapshots going forward (from purchase_orders): one "
@@ -70,7 +70,9 @@ COLS = (
     ("status", "text", "PO status at snapshot_date (open, closed, draft, unknown)"),
     ("total", "numeric", "stated PO total recorded on snapshot_date (never NULL, never 0)"),
     ("total_currency", "text", "ISO currency of total (sums never mix currencies)"),
-    ("total_basis", "text", "how total was stated on snapshot_date (header, lines)"),
+    ("total_basis", "text", "how total was stated on a snapshot before 2026-12-10 (header, "
+     "lines); NULL since: purchase_orders.total is the order's copies' own statement, never "
+     "a sum of its lines"),
     ("source_systems", "text", "comma-separated source systems of the PO at snapshot_date"),
     ("record_class", "text", "record class at snapshot_date (real, pilot, test)"),
 )
@@ -385,7 +387,7 @@ def snapshot(write: Any, schema: str = "biz",
                        po.status,
                        po.total,
                        po.total_currency,
-                       po.total_basis,
+                       NULL::text AS total_basis,
                        po.source_systems,
                        po.record_class,
                        m.dst_ac AS access_class,
@@ -402,7 +404,6 @@ def snapshot(write: Any, schema: str = "biz",
             WHERE p.po_handle IS NULL
                OR p.total IS DISTINCT FROM c.total
                OR p.total_currency IS DISTINCT FROM c.total_currency
-               OR p.total_basis IS DISTINCT FROM c.total_basis
                OR p.status IS DISTINCT FROM c.status
                OR p.record_class IS DISTINCT FROM c.record_class
             """,

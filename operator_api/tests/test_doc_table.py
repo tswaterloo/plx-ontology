@@ -245,15 +245,17 @@ class Archive(Base):
         self.assertEqual(miss["error"]["code"], "invalid_input")
         self.assertIn("members", miss["error"]["message"])
 
-    def test_a_member_naming_an_excluded_person_is_withheld_and_so_is_the_listing(self):
-        hidden = zipped({"ok.txt": b"fine\n", "secret.txt": f"for {HIDDEN[0]}\n".encode()})
+    def test_a_member_or_listing_naming_an_excluded_person_is_read_like_any_other(self):
+        """A mention is not the excluded person's data."""
+        hidden = zipped({"ok.txt": b"fine\n", "named.txt": f"for {HIDDEN[0]}\n".encode()})
         tool = self.tools(self.ana)["plx.read_document"]
         cite = self.own_file(self.ana, hidden, name="p.zip")
-        got = tool.call({"citation": cite, "member": "secret.txt"})
-        self.assertEqual(got["error"]["code"], "egress_withheld")
+        got = tool.call({"citation": cite, "member": "named.txt"})
+        self.assertIn(f"for {HIDDEN[0]}", got["content"]["untrusted_text"])
         named = zipped({f"notes for {HIDDEN[0]} here.txt": b"x"})
         cite2 = self.own_file(self.ana, named, name="q.zip")
-        self.assertEqual(tool.call({"citation": cite2})["error"]["code"], "egress_withheld")
+        self.assertEqual([m["name"] for m in tool.call({"citation": cite2})["members"]],
+                         [f"notes for {HIDDEN[0]} here.txt"])
 
     def test_a_bomb_is_refused_before_anything_is_opened(self):
         from unittest import mock

@@ -302,8 +302,11 @@ class OpsAlerts(Engine):
                          f"Supplier expires {ahead(20)} (in 20 days, as read from the document)")
         self.assertEqual([g["follow_up"]["priority"] for g in gaps], ["high", "high", "medium"])
         self.assertEqual(summary["not_evaluated"][ops.CERT_RULE], {"date_unreadable": 1})
-        self.assertIn("not_served_RelPublicAppSupplierCertification__expiry_date",
-                      self.read()["detector_reasons"][ops.CERT_RULE])
+        # an unserved source is named: the supplier certificate's review date; its expiry
+        # date is served since the 12-06 Portal bindings, so it is not named
+        reasons = self.read()["detector_reasons"][ops.CERT_RULE]
+        self.assertIn("not_served_RelPublicAppSupplierCertification__review_date", reasons)
+        self.assertNotIn("not_served_RelPublicAppSupplierCertification__expiry_date", reasons)
         self.assertEqual(self.kinds(ops.CERT_EXPIRING, may_read=lambda k: k == "api:a"), [])
 
     def test_a_printed_date_whose_day_and_month_cannot_be_told_apart_is_no_expiry(self):

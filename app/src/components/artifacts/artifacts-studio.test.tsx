@@ -13,6 +13,8 @@ const apiMocks = vi.hoisted(() => ({
   getAssistJobs: vi.fn(),
   getSharePointFolders: vi.fn(),
   uploadArtifactToSharePoint: vi.fn(),
+  browseSharePoint: vi.fn(),
+  checkSharePointSave: vi.fn(),
 }));
 
 vi.mock("@/lib/api", async (orig) => ({
@@ -22,6 +24,8 @@ vi.mock("@/lib/api", async (orig) => ({
   getAssistJobs: apiMocks.getAssistJobs,
   getSharePointFolders: apiMocks.getSharePointFolders,
   uploadArtifactToSharePoint: apiMocks.uploadArtifactToSharePoint,
+  browseSharePoint: apiMocks.browseSharePoint,
+  checkSharePointSave: apiMocks.checkSharePointSave,
 }));
 
 vi.mock("@/components/ui/toolbar", () => ({
@@ -239,7 +243,7 @@ describe("ArtifactsStudio", () => {
     expect(window.localStorage.getItem("plx.artifacts.local.v1")).toBeNull();
   });
 
-  it("opens Save to SharePoint popover on a gallery card and queues a durable approval draft", async () => {
+  it("opens Save to SharePoint on a gallery card, browses to a folder and saves on the confirm", async () => {
     apiMocks.getAskChats.mockResolvedValue({
       chats: [
         {
@@ -255,18 +259,23 @@ describe("ArtifactsStudio", () => {
     });
     apiMocks.getInsights.mockResolvedValue({ items: [] });
     apiMocks.getAssistJobs.mockResolvedValue({ status: "ok", reason: "", jobs: [] });
+    const folder = {
+      drive_id: "b!ops", folder_id: "01REPORTS", path: "/2026 Reports", name: "2026 Reports", depth: 1,
+      children: 0, site: "CM Operations", library: "Documents", location: "CM Operations › Documents › 2026 Reports",
+    };
+    apiMocks.browseSharePoint.mockImplementation(async (where: { drive_id?: string }) =>
+      where.drive_id
+        ? { kind: "folder", total: 0, next_offset: null, folders: [], folder,
+            trail: [{ folder_id: "01REPORTS", name: "2026 Reports" }],
+            library: { drive_id: "b!ops", folder_id: "01ROOT", site: "CM Operations", library: "Documents", personal: false, folders: 1 } }
+        : { kind: "libraries", total: 1, next_offset: null,
+            libraries: [{ drive_id: "b!ops", folder_id: "01REPORTS", site: "CM Operations", library: "Documents", personal: false, folders: 1 }] });
+    apiMocks.checkSharePointSave.mockResolvedValue({ status: "ok", reason: "", message: "", retry: false, taken: false });
     apiMocks.uploadArtifactToSharePoint.mockResolvedValue({
-      status: "approval_queued",
-      draft_id: "sp_abc123456789",
-      upload_id: "up_abc123456789",
-      file_id: "f_0123456789abcdef01234567",
-      folder_path: "CM Operations Files/2026 Reports",
-      create_folder_if_missing: true,
-      filename: "Open PO Landed Cost Tracker.xlsx",
-      size_bytes: 6420,
+      status: "saved", reason: "", message: "", retry: false, folder,
+      filename: "Open PO Landed Cost Tracker.xlsx", size_bytes: 6420,
       download_url: "/api/instruct/files/f_0123456789abcdef01234567",
-      assist_url: "/assist",
-      message: 'Prepared Open PO Landed Cost Tracker.xlsx for SharePoint folder "CM Operations Files/2026 Reports".',
+      web_url: "https://host/sites/cm/2026%20Reports/Open%20PO%20Landed%20Cost%20Tracker.xlsx",
     });
 
     render(<ArtifactsStudio />);
@@ -274,8 +283,8 @@ describe("ArtifactsStudio", () => {
 
     fireEvent.click(screen.getByTestId("artifact-save-sharepoint"));
     expect(await screen.findByTestId("sharepoint-upload-popover")).toBeInTheDocument();
-    expect(screen.getByTestId("sp-upload-folder-input")).toHaveValue("CM Operations Files/2026 Reports");
-
+    fireEvent.click(await screen.findByText("CM Operations · Documents"));
+    await waitFor(() => expect(screen.getByTestId("sp-upload-submit")).toBeEnabled());
     fireEvent.click(screen.getByTestId("sp-upload-submit"));
 
     await waitFor(() => expect(apiMocks.uploadArtifactToSharePoint).toHaveBeenCalledTimes(1));
@@ -283,18 +292,13 @@ describe("ArtifactsStudio", () => {
       expect.objectContaining({
         title: "Open PO Landed Cost Tracker.xlsx",
         format: "xlsx",
-        folder_path: "CM Operations Files/2026 Reports",
-        create_folder_if_missing: true,
+        drive_id: "b!ops",
+        folder_id: "01REPORTS",
+        confirm: true,
       }),
     );
-
     expect(await screen.findByTestId("sp-upload-result")).toBeInTheDocument();
-    expect(screen.getByText("Queued for SharePoint approval")).toBeInTheDocument();
-    expect(screen.getByTestId("sp-upload-download")).toHaveAttribute(
-      "href",
-      "/api/instruct/files/f_0123456789abcdef01234567",
-    );
-    expect(screen.getByTestId("sp-upload-approve-assist")).toHaveAttribute("href", "/assist");
+    expect(screen.getByText("Saved to SharePoint")).toBeInTheDocument();
   });
 
   it("gracefully renders starter state when all API endpoints fail", async () => {

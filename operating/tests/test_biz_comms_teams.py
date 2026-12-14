@@ -11,7 +11,7 @@ business build and its guarded view installed. Readers: narrow (granted Teams, m
 nothing; and one not granted at all), mid (vince: from his history on), owner-equivalent
 (cos: every message). Checked at the boundary: the handles ``plx.sql`` returns are the
 gate's minus Freightcom's; a message whose document text cannot be read is withheld; an unset or
-foreign window shows nothing; a member excluded after the capture withholds the chat.
+foreign window shows nothing; a participant list change preserves each reader's chat window.
 
 Evidence label: injected-transport (no network, made-up ids and addresses)."""
 from __future__ import annotations
@@ -273,7 +273,8 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
             with psycopg.connect(self.dsn, autocommit=True) as pg:
                 content = sorted(pg.execute(
                     "SELECT handle, field_id, part, tsv::text FROM biz.comm_text").fetchall())
-            comm_text.apply_rows(self.dsn, rows_file, log=lambda *a, **k: None)
+            replay = comm_text.apply_rows(self.dsn, rows_file, log=lambda *a, **k: None)
+            self.assertEqual(replay["teams_messages"]["applied"], 0)
             with psycopg.connect(self.dsn, autocommit=True) as pg:
                 self.assertEqual(sorted(pg.execute(
                     "SELECT handle, field_id, part, tsv::text FROM biz.comm_text").fetchall()),
@@ -286,7 +287,14 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
                     ).fetchall())
         before_fused = content()
         with mock.patch("operating.pg.generic_records.room"):
-            comm_text.refresh(self.dsn, log=lambda *a, **k: None)
+            replay = comm_text.refresh(self.dsn, log=lambda *a, **k: None)
+            self.assertEqual(replay["teams_messages"]["upserted"], 0)
+            with psycopg.connect(self.dsn, autocommit=True) as pg:
+                pg.execute("UPDATE biz.comm_text SET whole = NOT whole WHERE ctid IN "
+                           "(SELECT ctid FROM biz.comm_text WHERE field_id IS NOT NULL LIMIT 1)")
+                pg.execute("UPDATE biz.comm_text_state SET built_field_id = 0")
+            repaired = comm_text.refresh(self.dsn, log=lambda *a, **k: None)
+            self.assertEqual(repaired["teams_messages"]["upserted"], 1)
         self.assertEqual(content(), before_fused)
         # and the search still finds exactly what the word index finds
         self.assertEqual(len(self.found(tct.COS_ONLY, "note")), 60)
@@ -807,7 +815,17 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
         self.assertEqual(self.handles(tct.COS_ONLY), before)
         self.assertTrue(before)
 
-    def test_a_member_excluded_after_the_capture_withholds_the_chat_from_everyone(self):
+    def test_participant_change_preserves_sql_visibility_before_and_after_refresh(self):
+        # Participation alone does not change ownership or the reader's history window.
+        before = {actor: self.gated(actor) for actor in READERS}
+        self.assertEqual(before[tct.OUTSIDER], set())
+        self.assertEqual(before[ttp.WITHHELD], set())
+        self.assertIn("3001", self.ids(before[tct.COS_ONLY]))
+        self.assertNotIn("3001", self.ids(before[tct.VINCE_ONLY]))
+        self.assertIn("3002", self.ids(before[tct.VINCE_ONLY]))
+        for actor in READERS:
+            self.assertEqual(self.oids(actor), before[actor])
+
         env = {**tct.ENV, "PLX_EXCLUDED_PEOPLE_OIDS":
                tct.ENV["PLX_EXCLUDED_PEOPLE_OIDS"] + "," + tct.U_OTHER}
         import psycopg
@@ -815,24 +833,20 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
             people_excluded.build(pg, self.runtime.state_dir, environ=env, workers=2)
         self.runtime.people_exclusion = PeopleExclusion.from_env(env)
         self.tag = people_excluded.current_exclusion(env)
-        # the set changed after the table's flags: withheld before the refresh flags them
-        # (read from the set) and after it (flagged)
         for refreshed in (False, True):
-            if refreshed:
-                with psycopg.connect(self.dsn, autocommit=True) as pg:
+            with psycopg.connect(self.dsn, autocommit=True) as pg:
+                if refreshed:
                     (state,) = pg.execute("SELECT notes FROM biz.state WHERE view = "
                                           "'teams_messages'").fetchone()
                     bc.refresh_changed(pg, "teams_messages", state["marks"])
-                    self.assertTrue(pg.execute(
-                        "SELECT bool_and(excluded) FROM biz.teams_messages "
-                        "WHERE chat_type IS DISTINCT FROM 'channel'").fetchone()[0])
+                self.assertEqual(pg.execute(
+                    "SELECT count(*), count(*) FILTER (WHERE excluded IS NOT FALSE) "
+                    "FROM biz.teams_messages WHERE chat_type IS DISTINCT FROM 'channel'"
+                ).fetchone(), (63, 0))
             for actor in READERS:
                 with self.subTest(actor=sorted(actor.principals), refreshed=refreshed):
-                    self.assertEqual(self.oids(actor), self.gated(actor))
-                    self.assertEqual(
-                        {h for h in self.handles(actor) if h.startswith("teams-chat://")},
-                        set(),
-                    )
+                    self.assertEqual(self.gated(actor), before[actor])
+                    self.assertEqual(self.oids(actor), before[actor])
 
     def door(self, base, actor):
         """The handles ``plx.sql`` returns ``actor`` from ``teams_messages`` over ``base``."""
@@ -1118,7 +1132,9 @@ class TeamsThroughTheDoor(ttp.TableTeamsParity):
             self.assertEqual(set(r1[1]), {"api://sup/croda"})
             self.assertEqual(r2[0], [])
             self.assertEqual(r2[1], [])
-            self.assertEqual(bc.links_rule(bc.EMAIL), "11c84a3c7c2d5bf2")
+            # moved by 4192eb067d / cf9ee4d212; the re-link ran on live 12-10 ~6 PM ET and the
+            # live biz.state stamp read 12-11 is this one (emails; teams a34ba83fce37340d)
+            self.assertEqual(bc.links_rule(bc.EMAIL), "fe5c3dbe89a05fd5")
 
     def test_ship_swap_preserves_dependent_views_and_grants(self):
         """Review fix (2): deploy/spark/train/ship_swap.swap uses swap_dependents to save,

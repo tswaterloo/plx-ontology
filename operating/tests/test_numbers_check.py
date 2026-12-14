@@ -6,6 +6,7 @@ database; ``python3 -m operating.numbers_check run``)."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -206,7 +207,7 @@ def world(**broken):
         late.append({"label": "PO 100109", "supplier": "Croda"})
     routes = {
         "home": {"needs_attention": {"late_total": len(late), "late_pos": late}},
-        "sidebar": {"late_total": len(late)},
+        "sidebar": {"late_total": len(late) + (1 if broken.get("sidebar_apart") else 0)},
         "late?offset=0&limit=100": {"total": len(late), "items": late, "more": False},
         # what the late count can judge (12-02 audit: Home said "1 late" while nothing dated
         # 112 of 131 open orders); ``undated`` breaks it to the count the page left unsaid
@@ -243,7 +244,7 @@ def world(**broken):
         "insights/measure_purchase_orders_placed": tile_body(["month", "value"],
                                                              [["2026-11-01", "107"]]),
         "insights/measure_purchases_ordered": tile_body(
-            ["month", "total_currency", "value"], [["2026-11-01", "CAD", "1200.50"],
+            ["month", "lines_total_currency", "value"], [["2026-11-01", "CAD", "1200.50"],
                                                    ["2026-11-01", "USD", "300.00"]]),
         "insights/measure_payables_open": tile_body(["amount_due_currency", "value"],
                                                     [["CAD", "1550085.06"], ["USD", "-200055.34"]]),
@@ -296,13 +297,16 @@ def world(**broken):
         # late orders is the late count, of any other measure 3; every view rule holds
         "measure_values": lambda p: [("now", "", len(late) if p[0] == "late_purchase_orders" else 3,
                                       0)],
-        "po_value_lines": [(578, 0)], "po_value": [(5000, 0, 6000, 0, 5000, 0, 0)],
+        "po_value_lines": [(578, 0)], "po_value": [(6000, 0, 0)],
         "po_stated_unpriced": [(36000, 0)], "po_outstanding": [(5329, 0)],
         "owed": [(100, 90, 0, 0)], "owed_empty": [(10, 0)], "currency_rows": [(100, 0)],
         # open receivables against Sage's open ledger: (currency, customers, customers apart, ours less Sage's)
         "ar_invoices_vs_ledger": [("CAD", 110, 0, Decimal("0")), ("USD", 22, 0, Decimal("0"))],
         "ar_balances_vs_ledger": [("CAD", 130, 0, Decimal("0")), ("USD", 28, 0, Decimal("0"))],
         "late_pos": [("106001", "DSM")], "test_pos": [("PO100109",)],
+        # the late list's orders the database holds (by number); ``not_held``: one it does not
+        "late_listed_held": lambda p: [(n,) for n in p[0]
+                                       if not (broken.get("not_held") and n == "106001")],
         "po_dating": [(131, 112, 3, 78)],
         # the listed number another order also carries (BC PO100439 / the Portal's PO100439)
         "po_number_shared": [("100439",)] if broken.get("shared") else [],
@@ -342,6 +346,9 @@ def world(**broken):
             (date(2026, 11, 1), "CAD", Decimal("280225.51"), Decimal("280225.51")),
             (date(2026, 11, 1), "USD", Decimal("78205.21"), Decimal("97756.5125"))],
     }
+    # the app's own Insights list names the tiles it serves: the ones this world serves
+    routes["insights"] = {"items": [{"id": k[len("insights/"):]} for k in routes
+                                    if k.startswith("insights/")], "hidden": []}
     return routes, answers
 
 
@@ -365,27 +372,30 @@ class Fixture(unittest.TestCase):
 
     def test_the_wrong_numbers_of_the_walk_are_each_caught(self):
         results, _ = run_world(test_po=True, vince=True, croda=True, crown=True, lines=True,
-                               schedule=True)
-        for key in ("schedule.late_orders", "late_pos.home_total", "late_pos.sidebar_total", "late_pos.list_total",
-                    "late_pos.list_members", "late_pos.no_test_po", "tile.late_purchase_orders",
-                    "weekly.late_pos", "people_mail.1", "supplier.1.pos",
-                    "supplier.1.last_message", "customer.1.orders", "invoice.IN1.lines"):
+                               schedule=True, sidebar_apart=True)
+        for key in ("schedule.late_orders", "late_pos.sidebar_total", "late_pos.no_test_po",
+                    "tile.late_purchase_orders", "weekly.late_pos", "people_mail.1",
+                    "supplier.1.pos", "supplier.1.last_message", "customer.1.orders",
+                    "invoice.IN1.lines"):
             self.assertEqual(results[key].status, "mismatch", (key, results[key].detail))
         self.assertIn("2021-09-07", results["supplier.1.last_message"].detail)
-        self.assertIn("100109", results["late_pos.list_members"].detail)
+        # Home and the list state the model's one answer (two rows here): they agree
+        self.assertEqual(results["late_pos.home_total"].status, "match")
         # what was not broken still matches: no check turns red because another did
         self.assertEqual(results["customer.1.open_orders"].status, "match")
         self.assertEqual(results["tile.revenue"].status, "match")
 
-    def test_a_late_count_that_does_not_say_what_it_can_judge_is_caught(self):
-        healthy, _ = run_world()
-        for part in ("open", "undated", "delivered", "status_unknown"):
-            self.assertEqual(healthy[f"late_pos.dating_{part}"].status, "match")
-        self.assertEqual(healthy["late_pos.number_one_order"].status, "match")
-        unsaid, _ = run_world(undated=True)
-        self.assertEqual(unsaid["late_pos.dating_undated"].status, "unreadable")
-        self.assertIn("can judge", unsaid["late_pos.dating_undated"].detail)
-        self.assertEqual(unsaid["late_pos.list_total"].status, "match")
+    def test_every_listed_late_order_is_one_real_purchase_order_on_record(self):
+        """The late list is the model's judgement; what is checked is that each order it
+        lists is a purchase order the database holds, under a number only it carries (no
+        date rule decides lateness here: no "dating" figures are read)."""
+        healthy, ctx = run_world()
+        for key in ("late_pos.listed_on_record", "late_pos.number_one_order"):
+            self.assertEqual(healthy[key].status, "match", key)
+        self.assertFalse([k for k in healthy if k.startswith("late_pos.dating")])
+        self.assertNotIn("po_dating", ctx.db.asked)
+        missing, _ = run_world(not_held=True)
+        self.assertEqual(missing["late_pos.listed_on_record"].status, "mismatch")
         shared, _ = run_world(shared=True)
         self.assertEqual(shared["late_pos.number_one_order"].status, "mismatch")
 
@@ -530,6 +540,35 @@ def summary_page(n, at="2026-12-01T15:17:35Z", not_established=()):
                          "not_established": list(not_established)}}
 
 
+class InvoiceReconciliation(unittest.TestCase):
+    def test_partial_coverage_reaches_status_without_masking_incidents(self):
+        from operating import ops_alarms_invoices as inv
+        missing, known = {"subtotal": None, "pilot": True}, {"subtotal": Decimal("0")}
+        for n, rows, status, state in (
+                (0, [], "unreadable", "breach"), (1, [missing], "unreadable", "breach"),
+                (100, [missing], "match", "ok"), (2, [], "match", "ok"),
+                (100, [missing, known], "mismatch", "breach")):
+            with self.subTest(total=n, findings=len(rows)), tempfile.TemporaryDirectory() as tmp:
+                db = unittest.mock.Mock(dsn="fixture")
+                db.q.return_value = [(True,)]
+                state_dir = Path(tmp)
+                check = ("invoice_lines_reconcile", checks.invoice_lines_reconcile)
+                with unittest.mock.patch.object(checks, "REGISTRY", [check]), \
+                        unittest.mock.patch.object(inv, "read", return_value=(n, rows)):
+                    receipt = nc.run(state_dir, api=FakeApp({}), db=db, now=NOW)
+                result, = receipt["results"]
+                self.assertEqual(result["status"], status)
+                got = alarm.numbers_check(state_dir, NOW, True)
+                self.assertEqual(got["state"], state)
+                self.assertEqual(got["value"], int(state == "breach"))
+                if rows:
+                    self.assertIn(f"{n - 1} of {n} invoices evaluated", result["detail"])
+                    self.assertIn("1 without a subtotal", nc.lines(receipt)[0])
+                if status == "mismatch":
+                    self.assertEqual(result["page"], 1)
+                    self.assertIn("invoice_lines_reconcile", got["detail"])
+
+
 class SupplierPanels(unittest.TestCase):
     """The supplier panel reads the account summary (12-02 live: "POs on record 0" and "Last
     message None found" or 2021-05-11 against the database's 1,893 POs and 2026-12-01)."""
@@ -632,7 +671,9 @@ class StatusAndAlarm(unittest.TestCase):
             self.assertEqual(status["match"] + status["mismatch"] + status["unreadable"], status["total"])
             self.assertGreater(status["mismatch"], 0)
             path = state / "numbers-check" / "status.json"
-            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+            # owner and group read: the alarms and the quality watch read it as other users of
+            # the state dir's group (at 0600 both said "has not run", 12-10)
+            self.assertEqual(oct(path.stat().st_mode & 0o777), "0o640")
             kept = json.loads(path.read_text())
             self.assertEqual(kept["total"], status["total"])
             # the definition versions it checked: Insights' Trusted mark is tied to them
@@ -685,6 +726,18 @@ class StatusAndAlarm(unittest.TestCase):
             self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
             put({"checked_at": "garbage"})
             self.assertEqual(alarm.numbers_check(state, NOW, False)["state"], "breach")
+            # a status this reader cannot open is said as unreadable, never "has not run"
+            put(status(mismatch=0, unreadable=0, match=40, results=[]))
+            (state / "numbers-check" / "status.json").chmod(0)
+            try:
+                if os.access(state / "numbers-check" / "status.json", os.R_OK):
+                    self.skipTest("running as root: every file is readable")
+                denied = alarm.numbers_check(state, NOW, True)
+            finally:
+                (state / "numbers-check" / "status.json").chmod(0o640)
+            self.assertEqual((denied["state"], denied["level"]), ("breach", "high"))
+            self.assertIn("cannot be read here (PermissionError)", denied["detail"])
+            self.assertNotIn("has not run", denied["detail"])
 
     def test_stock_history_that_does_not_add_up_is_information_a_rising_cause_is_the_breach(self):
         """Some Sage items' history can never add up to on hand (stock that predates it), so the
@@ -796,10 +849,66 @@ class ExactParityRegressions(unittest.TestCase):
                      invoice_reader=lambda _dsn: (10, []))
         got = {r.id: r for r in nc.run_checks(ctx)}
         for cid in (
-            "late_pos.home_total", "late_pos.sidebar_total", "late_pos.list_total",
-            "late_pos.list_members", "late_pos.dating_undated", "late_pos.dating_delivered",
+            "tile.late_purchase_orders", "weekly.late_pos",
             "tile.receivables_to_chase.overdue", "tile.receivables_to_chase.overdue_over_60",
         ):
             self.assertEqual(got[cid].status, "mismatch", (cid, got[cid].detail))
-        self.assertIn("5634", got["late_pos.list_members"].detail)
         self.assertIn("Movati Athletic|CAD", got["tile.receivables_to_chase.overdue"].detail)
+
+
+class OnlyWhatTheAppServes(unittest.TestCase):
+    """The tiles checked are the ones the app's Insights list names now, not a fixed list."""
+
+    @staticmethod
+    def run_without(drop, **kw):
+        routes, answers = world()
+        listed = [i for i in routes["insights"]["items"] if i["id"] not in drop]
+        routes["insights"] = {"items": listed, "hidden": kw.get("hidden", [])}
+        for k in drop:   # a tile no longer served answers 404, as the app does
+            routes.pop(f"insights/{k}", None)
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW,
+                     invoice_reader=lambda dsn: (10, []))
+        return {r.id: r for r in nc.run_checks(ctx)}
+
+    def test_a_tile_the_app_stopped_serving_drops_out_and_nothing_else_changes(self):
+        every, _ = run_world()
+        got = self.run_without({"measure_revenue", "measure_gross_margin"})
+        self.assertNotIn("tile.revenue", got)
+        self.assertNotIn("home_card.revenue", got)
+        self.assertNotIn("tile.gross_margin", got)
+        self.assertEqual(set(every) - set(got),
+                         {"tile.revenue", "tile.gross_margin", "home_card.revenue",
+                          "home_card.gross_margin"})
+        self.assertEqual({k: v.status for k, v in got.items()},
+                         {k: every[k].status for k in got})
+
+    def test_a_served_tile_with_a_wrong_number_is_still_caught(self):
+        routes, answers = world()
+        routes["insights/measure_open_orders"] = tile_body(["value"], [["999"]])
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW,
+                     invoice_reader=lambda dsn: (10, []))
+        got = {r.id: r for r in nc.run_checks(ctx)}
+        self.assertEqual(got["tile.open_orders"].status, "mismatch")
+
+    def test_a_hidden_but_served_tile_is_still_checked(self):
+        got = self.run_without(set(), hidden=[{"id": "extra"}])
+        self.assertEqual(got["tile.revenue"].status, "match")
+
+    def test_an_unreadable_list_is_said_not_taken_as_no_tiles(self):
+        routes, answers = world()
+        routes["insights"] = {"items": None}
+        ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW,
+                     invoice_reader=lambda dsn: (10, []))
+        got = {r.id: r for r in nc.run_checks(ctx)}
+        self.assertEqual(got["tile.revenue"].status, "unreadable")
+        self.assertIn("Insights list", got["tile.revenue"].detail)
+
+    def test_an_empty_list_with_a_stated_problem_is_unreadable_not_no_tiles(self):
+        for field in ("layout_problem", "problem"):
+            routes, answers = world()
+            routes["insights"] = {"items": [], field: "tiles could not be read"}
+            ctx = nc.Ctx(api_for(FakeApp(routes)), FakeDb(answers), NOW,
+                         invoice_reader=lambda dsn: (10, []))
+            got = {r.id: r for r in nc.run_checks(ctx)}
+            self.assertEqual(got["tile.revenue"].status, "unreadable")
+            self.assertIn("could not be read", got["tile.revenue"].detail)

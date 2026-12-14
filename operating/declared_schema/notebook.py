@@ -13,7 +13,16 @@ suggest (their Home tiles).
 Step 3 (people, not boxes): ``person_alert`` the alert types the model picked from a
 person's notes as theirs, each with its reason and the notes it rests on (read as the
 person may read those notes; the person's own choice outranks it,
-``operating.briefing.Routing``)."""
+``operating.briefing.Routing``).
+
+Step 4 (facts that keep themselves honest, ``operator_api.notebook_recheck``): a note whose
+evidence holds a ``check`` (a stored statement) is re-run nightly and when a full reader's
+Ask reads it. ``note_state`` (one row per re-checked or retired note, beside the note so the
+step is safe to run again): ``check_state`` is what the last re-run found (``holds``, ``contradicted`` or
+``unrunnable``), ``check_found`` its words, ``contradicted_since`` when it first stopped
+holding; a note contradicted past the grace period is retired (``retired_at``, by whom and
+why): kept and shown as retired, never deleted. ``note_recheck`` keeps every re-run and
+``note_version`` every earlier text and evidence a revision replaced."""
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS note (
@@ -69,5 +78,23 @@ CREATE TABLE IF NOT EXISTS person_alert (
   at TEXT NOT NULL, PRIMARY KEY (about, event_type));
 """
 
+_RECHECK = """
+CREATE TABLE IF NOT EXISTS note_state (
+  note_id TEXT PRIMARY KEY REFERENCES note (id),
+  check_state TEXT CHECK (check_state IN ('holds','contradicted','unrunnable')),
+  checked_at TEXT, check_found TEXT, contradicted_since TEXT,
+  retired_at TEXT, retired_by TEXT, retired_why TEXT);
+CREATE TABLE IF NOT EXISTS note_recheck (
+  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('holds','contradicted','unrunnable')),
+  found TEXT, error TEXT, by TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS note_recheck_note ON note_recheck (note_id, at);
+CREATE TABLE IF NOT EXISTS note_version (
+  note_id TEXT NOT NULL REFERENCES note (id), at TEXT NOT NULL, text TEXT NOT NULL,
+  evidence TEXT NOT NULL, by TEXT NOT NULL, by_name TEXT, why TEXT);
+CREATE INDEX IF NOT EXISTS note_version_note ON note_version (note_id, at);
+"""
+
 STORE = "notebook"
-STEPS = ((1, "initial", (_DDL,)), (2, "people", (_PEOPLE,)), (3, "alerts", (_ALERTS,)))
+STEPS = ((1, "initial", (_DDL,)), (2, "people", (_PEOPLE,)), (3, "alerts", (_ALERTS,)),
+         (4, "recheck", (_RECHECK,)))

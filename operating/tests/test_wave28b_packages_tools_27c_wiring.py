@@ -95,7 +95,7 @@ class Wave28BUnitAndContractTests(unittest.TestCase):
                 for k in node.keys:
                     if k is None:
                         continue
-                    val = ast.literal_eval(k)
+                    val = ast.literal_eval(k) if isinstance(k, ast.Constant) else ast.unparse(k)
                     if val in seen:
                         dups.append((val, seen[val], k.lineno))
                     seen[val] = k.lineno
@@ -345,17 +345,18 @@ class Wave28BRealPGTests(unittest.TestCase):
         ships = brief["customers"][0]["recent_shipments"]
         self.assertEqual({(s["shipment_number"], s["pilot"]) for s in ships}, {("SH-1", False), ("SH-P1", True)})
         open_pos = brief["suppliers"][0]["open_purchase_orders"]
-        # counted as open_purchase_orders counts them: a BC pilot order is left out of the
-        # count and the list like every other measure's default, and said with its count
-        self.assertEqual(open_pos["count"], 1)
+        # counted as open_purchase_orders counts them: a BC pilot order is counted and listed
+        # like every other measure's default, flagged as pilot with its count
+        self.assertEqual(open_pos["count"], 2)
         said = open_pos["counted_as"]["count"]
         self.assertEqual([(x["parameter"], x["count"]) for x in said["left_out"]],
-                         [("bc_pilot", 1), ("test_records", 0)])
-        self.assertEqual(said["flagged"], [])
+                         [("test_records", 0)])
+        self.assertEqual([(x["parameter"], x["count"]) for x in said["flagged"]],
+                         [("bc_pilot", 1)])
         orders = {o["po_number"]: o for o in open_pos["orders"]}
         self.assertEqual(orders["PO5148"]["portal_po_number"], "PO100453")
         self.assertFalse(orders["PO5148"]["pilot"])
-        self.assertNotIn("PO100888", orders)
+        self.assertTrue(orders["PO100888"]["pilot"])
 
         sc = tool.call(pkg.SHIPMENT_COST, {"po": "PO100453", "include_documents": False}, actor=None)
         self.assertTrue(sc.get("ok"), sc)
@@ -533,9 +534,9 @@ class Wave28BRealPGTests(unittest.TestCase):
                 self.assertEqual(len(rep_handle.items), 1)
                 self.assertTrue(rep_handle.items[0].pilot)
 
-                # System Assist loop still leaves pilot POs out
+                # the system Assist loop reads pilot POs too (flagged by their class)
                 rep_sys = pl.load_lifecycle_all(conn, as_of=dt.date(2026, 12, 3))
-                self.assertEqual([i.po_number for i in rep_sys.items], ["PO5148"])
+                self.assertEqual(sorted(i.po_number for i in rep_sys.items), ["PO100999", "PO5148"])
 
     def test_describe_mission_control_items_returns_reader_scoped_summary(self):
         with psycopg.connect(self.dsn, autocommit=True) as conn:
@@ -627,8 +628,9 @@ class Wave28BRealPGTests(unittest.TestCase):
 
         orig_call = tool._call
 
-        def _fake_sql_call(args, actor):
+        def _fake_sql_call(args, actor, internal=False):
             if "sql" in args and len(args) == 1:
+                self.assertIs(internal, True)
                 sql = args["sql"]
                 with psycopg.connect(self_dsn) as c:
                     try:
@@ -646,7 +648,8 @@ class Wave28BRealPGTests(unittest.TestCase):
                             }
                     except psycopg.errors.UndefinedColumn as exc:
                         raise sqlt.ToolError("sql_error", str(exc).splitlines()[0]) from None
-            return orig_call(args, actor)
+            self.assertIs(internal, False)
+            return orig_call(args, actor, internal=internal)
 
         tool._reader = lambda _a: (None, SimpleNamespace())
         tool._store_handles = _store_handles

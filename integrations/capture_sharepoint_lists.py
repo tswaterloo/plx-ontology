@@ -70,8 +70,8 @@ are enumerated past the people guard), then each site's lists (``graph.site_list
 (``list.template`` ending ``Library``: the drive capture's), not hidden and not a
 system list and whose audience grant the capture principal holds (checked first: a list
 not granted has nothing read, its columns neither, ``lists_not_visible``), its columns
-(``graph.list_columns``): every column not hidden and not one
-of SharePoint's own bookkeeping columns (``SYSTEM_COLUMNS``), at most 100. Each list
+(``graph.list_columns``): every column, hidden ones too, but SharePoint's own
+bookkeeping columns (``SYSTEM_COLUMNS``), with no count cut. Each list
 found is then captured exactly as a named one (audience grant per list first, item
 permissions per item). A named list keeps its own columns. ``discovery`` counts what
 was seen, left out and why; a site whose lists could not be read is counted
@@ -141,14 +141,16 @@ _LIMITS = {"page_size": (200, 1, 999), "max_pages_per_run": (50, 1, 2_000),
 _RESYNC_CODES = frozenset({"resync_required", "sync_state_not_found"})
 _DISCOVER_LIMITS = {"max_sites": (500, 1, 5000), "max_lists": (500, 1, 5000)}
 # SharePoint's own bookkeeping columns: never a list's content (its times and authors are
-# the item's createdDateTime/createdBy row keys already).
+# the item's createdDateTime/createdBy row keys already). Never one a person writes or
+# decides: an approver's comment (``_ModerationComments``), the approval state
+# (``_ModerationStatus``) and a check-in comment (``_CheckinComment``) are content.
 SYSTEM_COLUMNS = frozenset({
     "ContentType", "Attachments", "Edit", "LinkTitle", "LinkTitleNoMenu", "DocIcon",
     "ItemChildCount", "FolderChildCount", "AppAuthor", "AppEditor", "ComplianceAssetId",
     "_ComplianceFlags", "_ComplianceTag", "_ComplianceTagWrittenTime",
     "_ComplianceTagUserId", "_IsRecord", "_UIVersionString", "Created", "Modified",
     "Author", "Editor", "ID", "_ColorTag", "SelectTitle", "SelectFilename", "_CopySource",
-    "_HasCopyDestinations", "_ModerationComments", "_ModerationStatus", "Order",
+    "_HasCopyDestinations", "Order",
     "GUID", "WorkflowVersion", "WorkflowInstanceID", "FileRef", "FileDirRef", "FSObjType",
     "PermMask", "UniqueId", "ProgId", "ScopeId", "MetaInfo", "owshiddenversion",
     "_Level", "_IsCurrentVersion", "Restricted", "OriginatorId", "NoExecute",
@@ -159,11 +161,15 @@ SYSTEM_COLUMNS = frozenset({
     "xd_Signature", "HTML_x0020_File_x0020_Type", "_SourceUrl", "_SharedFileIndex",
     "LinkFilenameNoMenu", "LinkFilename", "LinkFilename2", "File_x0020_Type",
     "_EditMenuTableStart", "_EditMenuTableStart2", "_EditMenuTableEnd",
-    "ServerUrl", "EncodedAbsUrl", "BaseName", "SyncClientId", "_CheckinComment",
+    "ServerUrl", "EncodedAbsUrl", "BaseName", "SyncClientId",
     "CheckoutUser", "CheckedOutUserId", "IsCheckedoutToLocal", "CheckedOutTitle",
     "_HasEncryptedContent", "_StubFile", "_ShortcutUrl", "_ShortcutSiteId",
     "_ShortcutWebId", "_ShortcutUniqueId", "MediaServiceFastMetadata"})
-MAX_DISCOVERED_COLUMNS = 100
+# A discovered list's columns are all read (no count cut, INT-017 / queue 1209 #4): past
+# this many characters of ``$select`` the items are read with every field
+# (``$expand=fields``) and the same columns kept from what comes back, so a list with many
+# columns never has a URL too long for Graph, nor loses a column to fit one.
+SELECT_URL_CHARS = 1500
 
 
 # An item permission read that failed this way is re-read once at the end of its list's
@@ -279,8 +285,10 @@ class ListTarget:
         return grammar.url(op, query, site=self.site_id, list=self.list_id, **params)
 
     def items_url(self, page_size: int) -> str:
+        select = ",".join(self.columns)
         return self.url("graph.list_items", {
-            "$expand": "fields($select=" + ",".join(self.columns) + ")",
+            "$expand": "fields" if len(select) > SELECT_URL_CHARS
+            else "fields($select=" + select + ")",
             "$top": str(page_size)})
 
     def same_site(self, value: Any) -> bool:
@@ -578,11 +586,12 @@ class ListCapture:
 
     def _columns(self, site_id: str, list_id: str, report: dict[str, Any],
                  reasons: set[str]) -> tuple[str, ...] | None:
-        """A discovered list's readable columns (module docstring); None when the column
-        read failed (counted). A column listing cut by its page bound adds
-        ``columns_listing_incomplete``, more readable columns than
-        ``MAX_DISCOVERED_COLUMNS`` (the first ones by name are kept) ``columns_truncated``
-        (INT-017): the discovery is then incomplete, never silently short."""
+        """A discovered list's columns (module docstring): every one, hidden ones too (a
+        hidden column is a view setting, not a permission: item permissions trim every
+        reader), except SharePoint's own bookkeeping (``SYSTEM_COLUMNS``); None when the
+        column read failed (counted). A column listing cut by its page bound adds
+        ``columns_listing_incomplete`` (INT-017): the discovery is then incomplete, never
+        silently short. No count cut (``SELECT_URL_CHARS``)."""
         try:
             raws, done = self.api.get_pages(grammar.url(
                 "graph.list_columns", {"$select": "name,hidden"}, site=site_id,
@@ -593,16 +602,13 @@ class ListCapture:
         names = []
         for raw in raws:
             name = raw.get("name")
-            if (isinstance(name, str) and not raw.get("hidden") and name not in SYSTEM_COLUMNS
+            if (isinstance(name, str) and name not in SYSTEM_COLUMNS
                     and grammar.column_name_ok(name) and name not in names):
                 names.append(name)
         if not done.get("complete", False):
             report["lists_columns_incomplete"] = report.get("lists_columns_incomplete", 0) + 1
             reasons.add("columns_listing_incomplete")
-        if len(names) > MAX_DISCOVERED_COLUMNS:
-            report["lists_columns_truncated"] = report.get("lists_columns_truncated", 0) + 1
-            reasons.add("columns_truncated")
-        return tuple(sorted(names)[:MAX_DISCOVERED_COLUMNS])
+        return tuple(sorted(names))
 
     def capture(self, target: ListTarget, scope: ListScope,
                 blocked: list[dict[str, Any]]) -> dict[str, Any]:

@@ -85,6 +85,7 @@ class ApiEncodingTests(unittest.TestCase):
                "XDG_CONFIG_HOME": str(cls.tmp / "xdg"),
                "PLX_API_UPSTREAM": f"127.0.0.1:{cls.api.server_address[1]}",
                "PLX_API_STANDBY": f"unix/{cls.tmp}/none.sock",
+               "PLX_STATIC_ROOT": str(cls.tmp / ".next/static"),
                "PLX_APP_UPSTREAM": f"127.0.0.1:{cls.app_port}"}
         cls.caddy = subprocess.Popen([CADDY, "run", "--config", str(caddyfile), "--adapter",
                                       "caddyfile"], env=env, stdout=subprocess.DEVNULL,
@@ -108,6 +109,70 @@ class ApiEncodingTests(unittest.TestCase):
         self.addCleanup(conn.close)
         conn.request("GET", path, headers={"Accept-Encoding": encoding} if encoding else {})
         return conn, conn.getresponse()
+
+    @unittest.skipUnless(shutil.which("node") and shutil.which("zstd"), "node and zstd required")
+    def test_next_static_serves_the_staged_bytes_without_a_web_app(self):
+        script = Path(__file__).resolve().parents[1] / "app/scripts/precompress-static.mjs"
+        chunk = self.tmp / ".next/static/chunks/sample.js"
+        chunk.parent.mkdir(parents=True)
+        raw = b"console.log('isolated asset');\n" * 100
+        public = self.tmp / "public/site.js"
+        public.parent.mkdir()
+        public.write_bytes(raw)
+        for workers in ("1", "2"):
+            raw += b"// build " + workers.encode() + b"\n"
+            chunk.write_bytes(raw)
+            subprocess.run(["node", str(script)], cwd=self.tmp, check=True, capture_output=True,
+                           env={**os.environ, "PLX_PRECOMPRESS_WORKERS": workers})
+            self.assertFalse(public.with_suffix(".js.br").exists())
+            self.assertFalse(public.with_suffix(".js.zst").exists())
+            for encoding, suffix in (("identity", ""), ("br", ".br"), ("zstd", ".zst")):
+                _, response = self.get("/_next/static/chunks/sample.js", encoding)
+                payload = response.read()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Encoding"), encoding if suffix else None)
+                self.assertIn("immutable", response.getheader("Cache-Control"))
+                self.assertEqual(payload, Path(str(chunk) + suffix).read_bytes())
+                if suffix:
+                    self.assertLess(len(payload), len(raw))
+                    command = (["zstd", "-qd", "-c"] if encoding == "zstd" else
+                               ["node", "-e", "process.stdout.write(require('node:zlib').brotliDecompressSync(require('node:fs').readFileSync(0)))"])
+                    self.assertEqual(subprocess.check_output(command, input=payload), raw)
+
+        # Browser offers and reversed equal-quality offers should prefer the
+        # staged Brotli variant. Respect explicit preferences and exclusions.
+        def check_variant(offer, expected, suffix):
+            _, response = self.get("/_next/static/chunks/sample.js", offer)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Encoding"), expected)
+            self.assertIn("immutable", response.getheader("Cache-Control"))
+            vary = response.headers.get_all("Vary", [])
+            self.assertIn("accept-encoding", {v.strip().lower() for h in vary for v in h.split(",")})
+            self.assertEqual(response.read(), Path(str(chunk) + suffix).read_bytes())
+
+        for offer in ("gzip, deflate, br, zstd", "zstd, br"):
+            with self.subTest(offer=offer):
+                check_variant(offer, "br", ".br")
+        for offer in ("br;q=0.5, zstd", "br;q=0, zstd"):
+            with self.subTest(offer=offer):
+                check_variant(offer, "zstd", ".zst")
+        # Simulate an asset for which Brotli did not reduce the size.
+        brotli = Path(str(chunk) + ".br")
+        staged = brotli.read_bytes()
+        brotli.unlink()
+        try:
+            check_variant("br, zstd", "zstd", ".zst")
+        finally:
+            brotli.write_bytes(staged)
+
+        # A small replacement must not leave either older compressed body in place.
+        chunk.write_bytes(b"// small")
+        subprocess.run(["node", str(script)], cwd=self.tmp, check=True, capture_output=True,
+                       env={**os.environ, "PLX_PRECOMPRESS_WORKERS": "2"})
+        for suffix in (".br", ".zst"):
+            self.assertFalse(Path(str(chunk) + suffix).exists())
+        _, response = self.get("/_next/static/chunks/sample.js", "br, zstd")
+        self.assertEqual(response.read(), chunk.read_bytes())
 
     def test_a_json_answer_is_compressed_for_a_reader_that_accepts_it_and_reads_the_same(self):
         _, plain = self.get("/api/home", None)

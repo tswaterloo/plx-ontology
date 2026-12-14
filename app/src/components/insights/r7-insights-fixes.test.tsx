@@ -12,7 +12,6 @@ const getMemory = vi.fn();
 const saveMemory = vi.fn();
 const forgetMemory = vi.fn();
 const sendNoteFeedback = vi.fn();
-const streamWhy = vi.fn();
 const getMeasureCandidates = vi.fn();
 const createAssistWorkflow = vi.fn();
 
@@ -33,7 +32,6 @@ vi.mock("@/lib/api", () => ({
   saveMemory: (...a: unknown[]) => saveMemory(...a),
   forgetMemory: (...a: unknown[]) => forgetMemory(...a),
   sendNoteFeedback: (...a: unknown[]) => sendNoteFeedback(...a),
-  streamWhy: (...a: unknown[]) => streamWhy(...a),
   getMeasureCandidates: (...a: unknown[]) => getMeasureCandidates(...a),
   approveMeasureCandidate: vi.fn(),
   dismissMeasureCandidate: vi.fn(),
@@ -55,7 +53,6 @@ import { DeepResearchPanel, MCP_TIMEOUT_MS, formatForecastTable } from "./deep-r
 import { GENIE_INSTRUCTIONS_LOCAL_KEY, GenieSpaceDrawer } from "./genie-space-drawer";
 import { InsightsAsk } from "./ask-here";
 import { OntologyAndMeasuresPanel, buildOntologyGraph, buildNormalizedMeasures, formatSourceLabel } from "./ontology-map";
-import { WhyDidItChange, dedupeWhyRanking, formatWhyDimension } from "./why";
 import { WidgetLibraryDrawer } from "./widget-library-drawer";
 import { ChartView } from "@/components/charts/chart-view";
 
@@ -79,7 +76,6 @@ beforeEach(() => {
   saveMemory.mockReset();
   forgetMemory.mockReset();
   sendNoteFeedback.mockReset().mockResolvedValue({ ok: true });
-  streamWhy.mockReset();
   getMeasureCandidates.mockReset().mockResolvedValue({ can_review: true, total: 0, candidates: [] });
   createAssistWorkflow.mockReset();
 });
@@ -299,39 +295,6 @@ describe("R7 Insights, Charts, Genie & Lineage Fixes", () => {
     const rateKpi = extractKpiSummary(rateTile, rateResult);
     expect(rateKpi?.headline).toBe("4.2%");
     expect(rateKpi?.deltaPct).toBeCloseTo(20, 1);
-  });
-
-  it("P1-4: WhyDidItChange humanizes customer_party -> Customer, deduplicates aliases, and pads/aligns table cells", async () => {
-    expect(formatWhyDimension("customer_party")).toBe("Customer");
-    const deduped = dedupeWhyRanking([
-      { dimension: "customer_party", parts: "12", parts_for_half: "2", top_part: "Metro", top_change: "-12500.5", top_share_of_change_pct: "42.3", whole_change: "-30000", unknown_parts: "0", concentration_pct: "16.7" },
-      { dimension: "customer", parts: "12", parts_for_half: "2", top_part: "Metro", top_change: "-12500.5", top_share_of_change_pct: "42.3", whole_change: "-30000", unknown_parts: "0", concentration_pct: "16.7" },
-    ]);
-    expect(deduped).toHaveLength(1);
-
-    streamWhy.mockImplementation(async (_id: string, on: (s: unknown) => void) => {
-      on({
-        step: 2,
-        of: 3,
-        says: "Which dimension holds the change",
-        answer: "Customer drove the change.",
-        ranking: [
-          { dimension: "customer_party", parts: "12", parts_for_half: "2", top_part: "Metro", top_change: "-12500.5", top_share_of_change_pct: "42.3", whole_change: "-30000", unknown_parts: "0", concentration_pct: "16.7" },
-          { dimension: "customer", parts: "12", parts_for_half: "2", top_part: "Metro", top_change: "-12500.5", top_share_of_change_pct: "42.3", whole_change: "-30000", unknown_parts: "0", concentration_pct: "16.7" },
-        ],
-      });
-    });
-
-    render(<WhyDidItChange id="measure_revenue" testId="why" autoStart />);
-    const table = await screen.findByTestId("why-ranking");
-    const bodyRows = table.querySelectorAll("tbody tr");
-    expect(bodyRows).toHaveLength(1);
-    expect(table.textContent).toContain("-12,500.50");
-    expect(table.textContent).toContain("42.3%");
-    const cells = bodyRows[0].querySelectorAll("td");
-    expect(cells[0].className).toContain("px-3");
-    expect(cells[0].className).toContain("py-2");
-    expect(cells[2].className).toContain("text-right");
   });
 
   it("P1-9: OntologyAndMeasuresPanel uses type=text on search, humanizes biz.records:Receipt, and centers inspected measure", () => {

@@ -18,7 +18,7 @@ import { formatDate } from "@/lib/format";
 import { AnswersRight } from "@/components/watching/answers-right";
 import { DataHealthSection } from "@/components/watching/alert-kinds";
 import { ApiError, noticeKind, plainError } from "@/lib/errors";
-import type { AutopilotWorkflowRow, TrustAlert, TrustAnswerScore, TrustAnswerSet, TrustFreshness, TrustPage } from "@/lib/types";
+import type { AutopilotWorkflowRow, TrustAlert, TrustAnswerScore, TrustAnswerSet, TrustFreshness, TrustPage, TrustPlaintext } from "@/lib/types";
 
 function lagText(seconds: number | null | undefined): string {
   if (seconds == null) return "-";
@@ -184,6 +184,22 @@ function alertsSentence(on: number, off: number, unmeasured: number, total: numb
   if (off) rest.push(`${off} ${off === 1 ? "was" : "were"} checked by hand but ${off === 1 ? "has" : "have"} not passed yet`);
   if (unmeasured) rest.push(`${unmeasured} ${unmeasured === 1 ? "has" : "have"} not been checked yet`);
   return `${on} of the ${total} alert types ${on === 1 ? "is" : "are"} switched on${rest.length ? `; the rest stay off (${rest.join(", ")})` : ""}.`;
+}
+
+const CLASS_WORDS: Record<string, string> = { comms: "message text", identity: "personal fields", search: "search copies and indexes" };
+
+/** The plaintext meter as progress toward 0 (a number, never an alarm). */
+function plaintextSentence(p: TrustPlaintext | null | undefined): string | null {
+  if (!p) return null;
+  const target = `target ${p.target ?? 0}`;
+  if (p.status === "not_run") return `Plaintext sensitive values: not counted yet; ${target}.`;
+  if (p.status === "failed" || p.values == null) return `Plaintext sensitive values: the last count did not finish${p.why ? ` (${p.why})` : ""}; ${target}.`;
+  const n = new Intl.NumberFormat("en-US");
+  const parts = (p.by_class ?? []).filter((c) => c.values > 0).map((c) => `${CLASS_WORDS[c.data_class] ?? c.data_class} ${n.format(c.values)}`);
+  const copies = p.copies ? `, plus ${plural(p.copies, "plaintext copy", "plaintext copies")} on disk` : "";
+  const when = p.as_of ? `; counted ${eastern(p.as_of)}` : "";
+  const part = p.status === "partial" ? " (some places not counted yet)" : "";
+  return `Plaintext sensitive values: ${n.format(p.values)}${parts.length ? ` (${parts.join(", ")})` : ""}${copies}${part}; ${target}${when}.`;
 }
 
 function autopilotSentence(rows: AutopilotWorkflowRow[]): string {
@@ -386,6 +402,9 @@ export default function DataHealthPage() {
                 {attention.length === 0 ? <li>{sourcesSentence(fresh)}</li> : attention.map((l) => <li key={l}>{l}</li>)}
                 <li className="text-muted">{answerSummarySentence(page.answers ?? [])}</li>
                 <li className="text-muted">{alertsSentence(alerts.on.length, alerts.off.length, alerts.unmeasured.length, uniqueAlerts.length)}</li>
+                {plaintextSentence(page.plaintext) && (
+                  <li className="text-muted" data-testid="trust-plaintext">{plaintextSentence(page.plaintext)}</li>
+                )}
               </ul>
               <div className="flex flex-wrap items-center gap-4 border-t border-border/60 pt-2.5 text-[12.5px]">
                 <Link href="/ops" className="text-muted hover:text-fg hover:underline">

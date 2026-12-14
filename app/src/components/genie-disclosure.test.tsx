@@ -87,7 +87,7 @@ describe("GG2: Sources panel result profile and coverage rows", () => {
     ],
   };
 
-  it("surfaces structured result profile metadata and coverage rows inside the expandable Sources panel without cluttering the main answer", async () => {
+  it("keeps the result profile out of the answer and says the rows kept of those read beside the read", async () => {
     const turn: Turn = { id: "t-gg2", question: answerWithProfile.question, phase: "done", streamed: "", answer: answerWithProfile };
     render(<AnswerCard turn={turn} />);
 
@@ -96,28 +96,14 @@ describe("GG2: Sources panel result profile and coverage rows", () => {
     expect(answerText).toHaveTextContent("Packaging spend totaled 90,000 CAD through Nov 20.");
     expect(answerText).not.toHaveTextContent("Rows read");
 
-    // Expand Sources panel
-    const sources = screen.getByTestId("simple-sources");
-    expect(sources).not.toHaveAttribute("open");
-    await userEvent.click(screen.getByText("Sources (240 records)"));
-    expect(sources).toHaveAttribute("open");
-
-    // Structured result profile strip inside Sources
-    const profile = screen.getByTestId("source-profile");
-    expect(profile).toHaveTextContent("240 rows read (showing 2)");
-    expect(profile).toHaveTextContent("2026-01-10 to 2026-11-20");
-    expect(profile).toHaveTextContent("Purchase orders");
+    // what was not on record stays in the answer, in its own words
+    expect(screen.getByTestId("simple-gaps")).toHaveTextContent("Freight surcharges: carrier invoices.");
+    // the read in How I got this: its rows, and that 2 of the 240 read are kept to show
+    await userEvent.click(screen.getByTestId("answer-how-open"));
+    expect(screen.getByTestId("how-custody")).toHaveTextContent("purchase orders");
+    await userEvent.click(screen.getByRole("button", { name: "See the rows" }));
     expect(screen.getByTestId("source-coverage-note")).toHaveTextContent("Showing 2 of 240 rows.");
-
-    // Coverage rows and missing coverage note inside Sources
-    const coverage = screen.getByTestId("sources-coverage");
-    expect(coverage).toHaveTextContent("Purchase orders");
-    expect(coverage).toHaveTextContent("240 found");
-    expect(coverage).not.toHaveTextContent("read, 240");
-    expect(screen.getByTestId("sources-coverage-gaps")).toHaveTextContent(
-      "Not captured: freight surcharges (expected in carrier invoices).",
-    );
-    expect(sources.textContent).not.toContain("\u2014");
+    expect(screen.getByTestId("answer-read-view").textContent).not.toContain("\u2014");
   });
 });
 
@@ -139,7 +125,7 @@ describe("Genie 2026 completeness: verified measures, how calculated, Chart/Tabl
     },
   };
 
-  it("shows Verified measure badge, How this was calculated steps, Inspect SQL, AttachmentNotes, and clickable follow-up chips on SimpleAnswer", async () => {
+  it("shows the attachment note, the definition and plain steps in How I got this, and the follow-ups in More", async () => {
     const onAsk = vi.fn();
     const ans: Answer = {
       answer_id: "a-genie",
@@ -170,22 +156,20 @@ describe("Genie 2026 completeness: verified measures, how calculated, Chart/Tabl
     const turn: Turn = { id: "t-genie", question: ans.question, phase: "done", streamed: "", answer: ans };
     render(<AnswerCard turn={turn} onAsk={onAsk} />);
 
-    // one quiet line names the agreed definition; what it counts opens on a click
-    expect(screen.getByTestId("simple-definitions")).toHaveTextContent("Uses Finance's agreed definition of Revenue");
-    expect(screen.getByTestId("simple-definitions")).not.toHaveTextContent("v2a3b4c5d");
     // Attachment status shown on SimpleAnswer
     expect(screen.getByTestId("attachment-notes")).toHaveTextContent("Read from your attachment: targets.csv.");
-    // Plain-language How this was calculated + Inspect SQL
-    const verify = screen.getByTestId("simple-verification");
-    expect(verify).toHaveTextContent("How this was calculated");
-    await userEvent.click(verify.querySelector("summary")!);
-    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Used Finance's agreed definition of Revenue.");
-    expect(screen.getByTestId("how-calculated-steps")).toHaveTextContent("Read sales invoices where status is posted (2 rows).");
-    expect(screen.getByTestId("how-calculated-steps")).not.toHaveTextContent("'posted'");
-    expect(screen.getByTestId("how-calculated-sql")).toHaveTextContent("SELECT month, revenue FROM sales_invoices WHERE status = 'posted'");
-    // Contextual follow-up chips submit cleanly
-    const followUps = screen.getByTestId("simple-follow-ups");
-    expect(followUps.textContent).not.toContain("\u2014");
+    // How I got this: the agreed definition and each read in plain words, never the statement
+    await userEvent.click(screen.getByTestId("answer-how-open"));
+    expect(screen.getByTestId("how-definitions")).toHaveTextContent("Uses Finance's agreed definition of Revenue");
+    expect(screen.getByTestId("how-definitions")).not.toHaveTextContent("v2a3b4c5d");
+    const custody = screen.getByTestId("how-custody");
+    expect(custody).toHaveTextContent("Used Finance's agreed definition of Revenue.");
+    expect(custody).toHaveTextContent("Read sales invoices where status is posted (2 rows).");
+    expect(custody).not.toHaveTextContent("'posted'");
+    expect(document.body).not.toHaveTextContent("SELECT month");
+    await userEvent.keyboard("{Escape}");
+    // the follow-ups are in More, each asking at once
+    await userEvent.click(screen.getByTestId("answer-more-actions"));
     await userEvent.click(screen.getByRole("button", { name: "Break down Revenue by customer" }));
     expect(onAsk).toHaveBeenCalledWith("Break down Revenue by customer");
   });

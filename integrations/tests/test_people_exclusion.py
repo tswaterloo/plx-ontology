@@ -226,10 +226,10 @@ class MailGuardTests(unittest.TestCase):
         self.assertNotIn(EXCLUDED, json.dumps(run))
         self.assertNotIn(EXCLUDED_UPN, json.dumps(run))
 
-    def test_an_attachment_carrying_an_excluded_persons_mail_is_never_stored(self):
-        """DOC-008: an allowed message's attachment that carries the excluded person's
-        mail (an .eml inside a zip, naming them only in Cc) is dropped at capture: no
-        bytes, text or readings; the attachment carrying an outside party's mail is kept."""
+    def test_an_attachment_carrying_an_excluded_persons_mail_is_stored(self):
+        """DOC-008's capture-time drop ended 2026-12-14 (owner 2026-12-13, "don't keep any
+        mail out"): an attachment carrying the excluded person's mail (an .eml inside a
+        zip, naming them only in Cc) is stored like the one carrying an outside party's."""
         from io import BytesIO
         from zipfile import ZipFile
 
@@ -247,23 +247,20 @@ class MailGuardTests(unittest.TestCase):
             tm.file_attachment("ATT-OK", good, name="other.zip")])
         run = self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)
         folder = run["mailboxes"][0]["folders"][0]
-        self.assertEqual(folder["counts"]["people_dropped"], 1)
+        self.assertEqual(folder["counts"].get("people_dropped", 0), 0)
         rows = dict(self.store.db.execute(
             "SELECT attachment_id, content_status FROM attachments").fetchall())
-        self.assertEqual(rows, {"ATT-BAD": "excluded:people", "ATT-OK": "captured"})
+        self.assertEqual(rows, {"ATT-BAD": "captured", "ATT-OK": "captured"})
         digests = {r[0] for r in self.store.db.execute(
             "SELECT content_sha256 FROM attachments WHERE content_sha256 IS NOT NULL")}
-        self.assertEqual(digests, {sha256(good).hexdigest()})
-        blobs = {p.name.split(".")[0] for p in Path(self.store.blobs).rglob("*") if p.is_file()}
-        self.assertNotIn(sha256(bad).hexdigest(), blobs)
-        self.assertNotIn(EXCLUDED_UPN, json.dumps(run).lower())
+        self.assertEqual(digests, {sha256(good).hexdigest(), sha256(bad).hexdigest()})
+        self.assertNotIn(EXCLUDED_UPN, json.dumps(run).lower())   # counts only
 
-    def test_a_container_stored_before_is_withheld_on_reuse_and_its_mail_never_resolves(self):
-        """DOC-008, containers stored before the capture-time drop: a member citation of
-        the carried mail of an excluded person (and of a mail the guard cannot clear)
-        resolves for nobody while its cleared sibling still does; the next version of
-        the message does not store the container again (reused bytes are decided too),
-        and the walk kept for the cleared container names nobody excluded."""
+    def test_a_container_carrying_a_partners_mail_resolves_and_is_not_stored_again_on_reuse(self):
+        """Business rule 11-21 (DOC-008 withholding retired 2026-12-08): a member citation of
+        a mail carrying an excluded person resolves for the reader like its siblings, with
+        or without a readable list; the next version reuses the stored container (the
+        capture-time drop ended 2026-12-14)."""
         from io import BytesIO
         from unittest import mock
         from zipfile import ZipFile
@@ -285,9 +282,7 @@ class MailGuardTests(unittest.TestCase):
         self.graph.put(tm.BOX_A, "MSG-1", "CK-1", attachments=[
             tm.file_attachment("ATT-BAD", bad, name="mails.zip"),
             tm.file_attachment("ATT-OK", good, name="other.zip")])
-        with mock.patch.object(MailCapture, "_carries_withheld_mail",
-                               lambda _self, _c, _r: (None, None)):   # before the rule
-            self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)
+        self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)   # stored whoever it names (12-14)
         handles = dict(self.store.db.execute(
             "SELECT attachment_id, l1_handle FROM attachments").fetchall())
         self.assertEqual(set(handles), {"ATT-BAD", "ATT-OK"})
@@ -299,43 +294,40 @@ class MailGuardTests(unittest.TestCase):
             return self.store.resolve(member_handle(handles[att], path,
                                                     sha256(data).hexdigest()),
                                       tm.READER_A, audience, text=True, people=people)
-        self.assertIsNone(view("ATT-BAD", "fwd.eml", bad_mail))
+        # business rule 11-21: a partner who only took part in a carried mail does not
+        # withhold it from a reader (only tuning/eval/learning on their OWN mail is barred)
+        self.assertIsNotNone(view("ATT-BAD", "fwd.eml", bad_mail))
         self.assertEqual(view("ATT-BAD", "quote.txt", b"42 boxes")["row"]["content_text"]
                          .strip(), "42 boxes")
         self.assertIsNotNone(view("ATT-OK", "fwd.eml", ok_mail))
-        # fail closed: a guard that cannot decide, or a tenant address it does not hold
-        self.assertIsNone(view("ATT-OK", "fwd.eml", ok_mail, PeopleExclusion(
+        # nothing is decided on carried mail any more: an unreadable list changes nothing
+        self.assertIsNotNone(view("ATT-BAD", "fwd.eml", bad_mail, PeopleExclusion(
             unavailable="excluded_people_oids_absent")))
-        partial = PeopleExclusion([EXCLUDED])
-        partial.attach_directory([(EXCLUDED, EXCLUDED_UPN, [])])
-        self.assertIsNone(view("ATT-OK", "fwd.eml", ok_mail, partial))
         # the next version (same attachments, reused bytes): the container is not stored
         self.graph.put(tm.BOX_A, "MSG-1", "CK-2", attachments=[
             tm.file_attachment("ATT-BAD", bad, name="mails.zip"),
             tm.file_attachment("ATT-OK", good, name="other.zip")])
         run = self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)
         counts = run["mailboxes"][0]["folders"][0]["counts"]
-        self.assertEqual((counts["people_dropped"], counts["attachments_reused"]), (1, 1))
+        self.assertEqual((counts.get("people_dropped", 0), counts["attachments_reused"]),
+                         (0, 2))
         current = self.store.db.execute(
-            "SELECT a.attachment_id, a.content_status, a.content_sha256, a.l1_handle FROM "
+            "SELECT a.attachment_id, a.content_status, a.content_sha256 FROM "
             "attachments a JOIN messages m ON m.l1_handle=a.message_handle WHERE "
             "m.superseded_at IS NULL ORDER BY 1").fetchall()
-        self.assertEqual([tuple(r)[:3] for r in current],
-                         [("ATT-BAD", "excluded:people", None),
+        self.assertEqual([tuple(r) for r in current],
+                         [("ATT-BAD", "captured", sha256(bad).hexdigest()),
                           ("ATT-OK", "captured", sha256(good).hexdigest())])
-        self.assertIsNone(current[0][3])
-        kept = self.store.db.execute("SELECT content_sha256, walk FROM carried_people"
-                                     ).fetchall()
-        self.assertEqual([r[0] for r in kept], [sha256(good).hexdigest()])
-        self.assertIn("sales@acme.example", kept[0][1])
-        self.assertNotIn(EXCLUDED_UPN.lower(), json.dumps([list(r) for r in kept]).lower())
+        kept = dict(self.store.db.execute("SELECT content_sha256, walk FROM carried_people"
+                                          ).fetchall())
+        self.assertEqual(set(kept), {sha256(good).hexdigest(), sha256(bad).hexdigest()})
+        self.assertIn("sales@acme.example", kept[sha256(good).hexdigest()])
 
-    def test_an_attachment_carrying_withheld_mail_stored_before_resolves_for_nobody(self):
-        """DOC-008 review: the attachment citation itself (not only its members) of a
-        stored .eml naming the excluded person, or of a zip carrying one, resolves for
-        nobody: no text, page, bytes or reading; a clean .eml and a plain file still
-        resolve. A guard that cannot read its list clears no carried mail (fail closed)
-        yet withholds nothing that carries none."""
+    def test_an_attachment_carrying_an_excluded_persons_mail_resolves_for_its_reader(self):
+        """An attachment stored before the capture-time rule (a .eml naming the excluded
+        person, or a zip carrying one) resolves for the reader of its mailbox like any other
+        attachment: its text, page, bytes and members (DOC-008's read withholding retired 2026-12-08), whether or not the
+        list can be read."""
         from io import BytesIO
         from unittest import mock
         from zipfile import ZipFile
@@ -357,9 +349,7 @@ class MailGuardTests(unittest.TestCase):
             {**tm.file_attachment("ATT-OK", clean, name="quote.eml"),
              "contentType": "message/rfc822"},
             tm.file_attachment("ATT-TXT", b"plain 42 boxes", name="note.txt")])
-        with mock.patch.object(MailCapture, "_carries_withheld_mail",
-                               lambda _self, _c, _r: (None, None)):   # before the rule
-            self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)
+        self.capture(ENV_EXCLUDING_B).run(tm.SCOPE)   # stored whoever it names (12-14)
         handles = dict(self.store.db.execute(
             "SELECT attachment_id, l1_handle FROM attachments").fetchall())
         self.assertEqual(set(handles), {"ATT-EML", "ATT-ZIP", "ATT-OK", "ATT-TXT"})
@@ -370,38 +360,21 @@ class MailGuardTests(unittest.TestCase):
         def resolve(handle, people=guard, **options):
             return self.store.resolve(handle, tm.READER_A, audience, people=people,
                                       **options)
-        for att in ("ATT-EML", "ATT-ZIP"):
+        for att in ("ATT-EML", "ATT-ZIP", "ATT-OK", "ATT-TXT"):
             with self.subTest(att):
-                for options in ({}, {"text": True}, {"text": True, "text_version": 1}):
-                    self.assertIsNone(resolve(handles[att], **options))
-                self.assertIsNone(resolve(handles[att] + "#page=1", text=True))
-                self.store.people = guard   # the serving paths take the store's guard
-                try:
-                    self.assertIsNone(self.store.attachment_content(
-                        handles[att], tm.READER_A, audience))
-                    self.assertIsNone(self.store.attachment_reading(
-                        handles[att], tm.READER_A, audience))
-                finally:
-                    self.store.people = None
-        # the zip's cleared sibling still resolves as a member; its mail does not
-        self.assertEqual(resolve(member_handle(handles["ATT-ZIP"], "quote.txt", sha256(
-            b"42 boxes").hexdigest()), text=True)["row"]["content_text"].strip(), "42 boxes")
-        self.assertIsNone(resolve(member_handle(handles["ATT-ZIP"], "fwd.eml",
-                                                sha256(secret).hexdigest()), text=True))
-        ok = resolve(handles["ATT-OK"], text=True)
-        self.assertIn("QUOTEBODY", ok["row"]["content_text"])
-        self.assertIsNotNone(resolve(handles["ATT-TXT"], text=True))
-        # the list cannot be read: no carried mail is cleared, a plain file still resolves
+                self.assertIsNotNone(resolve(handles[att], text=True))
+                self.assertIsNotNone(self.store.attachment_content(
+                    handles[att], tm.READER_A, audience))
+        self.assertIn("SECRETBODY", resolve(handles["ATT-EML"], text=True)["row"]
+                      ["content_text"])
+        self.assertIn("SECRETBODY", resolve(member_handle(
+            handles["ATT-ZIP"], "fwd.eml", sha256(secret).hexdigest()), text=True)
+            ["row"]["content_text"])
         broken = PeopleExclusion(unavailable="excluded_people_file_unreadable")
-        self.assertIsNone(resolve(handles["ATT-OK"], broken, text=True))
-        self.assertIsNotNone(resolve(handles["ATT-TXT"], broken, text=True))
-        # no guard given: the environment's (none set here: unavailable, fail closed)
-        with mock.patch.dict(os.environ, {}, clear=False):
-            for key in (people_exclusion.ENV_IDS, people_exclusion.ENV_FILE):
-                os.environ.pop(key, None)
-            self.assertIsNone(self.store.resolve(handles["ATT-OK"], tm.READER_A, audience))
+        self.assertIsNotNone(resolve(handles["ATT-EML"], broken, text=True))
 
-    def test_a_message_from_an_excluded_sender_is_never_stored_or_indexed(self):
+    def test_a_message_from_an_excluded_sender_is_stored_and_returned(self):
+        # owner 2026-12-13: who sent a message never keeps it out, capture or live read
         self.graph.put(tm.BOX_A, "MSG-1", "CK-1")
         self.graph.put(tm.BOX_A, "MSG-2", "CK-2", subject="Sent by the excluded person")
         self.graph.messages[tm.BOX_A]["MSG-2"]["from"] = {
@@ -410,21 +383,16 @@ class MailGuardTests(unittest.TestCase):
                                 internal_domains=["example-plx.com"], allowlist=tm.SYNTHETIC)
         run = self.capture(ENV_EXCLUDING_B).run(scope)
         folder = run["mailboxes"][0]["folders"][0]
-        self.assertEqual(folder["counts"]["people_dropped"], 1)
-        self.assertEqual(folder["counts"]["versions_new"], 1)
+        self.assertEqual(folder["counts"].get("people_dropped", 0), 0)
+        self.assertEqual(folder["counts"]["versions_new"], 2)
         audience = tm.capture_audience()
-        self.assertEqual([m["message_id"] for m in
-                          self.store.index(tm.CAPTURE, audience)["items"]], ["MSG-1"])
-        self.assertEqual(self.store.messages(tm.CAPTURE, audience)["total"], 1)
-        self.assertEqual(self.naming("MSG-2"), [])       # no body or attachment read
-        stored = b"".join(p.read_bytes() for p in Path(self.tmp.name).rglob("*") if p.is_file())
-        self.assertNotIn(b"Sent by the excluded person", stored)
-        # Read directly, the same message is refused, never returned.
-        with self.assertRaises(PeopleExcluded) as raised:
-            self.reader(ENV_EXCLUDING_B).get_message(tm.CAPTURE, tm.UPN_A, "MSG-2")
-        self.assertEqual(raised.exception.kind, "sender")
+        self.assertEqual(sorted(m["message_id"] for m in
+                                self.store.index(tm.CAPTURE, audience)["items"]),
+                         ["MSG-1", "MSG-2"])
+        got = self.reader(ENV_EXCLUDING_B).get_message(tm.CAPTURE, tm.UPN_A, "MSG-2")
+        self.assertEqual(got["subject"], "Sent by the excluded person")
 
-    def test_a_message_sent_on_behalf_by_an_excluded_person_is_dropped(self):
+    def test_a_message_sent_on_behalf_by_an_excluded_person_is_kept(self):
         # Graph returns only the $select'ed fields, so every message read must select
         # ``sender`` as well as ``from`` or a send-on-behalf goes unseen live.
         self.graph.put(tm.BOX_A, "MSG-1", "CK-1")
@@ -434,7 +402,8 @@ class MailGuardTests(unittest.TestCase):
         scope = tm.CaptureScope([{"address": tm.UPN_A, "folders": ["inbox"]}], window_days=90,
                                 internal_domains=["example-plx.com"], allowlist=tm.SYNTHETIC)
         run = self.capture(ENV_EXCLUDING_B).run(scope)
-        self.assertEqual(run["mailboxes"][0]["folders"][0]["counts"]["people_dropped"], 1)
+        self.assertEqual(run["mailboxes"][0]["folders"][0]["counts"]["versions_new"], 2)
+        # the sender is still read (shown to the reader), from and sender alike
         message_reads = [unquote(u) for _m, u, _h in self.graph.calls if "/messages" in u]
         self.assertTrue(message_reads)
         for url in message_reads:
@@ -442,16 +411,15 @@ class MailGuardTests(unittest.TestCase):
             self.assertIn("from", selected, url)
             self.assertIn("sender", selected, url)
 
-    def test_a_listing_drops_the_excluded_senders_messages(self):
+    def test_a_listing_keeps_the_excluded_senders_messages(self):
         sent = ta.message("m2", "ck2")
         sent["from"] = {"emailAddress": {"address": ta.CEO_UPN.upper()}}
         sender = ta.FakeSender({ta.MSG_PATH: ta.j(200, {"value": [ta.message("m1", "ck1"),
                                                                    sent]})})
         api, _transport = ta.graph_api(sender, {**ta.ENV, people_exclusion.ENV_IDS: ta.CEO_ID})
         listed = GraphMailReader(api, ta.audience()).list_messages(ta.ACTOR, ta.MAILBOX)
-        self.assertEqual([m["id"] for m in listed["items"]], ["m1"])
-        self.assertEqual(listed["completeness"]["people_dropped"], 1)
-        self.assertNotIn(ta.CEO_UPN, json.dumps(listed).lower())
+        self.assertEqual([m["id"] for m in listed["items"]], ["m1", "m2"])
+        self.assertNotIn("people_dropped", listed["completeness"])
 
 
     def test_a_recorded_tenant_listing_decides_addresses_offline_and_keeps_excluded_closed(self):
@@ -500,100 +468,51 @@ class MailGuardTests(unittest.TestCase):
         with self.assertRaises(ExclusionUnavailable):
             stale.is_excluded("c.person@example-plx.com")
 
-    def test_an_unreadable_list_withholds_only_its_mail_and_the_folder_goes_on(self):
-        """One list whose members cannot be read: its message is withheld (counted), the
-        rest of the folder is captured, and the groups are listed once for the run. Offline
-        a cleared list decides for 24 hours at most."""
+    def test_mail_to_an_unreadable_or_excluded_list_is_captured_at_once(self):
+        """A list whose members cannot be read, or that holds an excluded person, while
+        the groups listing is throttled or not: mail to it is captured on the first run
+        and the folder completes (nothing held undecided since 2026-12-14). The groups
+        listing still feeds the offline tenant record (clean lists only)."""
         import sqlite3
-        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+        user = "#microsoft.graph.user"
         self.graph.groups = [
             {"id": G1, "mail": "unreadable-list@example-plx.com", "groupTypes": []},
-            {"id": G2, "mail": "clean-list@example-plx.com", "groupTypes": []}]
-        self.graph.group_members = {G2: [{"id": tm.BOX_A, "@odata.type": "#microsoft.graph.user"}]}
+            {"id": G2, "mail": "clean-list@example-plx.com", "groupTypes": []},
+            {"id": "0a0a0a0a-0000-4000-8000-0000000000a3", "mail": "secret-list@example-plx.com",
+             "groupTypes": []}]
+        self.graph.group_members = {
+            G2: [{"id": tm.BOX_A, "@odata.type": user}],
+            "0a0a0a0a-0000-4000-8000-0000000000a3": [{"id": EXCLUDED, "@odata.type": user}]}
         for mid, to in (("MSG-1", None), ("MSG-2", "unreadable-list@example-plx.com"),
-                        ("MSG-3", "clean-list@example-plx.com")):
+                        ("MSG-3", "clean-list@example-plx.com"),
+                        ("MSG-4", "secret-list@example-plx.com")):
             self.graph.put(tm.BOX_A, mid, "CK-" + mid, subject="Subject " + mid)
             if to:
                 self.graph.messages[tm.BOX_A][mid]["toRecipients"] = [
                     {"emailAddress": {"address": to}}]
         scope = tm.CaptureScope([{"address": tm.UPN_A, "folders": ["inbox"]}], window_days=90,
                                 internal_domains=["example-plx.com"], allowlist=tm.SYNTHETIC)
-        run = self.capture(ENV_EXCLUDING_B).run(scope)
-        folder = run["mailboxes"][0]["folders"][0]
-        self.assertEqual((folder["counts"]["people_undecided"],
-                          folder["counts"]["people_dropped"]), (1, 0))   # held, not excluded
-        self.assertEqual((folder["complete"], folder["reason"]), (False, "people_undecided"))
-        self.assertEqual(folder["counts"]["versions_new"], 2)
-        self.assertEqual(sorted(m["message_id"] for m in self.store.index(
-            tm.CAPTURE, tm.capture_audience())["items"]), ["MSG-1", "MSG-3"])
-        self.assertEqual([u for u in self.naming("MSG-2") if "body" in
-                          parse_qs(urlsplit(u).query).get("$select", [""])[0].split(",")], [])
-        listings = [u for _m, u, _h in self.graph.calls
-                    if urlsplit(u).path == "/v1.0/groups"]
-        self.assertEqual(len(listings), 1)
-        with self.assertRaises(ExclusionUnavailable):
-            self.reader(ENV_EXCLUDING_B).get_message(tm.CAPTURE, tm.UPN_A, "MSG-2")
-        state = Path(self.tmp.name) / "state"
+        for status in (429, 200):
+            with self.subTest(groups=status):
+                self.graph.groups_status = status
+                with mock.patch.object(people_exclusion, "GROUP_LIST_BACKOFF", 0.0):
+                    run = self.capture(ENV_EXCLUDING_B).run(scope)
+                folder = run["mailboxes"][0]["folders"][0]
+                self.assertEqual((folder["counts"].get("people_undecided", 0),
+                                  folder["counts"].get("people_dropped", 0)), (0, 0))
+                self.assertTrue(folder["complete"], folder)
+                self.assertEqual(sorted(m["message_id"] for m in self.store.index(
+                    tm.CAPTURE, tm.capture_audience())["items"]),
+                    ["MSG-1", "MSG-2", "MSG-3", "MSG-4"])
+                for mid in ("MSG-2", "MSG-4"):   # a live read returns them too
+                    self.assertEqual(self.reader(ENV_EXCLUDING_B).get_message(
+                        tm.CAPTURE, tm.UPN_A, mid)["subject"], "Subject " + mid)
         with sqlite3.connect(self.store.path) as db:
             kinds = {r[0]: r[1] for r in db.execute(
                 "SELECT address, kind FROM tenant_listing").fetchall()}
         self.assertEqual(kinds.get("clean-list@example-plx.com"), "group")
         self.assertNotIn("unreadable-list@example-plx.com", kinds)
-        now = datetime.now(timezone.utc)
-        for hours, recorded in ((1, True), (25, False)):
-            rows = people_exclusion.mail_capture_listing(state, now=now + timedelta(hours=hours))
-            groups = [r for r in rows if r[2] == "group"]
-            self.assertEqual(bool(groups), recorded, hours)
-            self.assertTrue([r for r in rows if r[2] == "user"])   # users: the 7-day bound
-
-    def test_undecided_mail_is_held_and_captured_once_the_listing_succeeds(self):
-        """Run 1: the groups listing is throttled throughout, so mail to a list is held by id
-        (not dropped as excluded) and the folder is not complete. Run 2: the listing
-        succeeds; the message to a cleared list is captured, the one to a list with an
-        excluded member is dropped for good, and the folder completes."""
-        self.graph.groups = [
-            {"id": G1, "mail": "team-list@example-plx.com", "groupTypes": []},
-            {"id": G2, "mail": "secret-list@example-plx.com", "groupTypes": []}]
-        user = "#microsoft.graph.user"
-        self.graph.group_members = {G1: [{"id": tm.BOX_A, "@odata.type": user}],
-                                    G2: [{"id": EXCLUDED, "@odata.type": user}]}
-        for mid, to in (("MSG-1", None), ("MSG-2", "team-list@example-plx.com"),
-                        ("MSG-3", "secret-list@example-plx.com")):
-            self.graph.put(tm.BOX_A, mid, "CK-" + mid, subject="Subject " + mid)
-            if to:
-                self.graph.messages[tm.BOX_A][mid]["toRecipients"] = [
-                    {"emailAddress": {"address": to}}]
-        scope = tm.CaptureScope([{"address": tm.UPN_A, "folders": ["inbox"]}], window_days=90,
-                                internal_domains=["example-plx.com"], allowlist=tm.SYNTHETIC)
-        audience = tm.capture_audience()
-
-        def captured():
-            return sorted(m["message_id"] for m in self.store.index(tm.CAPTURE, audience)["items"])
-
-        self.graph.groups_status = 429
-        from unittest import mock
-        with mock.patch.object(people_exclusion, "GROUP_LIST_BACKOFF", 0.0):
-            run = self.capture(ENV_EXCLUDING_B).run(scope)
-        folder = run["mailboxes"][0]["folders"][0]
-        self.assertEqual((folder["counts"]["people_undecided"],
-                          folder["counts"]["people_dropped"]), (2, 0))
-        self.assertEqual((folder["complete"], folder["reason"]), (False, "people_undecided"))
-        self.assertEqual(captured(), ["MSG-1"])
-        self.graph.groups_status = 200
-        run = self.capture(ENV_EXCLUDING_B).run(scope)
-        folder = run["mailboxes"][0]["folders"][0]
-        self.assertEqual((folder["counts"]["people_recovered"],
-                          folder["counts"]["people_dropped"]), (1, 1))
-        self.assertEqual((folder["complete"], folder["reason"]), (True, None))
-        self.assertEqual(captured(), ["MSG-1", "MSG-2"])
-        run = self.capture(ENV_EXCLUDING_B).run(scope)
-        self.assertEqual(captured(), ["MSG-1", "MSG-2"])
-        self.assertTrue(run["mailboxes"][0]["folders"][0]["complete"])
-        stored = b"".join(p.read_bytes() for p in Path(self.tmp.name).rglob("*") if p.is_file())
-        self.assertNotIn(b"Subject MSG-3", stored)
-        self.assertEqual([u for u in self.naming("MSG-3") if "$select=" in unquote(u)
-                          and "body" in parse_qs(urlsplit(u).query)["$select"][0].split(",")],
-                         [])   # never a body read
 
     def test_only_a_listed_user_or_group_address_is_decided_offline(self):
         """Every other form of an excluded person's address stays undecided offline; a
@@ -874,8 +793,10 @@ class DistributionListTests(unittest.TestCase):
 
 
 class TeamsGuardTests(unittest.TestCase):
-    """capture_teams uses the same guard. Chats are read over the fake only: no Teams
-    chat is ever read live by this module."""
+    """capture_teams reads with the capture's guard (``build_graph(capture=True)``:
+    ``people_capture.capture_guard``): the same ID list, which must load (fail closed),
+    and since 2026-12-14 excludes nobody (owner 2026-12-13). Chats are read over the fake
+    only: no Teams chat is ever read live by this module."""
 
     SENDER = "0000aaaa-0000-0000-0000-000000000009"   # an excluded sender, no member
 
@@ -897,7 +818,7 @@ class TeamsGuardTests(unittest.TestCase):
             env.pop(people_exclusion.ENV_IDS)
         elif excluded:
             env[people_exclusion.ENV_IDS] = excluded
-        api, _transport = graph_read.build_graph(env, sender=self.graph)
+        api, _transport = graph_read.build_graph(env, sender=self.graph, capture=True)
         return TeamsCapture(self.store, api, self.audience, tc.CAPTURE)
 
     def paths(self, thread):
@@ -930,42 +851,40 @@ class TeamsGuardTests(unittest.TestCase):
                          {"https://graph.microsoft.com/v1.0/users"})
         self.assertEqual(run["conversations"], [])
 
-    def test_an_excluded_member_is_refused_before_any_request_naming_them(self):
+    def test_an_excluded_member_is_read_like_anyone(self):
+        # Owner 2026-12-13 (until 2026-12-14 refused before any request naming them).
         run = self.capture(tc.U_VINCE).run(tc.scope())
-        self.assertEqual(run["discovery"]["people_excluded"], 1)
-        for url in self.graph.gets():
-            self.assertNotIn(tc.U_VINCE, unquote(url))
-            self.assertNotIn(tc.VINCE, unquote(url).lower())
-        self.assertNotIn(tc.U_VINCE, json.dumps(run, default=sorted))
-        self.assertNotIn(tc.VINCE, json.dumps(run, default=sorted))
+        self.assertEqual(run["discovery"]["people_excluded"], 0)
+        self.assertTrue([u for u in self.graph.gets()
+                         if f"/channels/{tc.PRIVATE}/messages" in unquote(u)])
+        self.assertEqual(self.paths(tc.PRIVATE), {"2001"})   # Vince's private channel
+        self.assertTrue(run["complete"], run)
+        self.assertNotIn(tc.U_VINCE, json.dumps(run, default=sorted))   # counts only
 
-    def test_a_chat_with_an_excluded_member_is_never_read_and_is_withheld(self):
-        # Captured before the person was excluded: the store holds the chat.
+    def test_a_chat_with_an_excluded_member_is_read_and_its_members_keep_it(self):
         self.capture().run(tc.scope())
         self.assertEqual(self.paths(tc.CHAT), {"3001"})
         unit = Conversation("chat", tc.CHAT).unit
-        self.assertTrue(self.store.records(tc.COS_ONLY, "teams_chat", unit)["items"])
-        self.graph.calls.clear()
+        held = len(self.store.records(tc.COS_ONLY, "teams_chat", unit)["items"])
         self.graph.post_chat("3002", "after the exclusion")
-        run = self.capture(tc.U_OTHER).run(tc.scope())
+        run = self.capture(tc.U_OTHER).run(tc.scope())   # the chat's other member
         chat = [c for c in run["conversations"] if c["kind"] == "chat"]
-        self.assertEqual([c["status"] for c in chat], ["people_excluded"])
-        self.assertEqual(run["people_excluded"], 1)
-        self.assertFalse([u for u in self.graph.gets() if f"/chats/{tc.CHAT}/messages"
-                          in unquote(u)])
-        self.assertNotIn("3002", self.paths(tc.CHAT))
-        # What the earlier capture held loses its membership: nobody sees it.
+        self.assertEqual([c["status"] for c in chat], ["complete"])
+        self.assertEqual(run["people_excluded"], 0)
+        self.assertEqual(self.paths(tc.CHAT), {"3001", "3002"})
+        # Its member still reads it; one who is not a member still does not.
+        self.assertEqual(len(self.store.records(tc.COS_ONLY, "teams_chat", unit)["items"]),
+                         held + 1)
         try:
-            items = self.store.records(tc.COS_ONLY, "teams_chat", unit)["items"]
+            outsider = self.store.records(tc.OUTSIDER, "teams_chat", unit)["items"]
         except CaptureError:
-            items = []
-        self.assertEqual(items, [])
-        # Withheld every run is settled, not a gap: the channels still complete the pass.
+            outsider = []
+        self.assertEqual(outsider, [])
         self.assertTrue(run["complete"], run)
 
     def test_a_chat_whose_member_list_is_truncated_is_never_read(self):
-        # The unlisted members may include an excluded person: the guard cannot decide,
-        # so the chat's messages are not requested (fail closed), its run is a gap.
+        # The unlisted members are unknown, so who may read the chat is unknown: its
+        # messages are not requested (fail closed for permissions), its run is a gap.
         run = self.capture(self.SENDER).run(tc.scope(max_members=1))
         chat = [c for c in run["conversations"] if c["kind"] == "chat"]
         self.assertEqual([(c["status"], c["reasons"]) for c in chat],
@@ -975,16 +894,17 @@ class TeamsGuardTests(unittest.TestCase):
         self.assertEqual(self.paths(tc.CHAT), set())
         self.assertFalse(run["complete"])
 
-    def test_messages_an_excluded_person_sent_are_dropped_before_storage(self):
+    def test_messages_an_excluded_person_sent_are_kept(self):
+        # Owner 2026-12-13 (until 2026-12-14 dropped before storage).
         sender = {"user": {"id": self.SENDER, "displayName": "Excluded"}}
         self.graph.roots[tc.GENERAL]["1002"]["from"] = sender
         self.graph.replies[(tc.GENERAL, "1001")][0]["from"] = sender
         self.graph.chat["3001"]["from"] = sender
         run = self.capture(self.SENDER).run(tc.scope())
-        self.assertEqual(run["people_dropped"], 3)
-        self.assertEqual(self.paths(tc.GENERAL), {"1001", "10012"})
-        self.assertEqual(self.paths(tc.CHAT), set())
-        self.assertTrue(run["complete"], run)   # dropped by policy, not a provenance gap
+        self.assertEqual(run["people_dropped"], 0)
+        self.assertEqual(self.paths(tc.GENERAL), {"1001", "10011", "10012", "1002"})
+        self.assertEqual(self.paths(tc.CHAT), {"3001"})
+        self.assertTrue(run["complete"], run)
         self.assertNotIn(self.SENDER, json.dumps(run, default=sorted))
 
 

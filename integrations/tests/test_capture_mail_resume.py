@@ -305,7 +305,13 @@ class ColdStoreTests(CliCase):
         return verdict(self.spec(), 0 if report["ok"] else 1, json.loads(json.dumps(report)))
 
     def test_budget_cut_on_new_store_is_blocked_later_ask(self):
-        report = self.invoke(ticks=iter(range(1000)), budget_seconds=3)
+        # Spend the budget on the first delta read. Counting clock probes
+        # instead can expire it during mailbox setup, before any page arrives.
+        def ticks():
+            while True:
+                yield 3 if self.graph.delta_calls() else 0
+
+        report = self.invoke(ticks=ticks(), budget_seconds=3)
         self.assertFalse(report["storage"]["carried"])
         self.assertFalse(report["ok"])
         self.assertEqual(report["runs"][0]["mailboxes"][0]["folders"][0]["reason"],
@@ -318,7 +324,9 @@ class ColdStoreTests(CliCase):
         self.assertEqual([p["cause"] for p in lv.blocked_parts(report)], ["later_ask"])
         # Progress is shown: what the cut run brought in and what is left.
         self.assertEqual(report["summary"]["bound_total"], 1)
-        self.assertGreater(report["summary"]["messages_current"], 0)
+        self.assertEqual(len(self.graph.delta_calls()), 1)
+        self.assertEqual(report["summary"]["messages_current"], 2)
+        self.assertEqual(report["runs"][0]["mailboxes"][0]["folders"][0]["cursor"], "next_url")
         # A leak under the blocked verdict still fails.
         leaked = {**report, "leak_check": {**report["leak_check"], "withheld_actor_rows": 1}}
         self.assertEqual(self.judged(leaked)[0], "fail")

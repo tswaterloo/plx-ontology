@@ -4,9 +4,11 @@ The capture widens from the teams a
 member joined to every team the census enumerates and the people guard clears. Owner
 decision 2026-10-26: that set is read with no human content confirmation; a
 ``content-confirmation.json`` beside the census is neither required nor consulted.
-A team, channel or chat with an excluded member is refused before any request naming
-it, and the client's request log proves no request did; chats without
-``Chat.Read.All`` stay their own blocked part. The live-check spec
+A team, channel or chat with an excluded member is read like any other (owner
+2026-12-13; until 2026-12-14 it was refused before any request naming it); the client's
+request log still counts every GET against the guard, and for a guard that does exclude
+it catches a request that slipped through; chats without ``Chat.Read.All`` stay their
+own blocked part. The live-check spec
 ``graph.teams_all_channels`` runs its own argv here over an in-process fake Graph:
 no network, no credentials.
 """
@@ -38,26 +40,37 @@ ROOT = Path(__file__).resolve().parents[2]
 SPEC = json.loads((ROOT / lv.SPECS_DIR_NAME / "graph.teams_all_channels.json").read_text())
 SHIPPED = (capture_teams.DEFAULT_SCOPE,
            ROOT / "examples" / "teams_capture_scope.all_channels.live-check.json")
-# A team the tenant lists whose members hold the excluded person, and a one-on-one chat
-# of cos@ with that person (its id embeds both object ids).
+# A team the tenant lists whose members hold the excluded person (one standard channel,
+# one message), and a one-on-one chat of cos@ with that person (its id embeds both object
+# ids; one message the excluded person sent).
 EXCLUDED_TEAM = "7eaa0000-0000-0000-0002-0000000000e1"
+EXCLUDED_CHANNEL = "19:payroll0000@thread.tacv2"
 EXCLUDED_CHAT = f"19:{U_COS}_{EXCLUDED}@unq.gbl.spaces"
 DIRECTIVE = "5e1f0c2a9b7d"
 
 
 class AllTeamsGraph(ManyTeamsGraph):
     """The census fake (one joined team, ``extra`` teams nobody in the scope joined, each
-    with one standard channel holding one message) plus a team and a one-on-one chat of
-    the excluded person. Every request is recorded before it is answered."""
+    with one standard channel holding one message) plus, with ``excluded_team``, a team
+    nobody in the scope joined, and a one-on-one chat, of the excluded person, served like
+    any other. Every request is recorded before it is answered."""
 
-    def __init__(self, extra: int) -> None:
+    def __init__(self, extra: int, excluded_team: bool = True) -> None:
         super().__init__(extra)
-        self.team_names[EXCLUDED_TEAM] = "Payroll"
+        if excluded_team:
+            self.team_names[EXCLUDED_TEAM] = "Payroll"
+            self.extra[EXCLUDED_TEAM] = EXCLUDED_CHANNEL
+            self.activity.append({"teamId": EXCLUDED_TEAM, "details": [
+                {"reportPeriod": "30", "channelMessages": 1}]})
         for team, channel in self.extra.items():
             root = self.message(f"9{len(self.roots):04d}", SECRET_TEXT)
             del root["chatId"]
             root["channelIdentity"] = {"teamId": team, "channelId": channel}
             self.roots[channel] = {root["id"]: root}
+        said = self.message("8001", SECRET_TEXT)
+        said.update(chatId=EXCLUDED_CHAT,
+                    **{"from": {"user": {"id": EXCLUDED, "displayName": "Excluded Person"}}})
+        self.excluded_chat = [said]
 
     def __call__(self, method, url, headers, body, timeout, max_bytes):
         path = unquote(urlsplit(url).path)
@@ -72,6 +85,20 @@ class AllTeamsGraph(ManyTeamsGraph):
             self.calls.append((method, url))
             return j(200, {"value": [{"id": CHAT, "chatType": "oneOnOne"},
                                      {"id": EXCLUDED_CHAT, "chatType": "oneOnOne"}]})
+        if path.startswith(f"/v1.0/chats/{EXCLUDED_CHAT}"):
+            self.calls.append((method, url))
+            rest = path[len(f"/v1.0/chats/{EXCLUDED_CHAT}"):]
+            if rest == "":
+                return j(200, {"id": EXCLUDED_CHAT, "chatType": "oneOnOne",
+                               "tenantId": self.chat_tenant, "topic": None})
+            if rest == "/members":
+                return j(200, {"value": [
+                    {"userId": U_COS, "email": COS, "roles": [], "displayName": "Cos"},
+                    {"userId": EXCLUDED, "email": EXCLUDED_ADDRESS, "roles": [],
+                     "displayName": "Excluded Person"}]})
+            if rest == "/messages":
+                return j(200, {"value": self.excluded_chat})
+            return j(404, {"error": {"code": "NotFound"}})
         found = re.fullmatch(r"/v1\.0/teams/([0-9a-f-]{36})/channels/([^/]+)/messages"
                              r"(/delta|/\d+/replies)", path)
         if found and found[1] in self.extra and self.extra[found[1]] == found[2]:
@@ -97,8 +124,8 @@ class AllChannelsCase(unittest.TestCase):
         self.tmp.cleanup()
         self.setUp()
 
-    def fixture(self, extra: int = 3) -> AllTeamsGraph:
-        graph = AllTeamsGraph(extra)
+    def fixture(self, extra: int = 3, excluded_team: bool = True) -> AllTeamsGraph:
+        graph = AllTeamsGraph(extra, excluded_team)
         graph.post_root(GENERAL, "1001", replies=1)
         graph.post_root(PRIVATE, "2001")
         graph.post_chat("3001")
@@ -162,10 +189,12 @@ class AllFormTests(AllChannelsCase):
         self.assertEqual((report["evidence_label"], lv.blocked_parts(report)),
                          ("injected-transport", []))
         channels, chats = self.cleared()
-        # The census cleared the joined team's 2 channels and the 3 nobody joined; the
-        # excluded person's team and one-on-one chat are refused, never cleared.
-        self.assertEqual(len(channels), 5)
-        self.assertEqual(chats, {CHAT})
+        # The census cleared the joined team's 2 channels, the 3 nobody joined and the
+        # excluded person's team's one, and both chats (owner 2026-12-13: an excluded
+        # member refuses nothing).
+        self.assertEqual(len(channels), 6)
+        self.assertIn((EXCLUDED_TEAM, EXCLUDED_CHANNEL), channels)
+        self.assertEqual(chats, {CHAT, EXCLUDED_CHAT})
         self.assertEqual(self.read(graph), (channels, chats))
         content, coverage = report["content"], report["coverage"]
         self.assertEqual((content["form"], content["status"], content["confirmation"],
@@ -173,13 +202,13 @@ class AllFormTests(AllChannelsCase):
                           content["confirmed_not_cleared"], content["channels_due"],
                           content["chats_due"]),
                          ("all_census_cleared", "census_cleared", "not_required",
-                          5, 1, 0, 5, 1))
+                          6, 2, 0, 6, 2))
         self.assertFalse(confirmation_path(self.state).exists())   # code never writes it
         self.assertEqual({k: coverage[k] for k in (
             "channels_enumerated", "channels_member_joined", "wider_than_member_joined",
             "channels_captured", "chats_captured", "excluded_requested", "blocked_unnamed")},
-            {"channels_enumerated": 5, "channels_member_joined": 2,
-             "wider_than_member_joined": True, "channels_captured": 5, "chats_captured": 1,
+            {"channels_enumerated": 6, "channels_member_joined": 2,
+             "wider_than_member_joined": True, "channels_captured": 6, "chats_captured": 2,
              "excluded_requested": 0, "blocked_unnamed": 0})
         self.assertEqual(report["census"]["member_joined"],
                          {"accounts": 2, "accounts_excluded": 0, "teams": 1, "channels": 2})
@@ -191,7 +220,7 @@ class AllFormTests(AllChannelsCase):
         self.assert_nothing_named(json.dumps(recorded))
         # A tenant whose teams the members all joined is no wider: the check fails.
         self.fresh()
-        graph = self.fixture(extra=0)
+        graph = self.fixture(extra=0, excluded_team=False)
         code, report, _ = self.run_spec(graph)
         self.assertIs(report["coverage"]["wider_than_member_joined"], False)
         self.assertIn("coverage.wider_than_member_joined != expected",
@@ -200,7 +229,7 @@ class AllFormTests(AllChannelsCase):
     def test_no_confirmation_old_or_malformed_changes_what_is_read(self):
         """Absent, an old all form, or one malformed or code-written: none blocks the run
         and none widens it. Exactly the census-cleared set is read, the excluded person's
-        team and chat never are, and the file is left as it was."""
+        team and chat with it, and the file is left as it was."""
         cases = [
             ("absent", None),
             ("old_all_form", {}),
@@ -226,12 +255,8 @@ class AllFormTests(AllChannelsCase):
                                   report["content"]["confirmed_not_cleared"]),
                                  ("census_cleared", "not_required", 0))
                 channels, chats = self.cleared()
-                self.assertEqual((len(channels), chats), (5, {CHAT}))
+                self.assertEqual((len(channels), chats), (6, {CHAT, EXCLUDED_CHAT}))
                 self.assertEqual(self.read(graph), (channels, chats))
-                urls = self.urls(graph)
-                for value in (EXCLUDED, EXCLUDED_ADDRESS, EXCLUDED_CHAT.lower()):
-                    self.assertFalse([u for u in urls if value in u], value)
-                self.assertFalse([u for u in urls if EXCLUDED_TEAM in u and "/members" not in u])
                 self.assertEqual(report["coverage"]["excluded_requested"], 0)
                 self.assert_nothing_named(stdout)
                 if path is None:   # code never writes or defaults a confirmation
@@ -248,30 +273,38 @@ class AllFormTests(AllChannelsCase):
 
 
 class ExcludedPeopleTests(AllChannelsCase):
-    def test_excluded_members_never_reach_a_request_url(self):
+    def test_a_team_and_chat_with_an_excluded_member_are_read_like_any(self):
+        """Owner 2026-12-13 (until 2026-12-14 both were refused before any request naming
+        them): the excluded person's team and their one-on-one chat are named, read and
+        kept, the message they sent included; the report still names nobody."""
         graph = self.fixture()
         code, report, stdout = self.run_spec(graph)
         self.assertEqual(code, 0, report)
-        urls = self.urls(graph)
-        for value in (EXCLUDED, EXCLUDED_ADDRESS, EXCLUDED_CHAT.lower()):
-            self.assertFalse([u for u in urls if value in u], value)
-        # The team is refused on the members read that cleared it: nothing more of it.
-        self.assertEqual([u for u in urls if EXCLUDED_TEAM in u],
-                         [f"https://graph.microsoft.com/v1.0/teams/{EXCLUDED_TEAM}/members"])
+        paths = {unquote(urlsplit(u).path) for u in graph.gets()}
+        self.assertIn(f"/v1.0/teams/{EXCLUDED_TEAM}/channels/{EXCLUDED_CHANNEL}/messages/delta",
+                      paths)
+        self.assertIn(f"/v1.0/chats/{EXCLUDED_CHAT}/messages", paths)
         census = report["census"]
         self.assertEqual((census["teams_refused"]["people_excluded"],
-                          census["chats_refused"]["people_excluded"]), (1, 1))
+                          census["chats_refused"]["people_excluded"]), (0, 0))
+        self.assertEqual(report["relations"], {"channelMessages": 7, "chatMessages": 2})
         coverage = report["coverage"]
         self.assertEqual((coverage["excluded_requested"], coverage["requests_logged"]),
                          (0, report["gets_sent"]))
         self.assertEqual(coverage["requests_logged"], len(graph.gets()))
+        self.assertEqual(lv.check_expectations(SPEC, code, report), [], report)
         self.assert_nothing_named(stdout)
 
     def test_the_request_log_catches_a_guard_that_lets_an_excluded_chat_through(self):
-        # The log is not vacuous: with the chat-id check disabled, the one-on-one chat is
-        # requested (its members read refuses it after), and the run is not ok.
+        # The log is not vacuous: under a guard that does exclude (the plain people guard
+        # in place of the capture's, which excludes nobody since 2026-12-14) and with its
+        # chat-id check disabled, the one-on-one chat is requested (its members read
+        # refuses it after), and the run is not ok.
+        from integrations import people_capture
+        from integrations.people_exclusion import PeopleExclusion
         graph = self.fixture()
-        with mock.patch.object(TeamsCapture, "_id_excluded", return_value=False):
+        with mock.patch.object(people_capture, "capture_guard", PeopleExclusion.from_env), \
+                mock.patch.object(TeamsCapture, "_id_excluded", return_value=False):
             code, report, _ = self.run_spec(graph)
         self.assertTrue([u for u in self.urls(graph) if EXCLUDED_CHAT.lower() in u])
         self.assertGreaterEqual(report["coverage"]["excluded_requested"], 1)
@@ -296,7 +329,7 @@ class ChatPermissionTests(AllChannelsCase):
                                  {(part, "missing_permission", permission)})
                 coverage = report["coverage"]
                 self.assertEqual((coverage["channels_captured"], coverage["chats_captured"]),
-                                 (5, 0))
+                                 (6, 0))
                 self.assertEqual(lv.check_expectations(SPEC, code, report,
                                                        SPEC["expect_blocked"]), [], report)
                 self.assert_nothing_named(stdout)
@@ -321,18 +354,18 @@ class CardinalityTests(AllChannelsCase):
                 elapsed = time.monotonic() - started
                 self.assertEqual(lv.check_expectations(SPEC, code, report), [], report)
                 channels, _chats = self.cleared()
-                self.assertEqual(len(channels), 2 + extra)
+                self.assertEqual(len(channels), 3 + extra)   # with the excluded person's team
                 self.assertEqual(self.read(graph)[0], channels)
                 deltas = [u for u in graph.gets() if urlsplit(u).path.endswith("/delta")]
                 # One delta read per channel and run that took it: never twice in a run.
                 self.assertEqual(len(deltas), len(set(deltas)))
                 coverage = report["coverage"]
                 self.assertEqual((coverage["channels_enumerated"],
-                                  coverage["channels_captured"]), (2 + extra, 2 + extra))
+                                  coverage["channels_captured"]), (3 + extra, 3 + extra))
                 # 2 roots and 1 reply in the joined team, one root in each other channel,
-                # one chat message: no row lost or duplicated.
+                # one message in each chat: no row lost or duplicated.
                 self.assertEqual(report["relations"],
-                                 {"channelMessages": 3 + extra, "chatMessages": 1})
+                                 {"channelMessages": 4 + extra, "chatMessages": 2})
                 self.assertLess(elapsed, 60, extra)
 
 

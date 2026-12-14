@@ -24,22 +24,32 @@ from operator_api import (
 
 
 class PromptWiringAndTaskRuleTests(unittest.TestCase):
-    def test_wave26b_and_27c_views_and_joins_wired_in_system_prompt(self) -> None:
-        from operating import ontology_tools_sql as sqlt
+    def test_prompt_uses_capture_views_and_source_joins_not_cleaned_view_joins(self) -> None:
+        from operating import ontology_tools_sql as sqlt, ontology_tools_sql_catalog as catalog
+        from operating.pg import raw_sources
         with mock.patch.object(sqlt, "served_views", return_value=None):
             sp = sa.system_prompt()
         # Wave 26B views listed in the generated index
         self.assertIn("mission_control_items", sp)
         self.assertIn("sharepoint_list_items", sp)
 
-        # Wave 27C columns & joins: the generated view index and query rules
-        self.assertIn("stock.product_handle = sales_order_lines.product_handle", sp)
-        self.assertIn("stock_source", sp)
-        self.assertIn("source_item_code", sp)
-        self.assertIn("sales_invoices.order_handle = sales_orders.handle", sp)
-        self.assertIn("sales_invoices.shipment_handle = shipments.handle", sp)
+        # Ask reads the source map. The business-view joins still belong
+        # to the internal catalogue and must not be presented as raw joins.
+        self.assertIn("sage.oe_shipment_detail.shiuniq = oe_shipment_header.shiuniq", sp)
+        for schema in raw_sources.VIEW_SCHEMAS:
+            for line in raw_sources.map_lines(schema):
+                self.assertIn(line, sp)
+        for join in ("stock.product_handle = sales_order_lines.product_handle",
+                     "sales_invoices.order_handle = sales_orders.handle",
+                     "sales_invoices.shipment_handle = shipments.handle"):
+            self.assertIn(join, catalog.RULES)
+            self.assertNotIn(join, sp)
+        views = catalog._dictionary()
+        for table, column in (("stock", "stock_source"), ("sales_order_lines", "source_item_code"),
+                              ("purchase_orders", "portal_po_number")):
+            self.assertIn(column, views[table]["columns"])
+            self.assertNotIn(f"- {table}:", sp)
         self.assertNotIn("PO5148", sp)
-        self.assertIn("portal_po_number", sp)
 
     def test_macros_relaxed_to_optional_while_passive_render_and_days_work(self) -> None:
         self.assertIn(sa.REFERENCES_LINE, sa.system_prompt())
@@ -161,9 +171,6 @@ class TaskAndFormattingBugFixTests(unittest.TestCase):
 
                 def _pw_file(self, reader, file_id):
                     return self._files.get(file_id)
-
-                def _pw_withheld(self, text, guard):
-                    return None
 
             host = _Host()
             reader = SimpleNamespace(key="reader:ana")

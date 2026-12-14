@@ -84,6 +84,15 @@ _SYNTH_DEPTS: dict[str, str] = {
     "EXEC": "dept-real-exec-008",
 }
 
+# The synthetic Portal's department names (its ``app_department`` rows, with _SYNTH_DEPTS):
+# the resolver names an Entra department through this catalogue, as the host does through the
+# mirror's (``operating.portal_departments``); without one every department gets no code.
+_SYNTH_DEPT_NAMES: dict[str, str] = {
+    "QUALITY": "Quality", "PROC": "Procurement", "OPS": "Operations", "PROD": "Production",
+    "WH": "Warehouse", "SALES": "Sales & Business Development", "FIN": "Finance",
+    "EXEC": "Executive",
+}
+
 _EDITABLE_TEMPLATE_FORMATS = frozenset({"xlsx", "docx"})
 _QUOTE_TEMPLATE_KINDS = frozenset({"quote", "customer_quote", "pricing_quote"})
 
@@ -440,6 +449,10 @@ def run_suite_rbac_persona_isolation(state_dir: Optional[Path] = None) -> SuiteR
         policy = ep.EmployeePermissionPolicy.from_json(policy_doc)
         snapshot = ep.PortalAccessSnapshot(snap_path)
         exclusion = PeopleExclusion([_SYNTH_EXCLUDED_OID])
+        from operating import portal_departments
+        synth_departments = portal_departments.Catalogue.from_rows(
+            [{"id": _SYNTH_DEPTS[c], "code": c, "name": n, "is_active": True}
+             for c, n in _SYNTH_DEPT_NAMES.items()], source="synthetic:app_department")
 
         directories = {
             _SYNTH_QA_L3_OID: ep.EntraDirectoryRead(
@@ -514,6 +527,7 @@ def run_suite_rbac_persona_isolation(state_dir: Optional[Path] = None) -> SuiteR
             snapshot,
             directory=lambda p: directories[p.object_id],
             people_exclusion=exclusion,
+            departments=lambda: synth_departments,
         )
 
         # QA/QC L3 persona
@@ -593,13 +607,17 @@ def run_suite_rbac_persona_isolation(state_dir: Optional[Path] = None) -> SuiteR
             "clearance": own_ent.actor.clearance if own_ent.actor else None,
         }
 
-        # Excluded person fail-closed
+        # Excluded person: holds what their Portal membership gives (QUALITY: staff:quality);
+        # the people exclusion bars only tuning, eval and learning on their own mail (owner
+        # decisions 2026-11-21/23); never finance, never a full-read grant
         excl_ent = resolver.resolve(ep.EmployeePrincipal(_SYNTH_TENANT_OID, _SYNTH_EXCLUDED_OID))
         excl_principals = set(excl_ent.actor.principals) if excl_ent.actor else set()
-        if "staff:quality" in excl_principals:
-            failures.append("Excluded person received staff:quality")
+        if "staff:finance" in excl_principals or "FINANCE" in excl_ent.file_clearance \
+                or excl_ent.full_read is not None:
+            failures.append(f"Excluded person over-granted: {sorted(excl_principals)}")
         persona_metrics["excluded_person"] = {
-            "staff_quality_denied": "staff:quality" not in excl_principals,
+            "has_staff_quality": "staff:quality" in excl_principals,
+            "finance_denied": "staff:finance" not in excl_principals,
         }
 
         # Synthetic owner-eval-department MUST be rejected fail-closed

@@ -40,15 +40,15 @@ from typing import Callable, Iterable, Optional
 # included, is never lowered by accident). Each is a scheduled or follow-up job's unit name
 # (its PGAPPNAME=%N); instance units (``name@x``) count as their template.
 BACKGROUND_UNITS = frozenset({
-    "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow", "plx-link-marks",
-    "plx-business-views", "plx-comm-text", "plx-assist-readings", "plx-comms-indexes", "plx-daily-changes",
+    "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow", "plx-link-marks", "plx-raw-sources",
+    "plx-business-views", "plx-generic-records", "plx-comm-text", "plx-assist-readings", "plx-comms-indexes", "plx-daily-changes",
     "plx-assist-routines", "plx-assist-plan", "plx-assist-precedents",
-    "plx-history-pull", "plx-plan-pull",
+    "plx-plan-pull",
     "plx-proactive", "plx-proactive-inc", "plx-proactive-whole", "plx-proactive-nightly",
     "plx-search-follow", "plx-search-generation", "plx-search-dedup", "plx-rag-backfill",
-    "plx-answer-bank", "plx-people-excluded", "plx-own-issued", "plx-bare-mentions",
+    "plx-answer-bank", "plx-people-excluded", "plx-document-readings", "plx-bare-mentions",
     "plx-work-graph", "plx-team-activity", "plx-system-activity", "plx-source-coverage",
-    "plx-precedence-measure", "plx-qbank-refresh", "plx-sheet-readings", "plx-truth-check",
+    "plx-qbank-refresh", "plx-sheet-readings", "plx-truth-check",
     "plx-exclusion-leak", "plx-expiry", "plx-learning",
     "plx-labour", "plx-org-capture", "plx-doc-style", "plx-write-readiness",
 })

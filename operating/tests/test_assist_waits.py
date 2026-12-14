@@ -1,8 +1,9 @@
 """Promises and waits (``operating.assist_waits``) on Postgres: a sent message whose reading holds
 a ``waiting_on`` or a ``promise`` opens a matter for the sender; with no date stated the matter is
 due after THEIR measured lag (no fixed number of days), a person with no history is asked at
-once; a wait is out of the list until due; a wait closes when someone else writes in the thread,
-a promise when the person does; a moved basis opens it again.
+once; a wait is out of the list until due; a wait or a promise closes only when the settle judge
+reads a later message as settling it (``assist_settle``), never by age or a shared title; a moved
+basis opens it again.
 Evidence label: isolated-fixture."""
 from __future__ import annotations
 
@@ -55,7 +56,10 @@ class Waits(unittest.TestCase):
         return h
 
     def reply(self, thread, sender, at, box):
-        self.mail(thread, sender, ["ann@ours.example"], at=at, box=box)
+        return self.mail(thread, sender, ["ann@ours.example"], at=at, box=box)
+
+    later = base.Matters.later
+    settle = base.Matters.settle
 
     def row(self, kind):
         return self.pg.execute("SELECT state, done_reason, next_act, due_at, title, detail FROM "
@@ -88,23 +92,53 @@ class Waits(unittest.TestCase):
         self.assertEqual((state, act), ("open", "new_message"))
         gap = (due - (REAL - dt.timedelta(hours=1))).total_seconds()
         self.assertAlmostEqual(gap, 2 * 86400, delta=60)             # the measured 2 days, no constant
-        self.assertEqual(self.listed("wait"), [])                    # not due: out of the list
+        # (the three earlier waits stay open: an answer closes one only when the settle judge
+        # reads it so, audit 12-08 F3; only the new one is looked at here)
+        coa = lambda: [i["summary"] for i in self.listed("wait") if "COA" in i["summary"]]  # noqa: E731
+        self.assertEqual(coa(), [])                                  # not due: out of the list
         self.pg.execute("UPDATE assist.matters SET due_at = now() - interval '1 minute' "
                         "WHERE subject_key = 'new'")                 # the day comes
-        self.assertEqual([i["summary"] for i in self.listed("wait")], ["Waiting for the COA from Croda"])
+        self.assertEqual(coa(), ["Waiting for the COA from Croda"])
 
-    def test_a_stated_date_wins_and_an_answer_closes_the_wait_and_a_kept_promise_closes(self):
+    def test_a_stated_date_wins_and_only_a_message_read_as_settling_it_closes_a_wait_or_promise(self):
+        """Audit 12-08 F3: an out-of-office reply closed a wait, a "Thanks, noted" kept a
+        promise. Now the settle judge reads the later message against the wait or promise."""
         self.sent("w", REAL - dt.timedelta(days=3), wait="the COA", due=(REAL - dt.timedelta(days=1)).date())
         self.sent("p", REAL - dt.timedelta(days=3), promise="send the specs tomorrow")
         self.cycle()
         self.assertEqual(self.row("wait")[0], "open")
         self.assertEqual(self.row("promise")[0], "open")
-        self.reply("w", OUT, REAL - dt.timedelta(days=1), ANN)                   # they answered
-        self.reply("p", "ann@ours.example", REAL - dt.timedelta(days=2), ANN)    # Ann wrote again
-        self.cycle()
+        ooo = self.reply("w", OUT, REAL - dt.timedelta(days=2), ANN)            # their auto-reply
+        noted = self.mail("p", "ann@ours.example", [OUT], at=REAL - dt.timedelta(days=2), box=ANN)
+        self.later(ooo, thread="w", sender=None, at=REAL - dt.timedelta(days=2))
+        self.later(noted, thread="p", sender=ANN, at=REAL - dt.timedelta(days=2))
+        self.cycle()                                                          # no rule closes
+        out = self.settle(set(), texts={ooo: "I am out of the office until Monday.",
+                                        noted: "Thanks, noted."})
+        self.assertEqual((out["due"], out["kept_open"], out["closed"]), (2, 2, 0))
+        self.assertEqual((self.row("wait")[0], self.row("promise")[0]), ("open", "open"))
+        coa = self.reply("w", OUT, REAL - dt.timedelta(days=1), ANN)            # they answered
+        specs = self.mail("p", "ann@ours.example", [OUT], at=REAL - dt.timedelta(days=1), box=ANN)
+        self.later(coa, thread="w", sender=None, at=REAL - dt.timedelta(days=1))
+        self.later(specs, thread="p", sender=ANN, at=REAL - dt.timedelta(days=1))
+        self.settle({coa, specs}, texts={coa: "The COA is attached.", specs: "Specs attached."})
         self.assertEqual(self.row("wait")[:2], ("done", "answered"))
         self.assertEqual(self.row("promise")[:2], ("done", "kept"))
         self.assertEqual(self.listed("wait"), [])
+        note = self.pg.execute(f"SELECT verify_note FROM {app_seal.relation('assist.matters', named=True)} "
+                               "WHERE kind = 'wait'").fetchone()[0]
+        self.assertIn("The COA is attached.", note)                          # the reason is kept
+
+    def test_no_wait_or_promise_is_closed_by_age_or_merged_by_its_title(self):
+        """Audit 12-08 F2, F5: 30 quiet days closed a wait; two waits with one title and
+        counterpart in different threads were merged."""
+        old = REAL - dt.timedelta(days=60)
+        self.sent("a", old, wait="a quote")
+        self.sent("b", old + dt.timedelta(days=1), wait="a quote")
+        self.cycle()
+        am.cycle(self.pg, now=REAL + dt.timedelta(days=90), environ={})
+        self.assertEqual(self.pg.execute("SELECT count(*) FROM assist.matters WHERE kind = 'wait' "
+                                         "AND state = 'open'").fetchone()[0], 2)
 
     def test_self_wait_and_agent_messages_are_skipped_and_titles_never_double_from(self):
         from operating import assist_waits as aw

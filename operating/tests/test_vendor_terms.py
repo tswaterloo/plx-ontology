@@ -190,7 +190,7 @@ class World:
 
 
 def directory():
-    return pg.PeopleDirectory(PeopleExclusion([VINCE]), base.MAILBOXES, withheld=[VINCE])
+    return pg.PeopleDirectory(PeopleExclusion([VINCE]), base.MAILBOXES)
 
 
 class VendorTermsTests(unittest.TestCase):
@@ -498,7 +498,8 @@ class OnTheCaseHostTests(unittest.TestCase):
         graph.messages[cm.BOX_A]["MSG-2"].update(
             {"from": {"emailAddress": {"address": cm.UPN_A}},
              "toRecipients": [{"emailAddress": {"address": "supplier@outside.example"}}]})
-        # A vendor message copied to a tenant address nobody can clear: withheld whole.
+        # A vendor message copied to a tenant address nobody can clear: who was copied decides
+        # nothing, so it is read like any other.
         graph.put(cm.BOX_A, "MSG-3", "CK-3", subject="PO100234 special",
                   body="Glycerin RM-1001 for PO100234: USD 2.99 per kg.")
         graph.messages[cm.BOX_A]["MSG-3"]["ccRecipients"] = [
@@ -551,16 +552,16 @@ class OnTheCaseHostTests(unittest.TestCase):
         quotes = {e["value"]["untrusted_text"] for e in out["answer"]
                   if e["name"].startswith("stated_") and isinstance(e["value"], dict)}
         self.assertIn("USD 3.85 per kg", quotes, json.dumps(out)[:3000])
-        # The recipients plx.read gives (one JSON text per field) are read: the copy to
-        # an address nobody can clear withholds that message whole.
-        # Exact, never a bare "2.99" (a timestamp such as as_known_at "...:02.991Z" holds
-        # it): neither the withheld price nor the withheld message itself is in the answer.
-        dumped = json.dumps(out)
-        self.assertNotIn("USD 2.99", dumped)
-        self.assertNotRegex(dumped, r"(?<![\d:])2\.99(?!\d)")
-        self.assertNotIn("MSG-3", dumped)
-        # PRIV-1114-1: the shared mail gate withholds that message before any primitive
-        # returns it, so the engine never reads it; reading it says why, naming nobody.
+        # The recipients plx.read gives (one JSON text per field) are read: a copy to an
+        # address nobody can clear withholds nothing (who took part decides nothing), so the
+        # message and its price are in the answer.
+        self.assertIn("USD 2.99 per kg", quotes | {e["value"]["untrusted_text"]
+                                                   for e in out["answer"]
+                                                   if isinstance(e["value"], dict)
+                                                   and "untrusted_text" in e["value"]})
+        # The mail gate serves the copy to its mailbox's reader (who was copied decides
+        # nothing at the gate since 2026-12-08); the engine's own people rule still keeps
+        # it out of the answer above.
         held = MailCaptureStore(root / "mail")
         try:
             [cited] = [h for (h,) in held.db.execute(
@@ -570,9 +571,7 @@ class OnTheCaseHostTests(unittest.TestCase):
         read = tool_results.result_value(server.handle({
             "jsonrpc": "2.0", "id": 9, "method": "tools/call",
             "params": {"name": "plx.read", "arguments": {"citation": cited}}})["result"])
-        self.assertEqual(read["status"], "withheld", read)
-        self.assertEqual([g["reason"] for g in read["gaps"]], ["participants_not_cleared"])
-        self.assertNotIn("2.99", json.dumps(read))
+        self.assertEqual(read["status"], "resolved", read)
         follow = {e["name"]: e for e in ask("F28", 3)["answer"]}
         self.assertEqual(follow["follow_up"]["value"], 1, follow["follow_up"])
         self.assertGreaterEqual(follow["follow_up_1"]["value"], 19)

@@ -80,9 +80,19 @@ SPECS: dict[str, Spec] = {
         "Purchase order", ("po_number", "portal_po_number", "supplier_po_number"),
         ("Supplier", "supplier", "supplier_handle"),
         (("Portal number", "portal_po_number"), ("Supplier's number", "supplier_po_number"),
-         ("Status", "status"), ("Ordered", "order_date"), ("Needed by", "requested_date"),
-         ("Promised", "promised_date"), ("Days late", "days_late"), ("Total", "total"),
-         ("Lines", "line_count"), ("Purchaser", "purchaser"), ("Receipts", "receipt_note")),
+         ("Status", "status"), ("Portal status", "portal_status"),
+         ("FileMaker status", "filemaker_status"), ("Sage complete", "sage_status"),
+         ("BC status", "bc_status"), ("Ordered", "order_date"), ("Needed by", "requested_date"),
+         ("Promised", "promised_date"), ("Days late", "days_late"),
+         # each system's own money, side by side: no one value is chosen for the order
+         ("Portal before tax", "portal_subtotal"), ("Portal tax", "portal_tax"),
+         ("Portal total", "portal_total"), ("FileMaker before tax", "filemaker_subtotal"),
+         ("FileMaker tax", "filemaker_tax"), ("FileMaker total", "filemaker_total"),
+         ("Sage outstanding with tax", "sage_total"), ("Sage received", "received_value"),
+         ("BC before tax", "bc_subtotal"), ("BC total", "bc_total"),
+         ("Lines total", "lines_total"),
+         ("Lines", "line_count"), ("Purchaser", "purchaser"), ("Receipts", "receipt_note"),
+         ("Held in", "source_systems")),
         lines=_PO_LINES),
     "sales_orders": Spec(
         "Sales order", ("order_number",), ("Customer", "customer", "customer_handle"),
@@ -129,12 +139,19 @@ SPECS: dict[str, Spec] = {
          ("Quality", "quality_status"), ("On hold", "on_hold"), ("Scheduled", "scheduled_date"),
          ("Made", "realized_date"), ("Released", "released_date"),
          ("Planned", "planned_quantity"), ("Produced", "produced_quantity"),
-         ("Line", "production_line"), ("For orders", "order_list"), ("Tested by", "tested_by"))),
+         ("Line", "production_line"), ("For orders", "order_list"), ("Tested by", "tested_by"),
+         ("FileMaker status", "filemaker_status"), ("Portal status", "portal_status"),
+         ("FileMaker scheduled", "filemaker_scheduled_date"),
+         ("Portal scheduled", "portal_scheduled_date"), ("Held in", "source_systems"))),
     "assembly_orders": Spec(
         "Manufacturing order", ("order_number",), None,
         (("Item", "item_code"), ("Status", "status"), ("Scheduled", "scheduled_date"),
          ("Started", "start_date"), ("Made", "realized_date"), ("Expected", "expected_quantity"),
-         ("Boxes", "ordered_boxes"), ("Lot", "lot_number")),
+         ("Boxes", "ordered_boxes"), ("Lot", "lot_number"),
+         ("FileMaker status", "filemaker_status"), ("Portal status", "portal_status"),
+         ("FileMaker scheduled", "filemaker_scheduled_date"),
+         ("Portal scheduled", "portal_scheduled_date"),
+         ("Deleted in the Portal", "portal_deleted_at"), ("Held in", "source_systems")),
         related=(("Product", "product", "product_handle"), ("Batch", "batch_code", "batch_handle"))),
     "lots": Spec(
         "Lot", ("lot_number",), None,
@@ -450,6 +467,8 @@ def summary_on(conn: Any, handle: str, schema: str) -> Optional[m.RecordSummary]
     for label, col in spec.facts:
         if col in spec.number[:1] or (own_kind and col == spec.kind_col):
             continue
+        if col in spec.number and _text(row.get(col)) == number:
+            continue   # another of its numbers that is the one already shown (said once)
         if spec.stock and col == "on_hand":
             val = _on_hand(conn, schema, row_handle)
             if val is not None:

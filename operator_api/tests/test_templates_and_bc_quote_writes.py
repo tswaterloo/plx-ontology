@@ -405,10 +405,12 @@ class LearnedTemplateToolTests(unittest.TestCase):
         self.assertIn("refused", ana_tpl.call({"action": "clone", "template_id": self.wider_tpl["id"]}))
         self.assertIn("refused", ben_tpl.call({"action": "clone", "template_id": self.xlsx_tpl["id"]}))
 
-        # Exemplar naming an excluded person in its content is refused
+        # An exemplar whose content merely names an excluded person is cloned like any other;
+        # one an excluded person authored stays unlisted (above)
         excl = ana_tpl.call({"action": "clone", "template_id": self.excluded_body_tpl["id"]})
-        self.assertIn("refused", excl)
-        self.assertEqual(self.backend._uploads()._rows(), [])
+        self.assertNotIn("refused", excl, excl)
+        self.assertEqual([r["file_id"] for r in self.backend._uploads()._rows()],
+                         [excl["file_id"]])
 
         # Non-editable PDF exemplar is refused cleanly
         pdf_res = ana_tpl.call({"action": "clone", "template_id": self.pdf_tpl["id"]})

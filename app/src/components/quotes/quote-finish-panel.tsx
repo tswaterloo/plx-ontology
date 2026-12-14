@@ -23,6 +23,7 @@ import {
   type QuoteFinishOutput,
   type QuoteFinishResponse,
 } from "./quotes-types";
+import { useLater } from "@/lib/use-later";
 
 export function QuoteFinishPanel({
   draft,
@@ -35,6 +36,7 @@ export function QuoteFinishPanel({
   hasUnpricedTier: boolean;
   onFinished: (res: QuoteFinishResponse) => void;
 }) {
+  const later = useLater();
   const [toInput, setToInput] = useState(draft.customer?.email ?? "");
   const [bcCustomer, setBcCustomer] = useState("");
   const [submitting, setSubmitting] = useState(false);
@@ -83,10 +85,10 @@ export function QuoteFinishPanel({
       await navigator.clipboard?.writeText(text);
       if (which === "sage") {
         setCopiedSage(true);
-        window.setTimeout(() => setCopiedSage(false), 2000);
+        later(() => setCopiedSage(false), 2000);
       } else {
         setCopiedDoc(true);
-        window.setTimeout(() => setCopiedDoc(false), 2000);
+        later(() => setCopiedDoc(false), 2000);
       }
     } catch {
       // ignore clipboard errors in restricted environments

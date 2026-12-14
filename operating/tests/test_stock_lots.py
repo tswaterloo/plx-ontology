@@ -92,7 +92,9 @@ class NullBooleans(unittest.TestCase):
     def test_a_stored_yes_no_column_offers_not_recorded_and_selects_it(self):
         self.assertEqual([v for v, _ in rl.boolean_values("lots", "on_hold")],
                          ["yes", "no", "unknown"])
-        self.assertEqual([v for v, _ in rl.boolean_values("batches", "on_hold")], ["yes", "no"])
+        # the batches' on-hold flag is the stored column too (no measure re-reads it, 12-09)
+        self.assertEqual([v for v, _ in rl.boolean_values("batches", "on_hold")],
+                         ["yes", "no", "ended", "unknown"])
         sql = rl.queries()["list__lots__count"].sql
         self.assertIn("IS NULL", sql)
         self.assertNotIn("IS NOT DISTINCT FROM", sql)

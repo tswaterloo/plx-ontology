@@ -528,13 +528,14 @@ def main(argv: list[str] | None = None, *, directory: Callable[[Any], Any] | Non
         except (ValueError, OSError, UnicodeDecodeError) as error:
             parser.error("portal access snapshot is invalid: " +
                          (str(error) if isinstance(error, ValueError) else type(error).__name__))
-    # The people exclusion gates the job-title path of a principal (entra_job_title_keywords);
-    # unset or invalid, no job title grants anything.
+    # The people exclusion gates a full-read grant; unset or invalid, no full-read grant applies.
     # Re-read when the list file changes or every few minutes (``ReloadingExclusion``).
     from integrations.people_exclusion import ReloadingExclusion
+    from operating import portal_departments
     resolver = EmployeePermissionResolver(policy_file, portal_access, directory=directory,
                                           people_exclusion=ReloadingExclusion.from_env(
-                                              os.environ, state_dir=args.state_dir))
+                                              os.environ, state_dir=args.state_dir),
+                                          departments=portal_departments.provider(args.state_dir))
     services = SessionHost(parser, args, tenant=policy.tenant, resolver=resolver,
                            fixture=False, dev=False, capture_bounds=capture_bounds)
     try:

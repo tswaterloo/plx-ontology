@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX live check of the model login, hourly
+
+[Timer]
+OnBootSec=5min
+OnCalendar=*:17
+AccuracySec=1min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

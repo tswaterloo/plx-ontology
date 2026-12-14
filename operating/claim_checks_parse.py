@@ -32,15 +32,17 @@ def rounded_from(number: Decimal, values: Iterable[Any]) -> bool:
     places = -number.as_tuple().exponent
     if not ROUNDED_PLACES[0] <= places <= ROUNDED_PLACES[1]:
         return False
-    target = abs(number)
+    return abs(number) in rounded_values(values, places)
+
+
+def rounded_values(values: Iterable[Any], places: int) -> set[Decimal]:
+    """The values of ``values`` that carry more than ``places`` decimals, each rounded half
+    up to ``places`` (as absolutes): the written figures ``rounded_from`` accepts at that
+    many places. A caller checking many figures against one set of values keeps this set
+    per place count (``ask_refs_figures.Backing.holds``)."""
     step = Decimal(1).scaleb(-places)
-    for value in values:
-        if not isinstance(value, Decimal) or not value.is_finite() \
-                or -value.as_tuple().exponent <= places:
-            continue
-        if abs(value).quantize(step, rounding=ROUND_HALF_UP) == target:
-            return True
-    return False
+    return {abs(v).quantize(step, rounding=ROUND_HALF_UP) for v in values
+            if isinstance(v, Decimal) and v.is_finite() and -v.as_tuple().exponent > places}
 
 
 def to_decimal(value: Any) -> Decimal | None:

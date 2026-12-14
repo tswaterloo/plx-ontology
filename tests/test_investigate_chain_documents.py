@@ -449,12 +449,11 @@ class PoDocumentChainTest(unittest.TestCase):
                       "PL-5512", "BL-7781"):
             self.assertNotIn(value, text)
 
-    def test_a_document_mailed_with_a_person_excluded_since_leaves_the_chain(self):
-        """PRIV-1114-1: the PO's documents came on a message copied to a colleague (the
-        second purchasing mailbox's owner). Once that colleague is excluded, the chain plan
-        (its document steps, ``chain_documents``) and the primitives it calls show no
-        document, edge or count of that message; before, the same reader sees them.
-        Fails on the old mail gate (it decided the mailbox and the sender only)."""
+    def test_a_document_mailed_with_a_person_excluded_since_stays_in_the_chain(self):
+        """The PO's documents came on a message copied to a colleague (the second
+        purchasing mailbox's owner). Once that colleague is excluded, the copy in the first
+        purchasing mailbox is still that mailbox's: the chain plan and the primitives it
+        calls show the same documents and counts as before (PRIV-1114-1's participant rule retired 2026-12-08)."""
         colleague = MAILBOXES[1]
         box = "12345678-aaaa-bbbb-cccc-%012x" % 1
         code, _document, _text = run_spec(self.temp, cc=colleague)
@@ -463,15 +462,12 @@ class PoDocumentChainTest(unittest.TestCase):
         counted = {e["name"]: e["value"] for e in shown["answer"] if e["kind"] == "count"}
         self.assertEqual(counted.get("supplier_confirmation_count"), 1, counted)
         session = self.session(PURCHASING, excluded=box)
-        hidden = session("plx.investigate", {"family": "chain", "root": PO})
-        self.assertEqual(hidden["root"]["object_id"], PO)
-        documents = session("plx.documents", {"object_id": PO})
-        for answer in (hidden, documents):
-            text = json.dumps(answer)
-            for value in ("SupplierConfirmation:", "PackingSlip:", "FreightBill:", "PI-60001",
-                          "PL-5512", "BL-7781", "PI and packing list", colleague):
-                at = text.find(value)
-                self.assertEqual(at, -1, (value, text[max(0, at - 700):at + 200]))
+        after = session("plx.investigate", {"family": "chain", "root": PO})
+        self.assertEqual(after["root"]["object_id"], PO)
+        again = {e["name"]: e["value"] for e in after["answer"] if e["kind"] == "count"}
+        self.assertEqual(again.get("supplier_confirmation_count"), 1, again)
+        documents = json.dumps(session("plx.documents", {"object_id": PO}))
+        self.assertIn("PI-60001", documents)
 
 
 class DerivedDocumentLinksTest(unittest.TestCase):

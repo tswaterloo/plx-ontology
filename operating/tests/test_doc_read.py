@@ -88,6 +88,22 @@ class Workbooks(unittest.TestCase):
         self.assertEqual(doc_read.excel_date(61, "date"), "1900-03-01")
         self.assertIsNone(doc_read.excel_date(-1, "date"))
 
+    def test_1904_overflow_preserves_serial_and_later_rows(self):
+        epoch = dt.date(1904, 1, 1)
+        invalid = serial(dt.date.max, epoch) + 1
+        due = dt.date(2023, 4, 12)
+        data = workbook([["Day"], [("date", invalid)], [("custom", serial(due, epoch))]],
+                        date1904=True)
+        got = doc_read.read("dates.xlsx", data)
+        self.assertIn(f"r2 | {invalid}\nr3 | 2023-04-12", got.text)
+        self.assertEqual(got.unread, [])
+        self.assertEqual(doc_read.excel_date(invalid, "date"), (dt.date(1899, 12, 30) + dt.timedelta(days=invalid)).isoformat())
+
+    def test_1904_rounding_beyond_last_second_keeps_raw_number(self):
+        last = serial(dt.date.max, dt.date(1904, 1, 1))
+        self.assertEqual(doc_read.excel_date(last, "date", True), "9999-12-31")
+        self.assertIsNone(doc_read.excel_date(last + 1 - 0.25 / 86400, "date", True))
+
     def test_custom_date_formats_and_plain_numbers_stay_distinct(self):
         # Custom formats mm/dd/yyyy, dd-mmm-yy, datetime, escaped time, and plain numeric formats
         self.assertEqual(doc_read._date_format_kind("mm/dd/yyyy"), "date")
@@ -290,6 +306,30 @@ class TextDocuments(unittest.TestCase):
         got = doc_read.read("scan.pdf", out.getvalue())
         self.assertIn("14,148.87", got.text)
         self.assertEqual(got.ocr_pages, 1)
+
+    def test_find_long_line_preserves_original_positions_and_paging(self):
+        tail = "Blue 2031-05-27"
+        line = "İ" * 80 + tail + "z" * 80
+        text = "[page 2]\n" + line + "\n[page 3]\n" + line
+        for skip, part in enumerate(("page 2", "page 3")):
+            result = doc_read.find(text, "blue 2031", limit=1, skip=skip,
+                                   max_line_chars=48, exact_offset=True)
+            self.assertEqual(result["matched_total"], 2)
+            self.assertEqual(result.get("next_skip"), 1 if skip == 0 else None)
+            hit, = result["matches"]
+            self.assertEqual(hit["in"], part)
+            self.assertTrue(hit["truncated"])
+            self.assertEqual(hit["line_chars"], len(line))
+            self.assertEqual(text[hit["line_offset"]:][:len(line)], line)
+            self.assertEqual(text[hit["match_start"]:hit["match_end"]], "Blue 2031")
+            self.assertEqual(text[hit["offset"]:][:48], hit["line"])
+            self.assertIn(tail, hit["line"])
+        wide = "a" * 50 + "first" + "x" * 100 + "last"
+        hit, = doc_read.find(wide, "last first", max_line_chars=20,
+                             exact_offset=True)["matches"]
+        self.assertEqual(hit["offset"], 50)
+        self.assertEqual(hit["match_end"], len(wide))
+        self.assertEqual(hit["line"], wide[50:70])
 
     def test_find_marks_truncated_long_lines_explicitly(self):
         long_line = "croda " + ("x" * 700)

@@ -150,14 +150,19 @@ class PreparedRoutes(unittest.TestCase):
                 {**mail, "change": {**mail["change"], "attachments": [
                     {"file_id": made["file_id"], "name": "x.docx", "content_b64": "AA=="}]}})):
             self.assertIn("refused", refused)
-        # a file naming someone excluded since it was made is never attached
+        # a file of theirs naming someone excluded since it was made is still theirs to
+        # attach; the
+        # people it names travel with it for the send to clear
         later = ana["plx.make_document"].call({"name": "Note", "kind": "docx",
                                                "content": f"Ask {STAFF[0]} first."})
         now_excluded = PeopleExclusion([STAFF[1]])
         now_excluded.attach_directory([(OWNER[1], OWNER[0], []), (STAFF[1], STAFF[0], [])])
         kept, b.people_guard = b.people_guard, lambda: now_excluded
-        self.assertIn("refused", ana["plx.prepare_write"].call(
-            {**mail, "change": {**mail["change"], "attachments": [later["file_id"]]}}))
+        card = ana["plx.prepare_write"].call(
+            {**mail, "change": {**mail["change"], "attachments": [later["file_id"]]}})
+        self.assertNotIn("refused", card)
+        self.assertEqual([a["people"] for a in card["actions"][0]["fields"]["attachments"]],
+                         [[STAFF[0]]])
         b.people_guard = kept
         # saved to SharePoint beside a file the person opens: that file's folder; one they
         # cannot open names none
@@ -382,9 +387,10 @@ class PreparedRoutes(unittest.TestCase):
                            f"<w:hdr><w:p><w:r><w:t>{header}</w:t></w:r></w:p></w:hdr>")
         return out.getvalue()
 
-    def test_document_edit_reads_through_the_same_filters_as_every_read(self):
-        """An excluded person anywhere in the decoded document: the
-        edit is refused and no part of the text reaches the model (review probe)."""
+    def test_a_document_naming_an_excluded_person_is_edited_like_any_other(self):
+        """A document that names an excluded person (their
+        address or id) is not their data, so the reader's edit is prepared as for any
+        other document (the write still waits for the confirm)."""
         cite = "sharepoint://b!d1/01ITEM@v3"
         docs = {
             "excluded person": ("notes.txt", b"Ship to Unit 4\ncc " + HIDDEN[0].encode()
@@ -400,22 +406,21 @@ class PreparedRoutes(unittest.TestCase):
                 self.backend.prepared_doc_read = lambda r, c, f=file, d=data: (f, d, '"e,1"')
                 edit = {t.spec["name"]: t for t in self.backend.prepared_tools(reader)}[
                     "plx.edit_document"]
-                for args in ({"find": "Thanks", "replace": "Regards"},
-                             {"find": "Unit 4", "replace": "Dock 9"}):
-                    got = json.dumps(edit.call({"citation": cite, "reason": "r", **args}))
-                    self.assertIn("refused", got)
-                    for word in (secret, "Ship to"):
-                        self.assertNotIn(word, got)
-        self.assertEqual(self.client(OWNER).get("/api/prepared").json()["items"], [])
-        # an unavailable exclusion list refuses every document edit
+                got = edit.call({"citation": cite, "reason": "r", "find": "Unit 4",
+                                 "replace": "Dock 9"})
+                self.assertNotIn("refused", got, got)
+                self.assertTrue(got["prepared_id"])
+                self.assertIn("Dock 9", json.dumps(got["diff"]))
+        self.assertEqual(len(self.client(OWNER).get("/api/prepared").json()["items"]), 2)
+        # an unavailable exclusion list: the write desk, which clears the write's people,
+        # prepares nothing (and no text of the document comes back)
         self.backend.autopilot_guard = PeopleExclusion(unavailable="excluded_people_oids_absent")
         self.backend.prepared_doc_read = lambda r, c: ("notes.txt", b"Ship to Unit 4\n", '"e"')
         edit = {t.spec["name"]: t for t in self.backend.prepared_tools(reader)}[
             "plx.edit_document"]
-        said = " ".join(edit.call(
-            {"citation": cite, "find": "Unit 4", "replace": "Dock 9", "reason": "r"})["refused"])
-        self.assertIn("nothing was changed", said)
-        self.assertNotRegex(said, r"(?i)people|stays out|exclu")   # the list is never named
+        got = edit.call({"citation": cite, "find": "Unit 4", "replace": "Dock 9", "reason": "r"})
+        self.assertIn("nothing is prepared", " ".join(got["refused"]))
+        self.assertNotIn("Ship to", json.dumps(got))
 
     def test_a_word_edit_gives_the_edited_copy_now_and_writes_back_only_on_confirm(self):
         """The prepared edit of a .docx also keeps the edited file for the reader: the
@@ -488,9 +493,10 @@ class PreparedRoutes(unittest.TestCase):
         made documents' store) and the Ask's ``plx.edit_document`` edits it by the
         ``file:`` citation it is given: each edit is a copy for them only, a second edit
         goes on the copy and the answer lists the last copy once; nothing is prepared or
-        written. Another reader, a session not the person's own, a file naming an
-        excluded person or Freightcom, or no exclusion list: nothing kept, nothing
-        edited."""
+        written. Another reader or a session not the person's own: nothing kept, nothing
+        edited. A file naming an excluded person, or read with no exclusion list loaded, is
+        kept and edited like any other (A mention is not their
+        data)."""
         import base64
         import io
         import zipfile
@@ -562,8 +568,10 @@ class PreparedRoutes(unittest.TestCase):
         self.assertTrue(all(f.data is None for f in batch.files), "bytes outlived the read")
         self.assertTrue(kept[0] and kept[0].startswith("file:f_"))
         self.assertTrue(kept[1] and kept[1].startswith("file:f_"))
-        # text is not an edited kind; an excluded person's file is not kept
-        self.assertEqual(kept[2:], [None, None])
+        # text is not an edited kind; a file naming an excluded person is kept as any other
+        self.assertIsNone(kept[2])
+        self.assertTrue(kept[3] and kept[3].startswith("file:f_"))
+        self.assertIn(HIDDEN[0], batch.files[3].text)
         lines = "\n".join(simple_ask.attached(batch.files)[0])
         self.assertIn(json.dumps(kept[0]), lines)
         # the meta the saved Ask keeps holds no handle to the file
@@ -657,21 +665,23 @@ class PreparedRoutes(unittest.TestCase):
                                       "replace": "Net 45", "reason": "You asked."})
                 self.assertIn("refused", got)
                 self.assertNotIn("edited_copy", got)
-        # a change that would put an excluded person into the copy: refused
+        # a change that names an excluded person: made like any other
         got = tool(ana).call({"citation": kept[0], "find": "Net 30",
                               "replace": "Net 30, ask " + HIDDEN[0], "reason": "You asked."})
-        self.assertIn("refused", got)
+        self.assertIn(HIDDEN[0], got["diff"][0]["after"])
+        named_edit = tool(ana).call({"citation": kept[3], "find": "Net 30",
+                                     "replace": "Net 45", "reason": "You asked."})
+        self.assertEqual(named_edit["diff"][0]["after"], f"Ask {HIDDEN[0]} about Net 45.")
         # a session not the person's own keeps nothing
         from unittest import mock
         with mock.patch.object(type(ana.session), "view_as", new_callable=mock.PropertyMock,
                                return_value=True):
             self.assertIsNone(b._attached(request(("a.docx", contract)), ana).files[0].kept)
-        # no exclusion list: nothing read, nothing kept
+        # no exclusion list: read and kept the same (the list decides nothing about a file)
         b.people_guard = lambda: None
-        off = b._attached(request(("a.docx", contract)), ana).files[0]
-        self.assertIsNone(off.kept)
-        self.assertIsNone(off.data)
-        self.assertEqual(off.text, "")
+        off = b._attached(request(("a.docx", named)), ana).files[0]
+        self.assertTrue(off.kept and off.kept.startswith("file:f_"))
+        self.assertIn(HIDDEN[0], off.text)
 
     def test_a_word_file_whose_body_is_not_word_document_xml_is_read_and_edited_whole(self):
         """Live 11-18: a .docx keeps its body in word/document2.xml (its [Content_Types].xml
@@ -716,10 +726,9 @@ class PreparedRoutes(unittest.TestCase):
         self.assertIn("could not be found", " ".join(
             edit(package(["which would constitute it"], main=False))["refused"]))
 
-    def test_a_redline_never_shows_a_version_naming_an_excluded_person(self):
-        """compare_with reads both versions through the reader's door and filters each
-        whole text (``_pw_withheld``) before any of it can reach the model: a version
-        naming Freightcom or an excluded person's address gives no diff and no copy."""
+    def test_a_redline_of_a_version_naming_an_excluded_person_is_made(self):
+        """compare_with reads both versions through the reader's door; a version naming an
+        excluded person's address is compared like any other."""
         import io
         import zipfile
         W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -734,28 +743,20 @@ class PreparedRoutes(unittest.TestCase):
         old, new = "sharepoint://b!d1/01OLD@v1", "sharepoint://b!d1/01NEW@v2"
         reader = Reader(session=session(OWNER), mode="mock", display_name="a", email=OWNER[0])
         base = docx("Freight billed at cost.", "Net 30.")
-        for name, newer in (("excluded", docx("Freight billed at cost.",
-                                              f"Net 30, ask {HIDDEN[0]}.")),):
-            with self.subTest(name):
-                self.backend.prepared_doc_read = lambda r, c, newer=newer: (
-                    "terms.docx", base if c == old else newer, '"e,1"')
-                tool = {t.spec["name"]: t for t in self.backend.prepared_tools(reader)}[
-                    "plx.edit_document"]
-                got = tool.call({"citation": old, "compare_with": new, "reason": "r"})
-                self.assertIn("refused", got)
-                self.assertNotIn("diff", got)
-                self.assertNotIn("edited_copy", got)
-                self.assertNotIn("Freightcom", json.dumps(got))
-                self.assertNotIn(HIDDEN[0], json.dumps(got))
-        # the same two versions without either: the redline is made
         self.backend.prepared_doc_read = lambda r, c: (
-            "terms.docx", base if c == old else docx("Freight billed at cost.", "Net 45."),
-            '"e,1"')
+            "terms.docx", base if c == old else docx("Freight billed at cost.",
+                                                     f"Net 30, ask {HIDDEN[0]}."), '"e,1"')
         tool = {t.spec["name"]: t for t in self.backend.prepared_tools(reader)}[
             "plx.edit_document"]
         made = tool.call({"citation": old, "compare_with": new, "reason": "r"})
         self.assertEqual(made.get("diff"), [{"field": "paragraph 2", "before": "Net 30.",
-                                             "after": "Net 45."}], made)
+                                             "after": f"Net 30, ask {HIDDEN[0]}."}], made)
+        # a version the reader's door does not open: refused, nothing compared
+        self.backend.prepared_doc_read = lambda r, c: (
+            ("terms.docx", base, '"e,1"') if c == old else None)
+        refused = tool.call({"citation": old, "compare_with": new, "reason": "r"})
+        self.assertIn("refused", refused)
+        self.assertNotIn("diff", refused)
 
     def test_a_grant_revoked_after_prepare_is_refused_at_confirm_and_retry(self):
         grants = self.root / "grants.json"
@@ -799,7 +800,7 @@ class PreparedRoutes(unittest.TestCase):
                 return Session()
         with mock.patch.object(simple_ask, "scope_digest", lambda a, s: "d"), \
                 mock.patch.object(simple_ask, "host_for", lambda a, s: object()), \
-                mock.patch.object(simple_ask, "agent_for", lambda a, o=None, t=(): Agent()), \
+                mock.patch.object(simple_ask, "agent_for", lambda a, o=None, t=(), **kw: Agent()), \
                 mock.patch.object(warm, "prepare",
                                   lambda asker, session, **kw: got.update(kw)):
             asker = type("Asker", (), {"_reader_key": lambda self, s: "ana"})()
@@ -819,10 +820,16 @@ class PreparedRoutes(unittest.TestCase):
                         email=OWNER[0])
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
-                         ["plx.edit_document", "plx.hand_off", "plx.make_document",
+                         ["plx.build_file", "plx.edit_document",
+                          "plx.give_files",   # the workspace's own (plx-give), never listed
+                          "plx.hand_off",
+                          "plx.look",   # sees what it made or may read (aacdfee292)
+                          "plx.make_document",
                           "plx.notes", "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
                           "plx.template"])
+        self.assertEqual([n for n, t in tools.items() if getattr(t, "shell_only", False)],
+                         ["plx.give_files"])
         # the app gives the backend its work log (``create_app``): still no work-log tool
         b.work_log = wl.WorkLog(None, guard=lambda: None)
         self.assertEqual(sorted(t.spec["name"] for t in simple_ask.write_tools(b, reader)),

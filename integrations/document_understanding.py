@@ -1597,14 +1597,19 @@ def open_pdf(content: bytes) -> tuple[Any, str | None]:
 
 
 def pdf_page_text(page: Any, *, layout: bool = False,
-                  visitor: Callable[..., None] | None = None) -> str:
+                  visitor: Callable[..., None] | None = None,
+                  operand_visitor: Callable[..., None] | None = None) -> str:
     """One page's pypdf text for a structural walk over :func:`open_pdf`'s reader (a
     form's blanks, a document's style), never pinned or cited: with ``visitor``
     pypdf's ``visitor_text`` callback gets each text run with its matrices (where a
     blank sits on the page); with ``layout`` the layout-mode text (each glyph at its
-    column), the plain text when this pypdf cannot lay the page out. A page pypdf
-    cannot read raises its error to the caller."""
+    column), the plain text when this pypdf cannot lay the page out. With
+    ``operand_visitor`` pypdf's ``visitor_operand_before`` callback gets each content-stream
+    operator with the current matrices (where a picture is placed). A page pypdf cannot read
+    raises its error to the caller."""
     with _pypdf_logged():
+        if operand_visitor is not None:
+            return page.extract_text(visitor_operand_before=operand_visitor) or ""
         if visitor is not None:
             return page.extract_text(visitor_text=visitor) or ""
         if layout:

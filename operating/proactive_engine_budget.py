@@ -52,6 +52,8 @@ HOST_MEMINFO = "/proc/meminfo"
 DETECTOR_RESERVE_BYTES = 1_500_000_000
 MEMORY_GATE_POLL_SECONDS = 2.0
 MEMORY_SHARE_ENV = "PLX_PROACTIVE_MEMORY_SHARE"
+# Optional lower admission limit for launchers that reserve pressure headroom.
+GATE_BYTES_ENV = "PLX_PROACTIVE_GATE_BYTES"
 
 
 # A detector's reserve over a store file it reads whole into memory at most a few times over:
@@ -593,8 +595,17 @@ class _MemoryGate:
             if not 0 < share <= 1:
                 share = MEMORY_GATE_SHARE
         directory = _own_cgroup()
-        return cls(lambda: _cgroup_used(directory), lambda: _host_room(directory, HOST_MEMINFO),
-                   share)
+        ceiling = int(env.get(GATE_BYTES_ENV) or "0")
+        if ceiling < 0:
+            raise ValueError("memory_gate_invalid")
+
+        def limit() -> int | None:
+            room = _host_room(directory, HOST_MEMINFO)
+            if not ceiling:
+                return room
+            return ceiling if room is None else min(ceiling, room)
+
+        return cls(lambda: _cgroup_used(directory), limit, share)
 
     def over(self) -> bool:
         limit = self.limit()

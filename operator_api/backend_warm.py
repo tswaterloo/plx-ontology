@@ -207,7 +207,10 @@ class WarmMixin:
         self.people_guard: Callable[[], Any] = self._default_people_guard
         self._original_slots: dict[str, threading.BoundedSemaphore] = {}
         self._original_all = threading.BoundedSemaphore(ORIGINAL_READS)
-        self._sessions = SessionSlots(agent_sessions)
+        # the box's Ask slots, shared with every API process on this state directory
+        from operating.ask_slots import BoxSlots
+        self._sessions = SessionSlots(agent_sessions,
+                                      box=BoxSlots.for_state(state_dir, agent_sessions))
         self.state_dir = state_dir
         self.data_dir = Path(data_dir) if data_dir else None
         self.pg_dsn = pg_dsn
@@ -221,14 +224,6 @@ class WarmMixin:
         # so a long read on every read worker never holds it up (None: on the read queue)
         self.access_worker: Optional[Worker] = None
         # the access workers' one queue (``add_access_worker``: ``ACCESS_WORKERS`` of them)
-        # the weekly review's build (7-12 min a reader) on workers of its own and one queue
-        # (``add_weekly_worker``): no page read ever waits behind it, and it never holds a
-        # shared long slot (``serving._LongSlots``). ``weekly_expected``: workers a start
-        # is bringing up (jobs wait for them); none expected (tests, fixtures): the read
-        # queue serves it, as before.
-        self.weekly_jobs: "queue.PriorityQueue" = queue.PriorityQueue()
-        self.weekly_workers: list[Worker] = []
-        self.weekly_expected = 0
         self.access_jobs: "queue.PriorityQueue" = queue.PriorityQueue()
         # the kept pages' access checks alone (``add_access_worker(checks=True)``): a check
         # queued behind the door's reads on the access workers (Home, the late list and the
@@ -345,40 +340,6 @@ class WarmMixin:
         self.read_helpers.append(worker)
         return worker
 
-    def add_weekly_worker(self, objects_for: Callable[[Any], Any]) -> Worker:
-        """One weekly-review worker (its own runtime, built by the caller on the thread
-        that runs its ``loop``), on the weekly queue; it stops with the owner thread's."""
-        worker = Worker(objects_for, self.weekly_jobs)
-        worker.stopped = self.reads.stopped
-        worker.scope = getattr(self.reads, "scope", None) or page_scope
-        with self._lock:
-            self.weekly_workers.append(worker)
-        return worker
-
-    def weekly_submit(self, reader: Reader, job: Callable[[Any], Any], warmer: Any) -> Any:
-        """``job`` queued for the weekly workers (a future); with none expected, on
-        ``warmer`` as before."""
-        if not (self.weekly_expected or self.weekly_workers):
-            return warmer.submit(reader, job, priority=WARM_PRIORITY + 1 if warmer is self.reads
-                                 else 0)
-        from .serving import submit as submit_job
-        return submit_job(self.weekly_jobs, self.reads.stopped, reader, job, 0, None, None)
-
-    def weekly_run(self, reader: Reader, job: Callable[[Any], Any]) -> Any:
-        """``job`` on the weekly workers, waited for with no time limit. Never cut when
-        the request that asked goes away (the build is kept for the reader's next visit);
-        with no weekly worker expected, on the read queue as a long read."""
-        if not (self.weekly_expected or self.weekly_workers):
-            return self.reads.run(reader, job, timeout=None, long=True)
-        from concurrent.futures import CancelledError
-        from .serving import submit as submit_job
-        # Interactive weekly requests jump ahead of queued background warm-up builds (0).
-        future = submit_job(self.weekly_jobs, self.reads.stopped, reader, job, -1, None, None)
-        try:
-            return future.result()
-        except CancelledError:
-            raise TimeoutError("workbench_busy") from None
-
     def add_access_worker(self, objects_for: Callable[[Any], Any],
                           checks: bool = False, states: bool = False) -> Worker:
         """An access worker (its own runtime, built by the caller on the thread that runs
@@ -473,9 +434,10 @@ class WarmMixin:
         if pool is None or getattr(reader.session, "warm_ahead", False):
             return
         from .backend import _section_applies
+        from .backend_pages import on_slots
         for section in m.PAGE_SECTIONS:
-            if not _section_applies(section, object_type):
-                continue
+            if not _section_applies(section, object_type) or not on_slots(section, self.ask_workers):
+                continue   # a spread section is read when the app asks it (``_run_section``)
             slot = pool.slot_for(section, m.PAGE_SECTIONS)
             if slot is not None:
                 pool.submit(slot, reader.key, (reader, object_type, object_id, section))
@@ -1098,6 +1060,9 @@ class WarmMixin:
         self.reads.loop(until)
 
     def stop(self) -> None:
+        doors = getattr(self, "doors", None)
+        if doors is not None:
+            doors.stop()
         self.reads.stop()
         if self.warmer is not None:
             self.warmer.stop()

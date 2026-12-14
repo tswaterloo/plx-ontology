@@ -94,10 +94,42 @@ def gap(kind: str, oid: str, **event) -> dict:
             "summary": f"synthetic {kind}", "citations": [h(oid)], "event": event}
 
 
-def build(g: dict, store: Store, held=("pii", "finance"), **kw) -> dict:
-    return ap.build(g, bf.TYPE_OF_KIND.get(g["kind"], g["kind"]), call=store, held=held,
-                    links=kw.pop("links", ap.load_links()), environ=kw.pop("environ", {}),
-                    owner_links=kw.pop("owner_links", {}), **kw)
+class Writer:
+    """The drafting model's stand-in (``autopilot_drafter.Writer.ask_json``): it writes each
+    asked text from the facts block of the prompt it is given (each value once), so a test
+    sees exactly what the model was allowed to read; ``extra`` is a figure it adds unasked;
+    ``prompts`` keeps every prompt."""
+
+    def __init__(self, extra: str = "") -> None:
+        self.extra, self.prompts = extra, []
+
+    def ask_json(self, prompt: str, read):
+        self.prompts.append(prompt)
+        block = prompt.split("The facts", 1)[1].split("Rules:", 1)[0]
+        values = list(dict.fromkeys(line.split(": ", 1)[1].strip()
+                                    for line in block.splitlines()
+                                    if line.startswith("- ") and ": " in line))
+        said = "; ".join(values) + (f" {self.extra}" if self.extra else "")
+        keys = [k for k in ("email", "teams") if f'"{k}"' in prompt.rsplit("JSON only", 1)[1]]
+        answer = json.dumps({k: f"About this: {said}." for k in keys})
+        return read(answer), ""
+
+
+class People:
+    def identity_clear(self, who: str) -> bool:
+        return True
+
+    def participant_clear(self, who):
+        return True   # who took part decides nothing (business rule 2026-11-21)
+
+
+def build(g: dict, store: Store, held=("pii", "finance"), writer=None, **kw) -> dict:
+    """The playbook as a reader gets it: built from their reads, its email and note written
+    by the (stand-in) drafting model from the cited facts it holds."""
+    found = ap.build(g, bf.TYPE_OF_KIND.get(g["kind"], g["kind"]), call=store, held=held,
+                     links=kw.pop("links", ap.load_links()), environ=kw.pop("environ", {}),
+                     owner_links=kw.pop("owner_links", {}), **kw)
+    return ap.write_texts(found, writer or Writer(), People(), reader="Ana")
 
 
 class EveryAlertType(unittest.TestCase):
@@ -121,12 +153,10 @@ class EveryAlertType(unittest.TestCase):
         self.assertEqual(email["to"]["address"], "rep@supplier.example")
         self.assertEqual(email["party"], "supplier")
         self.assertIn("PO-SYNTH-1", email["body"])
-        # the party is a firm: no greeting name and no fixed sign-off (the sender's voice)
-        self.assertFalse(email["body"].startswith(("Hello", "Hi Synth")))
-        self.assertFalse(email["body"].rstrip().endswith("Thank you."))
         self.assertTrue(email["copy_check"]["ok"])
         self.assertEqual(found["teams"]["owner"]["name"], "Bea Buyer")
-        self.assertIn("Bea Buyer: Purchase order PO-SYNTH-1 is late", found["teams"]["body"])
+        self.assertTrue(found["teams"]["body"].startswith("Bea Buyer: "))
+        self.assertIn("PO-SYNTH-1", found["teams"]["body"])
         self.assertTrue(found["change"]["do_this"].startswith("In BC: "))
         self.assertEqual(found["change"]["writes"], 0)
         # every fact the drafts state is cited to the record it was read from
@@ -162,12 +192,12 @@ class EveryAlertType(unittest.TestCase):
         self.assertIn(f"needed by {say_date('2026-11-01')}", found["change"]["do_this"])
         self.assertEqual(found["email"]["to"]["address"], "rep@supplier.example")
         self.assertIn("PO-SYNTH-1", found["email"]["body"])
-        self.assertIn(f"{say_date('2026-11-01')}", found["email"]["body"])
+        self.assertIn("2026-11-01", found["email"]["body"])
 
     def test_cost_jump_asks_the_supplier_of_the_latest_order(self):
         g = gap("unit_cost_jump", ITEM, change_pct="38.5", latest_order=PO, orders=[])
         found = build(g, world())
-        self.assertIn("38.5%", found["email"]["body"])
+        self.assertIn("38.5", found["email"]["body"])
         self.assertEqual(found["email"]["to"]["address"], "rep@supplier.example")
         self.assertEqual(found["change"]["field"], "Direct Unit Cost")
 
@@ -175,10 +205,10 @@ class EveryAlertType(unittest.TestCase):
         found = build(gap("late_customer_order", SO, days=4, required="2026-10-30"), world())
         self.assertEqual(found["email"]["party"], "customer")
         self.assertEqual(found["email"]["to"]["address"], "ap@customer.example")
-        self.assertIn(f"{say_date('2026-10-30')}", found["email"]["body"])
+        self.assertIn("2026-10-30", found["email"]["body"])
         found = build(gap("po_impact", PO, days=3, orders_affected=2), world())
         self.assertEqual(found["email"]["party"], "supplier")
-        self.assertIn("holding up 2 customer orders", found["email"]["body"])
+        self.assertIn("2 customer orders", found["email"]["body"])
 
 
 class Markings(unittest.TestCase):
@@ -199,14 +229,15 @@ class Markings(unittest.TestCase):
         text = json.dumps(found)
         self.assertNotIn("1,200.50", text)
         self.assertNotIn("1200.5", text)
-        # a step worded around a figure the reader may not see is not offered at all
-        self.assertIsNone(found["email"])
+        # the model never had the figure, and a step worded around it is not offered
         self.assertIsNone(found["change"])
-        self.assertIn("a fact the message states is not readable for you", found["missing"])
-        # unreadable markings fail closed for every reader
+        self.assertNotIn("1,200.50", found["email"]["body"])
+        # unreadable markings fail closed for every reader: the figure never reaches the model
         g = self.overdue()
         g["event"]["amount"]["markings"] = "not json"
-        self.assertIsNone(build(g, world())["email"])
+        writer = Writer()
+        self.assertNotIn("1,200.50", json.dumps(build(g, world(), writer=writer)))
+        self.assertNotIn("1,200.50", " ".join(writer.prompts))
 
     def test_an_address_needs_its_marking_and_an_unreadable_record_is_not_named(self):
         found = build(gap("late_po", PO), world(), held=("finance",))
@@ -227,8 +258,7 @@ class ChiefExecutiveSignals(unittest.TestCase):
         found = build(g, world())
         self.assertEqual(found["email"]["to"]["address"], "ap@customer.example")
         self.assertEqual(found["email"]["subject"], "Your recent orders")
-        self.assertNotIn("5,000", found["email"]["body"])
-        self.assertIn("45% less", found["teams"]["body"])
+        self.assertIn("45", found["teams"]["body"])
         self.assertIn("5,000.00 CAD", found["teams"]["body"])
         # the figure is exact (never rounded to cents) and an unreadable one is never said
         for value, said in (("5000.125", "5,000.125 CAD"), ("NaN", None), ("Infinity", None)):
@@ -245,16 +275,16 @@ class ChiefExecutiveSignals(unittest.TestCase):
                     self.assertNotIn("Infinity", body)
         # a reader without finance: no figure anywhere, even though this amount names no
         # markings of its own (the alert type is finance-marked)
-        hidden = build(g, world(), held=("pii",))
-        self.assertNotIn("5,000", json.dumps(hidden))
-        self.assertNotIn("45", json.dumps(hidden))
-        self.assertIsNone(hidden["teams"])
+        writer = Writer()
+        hidden = build(g, world(), held=("pii",), writer=writer)
+        self.assertNotIn("5,000", json.dumps(hidden) + " ".join(writer.prompts))
+        self.assertNotIn("45", json.dumps(hidden) + " ".join(writer.prompts))
 
     def test_promise_slip_writes_to_the_customer_with_the_counts(self):
         found = build(gap("promise_date_slip", CUS, orders_affected=3, days=9,
                           slipped=[SO]), world())
-        self.assertIn("3 of your recent orders missed the date we promised, the worst by 9",
-                      found["email"]["body"])
+        self.assertIn("3", found["email"]["body"])
+        self.assertIn("9", found["email"]["body"])
         self.assertEqual(found["change"]["field"], "Promised Delivery Date")
 
     def test_margin_erosion_is_internal_and_finance_only(self):
@@ -263,16 +293,62 @@ class ChiefExecutiveSignals(unittest.TestCase):
                                              "basis": "margin_shortfall"})
         found = build(g, world())
         self.assertIsNone(found["email"])
-        self.assertIn("item ITEM-SYNTH fell 6.5 points to 12.0%", found["teams"]["body"])
-        self.assertIsNone(build(g, world(), held=("pii",))["teams"])
+        self.assertIn("6.5", found["teams"]["body"])
+        self.assertNotIn("6.5", json.dumps(build(g, world(), held=("pii",))))
 
     def test_supplier_reliability_asks_the_supplier_about_lead_times(self):
         found = build(gap("supplier_reliability", SUP, late_share="40.0",
                           late_share_before="10.0", orders_affected=4, days=12), world())
         self.assertEqual(found["email"]["to"]["address"], "rep@supplier.example")
         self.assertEqual(found["email"]["subject"], "Your recent deliveries")
-        self.assertIn("40.0% of your recent deliveries", found["email"]["body"])
+        self.assertIn("40.0", found["email"]["body"])
         self.assertEqual(found["change"]["field"], "Lead Time Calculation")
+
+
+class WrittenByTheModel(unittest.TestCase):
+    """Audit 12-08 F7: the playbook's email and note were fixed sentences ("past its
+    requested date" of a date that was a lead-time estimate). They are the drafting model's,
+    from the cited facts, every figure bound; no model, no draft (never a template)."""
+
+    def test_the_date_basis_reaches_the_model_and_an_unbacked_figure_is_no_draft(self):
+        writer = Writer()
+        found = build(gap("late_po", PO, date_basis="estimated_from_lead_time"), world(),
+                      writer=writer)
+        self.assertIn("date_basis: estimated_from_lead_time", writer.prompts[0])
+        self.assertIn("never call an estimate a requested or promised date", writer.prompts[0])
+        self.assertIsNotNone(found["email"]["body"])
+        bad = build(gap("late_po", PO), world(), writer=Writer(extra="by 2026-12-24"))
+        self.assertIsNone(bad["email"])
+        self.assertIn("no email drafted: figure_not_in_material", bad["missing"])
+
+    def test_no_model_writes_no_draft_and_says_so(self):
+        found = ap.write_texts(ap.build(gap("late_po", PO), "po_late", call=world(),
+                                        held=("pii",), links={}, environ={}, owner_links={}),
+                               None, People())
+        self.assertIsNone(found["email"])
+        self.assertIsNone(found["teams"])
+        self.assertIn("no email drafted: no drafting model is set up on this server",
+                      found["missing"])
+        self.assertNotIn("_material", found)
+
+    def test_the_same_facts_give_the_same_words_for_preview_and_confirm(self):
+        cache = {}
+
+        class Cache:
+            get = staticmethod(cache.get)
+
+            @staticmethod
+            def put(k, v):
+                cache[k] = v
+        writer = Writer()
+        one = ap.write_texts(ap.build(gap("late_po", PO), "po_late", call=world(), held=("pii",),
+                                      links={}, environ={}, owner_links={}), writer, People(),
+                             cache=Cache())
+        two = ap.write_texts(ap.build(gap("late_po", PO), "po_late", call=world(), held=("pii",),
+                                      links={}, environ={}, owner_links={}), writer, People(),
+                             cache=Cache())
+        self.assertEqual(one["email"]["body"], two["email"]["body"])
+        self.assertEqual(len(writer.prompts), 1)
 
 
 class Links(unittest.TestCase):
@@ -326,7 +402,7 @@ class AsCard(unittest.TestCase):
         shown = d.preview(card, "send_email", None, ctx())
         self.assertEqual(shown["problems"], [])
         self.assertEqual(shown["payload"]["to"], ["rep@supplier.example"])
-        self.assertIn(f"{say_date('2026-10-20')}", shown["payload"]["body"])
+        self.assertIn("2026-10-20", shown["payload"]["body"])
         edited = d.preview(card, "send_email", {"body": shown["payload"]["body"]
                                                 + " Ship 500 by 2026-12-01."}, ctx())
         self.assertTrue(any("Not backed by a citation" in p for p in edited["problems"]))

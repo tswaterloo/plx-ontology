@@ -51,6 +51,22 @@ max_wal_size = 2GB
 temp_file_limit = 4GB
 jit = off
 EOF
+# The test cluster's memory is capped and it is the first killed under pressure: one test
+# backend once grew to 40-44 GB on this uncapped cluster, which carried the served cluster's
+# OOM protection (-900), and the kernel killed the served Postgres instead (ten crash restarts
+# in 26 min). Cap = what the settings above allow the test runs at once: shared_buffers
+# 0.5 GB + 15 test slots (tools/testslot.py: cores - 1) x 4 sort/hash nodes x work_mem 64 MB
+# x hash_mem_multiplier 2 (0.5 GB a run) = 8 GB -> MemoryHigh 8G (reclaim and slow down there),
+# MemoryMax 10G (the cgroup's own OOM ends a test backend past it, never a served process).
+# OOMScoreAdjust 0: an ordinary process, below the served cluster's -900 (applies at start).
+DROPIN=/etc/systemd/system/postgresql@$VERSION-$NAME.service.d/plx-memory.conf
+before_unit=$({ sudo cat "$DROPIN" 2>/dev/null || true; } | md5sum)   # none yet: empty
+sudo mkdir -p "$(dirname "$DROPIN")"
+printf '%s\n' "# deploy/ops/test_pg_cluster.sh: the throwaway test cluster never takes the box's memory" \
+  "[Service]" "MemoryHigh=8G" "MemoryMax=10G" "OOMScoreAdjust=0" | sudo tee "$DROPIN" >/dev/null
+if [ "$before_unit" != "$(sudo cat "$DROPIN" | md5sum)" ]; then
+  sudo systemctl daemon-reload   # the cgroup cap applies to the running cluster at once
+fi
 sudo systemctl enable "postgresql@$VERSION-$NAME" >/dev/null 2>&1 || true
 after=$(sudo cat "$CONF" "/etc/postgresql/$VERSION/$NAME/pg_hba.conf" | md5sum)
 # a restart ends the connections of any test run: only when down or the settings changed

@@ -24,8 +24,8 @@ User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
-EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 # Reads no business system: the credentials that can send, write or reach one are dropped
 # (SEC-S-05; tests/test_deploy_release.py names the units that may keep them).
 UnsetEnvironment=AZURE_CLIENT_SECRET BC_CLIENT_SECRET MICROSOFT_GRAPH_CLIENT_SECRET MC_MCP_API_KEY PLX_WORKBENCH_API_KEY AZURE_STORAGE_KEY AZURE_DOC_INTEL_KEY PLX_WORKBENCH_SESSION_SECRET
@@ -46,6 +46,11 @@ ExecStart=/data/venv/bin/python3 -m operating.purchasing_events run --seconds 30
 # what each newly read message is about (its work type, operating.work_types): the routine miner
 # and the per-role workflow scoring read it; a run that labels nothing while a batch failed fails the unit
 ExecStart=/data/venv/bin/python3 -m operating.work_types read --seconds 300
+# then whether a later message settles an open Assist conversation, wait or promise (operating/
+# assist_settle.py: the reading model judges it from the messages, the reason kept and shown;
+# nothing is closed by age or by any reply); writes only assist.matters and assist.matter_log.
+# PLX_READINGS_MODEL=off judges nothing and closes nothing.
+ExecStart=/data/venv/bin/python3 -m operating.assist_settle run --seconds 300
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=6
@@ -55,6 +60,6 @@ IOWeight=30
 MemoryHigh=1500M
 MemoryMax=2G
 MemorySwapMax=512M
-TimeoutStartSec=27min
+TimeoutStartSec=35min
 TimeoutStopSec=1min
 UMask=0077

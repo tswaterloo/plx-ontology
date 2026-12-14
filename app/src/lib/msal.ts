@@ -92,31 +92,41 @@ function removeStaleMsalIframes(): void {
   }
 }
 
+/** Both browser stores MSAL writes: the account and tokens (``cacheLocation``) and the
+ *  in-flight redirect state (always the tab's own session store). */
+function msalStores(): Storage[] {
+  if (typeof window === "undefined") return [];
+  const out: Storage[] = [];
+  try { out.push(window.localStorage); } catch { /* storage restricted */ }
+  try { out.push(window.sessionStorage); } catch { /* storage restricted */ }
+  return out;
+}
+
 function clearMsalInteractionStatus(): void {
-  if (typeof window === "undefined") return;
-  try {
-    for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
-      const k = window.sessionStorage.key(i);
-      if (k && k.includes("interaction.status")) {
-        window.sessionStorage.removeItem(k);
+  for (const store of msalStores()) {
+    try {
+      for (let i = store.length - 1; i >= 0; i--) {
+        const k = store.key(i);
+        if (k && k.includes("interaction.status")) store.removeItem(k);
       }
+    } catch {
+      // ignore storage errors
     }
-  } catch {
-    // ignore storage errors
   }
 }
 
 function purgeMsalSessionStorage(): void {
-  if (typeof window === "undefined") return;
-  try {
-    for (let i = window.sessionStorage.length - 1; i >= 0; i--) {
-      const k = window.sessionStorage.key(i);
-      if (k && (k.startsWith("msal.") || k.includes("login.windows.net") || k.includes("login.microsoftonline.com"))) {
-        window.sessionStorage.removeItem(k);
+  for (const store of msalStores()) {
+    try {
+      for (let i = store.length - 1; i >= 0; i--) {
+        const k = store.key(i);
+        if (k && (k.startsWith("msal.") || k.includes("login.windows.net") || k.includes("login.microsoftonline.com"))) {
+          store.removeItem(k);
+        }
       }
+    } catch {
+      // private window / storage restricted
     }
-  } catch {
-    // private window / storage restricted
   }
 }
 
@@ -133,7 +143,12 @@ export async function startEntra(raw: EntraConfig): Promise<EntraStart> {
             redirectUri: cfg.redirect_uri ?? `${window.location.origin}/signin`,
             postLogoutRedirectUri: `${window.location.origin}/signin`,
           },
-          cache: { cacheLocation: "sessionStorage" },
+          // the signed-in account and its tokens are kept for the browser profile, so a new
+          // tab or window is signed in already (owner 12-09). Trade-off: the refresh token now
+          // outlives the tab and stays on the device until sign-out or its expiry; script
+          // running on this origin could read it either way (sessionStorage too). Signing out
+          // clears both stores.
+          cache: { cacheLocation: "localStorage" },
           system: {
             iframeBridgeTimeout: SILENT_TOKEN_TIMEOUT_MS,
             redirectNavigationTimeout: SILENT_TOKEN_TIMEOUT_MS,

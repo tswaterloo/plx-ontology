@@ -10,6 +10,7 @@ import contextvars
 from contextlib import ExitStack, contextmanager, nullcontext
 import hashlib
 import json
+import weakref
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 from ontology import mentions as mn
@@ -177,13 +178,22 @@ class _CallsMixin:
         return _mail_store(self.runtime, Path(self.mail_capture_dir)), audience
 
     def _sharepoint(self) -> Any:
-        """The SharePoint capture store, opened read-only once it exists."""
+        """This thread's read-only capture connection, for this host generation."""
         from integrations.capture_sharepoint import SharePointCaptureStore, store_exists
-        if self._sharepoint_store is None and self.sharepoint_capture_dir is not None \
+        readers = self._sharepoint_readers
+        store = getattr(readers, "store", None)
+        if store is None and self.sharepoint_capture_dir is not None \
                 and store_exists(self.sharepoint_capture_dir):
-            self._sharepoint_store = SharePointCaptureStore.open_read_only(
-                self.sharepoint_capture_dir)
-        return self._sharepoint_store
+            # Search workers can end between calls. Their stores retire with
+            # them, or on host close. Only final cleanup may run on another
+            # thread, after the last reference to that reader is gone. Do not
+            # retain the store in its own finalizer. Read-only close only
+            # closes the database (there is no writer checkpoint).
+            store = SharePointCaptureStore.open_read_only(
+                self.sharepoint_capture_dir, any_thread=True)
+            weakref.finalize(store, store.db.close)
+            readers.store = store
+        return store
 
     def _capture_grant_stamps(self) -> tuple[Any, Any]:
         """(mail, SharePoint): what ``policy_now`` decides from each capture store, as it

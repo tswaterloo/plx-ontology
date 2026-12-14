@@ -42,8 +42,8 @@ from urllib.parse import quote
 LOG = logging.getLogger(__name__)
 
 from operating import fx_rate
-from operating.measures import bc_pilot_sql, pilot_or_test_sql
-from operating.pg import row_reads
+from operating.measures import bc_pilot_sql, test_record_sql
+from operating.pg import copies_sql, row_reads
 from operating.po_status import business_today
 from operating.schedule_productivity_measures import (  # noqa: F401 - re-exported for callers
     PAST_DATE_NOT_LATE,
@@ -837,7 +837,14 @@ def build_runs(
     by_code: dict[str, Mapping[str, Any]] = {}
     for r in run_rows:
         code = _clean_text(r.get("order_number"), max_len=60)
-        if not code or _word(r.get("status")).startswith("cancel"):
+        if r.get("code_disagree") and r.get("handle"):
+            # its copies state two codes (the column joins them, none chosen): kept as its
+            # own run under its handle, its code said as the copies state it
+            code = f"{r['handle']}"
+        # a status its copies state differently (joined, "Cancelled / Released") is no one
+        # status: never read as cancelled
+        if not code or (not r.get("status_disagree")
+                        and _word(r.get("status")).startswith("cancel")):
             continue
         prev = by_code.get(code)
         score = (1 if r.get("batch_code") else 0, _safe_int(r.get("comps")) or 0)
@@ -853,8 +860,10 @@ def build_runs(
             continue
         made_dt = _parse_date(r.get("realized_date"))
         made = _word(r.get("status")) == "realized" or made_dt is not None
+        # copies stating two codes: the run is said as they state it (none chosen)
+        shown = _clean_text(r.get("code_disagree"), max_len=120) or code
         if r.get("batch_handle") and not made:
-            waiting_by_batch[str(r["batch_handle"])].append(code)
+            waiting_by_batch[str(r["batch_handle"])].append(shown)
         week = _run_week(sched, today)
         if not made and sched < start and r.get("has_later"):
             replanned += 1
@@ -897,10 +906,10 @@ def build_runs(
         behind = (today - sched).days if (not made and sched < today) else None
         handle = str(r.get("handle") or "").strip() or None
         runs.append(ScheduledRun(
-            run_id=f"ao:{code}", kind="fill_pack", code=code,
+            run_id=f"ao:{code}", kind="fill_pack", code=shown,
             product=_clean_text(r.get("product"), max_len=140) or None,
             item_code=_clean_text(r.get("item_code"), max_len=60) or None,
-            scheduled_date=sched.isoformat(), week=week, status=_clean_text(r.get("status"), max_len=30) or "Unknown",
+            scheduled_date=sched.isoformat(), week=week, status=_clean_text(r.get("status_disagree"), max_len=120) or _clean_text(r.get("status"), max_len=30) or "Unknown",
             made=made, made_date=made_dt.isoformat() if made_dt else None, verdict=verdict, verdict_label=label,
             checks=checks, batch_code=batch, handle=handle, open_url=_source_open_url(handle),
             days_behind=behind, order_ref=None,
@@ -979,7 +988,7 @@ def qc_hold_sql(schema: str) -> str:
     return f"""
         SELECT b.batch_code, b.product, b.realized_date, b.scheduled_date, b.order_list,
                b.po_number, b.handle, b.tested_by, b.checked_by,
-               array_remove(array_agg(DISTINCT a.order_number), NULL) AS waiting_runs
+               array_remove(array_agg(DISTINCT coalesce({copies_sql.disagreement("a", "order_number", "code")}, a.order_number)), NULL) AS waiting_runs
         FROM {schema}.batches b
         LEFT JOIN {schema}.assembly_orders a
                ON a.batch_handle = b.handle
@@ -1037,17 +1046,29 @@ def build_qc_holds(
     return out
 
 
+# an assembly order realized by one copy's status while another copy states another: its
+# status is empty (none chosen); counted apart from runs done and said in the note
+_RUN_DISPUTED = (copies_sql.disputed("a", "status", "status") + " AND "
+                 + copies_sql.some_copy("a", "status", "lower(btrim(v)) = 'realized'"))
+
+
 def build_progress(counts: Optional[Mapping[str, Any]]) -> ProductionProgress:
     if counts is None:
         return ProductionProgress(note="not measured")
     g = lambda k: _safe_int(counts.get(k))  # noqa: E731
+    disputed = g("runs_disputed_7d")
+    said = [_clean_text(counts.get("note")) or ""]
+    if disputed:
+        said.append(f"{disputed} more run{'s' if disputed != 1 else ''} in the last 7 days "
+                    "realized by one system's status while another system states another "
+                    "(systems disagree): not counted in runs done")
     return ProductionProgress(
         batches_made_7d=g("batches_made_7d"), batches_made_prior_7d=g("batches_made_prior_7d"),
         runs_done_7d=g("runs_done_7d"), runs_done_prior_7d=g("runs_done_prior_7d"),
         orders_shipped_7d=g("orders_shipped_7d"), orders_shipped_prior_7d=g("orders_shipped_prior_7d"),
         shipments_7d=g("shipments_7d"), shipments_prior_7d=g("shipments_prior_7d"),
         receipts_7d=g("receipts_7d"), receipts_prior_7d=g("receipts_prior_7d"),
-        note=_clean_text(counts.get("note")) or None,
+        note="; ".join(x for x in said if x) or None,
     )
 
 
@@ -1065,7 +1086,7 @@ def build_inbound(
     for r in po_rows:
         if "counted_late" in r:
             pass    # the loader's rows are open_purchase_orders' own (a BC pilot order counts)
-        elif _is_pilot(r) or _word(r.get("status")) != "open":
+        elif _word(r.get("status")) != "open":
             continue
         promised = _parse_date(r.get("promised_date"))
         requested = _parse_date(r.get("requested_date"))
@@ -1106,8 +1127,6 @@ def build_inbound(
     ))
     receipts: list[InboundReceipt] = []
     for r in receipt_rows:
-        if _is_pilot(r):
-            continue
         handle = str(r.get("handle") or "").strip() or None
         rd = _parse_date(r.get("received_date"))
         receipts.append(InboundReceipt(
@@ -1206,8 +1225,6 @@ def build_schedule_productivity_overview(
     fx_as_of: Optional[str] = None
     fx_by_currency: dict[str, tuple[Decimal, Optional[date]]] = {"CAD": (Decimal("1"), today)}
     for row in fx_rates or ():
-        if _is_pilot(row):
-            continue
         cur = str(row.get("currency") or row.get("total_currency") or "").strip().upper()
         inv_dt = _parse_date(row.get("invoice_date") or row.get("as_of"))
         # the one meaning of a rate (``fx_rate``): usable and stating its source and date, else
@@ -1225,7 +1242,7 @@ def build_schedule_productivity_overview(
         fx_as_of = usd_dt.isoformat() if usd_dt else None
 
     # --- 2. Sales Orders: throughput + open backlog + late order blockers ---
-    so_list = [r for r in (sales_orders or ()) if not _is_pilot(r)]
+    so_list = list(sales_orders or ())
     so_measured = sales_orders is not None or sales_order_throughput is not None
 
     if sales_order_throughput is not None:
@@ -1311,12 +1328,11 @@ def build_schedule_productivity_overview(
             open_orders_count += 1
         counted_late = bool(r["counted_late"]) if "counted_late" in r else None
         open_state = str(r.get("open_state") or "").strip().lower()
-        if open_state == "live":
-            live_orders_count += 1
-        elif open_state == "stale":
-            stale_orders_count += 1
-        elif open_state == "nothing_outstanding":
+        # the order view states what is owed (12-08): any open state but nothing owed or a copy
+        if open_state == "nothing_outstanding":
             nothing_outstanding_count += 1
+        elif open_state != "copy_of_record":
+            live_orders_count += 1
 
         req_dt = _parse_date(r.get("required_date"))
         if req_dt is None:
@@ -1328,7 +1344,7 @@ def build_schedule_productivity_overview(
         to_ship = is_open_to_ship(r)
         ord_dt = _parse_date(r.get("order_date"))
         last_dt = _latest(r.get("last_activity"), ord_dt, req_dt)
-        o_stale = open_state == "stale" or (r.get("undated") is None and _is_stale(last_dt, today))
+        o_stale = r.get("undated") is None and _is_stale(last_dt, today)
         if to_ship:
             to_ship_count += 1
             if r.get("order_number"):
@@ -1387,7 +1403,7 @@ def build_schedule_productivity_overview(
 
         val = _parse_decimal(r.get("value"))
         cur = str(r.get("value_currency") or "").strip().upper()
-        # Count monetary backlog on live/stale open orders (or when open_state is unspecified).
+        # Count monetary backlog on every owed open order (or when open_state is unspecified).
         if open_state != "nothing_outstanding":
             if val is None or not cur:
                 missing_val_cur_count += 1
@@ -1429,7 +1445,7 @@ def build_schedule_productivity_overview(
             val_str = _fmt_money(val)
             why_parts = [f"Past required date {req_dt.isoformat()} by {days_late}d"
                          if req_dt is not None else f"Past its required date by {days_late}d"]
-            if open_state and open_state != "live":
+            if open_state and open_state != "outstanding":
                 why_parts.append(f"state: {open_state.replace('_', ' ')}")
             if val_str and cur:
                 why_parts.append(f"order value {cur} {val_str}")
@@ -1531,13 +1547,8 @@ def build_schedule_productivity_overview(
 
     # --- 3. Purchase Order / Material Blockers ---
     po_blockers: list[ScheduleBlocker] = []
-    pilot_po_excluded = 0
     for r in purchase_orders or ():
-        # the loader's rows are the late and open measures' own: a BC pilot order is a real
-        # order there, said as pilot; a caller's unmarked rows leave pilot orders out
-        if _is_pilot(r) and "counted_late" not in r:
-            pilot_po_excluded += 1
-            continue
+        # a BC pilot order is read like any other and said as pilot (its record class)
         st = str(r.get("status") or "").strip().lower()
         if st in ("closed", "cancelled", "draft"):
             continue
@@ -1631,8 +1642,6 @@ def build_schedule_productivity_overview(
             )
         )
 
-    if pilot_po_excluded > 0:
-        data_notes.append(f"Excluded {_plural(pilot_po_excluded, 'pilot test purchase order')}.")
 
     # --- 4. Production batches: open plan and QC holds (definitions in the module docstring) ---
     if production_counts is not None:
@@ -2289,7 +2298,7 @@ def load_biz_schedule_inputs_from_pg(
                {fx_source} AS source_systems
         FROM {schema}.sales_invoices
         WHERE invoice_date >= %s
-          AND NOT {pilot_or_test_sql('sales_invoices')}
+          AND NOT {test_record_sql('sales_invoices')}
           AND document_kind = 'invoice'
           AND {fx_rate.applied_sql("exchange_rate", fx_source)}
           AND total_currency IS NOT NULL
@@ -2349,11 +2358,15 @@ def load_biz_schedule_inputs_from_pg(
         f"""
         SELECT a.order_number, a.status, a.product, a.item_code, a.scheduled_date, a.realized_date,
                a.batch_code, a.batch_handle, a.handle,
+               {copies_sql.disagreement("a", "order_number", "code")} AS code_disagree,
+               {copies_sql.disagreement("a", "status", "status")} AS status_disagree,
                b.status AS b_status, b.quality_status AS b_quality, b.realized_date AS b_made,
                b.scheduled_date AS b_sched, b.released_date AS b_released,
                EXISTS (SELECT 1 FROM {schema}.assembly_orders a2
                        WHERE a2.item_code = a.item_code AND a2.scheduled_date > a.scheduled_date
-                         AND a2.order_number <> a.order_number
+                         AND a2.handle <> a.handle
+                         AND (a2.order_number IS NULL OR a.order_number IS NULL
+                              OR a2.order_number <> a.order_number)
                          AND lower(coalesce(a2.status, '')) <> 'cancelled') AS has_later
         FROM {schema}.assembly_orders a
         LEFT JOIN {schema}.batches b ON b.handle = a.batch_handle
@@ -2427,16 +2440,17 @@ def load_biz_schedule_inputs_from_pg(
         SELECT
           (SELECT count(*) FROM {schema}.batches WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS batches_made_7d,
           (SELECT count(*) FROM {schema}.batches WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS batches_made_prior_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_prior_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_7d,
-          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_prior_7d,
-          (SELECT count(*) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_7d,
-          (SELECT count(*) FROM {schema}.shipments WHERE NOT {pilot_or_test_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_prior_7d,
-          (SELECT count(*) FROM {schema}.receipts WHERE NOT {pilot_or_test_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_7d,
-          (SELECT count(*) FROM {schema}.receipts WHERE NOT {pilot_or_test_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_prior_7d
+          (SELECT count(DISTINCT coalesce(order_number, handle)) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_7d,
+          (SELECT count(DISTINCT coalesce(order_number, handle)) FROM {schema}.assembly_orders WHERE lower(status) = 'realized' AND realized_date BETWEEN %s AND %s) AS runs_done_prior_7d,
+          (SELECT count(*) FROM {schema}.assembly_orders a WHERE {_RUN_DISPUTED} AND realized_date BETWEEN %s AND %s) AS runs_disputed_7d,
+          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {test_record_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_7d,
+          (SELECT count(DISTINCT order_number) FROM {schema}.shipments WHERE NOT {test_record_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS orders_shipped_prior_7d,
+          (SELECT count(*) FROM {schema}.shipments WHERE NOT {test_record_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_7d,
+          (SELECT count(*) FROM {schema}.shipments WHERE NOT {test_record_sql('shipments')} AND ship_date BETWEEN %s AND %s) AS shipments_prior_7d,
+          (SELECT count(*) FROM {schema}.receipts WHERE NOT {test_record_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_7d,
+          (SELECT count(*) FROM {schema}.receipts WHERE NOT {test_record_sql('receipts')} AND received_date BETWEEN %s AND %s) AS receipts_prior_7d
         """,
-        (cur_start, today, prev_start, prev_end) * 5,
+        (cur_start, today, prev_start, prev_end) * 5 + (cur_start, today),
     )
     progress_counts = prog[0] if prog else None
 
@@ -2448,7 +2462,7 @@ def load_biz_schedule_inputs_from_pg(
         SELECT receipt_number, received_date, supplier, po_number, source_systems,
                {bc_pilot_sql('receipts')} AS pilot, handle
         FROM {schema}.receipts
-        WHERE received_date BETWEEN %s AND %s AND NOT {pilot_or_test_sql('receipts')}
+        WHERE received_date BETWEEN %s AND %s AND NOT {test_record_sql('receipts')}
         """,
         (cur_start, today),
     )

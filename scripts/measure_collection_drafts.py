@@ -5,7 +5,7 @@ shipped registry is not changed). Read-only: nothing is queued, sent or written.
     PLX_ONTOLOGY_PG=only python3 scripts/measure_collection_drafts.py --store <path> \\
         --source <source> --day 2026-11-14 --out <counts.json> [--sample 15]
 
-``--out`` holds counts only (customers, invoices, drafts, holds and skips by reason, tones,
+``--out`` holds counts only (customers, invoices, drafts, holds and skips by reason,
 the reads' own skip counts): no amount, customer, address or document number. ``--sample N``
 prints N drafts to stdout, for the person hand-checking them against the records (finance
 figures stay on the screen, never in a file).
@@ -54,7 +54,7 @@ def measure(st, people, day: date, seconds: float = 60.0, sample: int = 0
         w = got["work"]
         counts["drafts"] += 1
         counts["invoices_drafted"] += len(w["invoices"])
-        counts["tone:" + w["tone"]] += 1
+        counts["drafted"] += 1
         counts["owner_known"] += bool(e.get("owner_hint"))
         for h in w["held"]:
             counts["invoice_held:" + h["reason"]] += 1
@@ -74,7 +74,7 @@ def main(argv=None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--sample", type=int, default=0)
     a = p.parse_args(argv)
-    people = pe._people(Path(a.store))
+    people = pe._people(Path(a.store)).for_tuning()   # a score, measure or eval run: partner-touched items barred
     if people is None or getattr(people, "unavailable", None):
         print(json.dumps({"status": "blocked", "reason": "people_exclusion_unavailable"}))
         return 2
@@ -86,7 +86,7 @@ def main(argv=None) -> int:
     Path(a.out).write_text(json.dumps({"day": a.day, "counts": counts}, indent=1))
     print(json.dumps(counts, sort_keys=True))
     for w in picked:
-        print("\n---", w["tone"], w["customer"], "from", w["recipient_from"])
+        print("\n---", w["customer"], "from", w["recipient_from"])
         print("invoices:", json.dumps(w["invoices"]))
         print("held:", json.dumps(w["held"]))
         print("To:", w["draft"]["to"], "| Subject:", w["draft"]["subject"])

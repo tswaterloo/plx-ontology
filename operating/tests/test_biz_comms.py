@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 
 from operating import ontology_tools as ot
+from operating import runaway
 from operating import ontology_tools_sql as ts
 from operating.pg import business_comms as bc
 from operating.pg import business_views as bv
@@ -764,38 +765,14 @@ class EmailsThroughTheDoor(unittest.TestCase):
                 pg.execute(f"UPDATE {table} SET customers = %s, suppliers = %s, records = %s "
                            "WHERE handle = %s", (truth[0][1], truth[0][2], truth[0][3], victim))
 
-    def test_a_name_written_by_many_sender_domains_is_a_common_word(self):
-        """``message_parties.common_names`` reads the mail table's own words and sender
-        domains: a word three rows carry from three domains is common when the bar is 3 and
-        not when it is 4; nothing else is; a table that is not built has none."""
-        import psycopg
-        from operating.pg import message_parties as mp
-        table = f"{bv.SCHEMA}.emails"
-        with psycopg.connect(self.dsn, autocommit=True) as pg:
-            rows = pg.execute(f"SELECT handle, sender_domain, words FROM {table} ORDER BY "
-                              "handle LIMIT 3").fetchall()
-            self.assertEqual(len(rows), 3)
-            try:
-                for i, (handle, _d, _w) in enumerate(rows):
-                    pg.execute(f"UPDATE {table} SET sender_domain = %s, words = "
-                               "to_tsvector('simple', 'zqxvord') WHERE handle = %s",
-                               (f"d{i}.test", handle))
-                for bar, expected in ((3, {"zqxvord"}), (4, set())):
-                    mp._SPREAD.update(at=0.0, key=None)
-                    with mock.patch.object(mp, "MAX_SPREAD", bar):
-                        self.assertEqual(set(mp.common_names(pg, ["zqxvord", "plain"])),
-                                         expected)
-            finally:
-                mp._SPREAD.update(at=0.0, key=None)
-                for handle, dom, words in rows:
-                    pg.execute(f"UPDATE {table} SET sender_domain = %s, words = %s WHERE "
-                               "handle = %s", (dom, words, handle))
-
     def test_mail_gains_the_party_its_domain_or_subject_names_and_only_that(self):
-        """``message_parties.apply`` on the real table: a customer whose stored address holds a
-        participant domain of some mails, and a supplier whose name the subject of others
-        spells, are linked to exactly those rows (both kinds in one rewrite of a row); a
-        second apply writes nothing; an own-staff domain links nothing."""
+        """``message_parties.apply`` on the real table, the model deciding: a customer whose
+        stored address holds a participant domain of some mails, and a supplier whose name the
+        subject of others spells, both judged links, are linked to exactly those rows (both
+        kinds in one rewrite of a row); a second apply writes nothing; a key not judged yet
+        links nothing and is reported; when the model's judgement of the domain turns to
+        not_link, ``link_judge.apply`` takes the customer off exactly those rows and keeps the
+        judgement with its reason."""
         import psycopg
         from ontology import mentions
         from operating.pg import message_parties as mp
@@ -832,18 +809,56 @@ class EmailsThroughTheDoor(unittest.TestCase):
                 pg.execute("INSERT INTO purchase_orders VALUES ('s-1')")
                 pg.execute(f"UPDATE {table} SET subject = %s WHERE handle = (SELECT handle "
                            f"FROM {table} ORDER BY handle LIMIT 1)", (f"Re: {word} chemicals PO",))
+                pg.execute("INSERT INTO customers VALUES ('c-2', 'Plovania Ltd', "
+                           "'x@plovania.test')")
+                pg.execute("INSERT INTO sales_orders VALUES ('c-2')")
+                pg.execute(f"UPDATE {table} SET subject = 'Plovania samples' WHERE handle = "
+                           f"(SELECT handle FROM {table} ORDER BY handle DESC LIMIT 1)")
+                from pathlib import Path
+                from operating.pg import link_judge as lj
+                pg.execute(Path(lj.__file__).with_name("migrations").joinpath(
+                    "0123_link_judgements.sql").read_text())
+                reg = mentions.registrable_domain(dom)
+
+                import tempfile
+                tmp = Path(tempfile.mkdtemp())
+
+                def judge(verdict, reason, at):
+                    row = {"kind": "comm_domain", "key": reg, "target_kind": "customer",
+                           "target": "c-1", "basis_sha": "b", "evidence": {}, "verdict": verdict,
+                           "reason": reason, "used": [], "model": "haiku", "tried": ["haiku"],
+                           "status": "ok", "read_ver": lj.READ_VER,
+                           "read_at": at}
+                    name = {**row, "kind": "comm_name", "key": f"{word} chemicals",
+                            "target_kind": "supplier", "target": "s-1", "verdict": "link"}
+                    f = tmp / f"{verdict}.jsonl"
+                    f.write_text(json.dumps(row) + "\n" + json.dumps(name) + "\n")
+                    return f
+                lj.apply(pg, judge("link", "their own mail", "2026-12-09T10:00:00+00:00"),
+                         redecide=False)
                 got = mp.apply(pg, "emails", table)
                 self.assertGreater(got["rows_updated"], 0, got)
-                for handle, cust, supp, domains, subject in pg.execute(
-                        f"SELECT handle, customers, suppliers, domains, subject FROM {table}"
-                        ).fetchall():
-                    held = len(domains) <= mp.MAX_DOMAINS and any(
-                        mentions.registrable_domain(d) == mentions.registrable_domain(dom)
-                        for d in domains)
+                self.assertEqual(got["unjudged"], ["name:plovania"])   # never a rule's guess
+
+                def linked():
+                    return {h: (c, s_, d, subj) for h, c, s_, d, subj in pg.execute(
+                        f"SELECT handle, customers, suppliers, domains, subject FROM {table}")}
+                for handle, (cust, supp, domains, subject) in linked().items():
+                    held = any(mentions.registrable_domain(d) == reg for d in domains)
                     self.assertEqual("c-1" in cust, held, handle)
                     self.assertEqual("s-1" in supp, word in (subject or ""), handle)
+                    self.assertNotIn("c-2", cust, handle)
                 self.assertEqual(mp.apply(pg, "emails", table)["rows_updated"], 0)
+                out = lj.apply(pg, judge("not_link", "an agent's domain", "2026-12-09T11:00:00+00:00"))
+                self.assertEqual(out["keys_changed"], 1, out)
+                for handle, (cust, supp, _d, subject) in linked().items():
+                    self.assertNotIn("c-1", cust, handle)
+                    self.assertEqual("s-1" in supp, word in (subject or ""), handle)
+                self.assertEqual(pg.execute(
+                    "SELECT verdict, reason FROM biz.link_judgements WHERE target = 'c-1'"
+                    ).fetchone(), ("not_link", "an agent's domain"))
             finally:
+                pg.execute("DROP TABLE IF EXISTS biz.link_judgements")
                 pg.execute("DROP TABLE IF EXISTS " + ", ".join(made))
                 for handle, cust, supp, subject in before:
                     pg.execute(f"UPDATE {table} SET customers = %s, suppliers = %s, subject = "
@@ -1577,9 +1592,23 @@ class EmailsThroughTheDoor(unittest.TestCase):
         self.addCleanup(undo)
         full = mock.patch.object(people_excluded, "full_reader", lambda base, a: "tag")
         with full:
-            for walk, batch in ((1, cs.ATTACH_BATCH), (2, cs.ATTACH_BATCH), (2, 1), (2, 2)):
-                with self.subTest(walk=walk, batch=batch), \
-                        mock.patch.object(cs, "walk_rows", lambda pg, q, common_chunks=None, walk=walk: walk), \
+            # the walk or the index is chosen by the word index's own counted AND match
+            # (never the planner's estimate): the fixture's few chunks read the index; a cut
+            # of 1 chunk walks
+            with psycopg.connect(self.dsn) as pg:
+                self.assertFalse(cs.attach_walks(pg, cs.tsquery(q)))
+                with mock.patch.object(cs, "ATTACH_COMMON_CHUNKS", 1):
+                    self.assertTrue(cs.attach_walks(pg, cs.tsquery(q)))
+                self.assertFalse(cs.attach_walks(pg, cs.tsquery("zzwidget 950023377")))
+            # (cut, batch, walk batches): the index; the walk to the oldest mail; the walk
+            # cut over to the index's match after 1 or 2 batches: the same rows
+            ways = ((10 ** 9, cs.ATTACH_BATCH, cs.ATTACH_WALK_BATCHES),
+                    (1, cs.ATTACH_BATCH, cs.ATTACH_WALK_BATCHES), (1, 1, 10 ** 6),
+                    (1, 2, 10 ** 6), (1, 1, 1), (1, 1, 2))
+            for cut, batch, walks in ways:
+                with self.subTest(cut=cut, batch=batch, walks=walks), \
+                        mock.patch.object(cs, "ATTACH_COMMON_CHUNKS", cut), \
+                        mock.patch.object(cs, "ATTACH_WALK_BATCHES", walks), \
                         mock.patch.object(cs, "ATTACH_BATCH", batch):
                     out = self.search(tmp.OWNER, query=q)
                     docs = [h for h in out["documents"] if "attachment" in h.get("match", "")]
@@ -1597,9 +1626,10 @@ class EmailsThroughTheDoor(unittest.TestCase):
             # on the first page, the rest continue by their own cursor (completeness.continue),
             # page after page, none twice and none left, whichever way the pass walks
             from operating import ontology_tools_sql as ots
-            for walk, batch in ((1, cs.ATTACH_BATCH), (2, cs.ATTACH_BATCH), (2, 1)):
-                with self.subTest(continued=True, walk=walk, batch=batch), \
-                        mock.patch.object(cs, "walk_rows", lambda pg, q, common_chunks=None, walk=walk: walk), \
+            for cut, batch, walks in ways:
+                with self.subTest(continued=True, cut=cut, batch=batch, walks=walks), \
+                        mock.patch.object(cs, "ATTACH_COMMON_CHUNKS", cut), \
+                        mock.patch.object(cs, "ATTACH_WALK_BATCHES", walks), \
                         mock.patch.object(cs, "ATTACH_BATCH", batch), \
                         mock.patch.object(ots, "ATTACH_EXTRA", 1):
                     out = self.search(tmp.OWNER, query=q)
@@ -1685,7 +1715,8 @@ class EmailsThroughTheDoor(unittest.TestCase):
                 found = self.found(tmp.OWNER, query="agreed")   # every page
                 with mock.patch.object(ts, "_people_tag", return_value=self.tag):
                     opened = self.tool().comms_open({"citation": hit}, tmp.OWNER)
-            want = 0.0   # statement_timeout 0: none
+            # no limit but the ceiling: the primary's 5 minutes (7bb3584672; the test has no standby)
+            want = runaway.PRIMARY_SECONDS
             self.assertGreaterEqual(len(read.call_args_list), 2)
             self.assertEqual({c.args[3] for c in read.call_args_list}, {want})
             seen[full] = (found, opened["text"]["untrusted_text"])

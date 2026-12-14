@@ -632,7 +632,7 @@ class ProjectionChunker:
         if not isinstance(sender, str) or not sender.strip():
             self.counts.skip("people_exclusion:sender_undecided")
             return
-        if not self.exclusion.identity_clear(sender):
+        if not self.exclusion.participant_clear(sender):
             self.counts.skip("people_exclusion:sender")
             return
         subject = value("subject")
@@ -682,7 +682,7 @@ class ProjectionChunker:
         except (ValueError, TypeError, AttributeError):
             self.counts.skip("people_exclusion:meeting_undecided")
             return
-        if not all(self.exclusion.identity_clear(a) for a in people):
+        if not all(self.exclusion.participant_clear(a) for a in people):
             self.counts.skip("people_exclusion:meeting_person")
             return
         title = value("subject")
@@ -711,7 +711,7 @@ class ProjectionChunker:
             return True
         sender = self._value(ctx, mail, "sender", doc.markings) if mail else None
         return isinstance(sender, str) and bool(sender.strip()) \
-            and self.exclusion.identity_clear(sender)
+            and self.exclusion.participant_clear(sender)
 
     def _file(self, doc, kind, ctx, texts, full, value, parent, grand) -> Iterator[Chunk]:
         mail_of = next((o for o in (parent, grand) if o and ctx["values"].get(o, {})
@@ -791,7 +791,7 @@ class ProjectionChunker:
             if str(who.get("kind") or "") not in ("application", "bot") and not author:
                 self.counts.skip("people_exclusion:sender_undecided")
                 continue
-            if author and not self.exclusion.identity_clear(author):
+            if author and not self.exclusion.participant_clear(author):
                 self.counts.skip("people_exclusion:sender")
                 continue
             text = "\n".join(field_text(self.conn, f.field_id) for f in doc.fields)
@@ -863,7 +863,7 @@ def _sender_clear(who: Any, prop: str, exclusion: Exclusion) -> bool:
         if str(data.get("kind") or "") in ("application", "bot") and not data.get("id"):
             return True
         who = data.get("id")
-    return isinstance(who, str) and bool(who.strip()) and bool(exclusion.identity_clear(who))
+    return isinstance(who, str) and bool(who.strip()) and bool(exclusion.participant_clear(who))
 
 
 def withheld_messages(conn: Any, exclusion: Exclusion,

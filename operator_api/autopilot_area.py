@@ -286,7 +286,7 @@ class AutopilotAreaMixin(AssistSwitchMixin):
         owner = str(found["owner"])
         # screened exactly as a first draft's chat: the chat's unit and its sender, cleared
         try:
-            event["cleared"] = bool(people.unit_clear(unit) and people.identity_clear(str(event["sender"] or ""))
+            event["cleared"] = bool(people.unit_clear(unit) and people.participant_clear(str(event["sender"] or ""))
                                     and people.identity_clear(owner))
         except Exception:  # noqa: BLE001 - undecidable: never read (fail closed)
             event["cleared"] = False
@@ -1125,26 +1125,16 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     replaced = {}
             hands, mine_ids = self._apa_handed(state, replaced=replaced), self._apa_me(reader)
             from operating.assist_matters import mc_approval_autopilots
-            from operating.assist_readings import is_automated_system_alert, is_noop_model_summary
             no_mc = mc_approval_autopilots()
             # every queue trigger's own cards stay here until L1 deletes the triggers (ASSIST specs 5;
             # open-assist3-l1-draft-executor): a draft already prepared is never taken off the list.
             # A matter made from a queue item is listed as that item (``assist_routes``)
             def _is_auto_it_queue_item(qitem: Mapping[str, Any]) -> bool:
                 body = qitem.get("body") if isinstance(qitem.get("body"), Mapping) else {}
-                happened = body.get("happened") if isinstance(body.get("happened"), Mapping) else {}
                 prepared = body.get("prepared") if isinstance(body.get("prepared"), Mapping) else {}
-                todos_text = " ".join(
-                    str(t.get("what") or "") for t in (prepared.get("todos") or ()) if isinstance(t, Mapping)
-                )
-                if is_automated_system_alert(
-                    sender=happened.get("sender") or "",
-                    subject=happened.get("subject") or qitem.get("title") or "",
-                    summary=prepared.get("summary") or "",
-                    note=prepared.get("note") or prepared.get("warning") or "",
-                    message=" ".join(p for p in (str(happened.get("snippet") or ""), todos_text) if p),
-                ):
-                    return True
+                # a dead card only (no work, no words of its own): what a message is, a
+                # notice or an ask, is the model's call, never a sender list or a regex
+                # over its text (audit 12-08 F4)
                 has_actionable = bool(
                     prepared.get("jobs")
                     or prepared.get("draft")
@@ -1157,8 +1147,6 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                     title_clean = str(qitem.get("title") or "").strip()
                     summary_clean = str(prepared.get("summary") or "").strip()
                     if not summary_clean and (not title_clean or title_clean.endswith(":")):
-                        return True
-                    if is_noop_model_summary(summary_clean) or is_noop_model_summary(prepared.get("note")):
                         return True
                 return False
             _qc_autopilots = frozenset({"qc_hold", "lot_on_hold", "quality_hold", "batch_hold"})
@@ -1787,7 +1775,8 @@ class AutopilotAreaMixin(AssistSwitchMixin):
                 units_ok = bool(audiences) and all(bool(people.unit_clear(aud)) for aud in audiences)
                 if is_teams_ev:
                     units_ok = units_ok and ev_unit.startswith("teams:") and bool(people.unit_clear(ev_unit))
-                people_ok = bool(ev_sender) and all(bool(people.identity_clear(p)) for p in participants)
+                people_ok = bool(ev_sender) and all(bool(people.participant_clear(p)) for p in participants) \
+                    and bool(people.identity_clear(owner))
                 event["cleared"] = bool(units_ok and people_ok)
             except Exception:  # noqa: BLE001 - fail closed on any people/unit check error
                 event["cleared"] = False

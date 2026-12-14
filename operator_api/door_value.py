@@ -31,7 +31,7 @@ import threading
 import time
 from typing import Any, Optional
 
-from .doors import reader_key
+from .doors import reader_key, walk_own_key
 
 log = logging.getLogger("operator_api.door_value")
 DOOR_HEADER = "X-PLX-Door"
@@ -64,9 +64,13 @@ def _rule_stamp() -> Optional[str]:
     return got
 
 
-def door_value(reader: Any, access_mark: Optional[str]) -> Optional[str]:
-    """The door value of ``reader`` at ``access_mark``, or None when any part is unknown."""
+def door_value(reader: Any, access_mark: Optional[str], *, as_own: bool = False) -> Optional[str]:
+    """The door value of ``reader`` at ``access_mark``, or None when any part is unknown.
+    ``as_own``: the caller PROVED (``Doors.walk_equals_own``) that this walk session reads
+    exactly as the person's own sign-in; its value is then the person's own (no service)."""
     key = reader_key(reader)
+    if as_own and key is not None:
+        key = walk_own_key(reader) or key
     rule = _rule_stamp()
     if key is None or not isinstance(access_mark, str) or not access_mark or rule is None:
         return None

@@ -1,5 +1,5 @@
-"""Meeting transcripts from every source as one shape, admitted only past the people
-exclusion, and marked.
+"""Meeting transcripts from every source as one shape, admitted whoever took part (only a
+usable people guard is required), and marked.
 
 Sources (``parse``):
 
@@ -18,12 +18,13 @@ Sources (``parse``):
 
 Anything else is refused (``TranscriptRefused("unknown_format")``): nothing is guessed.
 
-Admission (``admit``, fail closed): the people exclusion must be usable; the organizer and
-every attendee must be decided not excluded by address (an attendee with no address, or one
-the guard cannot decide, withholds the whole transcript); every speaker must be the
-organizer or an attendee by display name (an unlisted voice could be anyone, an excluded
-person included). A withheld transcript is never stored or read further; only its reason
-is counted.
+Admission (``admit``): who organised, attended or spoke in a meeting never withholds its
+transcript (owner 2026-12-13, "don't keep any mail out", meetings included): an excluded
+person, an attendee with no address, one the people guard cannot decide and a speaker who is
+not a listed attendee are all kept. Until 2026-12-14 each of those withheld the whole
+transcript. Who may read it is decided by its markings and the normal permissions. The
+people guard must still be usable (its exclusion list loaded), else nothing is admitted
+(``people_exclusion_unavailable``, fail closed).
 
 Markings (``markings``): every transcript is ``meeting`` (visible to its participants and
 the owner); one whose title, notes or any line speaks of pay, HR or personal matters
@@ -310,43 +311,22 @@ def markings(transcript: Mapping[str, Any]) -> list[str]:
     return [MEETING]
 
 
-def _first(name: Any) -> str:
-    return str(name or "").strip().split(" ")[0].lower()
-
-
 def admit(transcript: Mapping[str, Any], people: Any) -> dict[str, Any]:
-    """The transcript when every person in it is cleared (module doc), else
-    ``TranscriptRefused`` (``people_exclusion_unavailable``, ``excluded_person``,
-    ``undecided_person`` or ``unknown_speaker``). Never partial."""
+    """The transcript, organizer first, every person kept (module doc); each person's
+    object id where the people guard maps their address (``object_id_of``). The guard must
+    be usable (its exclusion list loaded), else ``TranscriptRefused(
+    "people_exclusion_unavailable")``: nothing is admitted unchecked, as every capture
+    reads nothing without it."""
     if people is None or getattr(people, "unavailable", "absent"):
         raise TranscriptRefused("people_exclusion_unavailable")
-    everyone = ([transcript["organizer"]] if transcript.get("organizer") else []) + list(
-        transcript.get("attendees") or ())
-    if not everyone:
-        raise TranscriptRefused("undecided_person")
-    for person in everyone:
-        address = person.get("address")
-        if not address or not people.decides(address):
-            raise TranscriptRefused("undecided_person")
-        try:
-            if people.is_excluded(address):
-                raise TranscriptRefused("excluded_person")
-        except TranscriptRefused:
-            raise
-        except Exception:  # noqa: BLE001 - a guard that cannot decide withholds
-            raise TranscriptRefused("undecided_person") from None
+    everyone = ([dict(transcript["organizer"])] if transcript.get("organizer") else []) + [
+        dict(p) for p in transcript.get("attendees") or ()]
     lookup = getattr(people, "object_id_of", None)
     if callable(lookup):
         for person in everyone:
-            oid = lookup(person["address"])
+            oid = lookup(person["address"]) if person.get("address") else None
             if isinstance(oid, str):
                 person["oid"] = oid.lower()
-    names = {str(p.get("name") or "").strip().lower() for p in everyone} - {""}
-    firsts = {_first(n) for n in names}
-    for cue in transcript.get("cues") or ():
-        who = str(cue.get("speaker") or "").strip().lower()
-        if not who or (who not in names and not (" " not in who and who in firsts)):
-            raise TranscriptRefused("unknown_speaker")
     out = dict(transcript)
     if transcript.get("organizer"):
         out["organizer"] = everyone[0]

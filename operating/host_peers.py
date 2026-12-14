@@ -50,6 +50,9 @@ IMPORT_METHOD = "plx/peer_evidence"  # the gate's notification to the primary
 # (``objective_runner.resolve_entities``), so the answer gate's relevance check has the
 # question's records before the agent submits (``mcp_server``'s ``_told_question``).
 QUESTION_METHOD = "plx/question"
+# The gate's notice to the primary of the session's own app tools its workspace may call
+# (``local_channel``: the channel's socket and its tools), once its client has the tool list.
+LOCAL_METHOD = "plx/local_tools"
 # An import carries one result twice (as built and as shown): larger than any agent line.
 MAX_IMPORT_BYTES = 4 * 1024 * 1024
 MIN_KEY_CHARS = 32

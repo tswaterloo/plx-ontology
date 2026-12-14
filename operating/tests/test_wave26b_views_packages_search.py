@@ -39,7 +39,7 @@ from operating.pg import business_views_work as bvw
 def _cell(value, *, prop="x", num=None, currency=None, marks="[]", handle="api://h"):
     return bv.Cell(
         value=value, num=num, currency=currency, field_path=prop,
-        rank=1, marks=marks, handle=handle, unit=None, tax_basis=None, lineage="test",
+        recorded_at=None, marks=marks, handle=handle, unit=None, tax_basis=None, lineage="test",
     )
 
 
@@ -413,7 +413,7 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
         self.assertIn("linked_systems", so_cols)
         self.assertIn("linked_orders", so_cols)
 
-    def test_measures_exclude_is_test_and_keep_revenue_pilot_excluded(self) -> None:
+    def test_measures_exclude_is_test_and_count_revenue_pilot_unless_asked_not_to(self) -> None:
         # 12-05: test records are left out by the one record class, a stated parameter
         # (test_records, off by default) every measure over a business record view carries
         ms = mmod.base_measures()
@@ -430,12 +430,17 @@ class TestRecordsRevenueAndColumnsTests(unittest.TestCase):
             self.assertEqual(m["version"], mmod.version(m), mid)
         sql_rev, entry_rev = mmod.statement("revenue")
         self.assertIn(f"({test.format('sales_invoice_lines')}) IS NOT TRUE", sql_rev)
-        # the pilot exclusion is the record class too (``measures.bc_pilot_sql``), never the raw flag
-        self.assertIn(f"{mmod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE", sql_rev)
-        self.assertNotIn("(pilot) IS NOT TRUE", sql_rev)
+        # a pilot record is counted by default; the exclusion is the named parameter bc_pilot, the
+        # record class too (``measures.bc_pilot_sql``), never the raw flag
+        self.assertNotIn(f"{mmod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE", sql_rev)
+        sql_off, entry_off = mmod.statement("revenue", parameters={"bc_pilot": False})
+        self.assertIn(f"{mmod.bc_pilot_sql('sales_invoice_lines')} IS NOT TRUE", sql_off)
+        self.assertNotIn("(pilot) IS NOT TRUE", sql_off)
         self.assertIn("default_filters", entry_rev)
+        self.assertFalse(any(e["parameter"] == "bc_pilot"
+                             for e in entry_rev["default_filters"]["active_exclusions"]))
         self.assertTrue(any(e["parameter"] == "bc_pilot"
-                            for e in entry_rev["default_filters"]["active_exclusions"]))
+                            for e in entry_off["default_filters"]["active_exclusions"]))
 
 
 # --------------------------------------------------------------------------- Fix 3
@@ -519,7 +524,7 @@ class SqlCapFunctionsMeasuresAndJoinPlanTests(unittest.TestCase):
             self.assertTrue(df.get("summary"), mid)
             self.assertIsInstance(df.get("active_exclusions"), list, mid)
         _, oo = mmod.statement("open_orders")
-        self.assertIn("not_live=false", oo["default_filters"]["summary"])
+        self.assertIn("nothing_outstanding=false", oo["default_filters"]["summary"])
 
     def test_nested_loop_outer_seq_scan_with_join_filter_triggers_hash_join(self) -> None:
         # Exact p31 shape: outer costly Seq Scan on sales_order_lines + inner Materialize ->
@@ -789,21 +794,21 @@ class NeonReviewRegressionTests(unittest.TestCase):
                 "object_id": "sp1", "binding_id": "gen.sp", "audience_key": "sp:1",
                 "ver": 100, "l1_handle": "sharepoint-list://s/l/1", "vm": "[]",
                 "lineage": "sp", "property": "id", "field_path": "id", "value": "1",
-                "value_num": None, "currency": None, "authority_rank": 1,
+                "value_num": None, "currency": None, "recorded_at": None,
                 "km": "[]", "unit": None, "tax_basis": None,
             },
             {
                 "object_id": "sp2", "binding_id": "gen.sp", "audience_key": "sp:1",
                 "ver": 101, "l1_handle": "sharepoint-list://s/l/2", "vm": "[]",
                 "lineage": "sp", "property": "id", "field_path": "id", "value": "2",
-                "value_num": None, "currency": None, "authority_rank": 1,
+                "value_num": None, "currency": None, "recorded_at": None,
                 "km": "[]", "unit": None, "tax_basis": None,
             },
             {
                 "object_id": "mc1", "binding_id": "mc.t", "audience_key": "mc:p",
                 "ver": 999, "l1_handle": "mc://p/t1", "vm": "[]",
                 "lineage": "mc", "property": "task_id", "field_path": "task_id", "value": "t1",
-                "value_num": None, "currency": None, "authority_rank": 1,
+                "value_num": None, "currency": None, "recorded_at": None,
                 "km": "[]", "unit": None, "tax_basis": None,
             },
         ]
@@ -1031,7 +1036,7 @@ class NeonReviewRegressionTests(unittest.TestCase):
         sqlt.check(scan_sql, allowed_schema="")
         self.assertNotIn("to_jsonb(sales_invoice_lines)", scan_sql)
         self.assertNotIn("sales_invoice_lines.record_class", scan_sql)
-        self.assertRegex(scan_sql, r"coalesce\(w\d+\.record_class, ''\) = 'pilot'")
+        self.assertRegex(scan_sql, r"coalesce\(w\d+\.record_class, ''\) = 'test'")
         cte_head = scan_sql.split("FROM sales_invoice_lines", 1)[0].rsplit("SELECT ", 1)[-1]
         self.assertIn("record_class", cte_head)
         self.assertNotIn("is_test", cte_head)

@@ -1,8 +1,8 @@
 """The Ask holds no definitions of its own (owner 12-08: "remove any hardcoded definition";
-the model reasons over the data at question time): its prompt carries no definition line,
-measure list or convention, and the saved measures stay reachable only as statements other
-people wrote ({"measure": true}). The clarify and gap blocks it may print are still offered
-and taken out. Synthetic fixtures only."""
+owner 12-09: the model decides what "late", "revenue" or "margin" mean from the evidence and
+states its assumptions): its prompt and its read tool carry no definition line, measure list,
+convention or way into the measures catalogue. The clarify and gap blocks it may print are
+still offered and taken out. Synthetic fixtures only."""
 from __future__ import annotations
 
 import json
@@ -22,7 +22,29 @@ class NoDefinitions(unittest.TestCase):
                            / "conventions.json").read_text(encoding="utf-8"))
         for c in spec["conventions"]:
             self.assertNotIn(c["says"], prompt)
-        self.assertIn('{"measure": true}', sa.DATA)   # said to exist, as one reading
+
+    def test_no_measure_reaches_the_model_and_it_states_its_assumptions(self) -> None:
+        """12-09 owner: the late-PO tile answered "That's Purchasing's late-PO count" from
+        the catalogue's fixed definition. Nothing the model is given names the catalogue: not
+        the prompt (Ask, draft or tile), not plx.sql's description or arguments, not a view's
+        listing; it is asked for the assumptions its answer rests on instead."""
+        from operating import ontology_tools_sql as sqlt
+        from operator_api import tile_presentation
+        from operator_api.ask_blocks import ASSUMPTIONS_LINE
+        told = [sa.system_prompt(), sa.system_prompt(blocks=False), sa.DATA,
+                "\n".join(tile_presentation.PROMPT_LINES), sqlt.DESCRIPTION,
+                json.dumps(sqlt.INPUT_SCHEMA), json.dumps(sqlt.RULES)]
+        # a measure id that is also a view's column name (open_orders) is the column
+        columns = {c for v in sqlt._dictionary().values() for c in v["columns"]}
+        for text in told:
+            self.assertNotIn('"measure"', text)
+            self.assertNotIn("measures", text.lower().replace("unit of measure", ""))
+            for m in measures.measures().values():
+                for word in (m["id"], f"{m.get('owner')}'s", m.get("definition") or "x" * 9):
+                    if ("_" in word and word not in columns) or "'s" in word \
+                            or len(word) > 40:
+                        self.assertNotIn(word, text, m["id"])
+        self.assertIn(ASSUMPTIONS_LINE, sa.system_prompt())
 
     def test_the_gap_block_and_asking_the_person_are_offered_and_taken_out(self) -> None:
         from operator_api import ask_person

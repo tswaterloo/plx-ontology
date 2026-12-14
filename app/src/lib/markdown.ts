@@ -35,6 +35,21 @@ const BULLET = /^\s*(?:[-*•]|\d{1,2}[.)])\s+/;
 const HEADING = /^\s{0,3}#{1,6}\s+/;
 const FENCE_OPEN = /^\s*(`{3,})\s*([A-Za-z0-9_+-]*)\s*$/;
 
+/** A same-length search view. Offsets point into the original text, even
+ * through CRLF or an unfinished code block. Never insert markers into code. */
+export function outsideCodeFences(text: string): string {
+  if (!text.includes("```")) return text;
+  let fence = 0;
+  return text.replace(/[^\r\n]+/g, (line) => {
+    const match = FENCE_OPEN.exec(line);
+    if (fence) {
+      if (match && !match[2] && match[1].length >= fence) fence = 0;
+    } else if (match) fence = match[1].length;
+    else return line;
+    return "\0".repeat(line.length);
+  });
+}
+
 /** Blank-line paragraphs, bullet lists, and fenced code/diagram blocks; a "# heading" line reads as a bold paragraph. */
 export function parseMarkdown(text: string | null | undefined): Block[] {
   if (!text) return [];

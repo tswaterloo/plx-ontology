@@ -73,9 +73,10 @@ class KnownReaderWarmTests(unittest.TestCase):
         self.assertTrue(now < made[1][1] <= int(time.time()) + DIRECTORY_WARM_SECONDS)
         self.assertEqual(len(made), 2)   # the revoked one never
         # Today first on the read workers (Home, the briefing and its groups, the
-        # suggestion cards, the late list, the upcoming meetings), then the pages and
-        # last week's review on the warm worker; for each of the two
-        self.assertEqual((backend.reads.jobs.qsize(), backend.warmer.jobs.qsize()), (10, 4))
+        # suggestion cards, the late list, the upcoming meetings), then the pages on the
+        # warm worker; for each of the two. No weekly review is read ahead any more
+        # (beb1cf8103, 12-09: it is an Ask answer built on open, nothing prepared ahead)
+        self.assertEqual((backend.reads.jobs.qsize(), backend.warmer.jobs.qsize()), (10, 2))
         # a revoked session that has since ended is still never read ahead
         made.clear()
         backend.revoked = lambda ref: ref in ("b" * 64, "c" * 64)

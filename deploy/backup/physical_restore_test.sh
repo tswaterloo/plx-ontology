@@ -121,9 +121,16 @@ if [ "$up" = f ]; then
   rows=$(rs "$B/psql -X -h $T/run -p $PORT -d plx -Atc \"$q_rows\"" 2>/dev/null)
   [ "$rows" = t ] || problems+=("served_tables_empty")
 fi
+# a failed test keeps the restored server's log tail beside the bases (12-10: not_promoted
+# twice with the copy and its log deleted, so nobody could say why); named in the result
+log_kept=""
+if [ ${#problems[@]} -gt 0 ]; then
+  log_kept=plx-backup/restore-test-failed.pg.log
+  rs "tail -n 400 $T/pg.log > \$HOME/$log_kept 2>/dev/null" || log_kept=""
+fi
 [ "${KEEP:-0}" = 1 ] || rs "$B/pg_ctl -D $T/pg stop -m fast -w -t 120 >/dev/null 2>&1; rm -rf $T"
 t3=$(date +%s)
 ok=$([ ${#problems[@]} -eq 0 ] && echo true || echo false)
-printf '{"restorable": %s, "base": "%s", "problems": [%s], "extract_s": %d, "replay_s": %d, "seconds": %d}\n' \
-  "$ok" "$(basename "$base")" "$([ ${#problems[@]} -gt 0 ] && printf '"%s",' "${problems[@]}" | sed 's/,$//')" $((t1 - t0)) $((t2 - t1)) $((t3 - t0))
+printf '{"restorable": %s, "base": "%s", "problems": [%s], "extract_s": %d, "replay_s": %d, "seconds": %d, "log": "%s"}\n' \
+  "$ok" "$(basename "$base")" "$([ ${#problems[@]} -gt 0 ] && printf '"%s",' "${problems[@]}" | sed 's/,$//')" $((t1 - t0)) $((t2 - t1)) $((t3 - t0)) "${log_kept:+sb4ec:~/$log_kept}"
 [ "$ok" = true ]

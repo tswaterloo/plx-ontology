@@ -80,7 +80,7 @@ def _cell(val: str, prop: str = "x", handle: str = "api://t/1@v1",
           marks: str = "[]") -> bv.Cell:
     return bv.Cell(
         value=val, num=None, currency=None, field_path=prop,
-        rank=1, marks=marks, handle=handle, unit=None, tax_basis=None, lineage="test",
+        recorded_at=None, marks=marks, handle=handle, unit=None, tax_basis=None, lineage="test",
     )
 
 

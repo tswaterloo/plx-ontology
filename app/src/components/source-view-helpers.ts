@@ -286,8 +286,8 @@ const DISAMBIGUATED_PO_HANDLE_RE =
  * Compute an ALWAYS-clickable Workbench route for any record handle + extracted identity:
  * - Canonical `object_id` + `record_type` (or ontology object handle) -> `/object/<type>/<object_id>`
  * - PO records -> `/po/<po>` (with `?handle=...` disambiguation when backed by a canonical ERP PO handle)
- * - Records with an extracted document ref (e.g. `IN00000366`, `OR1000152752`, `QT...`) -> `/ask?find=<ref>`
- * - Anything else -> `/source?handle=<encoded>`
+ * - Anything else (a record with a document ref such as `IN00000366` too) -> `/source?handle=<encoded>`:
+ *   the record itself opens, never a search on Ask (owner 12-09: "Open record takes you back to Ask")
  */
 export function exactRecordHref(
   handle: string | null | undefined,
@@ -314,9 +314,6 @@ export function exactRecordHref(
       return `/po/${encodeURIComponent(ref)}?handle=${encodeURIComponent(h)}`;
     }
     return `/po/${encodeURIComponent(ref)}`;
-  }
-  if (id.docRef) {
-    return `/ask?find=${encodeURIComponent(id.docRef)}`;
   }
   return `/source?handle=${encodeURIComponent(h)}`;
 }

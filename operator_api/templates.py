@@ -35,9 +35,10 @@ from the records when used, and offered again when the same kind of document com
 pay or finance word, personal financial content) in a template's name, body or notes is
 refused, and no placeholder may name a money field: prices are typed by the person at use.
 **The people exclusion** fails closed: unavailable, nothing is written or read; an
-excluded person saves nothing; a text naming one (address, object id or name) is refused;
-every row is checked again on read (an owner or text excluded since is never shown). A
-view-as session reads and writes nothing.
+excluded person saves nothing and is shared nothing; every row is checked again on read
+(an owner excluded since is never shown). A text that merely names one (address, object
+id or name) is kept like any other (A mention is not their
+data). A view-as session reads and writes nothing.
 
 Evidence: isolated-fixture (``operator_api/tests/test_templates.py`` over a scratch
 Postgres).
@@ -107,8 +108,8 @@ REFUSED = {
     "too_many_placeholders": "A template holds at most 60 placeholders.",
     "finance": "Templates never keep pay or finance (amounts, prices, pay words). Take it "
                "out and type it in when you use the template: \"{detail}\"",
-    "names_excluded": "This names someone whose data stays out of the Workbench, so it was "
-                      "not saved.",
+    "names_excluded": "This cites someone's mail or chat whose data stays out of the "
+                      "Workbench, so it was not saved.",
     "secret": "This holds something that looks like a password or key, so it was not saved.",
     "share_unknown": "A template can be shared with a colleague's address or a role: "
                      "{detail} is neither.",
@@ -331,8 +332,8 @@ _COLUMNS = ("id", "owner", "name", "doc_type", "body", "placeholders", "style_no
 
 class TemplateStore:
     """Templates over the backend's Postgres (``connect``: a context manager giving a
-    connection). ``rules``: the memory store, whose people exclusion (with the excluded
-    people's names) decides every write and read here as it does there."""
+    connection). ``rules``: the memory store, whose people exclusion decides every write
+    and read here as it does there."""
 
     def __init__(self, connect: Callable[[], Any], rules: Any,
                  clock: Callable[[], dt.datetime] = mem._now) -> None:
@@ -376,8 +377,6 @@ class TemplateStore:
         if said:
             raise TemplateRefused("finance", said)
         cleaned = fb.clean(text, guard, limit + 1) or ""
-        if fb.WITHHELD in cleaned or guard.names_one(cleaned):
-            raise TemplateRefused("names_excluded")
         if cleaned != text:
             raise TemplateRefused("secret")
         return text
@@ -400,7 +399,7 @@ class TemplateStore:
                 domains = {d.lower() for d in guard.known_domains()}
                 if value.rsplit("@", 1)[1] not in domains:
                     raise TemplateRefused("share_unknown", entry[:80])
-                if wl._person_excluded(guard, value) or guard.names_one(value):
+                if wl._person_excluded(guard, value):
                     raise TemplateRefused("share_refused")
                 if value == own:
                     continue
@@ -415,14 +414,9 @@ class TemplateStore:
 
     @staticmethod
     def _visible(guard: Any, row: Mapping[str, Any]) -> bool:
-        """Still clear of the exclusion as it is now: its owner and every text."""
-        if wl._actor_excluded(guard, mem.KeyReader(row["owner"])):
-            return False
-        texts = [row.get("name"), row.get("body"), row.get("style_notes")]
-        if guard.names_one(*texts):
-            return False
-        return all(fb.WITHHELD not in (fb.clean(t, guard, len(t) + 1) or "")
-                   for t in texts if t)
+        """Still clear of the exclusion as it is now: its owner (a text naming someone is
+        not their data)."""
+        return not wl._actor_excluded(guard, mem.KeyReader(row["owner"]))
 
     # -- writes --
 
@@ -512,8 +506,8 @@ class TemplateStore:
             conn.commit()
 
     def purge_excluded(self) -> Optional[int]:
-        """Delete every template the exclusion now covers (its owner or its text) and drop
-        every share with a person it covers; the number deleted. None: the list cannot be
+        """Delete every template the exclusion now covers (its owner) and drop every share
+        with a person it covers; the number deleted. None: the list cannot be
         read, nothing is done."""
         try:
             guard = self.rules._guard()

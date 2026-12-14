@@ -272,7 +272,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     began = time.monotonic()
-    people = pe._people(Path(a.store))
+    people = pe._people(Path(a.store)).for_tuning()   # a score, measure or eval run: partner-touched items barred
     if people is None or getattr(people, "unavailable", None):
         print(json.dumps({"status": "blocked", "reason": "people_exclusion_unavailable"}))
         return 2

@@ -108,7 +108,7 @@ class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
         self.assertIsNone(got_withheld.amount)
 
     def test_late_family_sql_selects_lines_total_fallback(self):
-        for name in ("late_po_list", "alerts_late_po_list", "late_po_stale_list"):
+        for name in ("late_po_list", "late_po_stale_list"):
             sql = page_reads.QUERIES[name].sql
             self.assertIn("lines_total", sql, name)
             self.assertIn("lines_total_currency", sql, name)
@@ -340,7 +340,7 @@ class Bug3SalesOrderOwnStageAndTimelineTests(unittest.TestCase):
 
 
 class Bug4BatchFullViewTests(unittest.TestCase):
-    def test_batch_page_preserves_kg_units_linked_sales_order_and_hold_reason(self):
+    def test_batch_page_preserves_kg_units_linked_sales_order_and_its_hold(self):
         fake_rows = {
             "batch": [{
                 "batch_code": "BC-26280B",
@@ -355,7 +355,6 @@ class Bug4BatchFullViewTests(unittest.TestCase):
                 "planned_quantity_unit": "kg",
                 "produced_quantity_unit": "kg",
                 "order_list": "OR1000152905",
-                "hold_reason": "Awaiting micro plate count clearance",
                 "handle": "api://public.app_batch/1",
                 "withheld": [],
             }],
@@ -367,7 +366,9 @@ class Bug4BatchFullViewTests(unittest.TestCase):
         self.assertEqual(by_label["Planned"].number, "800 kg")
         self.assertEqual(by_label["Produced"].number, "792.5 kg")
         self.assertEqual(by_label["Sales order"].text, "OR1000152905")
-        self.assertEqual(by_label["Hold reason"].text, "Awaiting micro plate count clearance")
+        self.assertEqual(by_label["Hold"].text, "QC holds this batch")
+        # no hold reason is made up: the batch records none (the retired rule's sentence was one)
+        self.assertNotIn("Hold reason", by_label)
 
     def test_card_facts_preserves_outer_unit_and_skips_blank_xml_value(self):
         page = {
@@ -411,14 +412,6 @@ class Bug5FormatterLeaksTests(unittest.TestCase):
             src = fh.read()
         self.assertIn("{'holds' if n == 1 else 'hold'}", src)
         self.assertIn("{'adds' if n == 1 else 'add'}", src)
-
-    def test_waiting_topic_not_parsed_as_person_name(self):
-        title, body, person, label = home_needs._clean_waiting_title_and_line(
-            "Waiting for vendors' feedback on volume discount requests", "", None
-        )
-        self.assertIsNone(person)
-        self.assertEqual(label, "Waiting on reply")
-        self.assertIn("feedback", title.lower())
 
 
 class Bug6SuggestRankingAndBatchTests(unittest.TestCase):

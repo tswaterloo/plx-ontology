@@ -171,14 +171,15 @@ class OpsAlerts(Engine):
         task(w, "backlog", updated=90)                   # parked: never stuck
         task(w, "verified", updated=90)                  # closed
         task(w, "Waiting", updated=90)                   # an unknown stage
-        task(w, "progress", updated=90, who=EXCLUDED_OID)   # not cleared
+        also = task(w, "progress", updated=90, who=EXCLUDED_OID)   # who it names decides nothing
         task(w, "progress", updated=1, who=OURS_OID)     # cleared, recent: nothing
         summary = self.run_rules(w)
-        (idle,) = self.kinds(po.MC_STUCK)
-        self.assertEqual(idle["object_id"], stuck)
+        got = {g["object_id"]: g for g in self.kinds(po.MC_STUCK)}
+        self.assertEqual(set(got), {stuck, also})
+        idle = got[stuck]
         self.assertIn("stage review with no update for 20 days", idle["summary"])
         self.assertEqual(summary["not_evaluated"][po.MC_STUCK],
-                         {"not_judged": 1, "stage_unmapped": 1})
+                         {"stage_unmapped": 1})
         self.assertEqual(self.run_rules(World())["detectors"][po.MC_STUCK], "complete")
         self.assertNotIn("mc_task_overdue", self.run_rules(World())["detectors"])
 
@@ -274,7 +275,7 @@ class OpsAlerts(Engine):
         planner(w, 4, done=True)
         planner(w, 4, pct="100")
         planner(w, -2)                                  # due later
-        planner(w, 4, assignees=[EXCLUDED_OID])          # never judged
+        named = planner(w, 4, assignees=[EXCLUDED_OID])   # judged: who it names decides nothing
         # a plan nobody created or completed a task of in 30 days is left behind
         planner(w, 200, plan="old-plan", created=300)
         # judged as the run's day saw it: completed after it (100% now) was still open
@@ -289,15 +290,14 @@ class OpsAlerts(Engine):
                     row["value"] = raw
         summary = self.run_rules(w)
         self.assertEqual(sorted(g["object_id"] for g in self.kinds(po.PLANNER)),
-                         sorted([late, reopened]))
+                         sorted([late, reopened, named]))
         gap = next(g for g in self.kinds(po.PLANNER) if g["object_id"] == late)
         self.assertEqual(gap["object_id"], late)
         self.assertIn("4 days past due", gap["summary"])
         # the title is clipped (never the whole text)
         self.assertLessEqual(len(gap["summary"]), 200)
         self.assertNotIn("x" * 70, gap["summary"])
-        self.assertEqual(summary["not_evaluated"][po.PLANNER],
-                         {"not_judged": 1, "due_date_unreadable": 1})
+        self.assertEqual(summary["not_evaluated"][po.PLANNER], {"due_date_unreadable": 1})
 
     # ------------------------------------------------------------------ aged balances
 
@@ -427,20 +427,20 @@ class OpsAlerts(Engine):
         hidden = message(w, OURS_OID, 6, mentions=(EXCLUDED_OID,), subject="Can you?")
         summary = self.run_rules(w)
         self.assertEqual(summary["detectors"][po.TEAMS], "complete")
-        (gap,) = self.kinds(po.TEAMS)
-        self.assertEqual(gap["object_id"], ask)
+        gaps = {g["object_id"]: g for g in self.kinds(po.TEAMS)}
+        self.assertEqual(set(gaps), {ask, hidden})   # an ask to an excluded person is judged too
+        gap = gaps[ask]
         self.assertIn("no reply from them for 4 business days", gap["summary"])
         self.assertIn(subject[:40], gap["summary"])
         self.assertNotIn("y" * 10, gap["summary"])
         self.assertEqual(gap["event"]["addressee"], OTHER_OID)
-        self.assertNotEqual(gap["object_id"], hidden)
-        self.assertEqual(summary["not_evaluated"][po.TEAMS],
-                         {"no_question_text": 1, "not_judged": 1})
+        self.assertEqual(summary["not_evaluated"][po.TEAMS], {"no_question_text": 1})
         # a reader not granted the channel never sees it (nor can a grant on the message's
         # citation alone stand in for the conversation's)
         self.assertEqual(self.kinds(po.TEAMS, may_read=lambda k: k != CHANNEL), [])
 
-    def test_a_reply_from_an_excluded_or_unreadable_sender_leaves_it_unjudged(self):
+    def test_a_reply_from_an_excluded_sender_is_judged_and_an_unreadable_one_leaves_it_unjudged(
+            self):
         w = World()
         ask = message(w, OURS_OID, 6, mentions=(OTHER_OID,), subject="Can you check?")
         message(w, EXCLUDED_OID, 5, root=root_id(w, ask))
@@ -450,8 +450,10 @@ class OpsAlerts(Engine):
             if row["object_id"] == reply and row["property"] == "from":
                 row["value"] = "not json"
         summary = self.run_rules(w)
-        self.assertEqual(self.kinds(po.TEAMS), [])
-        self.assertEqual(summary["not_evaluated"][po.TEAMS], {"not_judged": 2})
+        # an excluded person replying is judged like anyone: a reply from someone the ask
+        # did not name answers nothing, so the first ask is raised
+        self.assertEqual([g["object_id"] for g in self.kinds(po.TEAMS)], [ask])
+        self.assertEqual(summary["not_evaluated"][po.TEAMS], {"not_judged": 1})
         # neither the run nor a reader is told why: no reason names people
         self.assertNotIn("cleared", json.dumps(summary["not_evaluated"]))
         self.assertNotIn("cleared", json.dumps(self.read(limit=1000)))

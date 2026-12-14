@@ -276,9 +276,14 @@ def link_reader(backend: Any, reader: Any) -> LinkReader:
     from . import assist_routes
 
     mailboxes = frozenset(owner_ids(_principals(reader)))
+    session = getattr(reader, "session", None)
+    identities = frozenset(str(i).strip().lower() for i in (
+        *(getattr(session, "identities", ()) or ()), getattr(reader, "email", None) or "",
+        getattr(session, "email", None) or "", getattr(session, "subject_oid", None) or "")
+        if str(i).strip())
     pool = assist_routes._pool(backend)
     if pool is None or not mailboxes:
-        return LinkReader(mailboxes=mailboxes)
+        return LinkReader(mailboxes=mailboxes, identities=identities)
 
     def find_copies(handles: Sequence[str], boxes: frozenset[str]) -> Mapping[str, str]:
         from operating.crypto.comms import relation
@@ -293,7 +298,7 @@ def link_reader(backend: Any, reader: Any) -> LinkReader:
             pg.rollback()
         return {str(a): str(b) for a, b in rows if a and b}
 
-    return LinkReader(mailboxes=mailboxes, find_copies=find_copies)
+    return LinkReader(mailboxes=mailboxes, find_copies=find_copies, identities=identities)
 
 
 # ---------------------------------------------------------------- one card

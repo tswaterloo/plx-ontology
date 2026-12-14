@@ -128,7 +128,7 @@ def ocr_deferred_cli(argv: Sequence[str] | None = None, *,
     audience = cm.LiveSourceAudience.from_file(args.live_audience)
     env = os.environ if environ is None else environ
     api, _transport = build_graph(env, sender=sender, retry=BoundedBackoff(budget_seconds=60),
-                                  capture=True)
+                                  capture="mail")
     reader = GraphMailReader(api, audience)
     actor = cm.Actor(audience.tenant, frozenset({args.principal}), "restricted")
 
@@ -176,7 +176,7 @@ def deferred_attachments_cli(argv: Sequence[str] | None = None, *,
     audience = cm.LiveSourceAudience.from_file(args.live_audience)
     env = os.environ if environ is None else environ
     api, _transport = build_graph(env, sender=sender, retry=BoundedBackoff(budget_seconds=60),
-                                  capture=True)
+                                  capture="mail")
     reader = GraphMailReader(api, audience)
     actor = cm.Actor(audience.tenant, frozenset({args.principal}), "restricted")
 
@@ -246,7 +246,7 @@ def backlog_cli(argv: Sequence[str] | None = None, *,
     audience = cm.LiveSourceAudience.from_file(args.live_audience)
     env = os.environ if environ is None else environ
     api, _transport = build_graph(env, sender=sender, retry=BoundedBackoff(budget_seconds=60),
-                                  capture=True)
+                                  capture="mail")
     reader = GraphMailReader(api, audience)
     actor = cm.Actor(audience.tenant, frozenset({args.principal}), "restricted")
     started = monotonic()

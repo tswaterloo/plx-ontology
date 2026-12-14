@@ -103,11 +103,7 @@ class CoaDedupPostgres(unittest.TestCase):
             (marks_json,),
         ).fetchone()[0]
 
-    def test_dedup_combines_sources_enforces_door_v2_dates_classes_and_marks(self) -> None:
-        c = self.conn()
-        dst = sql_views.guarded_schema()
-        page = sql_views.page_schema()
-
+    def _seed_copies(self, c):
         ac_sp = self._alloc_class(c, ["sharepoint:site-coa"])
         ac_mail = self._alloc_class(c, ["mail:user-a"])
         ac_owner = self._alloc_class(c, ["mail:excluded", OWNER_KEY])
@@ -172,6 +168,13 @@ class CoaDedupPostgres(unittest.TestCase):
         )
         door.recount(c, "biz", coa_identity.VIEW)
         sql_views.make(c, bv.VIEWS[coa_identity.VIEW], "biz")
+        return handles, ac_sp, ac_mail, cc_sup, cc_key
+
+    def test_dedup_combines_sources_enforces_door_v2_dates_classes_and_marks(self) -> None:
+        c = self.conn()
+        dst = sql_views.guarded_schema()
+        page = sql_views.page_schema()
+        handles, ac_sp, ac_mail, cc_sup, cc_key = self._seed_copies(c)
         masked = door.masked_columns(c, "biz", coa_identity.VIEW)
         self.assertIn("certificate_key", masked)
         self.assertIn("supplier", masked)
@@ -247,6 +250,52 @@ class CoaDedupPostgres(unittest.TestCase):
                                        (f"{dst}.{coa_identity.VIEW}",)).fetchone()[0])
         self.assertIsNotNone(c.execute("SELECT to_regclass(%s)",
                                        (f"{page}.{coa_identity.VIEW}",)).fetchone()[0])
+
+    def test_grouped_source_coverage_checks_admitted_copy_identity(self) -> None:
+        from unittest.mock import patch
+        from operating.pg import source_coverage as sc
+
+        c = self.conn()
+        self._seed_copies(c)
+        settings, held = sc.full_scope(c, "biz")
+        eligible = c.execute(
+            "SELECT count(*) FROM biz.certificates_of_analysis "
+            "WHERE ai_ok AND access_class = ANY(%s)", (held,)).fetchone()[0]
+        self.assertGreaterEqual(eligible, 10)
+
+        def counts():
+            return sc._grouped_counts(c, "biz", settings, held, coa_identity.VIEW)
+
+        self.assertEqual(counts(), (eligible, eligible))
+        mail = "'graph-mail://coa/m1@1'::text"
+        sp = "'sharepoint://coa/s1@1'::text"
+        owner = "'graph-mail://coa/owner1@1'::text"
+        removed = f"array_remove(copy_handles, {mail})"
+        for label, rep, declared, members, expected in (
+                ("control", "handle", "copies", "copy_handles", eligible),
+                ("missing", "handle", f"cardinality({removed})", removed, None),
+                ("excluded substitute", "handle", "copies",
+                 f"array_replace(copy_handles, {mail}, {owner})", None),
+                ("duplicate", "handle", "copies",
+                 f"array_replace(copy_handles, {mail}, {sp})", None),
+                ("null copy", "handle", "copies",
+                 f"array_replace(copy_handles, {mail}, NULL::text)", None),
+                ("nonmember", owner, "copies", "copy_handles", None),
+                ("wrong size", "handle", "copies + 1", "copy_handles", None),
+                ("null size", "handle", "NULL::int", "copy_handles", None),
+                ("empty", "handle", "0", "ARRAY[]::text[]", None),
+                ("another member", f"CASE WHEN handle={sp} THEN {mail} ELSE handle END",
+                 "copies", "copy_handles", eligible)):
+            query = (f"SELECT {rep} AS handle, {declared} AS copies, {members} AS copy_handles "
+                     "FROM {dst}.{view} WHERE current_user = 'plx_sql_internal' "
+                     "AND current_setting('transaction_read_only') = 'on' "
+                     "AND current_setting('transaction_isolation') = 'repeatable read'")
+            with self.subTest(label=label), patch.object(sc, "_COPY_ROWS", query):
+                self.assertEqual(counts(), (eligible, expected))
+        with patch.object(sc, "_COPY_ROWS", "SELECT 1"):
+            self.assertIsNone(counts())
+        self.assertTrue(c.execute("SELECT current_user=session_user").fetchone()[0])
+        self.assertEqual(counts(), (eligible, eligible))
 
 
 if __name__ == "__main__":

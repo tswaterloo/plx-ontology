@@ -51,6 +51,35 @@ def enabled() -> bool:
     return (os.environ.get(SWITCH) or "").strip() == "1"
 
 
+# The word list alone from the process (bm25-exact-1210): ``PLX_SEARCH_WORDS_PROCESS=1`` routes
+# ``retrievers.bm25`` to the process on ``PLX_SEALED_SEARCH_SOCKETS`` (exact BM25 over every
+# readable row, the reader's scope applied in the process before anything is ranked). Separate
+# from ``PLX_SEALED_SEARCH``: that switch also keys the stored content hashes (``content_hash``),
+# which waits on their conversion (``PENDING``); reading the word list from the process changes
+# nothing stored. A process that does not answer falls back to the database's list, logged and
+# said in the search's notes (``note_fallback``), never silently.
+WORDS = "PLX_SEARCH_WORDS_PROCESS"
+_WORDS_CLIENT: Optional[Any] = None
+
+
+def words_routed() -> bool:
+    return (os.environ.get(WORDS) or "").strip() == "1"
+
+
+def words_service() -> Any:
+    """The process's client for the word list (``PLX_SEALED_SEARCH_SOCKETS``); none named
+    is ``SealedSearchUnavailable``."""
+    global _WORDS_CLIENT
+    sockets = [p.strip() for p in (os.environ.get(SOCKETS) or "").split(",") if p.strip()]
+    if not sockets:
+        raise SealedSearchUnavailable(f"{WORDS}=1 but {SOCKETS} names no socket")
+    with _LOCK:
+        if _WORDS_CLIENT is None or _WORDS_CLIENT.paths != sockets:
+            from operating.sealed_search.client import SocketClient
+            _WORDS_CLIENT = SocketClient(sockets)
+        return _WORDS_CLIENT
+
+
 _LOCK = threading.Lock()
 _SERVICE: Optional[Any] = None
 

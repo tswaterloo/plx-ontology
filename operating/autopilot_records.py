@@ -191,7 +191,7 @@ def own_sent(st: Any, boxes: Mapping[str, Iterable[str]], since: str, until: str
     """The mail each mailbox's owner sent in [since, until), read from the captured mail in
     the store (the copy in their own mailbox: audience ``mail:<mailbox>``, sent from one of
     their addresses), as ``Queue.note_sent`` notes (owner, conversation, message id,
-    recipients, time). ``boxes``: mailbox -> its owner's addresses."""
+    recipients, time) with the subject (read by ``autopilot_decide``'s recent work). ``boxes``: mailbox -> its owner's addresses."""
     # keyed as the store holds the audience (a token while audience tokens are on)
     own = {_audience_names.stored_key(f"mail:{str(b).lower()}"):
            (str(b), {str(a).lower() for a in addrs}) for b, addrs in boxes.items()}
@@ -206,7 +206,7 @@ def own_sent(st: Any, boxes: Mapping[str, Iterable[str]], since: str, until: str
         typed = _types(st, ids[start:start + 2000])
         mine = {o: own[aud.lower()] for o, (_t, aud) in typed.items() if aud.lower() in own}
         rows = _read(st, mine, ("sender", "to_addresses", "cc_addresses", "conversation_id",
-                                "internet_message_id", "sent_at", "received_at"))
+                                "internet_message_id", "sent_at", "received_at", "subject"))
         for oid, r in rows.items():
             box, addrs = mine[oid]
             sender = (_addresses(_v(r, "sender")) or [""])[0]
@@ -216,5 +216,6 @@ def own_sent(st: Any, boxes: Mapping[str, Iterable[str]], since: str, until: str
             out.append({"owner": box, "conversation": _v(r, "conversation_id") or None,
                         "message_id": _v(r, "internet_message_id") or oid, "at": at,
                         "to": _addresses(_v(r, "to_addresses")) +
-                        _addresses(_v(r, "cc_addresses"))})
+                        _addresses(_v(r, "cc_addresses")),
+                        "subject": _v(r, "subject")})
     return out

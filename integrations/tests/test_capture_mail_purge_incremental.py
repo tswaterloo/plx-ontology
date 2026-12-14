@@ -1,15 +1,14 @@
-"""The capture's exclusion purge reads the whole store only when it must (mail-fast-1113).
+"""The capture's purge deletes whole mailboxes only, never mail for who it names.
 
-Every mail run used to start with ``MailCaptureStore.purge_withheld`` re-reading every
-stored record (live 11-13: about 84 GB of reads in a run's first two minutes, new mail
-only every 60+ minutes). Now the records are read whole only when the exclusion differs
-from the one the last purge ran under, and whenever the recorded state cannot be trusted
-(fail closed); otherwise only the versions stored since. These tests hold the privacy
-side: a newly excluded person's old mail still goes, a corrupt or missing state reads the
-whole store, a key remembered later still finds an old copy, an address held undecided
-that becomes excluded reads the whole store, and a record rewritten under the purge drops
-the state. Injected transport only (the fake Graph of ``test_capture_mail_all_mailboxes``);
-synthetic ids and ``example-plx.com`` addresses. Evidence label: ``injected-transport``.
+Owner 2026-12-13 ("don't keep any mail out"): ``MailCaptureStore.purge_withheld`` no longer
+deletes a message whose sender or recipient is an excluded person, a copy remembered as
+withheld (``people_withheld``) or mail to an address it cannot decide, and it holds no
+address undecided. It still deletes a mailbox the guard excludes (none for the mail
+capture's guard) or the HR / payroll deny list names. Until 2026-12-14 these tests held
+the incremental address purge (mail-fast-1113), retired with it. The purge slot that
+serializes the purge before any SQLite snapshot stays. Injected transport only (the fake
+Graph of ``test_capture_mail_all_mailboxes``); synthetic ids and ``example-plx.com``
+addresses. Evidence label: ``injected-transport``.
 """
 
 from __future__ import annotations
@@ -25,6 +24,7 @@ from integrations import capture_mail
 from integrations.capture_mail import MailCaptureStore
 from integrations.graph_read import withheld_message_key
 from integrations.people_exclusion import PeopleExclusion
+from integrations.tests import test_capture_mail as tm
 from integrations.tests.test_capture_mail_all_mailboxes import (
     EXCLUDED, EXCLUDED_ALIAS, EXCLUDED_UPN, AllMailboxesCase, DirectoryGraph, oid)
 from integrations.tests.test_capture_mail_exclusion_retroactive import OTHER_ENV, cc
@@ -48,7 +48,60 @@ class _Api:
         return list(self.users), {"complete": True}
 
 
-class IncrementalPurgeTests(AllMailboxesCase):
+class PurgeSlotTests(tm.CaptureCase):
+    def test_wait_uses_remaining_budget_and_never_opens_a_mailbox_or_runs_a_purge(self):
+        other = MailCaptureStore(self.state)
+        self.addCleanup(other.close)
+        with other.purge_slot(lambda: False) as first:
+            self.assertTrue(first)
+            with mock.patch.object(self.store, "purge_withheld") as purge:
+                report = self.capture(budget_seconds=0).run(tm.SCOPE)
+                self.assertTrue(report["purge_wait_cut"])
+                self.assertFalse(report["complete"])
+                self.assertEqual(report["incomplete_reasons"], [capture_mail.TIME_BUDGET])
+                self.assertEqual(len(report["mailboxes"]), len(tm.SCOPE.mailboxes))
+                self.assertTrue(all(not box["folders"] for box in report["mailboxes"]))
+                purge.assert_not_called()
+            self.assertFalse(self.store.db.in_transaction)
+        # An exception releases the same file for the next process.
+        with mock.patch.object(self.store, "purge_withheld", side_effect=MemoryError):
+            with self.assertRaises(MemoryError):
+                self.capture().run(tm.SCOPE)
+        with other.purge_slot(lambda: True) as acquired:
+            self.assertTrue(acquired)
+
+    def test_wait_holds_no_sqlite_snapshot_and_rechecks_published_state(self):
+        other = MailCaptureStore(self.state)
+        self.addCleanup(other.close)
+        holder = other.purge_slot(lambda: False)
+        self.assertTrue(holder.__enter__())
+        seen = []
+        self.store.db.set_trace_callback(seen.append)
+
+        def publish(_seconds):
+            self.assertFalse(self.store.db.in_transaction)
+            self.assertEqual(seen, [])
+            with other.db:   # another process publishes while this one waits
+                other.db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)",
+                                 (capture_mail._PURGE_STATE, "{}"))
+            holder.__exit__(None, None, None)
+
+        with mock.patch.object(capture_mail.time, "sleep", side_effect=publish) as wait:
+            with self.store.purge_slot(lambda: False) as acquired:
+                self.assertTrue(acquired)
+                self.assertIsNotNone(self.store.db.execute(
+                    "SELECT 1 FROM meta WHERE key=?", (capture_mail._PURGE_STATE,)).fetchone())
+            wait.assert_called_once()
+        self.store.db.execute("BEGIN IMMEDIATE")
+        try:
+            with self.assertRaisesRegex(capture_mail.CaptureError, "mail_purge_inside_transaction"):
+                with self.store.purge_slot(lambda: False):
+                    self.fail("waited while holding the SQLite writer")
+        finally:
+            self.store.db.rollback()
+
+
+class MailboxOnlyPurgeTests(AllMailboxesCase):
     def setUp(self) -> None:
         super().setUp()
         env = mock.patch.dict(os.environ, {}, clear=False)
@@ -64,10 +117,15 @@ class IncrementalPurgeTests(AllMailboxesCase):
 
     # ------------------------------------------------------------------ helpers
 
-    def guard(self, *ids: str) -> PeopleExclusion:
-        people = PeopleExclusion(ids)
+    def guard(self, *ids: str, cls: type = PeopleExclusion) -> PeopleExclusion:
+        people = cls(ids)
         people.bind(_Api(self.graph))
         return people
+
+    def capture_guard(self, *ids: str) -> PeopleExclusion:
+        """The mail capture's own guard (``people_capture.capture_guard``), bound."""
+        from integrations.people_capture import IncludingExclusion
+        return self.guard(*ids, cls=IncludingExclusion)
 
     def raw(self, sql: str, *params) -> list:
         db = sqlite3.connect(self.state / "mail-capture" / "capture.db")
@@ -84,7 +142,8 @@ class IncrementalPurgeTests(AllMailboxesCase):
         seen: list[str] = []
         store.db.set_trace_callback(seen.append)
         try:
-            counts = store.purge_withheld(people)
+            with store.purge_slot(lambda: False):
+                counts = store.purge_withheld(people)
         finally:
             store.db.set_trace_callback(None)
             store.close()
@@ -105,217 +164,49 @@ class IncrementalPurgeTests(AllMailboxesCase):
     def stored(self, message_id: str) -> int:
         return self.raw("SELECT COUNT(*) FROM messages WHERE message_id=?", message_id)[0][0]
 
-    def state_value(self):
-        row = self.raw("SELECT value FROM meta WHERE key=?", capture_mail._PURGE_STATE)
-        return json.loads(row[0][0]) if row else None
-
     # ------------------------------------------------------------------ tests
 
-    def test_a_newly_excluded_persons_old_mail_is_purged_by_a_whole_store_read(self):
-        # The first run purged under another list and recorded its state.
-        before = self.state_value()
-        self.assertIsNotNone(before)
-        self.assertEqual(self.stored("M-cc-old"), 1)
-        self.purge(self.guard(OTHER))   # this guard's state (no groups listing read)
-        _, whole = self.purge(self.guard(OTHER))   # the same list: nothing read whole
-        self.assertEqual(whole, [])
-        counts, whole = self.purge(self.guard(EXCLUDED))   # the person added
-        self.assertNotEqual(whole, [])
-        self.assertEqual(self.stored("M-cc-old"), 0)
-        self.assertGreaterEqual(counts["messages"], 2)   # their own mailbox and the cc
-        self.assertNotEqual(self.state_value()["digest"], before["digest"])
-        text = " ".join(r for (r,) in self.raw("SELECT record FROM messages")).lower()
-        for token in (EXCLUDED_UPN, EXCLUDED_ALIAS):
-            self.assertNotIn(token, text)
-
-    def test_an_unchanged_list_reads_only_new_mail(self):
-        people = self.guard(EXCLUDED)
-        self.purge(people)
-        through = self.state_value()["through"]
-        # Old mail rewritten behind the purge's back is not re-read: the proof the
-        # whole-store read was skipped (the capture never rewrites who a record names).
-        self.plant("M-plain", EXCLUDED_UPN)
-        counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertEqual((counts, whole), (ZERO, []))
-        self.assertEqual(self.stored("M-plain"), 1)
-        # New mail naming the person, stored after the mark, is read and purged (the
-        # capture refuses such mail when it reads it: planted as a later version).
-        [(row,)] = self.raw("SELECT version_id FROM messages WHERE message_id='M-plain'")
-        self.raw("INSERT INTO messages (l1_handle, mailbox_id, message_id, change_key, "
-                 "folder_id, record, digest, body_status, recorded_at, last_seen_at) "
-                 "SELECT l1_handle || '-new', mailbox_id, 'M-planted-new', change_key, "
-                 "folder_id, record, digest, body_status, recorded_at, last_seen_at FROM "
-                 "messages WHERE version_id=?", row)
-        counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertEqual(whole, [])
-        self.assertEqual(self.stored("M-planted-new"), 0)
-        self.assertEqual(self.stored("M-plain"), 1)   # older than the mark: not re-read
-        self.assertGreater(self.state_value()["through"], through)
-
-    def test_a_corrupt_missing_or_foreign_state_reads_the_whole_store(self):
-        self.purge(self.guard(EXCLUDED))
-        targets = [m for (m,) in self.raw(
-            "SELECT DISTINCT message_id FROM messages WHERE message_id LIKE 'M-%-1' "
-            "ORDER BY message_id")]
-        self.assertGreaterEqual(len(targets), 7)
-        for label, change in (
-                ("corrupt", lambda: self.raw("UPDATE meta SET value='{not json' WHERE key=?",
-                                             capture_mail._PURGE_STATE)),
-                ("missing", lambda: self.raw("DELETE FROM meta WHERE key=?",
-                                             capture_mail._PURGE_STATE)),
-                ("ahead", lambda: self.raw(
-                    "UPDATE meta SET value=json_set(value, '$.through', 10000000) WHERE key=?",
-                    capture_mail._PURGE_STATE)),
-                ("wrong type", lambda: self.raw(
-                    "UPDATE meta SET value=json_set(value, '$.through', '5') WHERE key=?",
-                    capture_mail._PURGE_STATE)),
-                ("keys lost", lambda: self.raw("DROP TABLE message_keys")),
-                ("undecided lost", lambda: self.raw(
-                    "UPDATE meta SET value=json_set(value, '$.undecided', 3) WHERE key=?",
-                    capture_mail._PURGE_STATE)),
-                ("other version", lambda: self.raw(
-                    "UPDATE meta SET value=json_set(value, '$.v', 2) WHERE key=?",
-                    capture_mail._PURGE_STATE))):
-            with self.subTest(label):
-                target = targets.pop()
-                self.plant(target, EXCLUDED_UPN)
-                change()
-                counts, whole = self.purge(self.guard(EXCLUDED))
-                self.assertNotEqual(whole, [])
-                self.assertEqual(self.stored(target), 0)
-                self.assertEqual(counts["messages"], 1)
-                self.assertIsNotNone(self.state_value())   # a valid state again
-                _, whole = self.purge(self.guard(EXCLUDED))
-                self.assertEqual(whole, [])
-
-    def test_purging_the_newest_versions_keeps_the_next_purge_incremental(self):
-        self.purge(self.guard(EXCLUDED))
-        [(newest,)] = self.raw("SELECT MAX(version_id) FROM messages")
-        [(target,)] = self.raw("SELECT message_id FROM messages WHERE version_id=?", newest)
-        self.plant(target, EXCLUDED_UPN)
-        self.raw("DELETE FROM meta WHERE key=?", capture_mail._PURGE_STATE)
-        self.purge(self.guard(EXCLUDED))   # whole: deletes the newest version
-        self.assertEqual(self.stored(target), 0)
-        _, whole = self.purge(self.guard(EXCLUDED))
-        self.assertEqual(whole, [])
-
-    def test_a_rebuild_cut_short_leaves_no_state_to_trust(self):
-        self.purge(self.guard(EXCLUDED))
-        [(record,)] = self.raw("SELECT record FROM messages WHERE message_id='M-plain'")
-        key = withheld_message_key(json.loads(record)["internet_message_id"])
-        self.raw("DELETE FROM message_keys WHERE version_id > 0 AND version_id IN "
-                 "(SELECT MAX(version_id) FROM message_keys)")   # keys ahead: no state used
-        store = MailCaptureStore(self.state)
-        try:
-            store.remember_withheld([key])
-            with mock.patch.object(capture_mail, "withheld_message_key",
-                                   side_effect=MemoryError):   # killed mid-rebuild
-                with self.assertRaises(MemoryError):
-                    store._key_messages(None, store._version_mark())
-        finally:
-            store.close()
-        self.assertIsNone(self.state_value())
-        counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertNotEqual(whole, [])
-        self.assertEqual(self.stored("M-plain"), 0)
-
-    def test_the_key_table_never_counts_toward_the_store_bound(self):
-        store = MailCaptureStore(self.state)
-        try:
-            store.db.execute("DROP TABLE IF EXISTS message_keys")
-            store._keys_bytes = None
-            before = store.store_bytes()
-            store._key_messages(None, store._version_mark())
-            self.assertGreater(store.db.execute("SELECT COUNT(*) FROM message_keys"
-                                                ).fetchone()[0], 0)
-            self.assertLessEqual(store.store_bytes(), before)
-        finally:
-            store.close()
-
-    def test_a_guard_without_a_digest_always_reads_the_whole_store(self):
-        people = self.guard(EXCLUDED)
-        self.purge(people)
-        self.plant("M-plain", EXCLUDED_UPN)
-        guard = self.guard(EXCLUDED)
-        del guard._addresses   # a guard this purge cannot read: no digest
-        self.assertIsNone(capture_mail._purge_digest(guard))
-        with mock.patch.object(capture_mail, "_purge_digest", return_value=None):
-            counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertNotEqual(whole, [])
-        self.assertEqual(self.stored("M-plain"), 0)
-        self.assertIsNone(self.state_value())
-
-    def test_a_key_remembered_later_finds_an_old_copy_without_a_whole_read(self):
-        self.purge(self.guard(EXCLUDED))
-        [(record,)] = self.raw("SELECT record FROM messages WHERE message_id='M-plain'")
-        key = withheld_message_key(json.loads(record)["internet_message_id"])
-        self.assertTrue(key)
-        store = MailCaptureStore(self.state)
-        try:
-            store.remember_withheld([key])
-        finally:
-            store.close()
-        counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertEqual(whole, [])
-        self.assertEqual(self.stored("M-plain"), 0)
-        self.assertEqual(counts["messages"], 1)
-
-    def test_a_record_rewritten_with_other_recipients_drops_the_state(self):
-        self.purge(self.guard(EXCLUDED))
-        [(handle, record, digest)] = self.raw("SELECT l1_handle, record, digest FROM "
-                                              "messages WHERE message_id='M-plain'")
-        value = json.loads(record)
-        store = MailCaptureStore(self.state)
-        try:   # the same recipients: the state holds
-            store.fill_body(handle, {**value, "content_sha256": digest}, "complete")
-            self.assertIsNotNone(self.state_value())
-            value["cc"] = [EXCLUDED_UPN]
-            store.fill_body(handle, {**value, "content_sha256": digest}, "complete")
-        finally:
-            store.close()
-        self.assertIsNone(self.state_value())
-        counts, whole = self.purge(self.guard(EXCLUDED))
-        self.assertNotEqual(whole, [])
-        self.assertEqual(self.stored("M-plain"), 0)
-
-    def test_an_address_held_undecided_that_becomes_excluded_reads_the_whole_store(self):
-        self.purge(self.guard(EXCLUDED))
-        address = "list.one@example-plx.com"
-        self.plant("M-plain", address)
+    def test_mail_naming_an_excluded_person_is_never_purged_and_nothing_is_held(self):
+        self.raw("CREATE TABLE IF NOT EXISTS people_withheld (message_key TEXT PRIMARY KEY, "
+                 "withheld_at TEXT NOT NULL)")
+        [(imid,)] = self.raw("SELECT json_extract(record, '$.internet_message_id') FROM "
+                             "messages WHERE message_id='M-plain'")
+        self.raw("INSERT INTO people_withheld VALUES (?, '2026-12-01')",
+                 withheld_message_key(imid))   # remembered before 2026-12-14
         self.raw("CREATE TABLE IF NOT EXISTS undecided_addresses (address TEXT PRIMARY KEY, "
                  "since TEXT NOT NULL, checked_at TEXT NOT NULL)")
-        self.raw("INSERT INTO undecided_addresses VALUES (?, 'x', 'x')", address)
-        people = self.guard(EXCLUDED)
-        real = people.is_excluded
-        with mock.patch.object(people, "is_excluded",
-                               side_effect=lambda a: a == address or real(a)):
-            counts, whole = self.purge(people)
-        self.assertNotEqual(whole, [])
-        self.assertEqual(self.stored("M-plain"), 0)
+        self.raw("INSERT INTO undecided_addresses VALUES ('list@example-plx.com', "
+                 "'2026-12-01', '2026-12-01')")
+        self.plant("M-plain", EXCLUDED_UPN)
+        for people in (self.capture_guard(EXCLUDED), self.guard(OTHER)):
+            counts, _whole = self.purge(people)
+            self.assertEqual(counts, ZERO)
+        # a guard that excludes the person deletes their own mailbox only
+        counts, _whole = self.purge(self.guard(EXCLUDED))
+        self.assertEqual(counts["mailboxes"], 1)
+        self.assertEqual(self.stored("M-cc-old"), 1)
+        self.assertEqual(self.stored("M-plain"), 1)
+        self.assertEqual(self.raw("SELECT COUNT(*) FROM undecided_addresses"), [(0,)])
+        self.assertEqual(self.raw("SELECT COUNT(*) FROM people_withheld"), [(1,)])
 
-    def test_a_list_whose_members_cannot_be_confirmed_changes_the_digest(self):
-        # An address decided earlier (a cleared list) that a later listing cannot confirm
-        # must be re-decided everywhere (held undecided, withheld from every reader): the
-        # digest moves, so the next purge reads the whole store.
-        people = self.guard(EXCLUDED)
-        before = capture_mail._purge_digest(people)
-        people._groups = {"list.one@example-plx.com": False}
-        cleared = capture_mail._purge_digest(people)
-        people._groups = {"list.one@example-plx.com": None}
-        unsure = capture_mail._purge_digest(people)
-        people._groups = {"list.one@example-plx.com": True}
-        excluded = capture_mail._purge_digest(people)
-        self.assertEqual(len({before, cleared, unsure, excluded}), 4)
-        self.assertEqual(capture_mail._purge_digest(self.guard(EXCLUDED)), before)   # stable
-        self.assertNotEqual(capture_mail._purge_digest(self.guard(OTHER)), before)
-        for value in (before, cleared, unsure, excluded):
-            for token in (EXCLUDED, EXCLUDED_UPN, EXCLUDED_ALIAS):
-                self.assertNotIn(token, value)
+    def test_an_excluded_persons_own_mailbox_is_the_only_people_purge(self):
+        # a guard that excludes a captured mailbox's owner (never the mail capture's own
+        # guard, which excludes no one) still deletes that mailbox whole
+        boxes = [b for (b,) in self.raw("SELECT DISTINCT mailbox_id FROM messages")]
+        self.assertIn(oid(1), boxes)
+        counts, _whole = self.purge(self.guard(oid(1)))
+        self.assertGreater(counts["messages"], 0)
+        self.assertEqual(self.stored("M-cc-old"), 0)
+        self.assertEqual(self.stored("M-plain"), 1)
+        from integrations.people_capture import capture_guard
+        before = self.raw("SELECT COUNT(*) FROM messages")
+        self.assertEqual(self.purge(capture_guard({"PLX_EXCLUDED_PEOPLE_OIDS": oid(2)}))[0],
+                         ZERO)
+        self.assertEqual(self.raw("SELECT COUNT(*) FROM messages"), before)
 
-    def test_n_1_10_60_new_messages_each_purged_once_in_the_window(self):
-        self.purge(self.guard(EXCLUDED))
+    def test_n_1_10_60_messages_naming_the_person_are_all_kept(self):
         [(row,)] = self.raw("SELECT version_id FROM messages WHERE message_id='M-plain'")
-        self.plant("M-plain", EXCLUDED_UPN)   # old: outside the window, kept
+        self.plant("M-plain", EXCLUDED_UPN)
         total = 0
         for n in (1, 10, 60):
             with self.subTest(n=n):
@@ -327,16 +218,14 @@ class IncrementalPurgeTests(AllMailboxesCase):
                         "folder_id, record, digest, body_status, recorded_at, last_seen_at "
                         "FROM messages WHERE version_id=?", f"-{n}-{k}", f"M-new-{n}-{k}",
                         row)
-                started = time.monotonic()
-                counts, whole = self.purge(self.guard(EXCLUDED))
-                self.assertLess(time.monotonic() - started, 30)
-                self.assertEqual(whole, [])
-                self.assertEqual(counts["messages"], n)
-                self.assertEqual(self.raw("SELECT COUNT(*) FROM messages WHERE message_id "
-                                          "LIKE 'M-new-%'"), [(0,)])
                 total += n
+                started = time.monotonic()
+                counts, _whole = self.purge(self.capture_guard(EXCLUDED))
+                self.assertLess(time.monotonic() - started, 30)
+                self.assertEqual(counts, ZERO)
+                self.assertEqual(self.raw("SELECT COUNT(DISTINCT message_id) FROM messages "
+                                          "WHERE message_id LIKE 'M-new-%'"), [(total,)])
         self.assertEqual(total, 71)
-        self.assertEqual(self.stored("M-plain"), 1)
 
 
 if __name__ == "__main__":

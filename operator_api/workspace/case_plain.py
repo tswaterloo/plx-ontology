@@ -81,9 +81,9 @@ def _sentence(text: str) -> str:
 
 
 def _department_names() -> dict[str, str]:
-    from operating.employee_permissions import PORTAL_DEPARTMENT_CODES
-    return {code: ("IT" if name == "it" else name.title().replace(" And ", " and "))
-            for name, code in PORTAL_DEPARTMENT_CODES.items()}
+    """Portal department code -> the Portal's name (``operating.portal_departments``)."""
+    from operating import portal_departments
+    return portal_departments.names()
 
 
 @lru_cache(maxsize=1)

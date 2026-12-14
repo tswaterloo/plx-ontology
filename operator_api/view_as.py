@@ -58,6 +58,7 @@ ROUTES = frozenset({
     "/api/schedule/overview", "/api/finance/currency-audit",
     # Files (read-only through the viewed person's host item gate)
     "/api/files", "/api/files/original",
+    "/api/files/pages", "/api/files/grid", "/api/files/grid/rows",
     # Assist / Autopilot / Memory / Work Log / Switches
     "/api/autopilot", "/api/autopilot/drafts", "/api/autopilot/schedules", "/api/autopilot/audit",
     "/api/autopilot/catalog", "/api/autopilot/colleagues",
@@ -78,7 +79,7 @@ ROUTES = frozenset({
     # Records, Search & Trust
     "/api/records/views", "/api/records/list", "/api/biz/page", "/api/suggest",
     "/api/order", "/api/account",
-    "/api/source", "/api/source/records", "/api/feeds", "/api/trust",
+    "/api/source", "/api/source/records", "/api/source/conversation", "/api/feeds", "/api/trust",
     # Ask history & optionality catalog (read-only; POST /api/ask remains refused)
     "/api/ask/chats", "/api/ask/optionality",
     # Alerts & Watching
@@ -88,6 +89,7 @@ ROUTES = frozenset({
 # enforces the viewed person's own door and writes nothing).
 ROUTE_PREFIXES = (
     "/api/insights/",
+    "/api/files/pages/",
     "/api/object/",
     "/api/page/",
     "/api/records/",

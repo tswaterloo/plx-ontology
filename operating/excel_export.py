@@ -205,7 +205,7 @@ def workbook_xlsx(*, title: str = "Export", summary: str = "",
         note = _table_preview_note(tbl)
         sections.append(rm.section_from_text(
             "", _clean_text(tbl.get("title") or "").strip() or f"Table {t_i}",
-            f"Note: {note}." if note else "", cols, rows, totals=False))
+            f"Note: {note}." if note else "", cols, rows))
     sources = [{"item": r[0], "records": r[1], "as_of": r[2], "statement": r[3]}
                for r in _sources_rows(clean_tables, clean_charts, clean_cites)[1:]]
     return xlsx_house.workbook(rm.build(title=clean_title, content_sections=sections,

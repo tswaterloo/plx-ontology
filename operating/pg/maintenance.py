@@ -20,7 +20,7 @@ Replaces the ad-hoc scripts of 11-13/14 (DI-30 ``ops-1113d/repack.sh``, the post
 ``run`` names the pass (default: today's date, ET): a new name is a new pass over every
 table; the same name resumes. A repack's slice declares the table's whole size as its
 ``disk_gb`` (pg_repack writes a full copy before it drops the old one), so with
-``--disk-floor-gb 30`` a table starts only when free space stays above its size + 30 GB;
+``--disk-floor-gb 30`` a table starts only when free space stays above its size + 30 GiB;
 the lightest go first, so space they free lets the bigger ones in.
 """
 from __future__ import annotations
@@ -34,7 +34,7 @@ from typing import Any, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from operating import disk_budget
-from operating.pg.chunked import DeferResumable, Job, Slice, block_ranges, ctid_where, window_free
+from operating.pg.chunked import DeferResumable, Job, Slice, SliceBlocked, block_ranges, ctid_where, window_free
 from operating.pg import wal_budget
 
 REPACK_TABLES = ("ontology.event_objects", "ontology.value_sources", "ontology.events",
@@ -127,13 +127,38 @@ def _repack_one(conn: Any, table: str, jobs: int, wait_timeout: int) -> dict:
         cmd += ["-p", str(info.port)]
     if info.user:
         cmd += ["-U", info.user]
+    filenode = _filenode(conn, table)
     done = subprocess.run(cmd, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         # the error class only in the checkpointless failure (its text may name objects)
         raise RuntimeError(f"pg_repack_failed: rc={done.returncode} "
                            f"{(done.stderr or '').strip().splitlines()[-1:]!s:.200}")
+    if _filenode(conn, table) == filenode:
+        # 12-11: with --no-kill-backend, a reader holding the table past --wait-timeout makes
+        # pg_repack say "Skipping repack <table> due to timeout" and exit 0; nothing was
+        # rewritten. Recorded as done, the run never came back to it (freed_mb -1).
+        raise SliceBlocked(f"pg_repack_not_rewritten: {table}: lock not taken within "
+                           f"{wait_timeout} s; held by {_holders(conn, table)}")
     after = _sizes(conn, [table]).get(table, before)
     return {"bytes_before": before, "bytes_after": after, "freed_mb": (before - after) >> 20}
+
+
+def _holders(conn: Any, relation: str) -> str:
+    """The other sessions holding a lock on ``relation`` now, oldest transaction first:
+    "<application> (pid N, transaction S s)"; "none left" when they are gone."""
+    rows = conn.execute(
+        "SELECT DISTINCT a.application_name, a.pid, "
+        "round(extract(epoch FROM now() - a.xact_start)) AS age FROM pg_locks l "
+        "JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.relation = %s::regclass "
+        "AND a.pid <> pg_backend_pid() ORDER BY age DESC NULLS LAST LIMIT 3",
+        (relation,)).fetchall()
+    return ", ".join(f"{app or 'a session'} (pid {pid}, transaction {age or 0:.0f} s)"
+                     for app, pid, age in rows) or "none left"
+
+
+def _filenode(conn: Any, table: str) -> Any:
+    """The table's file: pg_repack swaps in a new one, so an unchanged one means no rewrite."""
+    return conn.execute("SELECT pg_relation_filenode(%s::regclass)", (table,)).fetchone()[0]
 
 
 def repack(conn: Any, tables: str | None = None, run: str | None = None, jobs: str = "2",
@@ -144,7 +169,7 @@ def repack(conn: Any, tables: str | None = None, run: str | None = None, jobs: s
     return Job(name=f"repack-{_run_name(run)}", order="lightest", slices=[
         Slice(key=table, part=table, fn=_repack_one, args=(table, int(jobs),
                                                            int(wait_timeout)),
-              weight=size, disk_gb=size / 1e9, transactional=False, statement_seconds=0)
+              weight=size, disk_gb=size / 1024 ** 3, transactional=False, statement_seconds=0)
         for table, size in sizes.items()])
 
 
@@ -171,8 +196,13 @@ def drop_indexes(conn: Any, indexes: str = "", run: str | None = None) -> Job:
 # rows' size, after 297M inserts and deletes; nothing rebuilt it: weekly plx-pg-upkeep.timer)
 
 REINDEX_MIN_MB = 256          # smaller indexes are not worth a rebuild's WAL
-REINDEX_SHORTLIST_RATIO = 2.0  # size over the estimate from its rows (pg_stats widths)
-REINDEX_MAX_DENSITY = 50.0    # measured used share (%) under which it is rebuilt; fresh ~90
+# 12-11 (/data at 62-75 GB free, jobs refused): pgstatindex over the 65 btrees >= 500 MB found
+# ~19 GB a rebuild frees, most in indexes at 52-61% leaf density whose size is 1.6-2.0x the
+# estimate (ontology.link_marks_pkey 6.7 GB at 52%, biz.daily_changes_objects_pkey 6.2 GB at
+# 58%, biz.record_links_new_handle_key 4.0 GB at 59%): under the old 2.0x / 50% lines the
+# twice-weekly upkeep never saw them. At 62% a rebuild frees at least a third of the index.
+REINDEX_SHORTLIST_RATIO = 1.6  # size over the estimate from its rows (pg_stats widths)
+REINDEX_MAX_DENSITY = 62.0    # measured used share (%) under which it is rebuilt; fresh ~90
 REINDEX_LOCK_WAIT_S = 120     # each lock or older-transaction wait; the runner retries 3x
 REINDEX_MAX_LOAD = 24.0       # off-peak load line on the 16-core host (~1.5x cores)
 REINDEX_LOAD_WAIT_S = 3600
@@ -262,6 +292,18 @@ def _density(conn: Any, index: str) -> float | None:
     return 100.0 if pages == 0 or density != density else leaf * density / pages
 
 
+def _old_snapshot(conn: Any, older_than_s: float) -> tuple[str, int, float] | None:
+    """The oldest other session of this database holding a snapshot (or a transaction id)
+    for more than ``older_than_s`` seconds: ``(application_name, pid, age_s)``, or None."""
+    row = conn.execute(
+        "SELECT application_name, pid, extract(epoch FROM now() - xact_start) FROM "
+        "pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() "
+        "AND (backend_xmin IS NOT NULL OR backend_xid IS NOT NULL) AND xact_start < now() - "
+        "make_interval(secs => %s) ORDER BY xact_start LIMIT 1", (float(older_than_s),)
+    ).fetchone()
+    return None if row is None else (str(row[0] or ""), int(row[1]), float(row[2]))
+
+
 def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
                  max_load: float, load_wait_s: float,
                  load: Any = None, sleep: Any = None) -> dict:
@@ -276,8 +318,18 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
     if conn.execute("SELECT to_regclass(%s) IS NULL", (index,)).fetchone()[0]:
         return {"skipped": "index_gone"}
     conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
-    for left in _leftovers(conn, index):   # an earlier run's, its drop then refused
-        conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(left)}")
+    # DROP CONCURRENTLY also waits for old snapshots. Defer a stale cleanup
+    # before submitting any DDL. A blocked slice remains eligible on resume.
+    if _leftovers(conn, index):
+        if load() >= max_load:
+            raise DeferResumable(f"reindex_load_high: cleanup of {index} deferred")
+        old = _old_snapshot(conn, lock_wait_s / 2)
+        if old:
+            raise SliceBlocked(f"reindex_old_snapshot: {old[0] or 'a session'} (pid {old[1]}) "
+                               f"holds a snapshot {old[2]:.0f} s old before cleanup of {index}")
+        # Re-read the invalid names as close as possible to DROP.
+        for left in _leftovers(conn, index):
+            conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(left)}")
     before = int(conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0])
     density = _density(conn, index)
     if density is not None and density >= max_density:
@@ -289,24 +341,75 @@ def _reindex_one(conn: Any, index: str, max_density: float, lock_wait_s: int,
                 f"reindex_load_high: load {load():.1f} >= {max_load:g} for {waited:.0f} s")
         sleep(60)
         waited += 60
-    wal_budget.Budget.for_conn(conn, job=f"reindex {index}").wait(
-        max_seconds=wal_budget.max_wait_seconds())
-    conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
-    try:
-        conn.execute(f"REINDEX INDEX CONCURRENTLY {_quoted(index)}")
-    except Exception as error:
-        left = _leftovers(conn, index)
+    # REINDEX CONCURRENTLY waits for every transaction in the database holding an older
+    # snapshot, under the lock wait: started beside one (the backup's pg_dump, 25 min; the
+    # views refresh's cursor streams, 20 min each, back to back) it timed out 4 times and
+    # failed the whole upkeep (12-06, 12-09, 12-10). It starts only once no snapshot is
+    # older than half its wait; a lock wait that still runs out (a snapshot opened after
+    # that check) drops its invalid copy and waits again. Both waits share ``load_wait_s``,
+    # then the slice stops resumable naming what held it.
+    waited = 0.0
+
+    def wait_a_minute(why: str) -> None:
+        nonlocal waited
+        if waited >= load_wait_s:   # this index only: the run goes on with the others
+            old = _old_snapshot(conn, 0)
+            holder = (f"; oldest snapshot {old[0] or 'a session'} (pid {old[1]}, "
+                      f"{old[2]:.0f} s)") if old and "reindex_old_snapshot" not in why else ""
+            raise SliceBlocked(f"{why}, still after {waited:.0f} s{holder}")
+        sleep(60)
+        waited += 60
+
+    while True:
+        while (old := _old_snapshot(conn, lock_wait_s / 2)) is not None:
+            wait_a_minute(f"reindex_old_snapshot: {old[0] or 'a session'} (pid {old[1]}) "
+                          f"holds a snapshot {old[2]:.0f} s old")
+        wal_budget.Budget.for_conn(conn, job=f"reindex {index}").wait(
+            max_seconds=wal_budget.max_wait_seconds())
+        # WAL and snapshot waits can outlive either admission check.
+        # Re-sample both before a rebuild, including after any lock retry.
+        if load() >= max_load:
+            raise DeferResumable(f"reindex_load_high: {index} deferred after WAL wait")
+        old = _old_snapshot(conn, lock_wait_s / 2)
+        if old:
+            wait_a_minute(f"reindex_old_snapshot: {old[0] or 'a session'} (pid {old[1]}) "
+                          f"holds a snapshot {old[2]:.0f} s old after WAL wait")
+            continue
+        conn.execute(f"SET lock_timeout = {int(lock_wait_s * 1000)}")
         try:
-            for name in left:
-                conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(name)}")
-        except Exception as drop_error:  # noqa: BLE001 - said in the error that goes up
-            # the same old transaction blocks the drop: the copy stays invalid (writers
-            # keep it up to date) until the next run drops it first
-            raise RuntimeError(
-                f"reindex_stopped: {index}: {type(error).__name__}; invalid copy "
-                f"{', '.join(left)} left ({type(drop_error).__name__}), dropped first by "
-                "the next run") from error
-        raise
+            conn.execute(f"REINDEX INDEX CONCURRENTLY {_quoted(index)}")
+            break
+        except Exception as error:
+            busy = type(error).__name__ == "LockNotAvailable"
+            left = _leftovers(conn, index)
+            try:
+                for name in left:
+                    conn.execute(f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(name)}")
+            except Exception as drop_error:  # noqa: BLE001 - said in the error that goes up
+                if busy and type(drop_error).__name__ == "LockNotAvailable":
+                    # the same old snapshot holds the drop too: dropped once it ends
+                    # (or first by the next run, said in the stop)
+                    while _leftovers(conn, index):
+                        wait_a_minute(f"reindex_lock_busy: {index}: invalid copy "
+                                      f"{', '.join(left)} left, dropped first by the next run")
+                        try:
+                            for name in _leftovers(conn, index):
+                                conn.execute(
+                                    f"DROP INDEX CONCURRENTLY IF EXISTS {_quoted(name)}")
+                        except Exception as again:  # noqa: BLE001 - only a lock wait waits
+                            if type(again).__name__ != "LockNotAvailable":
+                                raise
+                else:
+                    # the same old transaction blocks the drop: the copy stays invalid
+                    # (writers keep it up to date) until the next run drops it first
+                    raise RuntimeError(
+                        f"reindex_stopped: {index}: {type(error).__name__}; invalid copy "
+                        f"{', '.join(left)} left ({type(drop_error).__name__}), dropped "
+                        "first by the next run") from error
+            if not busy:
+                raise
+            wait_a_minute(f"reindex_lock_busy: {index}: its lock wait ran out "
+                          f"({lock_wait_s} s)")
     after = int(conn.execute("SELECT pg_relation_size(%s::regclass)", (index,)).fetchone()[0])
     return {"bytes_before": before, "bytes_after": after, "freed_mb": (before - after) >> 20,
             "density": None if density is None else round(density, 1),
@@ -324,7 +427,8 @@ def reindex(conn: Any, indexes: str | None = None, skip: str | None = None,
     least ``min_mb`` whose size is ``ratio`` times what its rows need (the shortlist); each
     is measured (pgstatindex) before it is rebuilt. Never a table of ``default_skip()``;
     ``skip``: more tables (``schema.table`` or ``schema.prefix*``) never touched. Each slice declares the bytes of the copy it builds
-    (the estimate, at most the index's size) as its disk."""
+    (estimate plus 20%, capped at the current size, or the current size if no
+    estimate is available) in GiB."""
     skips = default_skip() + [x.strip() for x in (skip or "").split(",") if x.strip()]
     for x in skips:   # names only (a trailing * a prefix): they are compared, never run
         if not all(part.replace("_", "").isalnum()
@@ -349,7 +453,7 @@ def reindex(conn: Any, indexes: str | None = None, skip: str | None = None,
     args = (float(max_density), int(lock_wait_s), float(max_load), float(REINDEX_LOAD_WAIT_S))
     return Job(name=f"reindex-{_run_name(run)}", order="lightest", slices=[
         Slice(key=index, part=index.split(".", 1)[0], fn=_reindex_one, args=(index, *args),
-              weight=size, disk_gb=min(size, max(need, 1.0) * 1.2) / 1e9,
+              weight=size, disk_gb=(min(size, need * 1.2) if need > 0 else size) / 1024 ** 3,
               transactional=False, statement_seconds=0)
         for index, size, need in picked])
 

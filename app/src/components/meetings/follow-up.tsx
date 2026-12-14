@@ -63,6 +63,7 @@ function Records({ records }: { records?: Linked[] }) {
         const href = objectHref(r.type || (r.object_id ?? "").split(":")[0], r.object_id ?? "");
         return (
           <Link
+            prefetch={false}
             key={r.object_id}
             href={href}
             {...hoverPrefetchProps(`fu-rec:${href}`, () => prefetchRecordHref?.(href))}
@@ -94,6 +95,7 @@ export function PreparedWork({ work }: { work: Prepared }) {
     const href = `${objectHref(type, work.object_id)}#documents`;
     return (
       <Link
+        prefetch={false}
         className="text-[12.5px] font-medium text-accent hover:underline"
         href={href}
         {...hoverPrefetchProps(`fu-pack:${href}`, () => prefetchRecordHref?.(href))}
@@ -199,6 +201,7 @@ export function MeetingFollowUpView({ followUp }: { followUp: FollowUp }) {
             <p className="text-[13px] text-muted">{formatDate(meeting.start.slice(0, 10))}{meeting.organizer?.name ? `, organised by ${meeting.organizer.name}` : ""}</p>
           </div>
           <Link
+            prefetch={false}
             href="/ask?port=1"
             onClick={portFollowUp}
             data-testid="follow-up-open-in-ask"
@@ -322,6 +325,7 @@ function ActionRow({ a, today }: { a: Action; today: Date }) {
           <span className="mt-0.5 flex flex-wrap items-baseline gap-x-3 text-[12.5px] text-muted">
             {a.meeting_id && (
               <Link
+                prefetch={false}
                 className="hover:text-fg hover:underline"
                 href={`/meetings/${encodeURIComponent(a.meeting_id)}`}
                 {...hoverPrefetchProps(`fu-mtg:${a.meeting_id}`, () => prefetchMeetingFollowUp?.(a.meeting_id!))}
@@ -460,6 +464,7 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
         )}
         {openShown.length > 0 && (
           <Link
+            prefetch={false}
             href="/ask?port=1"
             onClick={() =>
               portToAsk(
@@ -559,6 +564,7 @@ export function MyActionItemsView({ items, person, today = new Date() }: { items
                   <li key={m} className="flex justify-between gap-3 px-4 py-2 transition-colors duration-150 hover:bg-row-on">
                     {v.id ? (
                       <Link
+                        prefetch={false}
                         className="truncate font-medium text-fg hover:text-accent hover:underline"
                         href={`/meetings/${encodeURIComponent(v.id)}`}
                         {...hoverPrefetchProps(`fu-rail:${v.id}`, () => prefetchMeetingFollowUp?.(v.id!))}
@@ -613,7 +619,7 @@ export function MeetingFollowUpPanel({ meetingId }: { meetingId: string }) {
     return (
       <div className="max-w-lg text-[13.5px]" data-testid="follow-up-missing">
         <p className="text-muted">No follow-up here: this meeting isn&apos;t one you attended, or it wasn&apos;t recorded.</p>
-        <Link href="/meetings?view=follow-ups" className="mt-3 inline-flex h-8 items-center rounded-md bg-fg px-3 text-[12.5px] font-medium text-bg hover:opacity-90 active:scale-[0.98]">
+        <Link prefetch={false} href="/meetings?view=follow-ups" className="mt-3 inline-flex h-8 items-center rounded-md bg-fg px-3 text-[12.5px] font-medium text-bg hover:opacity-90 active:scale-[0.98]">
           Your meeting follow-ups
         </Link>
       </div>

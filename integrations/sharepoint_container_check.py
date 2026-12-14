@@ -16,10 +16,9 @@ directory, deleted after the counts. Then, offline:
   (``unread``, ``skipped_by_cap``) is counted with its reason, never dropped;
 * ``members_typed``: typed documents (``documentFields``) cited by a member handle;
 * ``members_resolved``: member handles that resolve offline (container gate, then the
-  member's bytes) for the capture audience; ``members_withheld_people``: members that do
-  not, only because the mail they are or sit under is not cleared by the people exclusion
-  (DOC-008: the run's list, with the host's recorded directory deciding addresses; an
-  unreadable list clears none); ``members_accounted`` their sum (one run: one handle per
+  member's bytes) for the capture audience; ``members_withheld_people``: 0 (members were
+  withheld for the mail they carry until DOC-008's rule was retired, 2026-12-08: the field
+  stays in the live check's contract); ``members_accounted`` their sum (one run: one handle per
   member object, so it equals ``container_members`` or a member is
   ``members_unresolved``);
 * ``containers_unopened``: captured files named or typed as a container (zip, ``.msg``,
@@ -321,28 +320,12 @@ def _verify_item(files: Any, schema: Any, version_id: int, work: Path, store: An
             "container_members": members, "members_typed": typed,
             "containers": len({split_member(h)[0] for h in handles}),
             "members_resolved": len(handles) - len(unresolved),
-            "members_withheld_people": sum(1 for h in unresolved
-                                           if _withheld_for_people(store, h, checks)),
+            # no member is withheld for the mail it carries:
+            # kept in the report's contract, always 0
+            "members_withheld_people": 0,
             "no_grant": sum(1 for h in handles if checks["gate"](checks["withheld"], h)),
             "folder_only": sum(1 for h in handles
                                if checks["folder_gate"](checks["folder_actor"], h))}
-
-
-def _withheld_for_people(store: Any, handle: str, checks: Mapping[str, Any]) -> bool:
-    """Whether a member that did not resolve is withheld by the people exclusion alone:
-    its container resolves for the actor and the mail it carries is not cleared under the
-    store's guard (DOC-008; ``carried_mail.member_withheld``)."""
-    from integrations import carried_mail
-    member = split_member(cited_page(handle)[0])
-    if member is None:
-        return False
-    container, path, _digest = member
-    view = store.resolve(container, checks["actor"], checks["audience"], text=False,
-                         _whole=False)
-    if view is None:
-        return False
-    return carried_mail.member_withheld(store.blobs, view["row"], path, store.people,
-                                        store.root.parent)
 
 
 def _projected(projection: Path) -> tuple[int, list[str], int]:

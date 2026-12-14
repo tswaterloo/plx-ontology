@@ -26,6 +26,23 @@ from operator_api.tests.test_genie_mcp import _rpc, _signed_in
 
 
 class AskOptionalityTests(unittest.TestCase):
+    def test_catalog_uses_active_registry_versions_and_evidence_counts(self) -> None:
+        from operating.playbooks import PlaybookRegistry
+
+        registry = PlaybookRegistry().load_directory()
+        expected = {
+            ("case:" + entry["id"], entry["version"]):
+                len(registry.get(entry["id"], entry["version"]).definition["required_evidence"])
+            for entry in registry.listing() if not entry["retired"]
+        }
+        self.assertTrue(expected)
+        actual = ao._dynamic_case_playbooks()
+        self.assertCountEqual([(p["id"], p["version"]) for p in actual], expected.keys())
+        for item in actual:
+            count = expected[item["id"], item["version"]]
+            self.assertIn(f"({count} checks)", item["description"])
+
+
     def test_catalog_exposes_all_modes_commands_sources_formats_and_departments(self) -> None:
         finance_reader = type(
             "R", (), {"session": type("S", (), {"principals": ("staff:exec",), "marking_grants": ("finance",)})()}
@@ -127,8 +144,8 @@ class GenieMcpElevationTests(unittest.TestCase):
         client = _signed_in()
         res_list = _rpc(client, "resources/list")
         uris = [r["uri"] for r in res_list.json()["result"]["resources"]]
+        self.assertNotIn("genie://measures", uris)   # no formula catalogue (owner 12-08)
         for expected in (
-            "genie://measures",
             "genie://space",
             "genie://views",
             "genie://playbooks",
@@ -158,20 +175,6 @@ class GenieMcpElevationTests(unittest.TestCase):
         self.assertEqual(opt_res.status_code, 200)
         opt_json = json.loads(opt_res.json()["result"]["contents"][0]["text"])
         self.assertIn("commands", opt_json)
-
-    def test_list_measures_supports_domain_and_search_filters(self) -> None:
-        client = _signed_in()
-        all_resp = json.loads(
-            _rpc(client, "tools/call", {"name": "genie_list_measures", "arguments": {}})
-            .json()["result"]["content"][0]["text"]
-        )
-        filtered = json.loads(
-            _rpc(client, "tools/call", {"name": "genie_list_measures", "arguments": {"search": "revenue"}})
-            .json()["result"]["content"][0]["text"]
-        )
-        self.assertGreater(len(all_resp["measures"]), 0)
-        self.assertLessEqual(len(filtered["measures"]), len(all_resp["measures"]))
-        self.assertTrue(any("revenue" in (m.get("id") or "").lower() for m in filtered["measures"]))
 
 
 class McpCatalogHostAndPlaybookTests(unittest.TestCase):

@@ -453,6 +453,9 @@ TEMPLATES: dict[str, tuple[str, str]] = {
     "graph.user_calendar_view": (GRAPH, "/v1.0/users/{user:user_id}/calendarView"),
     "graph.user_event": (GRAPH, "/v1.0/users/{user:user_id}/events/{event:mail_id}"),
     "graph.user_online_meetings": (GRAPH, "/v1.0/users/{user:user_id}/onlineMeetings"),
+    # one online meeting by its id (the opt-in transcription pass reads its switches back)
+    "graph.user_online_meeting": (GRAPH, "/v1.0/users/{user:user_id}/onlineMeetings/"
+                                  "{meeting:meeting_id}"),
     "graph.online_meeting_transcripts": (GRAPH, "/v1.0/users/{user:user_id}/onlineMeetings/"
                                          "{meeting:meeting_id}/transcripts"),
     "graph.online_meeting_transcript_content": (GRAPH, "/v1.0/users/{user:user_id}/"

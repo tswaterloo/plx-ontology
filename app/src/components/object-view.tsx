@@ -48,31 +48,32 @@ import { KindSections } from "./record/kind-sections";
 import { ShowMore } from "./ui/show-more";
 import { RECORD_LIMIT_MS, StillReading } from "./ui/skeleton";
 import { STATUS_INK, StatusBadge, StatusWord } from "./ui/status-badge";
+import { fastLazy } from "@/lib/fast-lazy";
 import { ShowAll } from "@/components/show-all";
 import { SafeBoundary } from "@/components/ui/safe-boundary";
 
-const PartyPulse = dynamic(() => import("./record/party-pulse").then((m) => m.PartyPulse));
-const DocumentsSection = dynamic(() => import("@/components/record/documents").then((m) => m.DocumentsSection));
-const DocumentLists = dynamic(() => import("./record/document-lists").then((m) => m.DocumentLists));
-const RecordFiles = dynamic(() => import("@/components/files").then((m) => m.RecordFiles));
-const CostBreakdown = dynamic(() => import("./cost-breakdown").then((m) => m.CostBreakdown));
-const MarginHeadline = dynamic(() => import("./cost-breakdown").then((m) => m.MarginHeadline));
-const NoMargin = dynamic(() => import("./cost-breakdown").then((m) => m.NoMargin));
-const ProfitabilityView = dynamic(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
-const SageMargin = dynamic(() => import("./cost-breakdown").then((m) => m.SageMargin));
-const PoLifecycleCard = dynamic(() => import("./po/po-lifecycle").then((m) => m.PoLifecycleCard));
-const LabelChangesSection = dynamic(() => import("./label-changes").then((m) => m.LabelChangesSection));
-const LabelRevisionsSection = dynamic(() => import("./label-revisions").then((m) => m.LabelRevisionsSection));
-const LinkExplorer = dynamic(() => import("./link-explorer").then((m) => m.LinkExplorer));
-const RecordHistory = dynamic(() => import("./record-history").then((m) => m.RecordHistory));
-const ProposalCards = dynamic(() => import("./proposal-cards").then((m) => m.ProposalCards));
-const WritePanel = dynamic(() => import("./write-panel").then((m) => m.WritePanel));
-const CleanMessageBody = dynamic(() => import("./source-view").then((m) => m.CleanMessageBody));
-const SourceLoader = dynamic(() => import("./source-view").then((m) => m.SourceLoader));
-const ImpactCard = dynamic(() => import("./impact-panel").then((m) => m.ImpactCard));
-const CloseControl = dynamic(() => import("./late/close-control").then((m) => m.CloseControl));
-const DraftSheet = dynamic(() => import("./record/next-step").then((m) => m.DraftSheet));
-const SuggestionActions = dynamic(() => import("./record/next-step").then((m) => m.SuggestionActions));
+const PartyPulse = fastLazy(() => import("./record/party-pulse").then((m) => m.PartyPulse));
+const DocumentsSection = fastLazy(() => import("@/components/record/documents").then((m) => m.DocumentsSection));
+const DocumentLists = fastLazy(() => import("./record/document-lists").then((m) => m.DocumentLists));
+const RecordFiles = fastLazy(() => import("@/components/files").then((m) => m.RecordFiles));
+const CostBreakdown = fastLazy(() => import("./cost-breakdown").then((m) => m.CostBreakdown));
+const MarginHeadline = fastLazy(() => import("./cost-breakdown").then((m) => m.MarginHeadline));
+const NoMargin = fastLazy(() => import("./cost-breakdown").then((m) => m.NoMargin));
+const ProfitabilityView = fastLazy(() => import("./cost-breakdown").then((m) => m.ProfitabilityView));
+const SageMargin = fastLazy(() => import("./cost-breakdown").then((m) => m.SageMargin));
+const PoLifecycleCard = fastLazy(() => import("./po/po-lifecycle").then((m) => m.PoLifecycleCard));
+const LabelChangesSection = fastLazy(() => import("./label-changes").then((m) => m.LabelChangesSection));
+const LabelRevisionsSection = fastLazy(() => import("./label-revisions").then((m) => m.LabelRevisionsSection));
+const LinkExplorer = fastLazy(() => import("./link-explorer").then((m) => m.LinkExplorer));
+const RecordHistory = fastLazy(() => import("./record-history").then((m) => m.RecordHistory));
+const ProposalCards = fastLazy(() => import("./proposal-cards").then((m) => m.ProposalCards));
+const WritePanel = fastLazy(() => import("./write-panel").then((m) => m.WritePanel));
+const CleanMessageBody = fastLazy(() => import("./source-view").then((m) => m.CleanMessageBody));
+const SourceLoader = fastLazy(() => import("./source-view").then((m) => m.SourceLoader));
+const ImpactCard = fastLazy(() => import("./impact-panel").then((m) => m.ImpactCard));
+const CloseControl = fastLazy(() => import("./late/close-control").then((m) => m.CloseControl));
+const DraftSheet = fastLazy(() => import("./record/next-step").then((m) => m.DraftSheet));
+const SuggestionActions = fastLazy(() => import("./record/next-step").then((m) => m.SuggestionActions));
 
 // the records a Files card is shown on without a business page beside them (one with a page
 // always has it): the ones files are linked to by record (email attachments and SharePoint files)
@@ -336,7 +337,7 @@ function SupplierOrders({ obj }: { obj: ObjectPage }) {
           const d = late?.days_late ?? (days && lateLabels.size === 1 ? Number(days) : null);
           return (
             <li key={p.object_id}>
-              <Link
+              <Link prefetch={false}
                 href={refHref(p)}
                 {...hoverPrefetchProps(`rel-po:${p.object_id}`, () => prefetchRecordHref?.(refHref(p)))}
                 className="group flex h-10 items-center gap-3 rounded-[3px] px-3 text-[13px] hover:bg-hover"
@@ -370,7 +371,7 @@ function OrderTable({ title, rows, testId }: { title: string | null; rows: Order
           const href = safeHref(r.open_url) ?? objectHref("SalesOrder", r.object_id);
           return (
           <li key={`${r.object_id}-${r.label}`}>
-            <Link
+            <Link prefetch={false}
               href={href}
               {...hoverPrefetchProps(`rel-so:${r.object_id}`, () => prefetchRecordHref?.(href))}
               className="grid h-10 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 rounded-[3px] px-3 text-[13px] hover:bg-hover sm:grid-cols-[132px_96px_minmax(0,1fr)_auto]"
@@ -727,7 +728,7 @@ export function PossiblyRelated({ items, leftOut, olderUnchecked = false, label 
       {olderUnchecked && (
         <p className="mb-2 text-[12px] leading-4 text-muted" data-testid="older-unchecked">
           None of the newest linked messages and files is confirmed as this record&apos;s; older ones were not checked here.{" "}
-          <Link href={`/ask?q=${encodeURIComponent(`Find the mail and files about ${label}, oldest included`)}`} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
+          <Link prefetch={false} href={`/ask?q=${encodeURIComponent(`Find the mail and files about ${label}, oldest included`)}`} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
             Show older
           </Link>
         </p>
@@ -1432,7 +1433,7 @@ function MarginChoices({ choices }: { choices: ObjectRef[] }) {
       <ul className="space-y-1">
         {choices.map((c) => (
           <li key={c.object_id}>
-            <Link className="text-[13px] underline underline-offset-2" href={safeHref(c.open_url) ?? objectHref(c.type, c.object_id)}>{c.label}</Link>
+            <Link prefetch={false} className="text-[13px] underline underline-offset-2" href={safeHref(c.open_url) ?? objectHref(c.type, c.object_id)}>{c.label}</Link>
           </li>
         ))}
       </ul>
@@ -1616,7 +1617,7 @@ function SameName({ obj }: { obj: ObjectPage }) {
       {others.map((r, i) => (
         <span key={r.object_id}>
           {i > 0 ? " · " : ""}
-          <Link href={refHref(r)} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
+          <Link prefetch={false} href={refHref(r)} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
             {r.label}
           </Link>
         </span>
@@ -1659,7 +1660,7 @@ export function MissingActions({ className }: { className?: string }) {
       >
         Search for it
       </button>
-      <Link href="/" className="inline-flex h-8 items-center rounded-md border border-border bg-bg px-3 text-[13px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98]">
+      <Link prefetch={false} href="/" className="inline-flex h-8 items-center rounded-md border border-border bg-bg px-3 text-[13px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98]">
         Open Home
       </Link>
     </div>
@@ -1700,7 +1701,7 @@ export function RecordChoices({ type, refText, page }: { type: string; refText: 
         <ul className="-mx-3">
           {choices.map((c) => (
             <li key={c.object_id}>
-              <Link href={safeHref(c.open_url) ?? "/"} className="flex items-center gap-3 rounded-[3px] px-3 py-2.5 hover:bg-hover">
+              <Link prefetch={false} href={safeHref(c.open_url) ?? "/"} className="flex items-center gap-3 rounded-[3px] px-3 py-2.5 hover:bg-hover">
                 <span className="min-w-0 flex-1 truncate text-[13px] leading-[18px] font-semibold">{c.label}</span>
                 <ArrowUpRight className="size-3.5 shrink-0 text-faint" aria-hidden />
               </Link>
@@ -2461,7 +2462,7 @@ export function ObjectView({
           <Bookmark className={cn(isSaved && "fill-current")} strokeWidth={2} aria-hidden />
           <span className="max-sm:sr-only">{isSaved ? "Saved" : "Save"}</span>
         </ToolbarButton>
-        <Link
+        <Link prefetch={false}
           href="/ask?port=1"
           onClick={() =>
             portToAsk(
@@ -2759,7 +2760,7 @@ export function ObjectView({
         <span className="max-sm:sr-only">{isSaved ? "Saved" : "Save"}</span>
       </ToolbarButton>
       <FollowButton objectId={obj.object_id} />
-      <Link
+      <Link prefetch={false}
         href="/ask?port=1"
         onClick={() => portToAsk(buildRecordPort({ suggestedPrompts: isAo ? [askQ] : undefined }))}
         data-testid="record-open-in-ask"
@@ -2770,7 +2771,7 @@ export function ObjectView({
         <ArrowUpRight strokeWidth={2} aria-hidden />
       </Link>
       {BRIEF_TYPES.includes(type) && (
-        <Link
+        <Link prefetch={false}
           href={`/meetings/brief/${encodeURIComponent(type)}/${encodeURIComponent(obj.object_id)}${head.title ? `?name=${encodeURIComponent(head.title)}` : ""}`}
           className="ml-1 inline-flex h-8 items-center gap-1.5 rounded-md border border-border bg-bg px-2.5 text-[12.5px] font-medium text-fg transition-[background-color,border-color,transform] duration-150 ease-[cubic-bezier(0.2,0,0,1)] hover:border-border-strong hover:bg-hover active:scale-[0.98] [&_svg]:size-[14px]"
           title="Prepare a meeting brief"
@@ -2785,7 +2786,7 @@ export function ObjectView({
         // rarely used actions live in More, and closing still asks (its form is the confirm)
         <RecordMore>
           {PACK_TYPES.includes(type) && (
-            <Link
+            <Link prefetch={false}
               href="#documents"
               className="flex h-8 items-center gap-2 rounded-md px-2.5 text-[13px] text-fg hover:bg-hover [&_svg]:size-[14px]"
               title="Gather the documents a customer or supplier asks for, with a drafted reply"
@@ -2839,7 +2840,7 @@ export function ObjectView({
             <span className="text-[17px] leading-[22px] font-normal tracking-[-0.01em] text-muted">
               <span className="sr-only">· </span>
               {counterpartHref ? (
-                <Link href={counterpartHref} className="hover:text-fg hover:underline">
+                <Link prefetch={false} href={counterpartHref} className="hover:text-fg hover:underline">
                   {counterpart.label}
                 </Link>
               ) : (
@@ -2859,7 +2860,7 @@ export function ObjectView({
             {(obj.customer?.also_in ?? []).map((r, i) => (
               <span key={r.object_id}>
                 {i > 0 ? " · " : ""}
-                <Link href={refHref(r)} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
+                <Link prefetch={false} href={refHref(r)} className="text-fg underline decoration-border-strong underline-offset-2 hover:decoration-fg">
                   {r.label}
                 </Link>
               </span>
@@ -3453,7 +3454,7 @@ export function ObjectView({
                       {displayValue}
                     </span>
                   ) : linkTo ? (
-                    <Link href={linkTo} className="text-accent hover:underline">
+                    <Link prefetch={false} href={linkTo} className="text-accent hover:underline">
                       {displayValue}
                     </Link>
                   ) : (

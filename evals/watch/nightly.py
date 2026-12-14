@@ -43,6 +43,7 @@ import argparse
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -69,6 +70,26 @@ LINK = Path.home() / ".config" / "plx" / "ops-walk-access-link"
 MINT_LOCK = Path(os.environ.get("PLX_WALK_MINT_LOCK", "/data/scratch/uiwalk-1201/mint2.lock"))
 LEDGER = Path(os.environ.get("PLX_WATCH_LEDGER", "/var/lib/plx-workbench/model-calls.jsonl"))
 SCHEMA = "plx-quality-watch/v1"
+
+
+def ask_wait_seconds() -> float:
+    """How long the walk waits for one Ask turn: the API's own wait (``serving.ASK_TIMEOUT_SECONDS``,
+    the session's runaway ceiling plus its margin) and a minute more, so a slow answer is graded
+    and timed (``speed.watch``) and an Ask the API itself ends is seen as the API's error, never
+    as the walk giving up first (420 s until 12-14 made a slow held-out answer an unmeasured night)."""
+    from operator_api.serving import ASK_TIMEOUT_SECONDS
+    return float(ASK_TIMEOUT_SECONDS) + 60.0
+
+
+def error_kinds(rows: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """What ended each errored Ask, counted by the walker's ``error_kind`` (a code, never the
+    question or answer, so the held-out count keeps no item); a row without one is ``unrecorded``."""
+    out: dict[str, int] = {}
+    for r in rows:
+        if r.get("error") and not r.get("aborted"):
+            k = str(r.get("error_kind") or "unrecorded")
+            out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items()))
 STANDBY_DSN = "host=/run/plx-standby2-pg dbname=plx user=plx_eval"
 # the metrics whose fall is alarmed, with the least sample a night needs to count
 METRICS = [("ask.pct", 12), ("ask.sources_open_pct", 12), ("holdout.pct", 5),
@@ -76,6 +97,13 @@ METRICS = [("ask.pct", 12), ("ask.sources_open_pct", 12), ("holdout.pct", 5),
            ("census.walked_ok_pct", 20), ("records.all.pct", 200),
            *((f"records.{k}.pct", 40) for k in rq.KINDS)]
 PARTS = ("census", "ask", "needs", "records", "trust")
+
+
+def _recovery_conflict(exc: BaseException) -> bool:
+    """A read the standby cancelled to replay WAL (SQLSTATE 40001 with "conflict with
+    recovery"): the read itself was fine and may be repeated. Any other error is not."""
+    return (getattr(exc, "sqlstate", None) == "40001"
+            and "conflict with recovery" in str(exc))
 
 
 def _write(path: Path, value: Any, mode: int = 0o600) -> None:
@@ -152,13 +180,55 @@ def ask_items(n: int, night: int, holdout_k: int, pool: int) -> tuple[list[dict]
     and the ``holdout_k`` fixed regression items from the held-out split's hard items."""
     from evals.qbank import runner
     tune = core.hard_pool(runner.eligible("tune"), pool)
-    hold = runner.eligible("holdout") if holdout_k and os.environ.get("QBANK_HOLDOUT") == "1" else []
+    hold = runner.eligible("holdout") if holdout_k > 0 and os.environ.get("QBANK_HOLDOUT") == "1" else []
     return list(core.rotating_sample(tune, n, night)), list(core.fixed_slice([h for h in hold if core.is_hard(h)], holdout_k))
 
 
 def grade_asks(items: Sequence[Mapping[str, Any]], walked: Mapping[str, Any]) -> list[dict[str, Any]]:
     by = {a["id"]: a for a in walked.get("asks", ())}
     return [core.grade_ask(i, by.get(i["id"])) for i in items]
+
+
+def _holdout(held, requested, folder, conc):
+    """Return only aggregate coverage and a cohort identity, never individual results."""
+    ids = {i["id"] for i in held}
+    if len(ids) != len(held):
+        raise ValueError("duplicate holdout items")
+    asks = [{"id": i["id"], "turns": i.get("turns") or [i["question"]]} for i in held]
+    try:
+        why = walk({"asks": asks, "ask_timeout_s": ask_wait_seconds()}, folder, conc)
+        if why:
+            raise ValueError("holdout walk failed")
+        results = json.loads((folder / "result.json").read_text())["asks"]
+        seen = set()
+        valid = []
+        aborted = 0
+        for row in results:
+            if row["id"] not in ids or row["id"] in seen:
+                raise ValueError("unexpected holdout result")
+            seen.add(row["id"])
+            if row.get("aborted"):
+                aborted += 1
+            elif not row.get("error") and isinstance(row.get("answer"), dict) and row["answer"]:
+                valid.append(row)
+        # A failed attempt earns no credit. Never treat a transport failure as
+        # an answer, even for a question whose correct outcome is abstention.
+        s = core.summarize(grade_asks(held, {"asks": valid}))
+        n = len(seen) - aborted  # original non-aborted attempt denominator
+        complete = s["n"] == len(held) == requested
+        # Include the exact questions and truth so refreshed keys cannot silently
+        # change the fixed benchmark. No per-item hashes or identifiers are kept.
+        cohort = json.dumps([(q, i["grading"]) for q, i in zip(asks, held)], sort_keys=True)
+        return dict(requested=requested, sampled=len(held), attempted=len(seen), aborted=aborted,
+                    missing=len(held) - len(seen), n=n, answered=s["n"], errors=n - s["n"],
+                    error_kinds=error_kinds(results),
+                    unanswered=len(held) - n, ok=s["ok"], attempted_pct=core._pct(s["ok"], len(seen)),
+                    cohort=hashlib.sha256(cohort.encode()).hexdigest(),
+                    question_set=hashlib.sha256(json.dumps(asks, sort_keys=True).encode()).hexdigest(),
+                    **{k: s[k] if complete else None for k in ("pct", "correct_pct", "sources_open_pct")})
+    finally:
+        if folder.exists():
+            shutil.rmtree(folder)
 
 
 @contextlib.contextmanager
@@ -190,7 +260,7 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
 
     # 1-2: census and the walk (pages, tiles, tonight's questions) in one session
     census = cz.static(ROOT)
-    job: dict[str, Any] = {"pages": [], "dynamic": [], "gets": [], "asks": [], "ask_timeout_s": 420}
+    job: dict[str, Any] = {"pages": [], "dynamic": [], "gets": [], "asks": [], "ask_timeout_s": ask_wait_seconds()}
     if "census" in only:
         job.update(cz.walk_job(census))
     items: list[dict] = []
@@ -220,24 +290,25 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
                     parts[p] = {"status": "failed", "reason": why}
         else:
             walked = json.loads((out / "walk" / "result.json").read_text())
-    if held and not parts.get("ask"):
-        hold_dir = out / "holdout-walk"
-        why = walk({"asks": [{"id": i["id"], "turns": i.get("turns") or [i["question"]]} for i in held],
-                    "ask_timeout_s": 420}, hold_dir, conc)
-        if why:
-            parts["holdout"] = {"status": "failed", "reason": why}
+    if "ask" in only and holdout_k > 0 and os.environ.get("QBANK_HOLDOUT") == "1":
+        if parts.get("ask") or not held:
+            parts["holdout"] = {"status": "failed", "reason": "Ask unavailable or no eligible holdout"}
         else:
-            rows = grade_asks(held, json.loads((hold_dir / "result.json").read_text()))
-            s = core.summarize(rows)
-            record["holdout"] = {k: s[k] for k in ("n", "ok", "pct", "correct_pct", "sources_open_pct", "unanswered")}
-            parts["holdout"] = {"status": "ok"}
-        shutil.rmtree(hold_dir, ignore_errors=True)   # the held-out answers are never kept
+            try:
+                h = _holdout(held, holdout_k, out / "holdout-walk", conc)
+            except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                parts["holdout"] = {"status": "failed", "reason": f"holdout failed ({type(exc).__name__})"}
+            else:
+                record["holdout"] = h
+                parts["holdout"] = ({"status": "ok"} if h["pct"] is not None else
+                                    {"status": "failed", "reason": "incomplete holdout"})
     if walked and "ask" in only and not parts.get("ask"):
         rows = grade_asks(items, walked)
         summary = core.summarize(rows)
         _write(out / "ask.json", {"summary": summary, "rows": rows})
         record["ask"] = {k: v for k, v in summary.items() if k not in ("by_family",)}
         record["ask"]["sources_n"] = sum(r["sources"]["n"] for r in rows if r.get("sources"))
+        record["ask"]["error_kinds"] = error_kinds(walked.get("asks", ()))
         parts["ask"] = {"status": "ok" if summary["answered"] else "failed",
                         "reason": None if summary["answered"] else "no question was answered"}
     if walked and "census" in only and not parts.get("census"):
@@ -273,16 +344,28 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
     # 4: records: 50 random records of each core type scored by rule (operating.record_quality),
     # on the standby; the status is also the number check's line
     if "records" in only:
+        retried = None
         try:
-            res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
-                         seed=day.isoformat())
+            try:
+                res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
+                             seed=day.isoformat())
+            except Exception as exc:  # noqa: BLE001 - only a replay conflict is retried
+                if not _recovery_conflict(exc):
+                    raise
+                # the standby cancelled the read to replay WAL (12-10: the whole part failed
+                # on it); Postgres's own hint is to repeat, and the day's seed reads the same
+                # records again: one retry, said in the part's status
+                retried = f"{type(exc).__name__}: {exc}"[:300]
+                res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
+                             seed=day.isoformat())
             rq.write_status(state, res)
             _write(out / "records.json", res)
             record["records"] = {"all": res["all"], **{k: {"n": v["n"], "pct": v["pct"]}
                                                      for k, v in res["kinds"].items()}}
-            parts["records"] = {"status": "ok"}
+            parts["records"] = {"status": "ok", **({"retried_after": retried} if retried else {})}
         except Exception as exc:  # noqa: BLE001 - the part's failure is the finding, said
-            parts["records"] = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300]}
+            parts["records"] = {"status": "failed", "reason": f"{type(exc).__name__}: {exc}"[:300],
+                                **({"retried_after": retried} if retried else {})}
 
     if trust_res is not None:
         tr.finish(trust_res, walked or None)
@@ -372,9 +455,18 @@ def line(rec: Mapping[str, Any]) -> str:
     a = rec.get("ask")
     if a:
         bits.append(f"Ask {a['ok']}/{a['n']} right with sources ({a['pct']}%), sources open {a['sources_open_pct']}%")
+        if a.get("error_kinds"):
+            bits.append("Ask errors: " + ", ".join(f"{k} {v}" for k, v in a["error_kinds"].items()))
     h = rec.get("holdout")
-    if h:
+    if h and h.get("pct") is None and "requested" in h:
+        kinds = ", ".join(f"{k} {v}" for k, v in (h.get("error_kinds") or {}).items())
+        bits.append(f"held-out incomplete ({h['answered']} of {h['requested']} answered, "
+                    f"{h['attempted']} attempted, {h['errors']} errors{': ' + kinds if kinds else ''})")
+    elif h:
         bits.append(f"held-out {h['ok']}/{h['n']}")
+        if any(r.get("metric") == "holdout.pct" and r.get("unmeasured")
+               for r in rec.get("regressions", ())):
+            bits.append("no comparable holdout baseline")
     nd_ = (rec.get("needs") or {}).get("all")
     if nd_:
         bits.append(f"Needs you precision {nd_['precision']['pct']}% of {nd_['precision']['n']}, "
@@ -443,7 +535,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     if a.cmd == "report":
         h = _history(a.state_dir / HOME)
         for rec in h[-14:]:
-            print(rec["day"], line(rec), ("REGRESSED: " + json.dumps(rec.get("regressions"))) if rec.get("regressions") else "")
+            entries = rec.get("regressions") or []
+            drops = [r for r in entries if not r.get("unmeasured")]
+            gaps = [r for r in entries if r.get("unmeasured")]
+            print(rec["day"], line(rec),
+                  *(["REGRESSED:", json.dumps(drops)] if drops else []),
+                  *(["UNMEASURED:", json.dumps(gaps)] if gaps else []))
         return 0
     if a.conc > 2:
         print("--conc above 2 is refused: each Ask holds the primary's connections", file=sys.stderr)

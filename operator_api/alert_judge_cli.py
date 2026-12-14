@@ -56,11 +56,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "measure":
             conn.execute("SET default_transaction_read_only = on")
             model = str(os.environ.get(aj.MODEL_ENV) or aj.DEFAULT_MODEL)
+            strong = str(os.environ.get(aj.STRONG_ENV) or aj.DEFAULT_STRONG)
             got = aj.measure(conn, state, args.hours, args.person,
                              call=aj.claude_call(model) if args.call else None,
                              everyone=args.everyone, dump=args.dump, notebook=store,
-                             notes_said=said)
+                             notes_said=said,
+                             strong=aj.claude_call(strong) if args.call else None)
             got["model"] = model if args.call else None
+            got["strong_model"] = strong if args.call else None
         else:
             got = aj.run(conn, state, os.environ, notebook=store, notes_said=said)
     print(json.dumps(got, indent=1, default=str))

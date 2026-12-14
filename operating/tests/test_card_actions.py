@@ -448,7 +448,14 @@ class SendApp(unittest.TestCase):
                    "integrations/graph_subscriptions.py",
                    # Change-notification receiver: names AZURE_TENANT_ID only, to check an
                    # incoming notification's tenantId; it reads no client id or secret.
-                   "integrations/graph_notifications.py"}
+                   "integrations/graph_notifications.py",
+                   # Automatic Teams transcription (default off: the ``onlinemeeting`` write
+                   # switch): asks the approved-write transport for the AZURE app's token and
+                   # sends only PATCH /users/{id}/onlineMeetings/{id} with allowRecording,
+                   # allowTranscription and recordAutomatically as Booleans
+                   # (live_source_guard.WRITE_SHAPES); no mail or any other shape can pass
+                   # (tests: test_meeting_autotranscribe, the transport refuses sendMail).
+                   "integrations/meeting_autotranscribe.py"}
         found = set()
         for path in root.rglob("*.py"):
             rel = path.relative_to(root).as_posix()
@@ -636,6 +643,28 @@ class Recipients(unittest.TestCase):
                          "sent")
         found = d.preview(card(), "forward", {"to": ["orders@supplier.example"]}, ctx())
         self.assertIn("colleagues only", " ".join(found["problems"]))
+
+    def test_a_domain_with_real_mail_history_is_known_a_never_seen_one_still_needs_the_confirm(self):
+        d, graph = desk()
+        seen = {}
+
+        def history(internal):
+            seen["internal"] = set(internal)
+            return {"multimoldplastics.com"}
+        edits = {"to": ["orders@multimoldplastics.com", "new@never-seen.example"]}
+        found = d.preview(card(), "send_email", edits, ctx(history_domains=history))
+        self.assertEqual(found["unknown_domains"], ["never-seen.example"])
+        self.assertIn("plx.example", seen["internal"])
+        # history unreadable or absent: nothing is known from it (fail closed)
+        def broken(internal):
+            raise RuntimeError("db down")
+        for hist in (None, broken):
+            found = d.preview(card(), "send_email", edits, ctx(history_domains=hist))
+            self.assertIn("multimoldplastics.com", found["unknown_domains"])
+        # hard refusals are untouched by history: an excluded person stays refused
+        found = d.preview(card(), "send_email", {"to": ["nobody@multimoldplastics.com"]},
+                          ctx(history_domains=history, exclusion=PeopleExclusion([])))
+        self.assertIn("exclusion list is not available", " ".join(found["problems"]))
 
 
 class WhatIsSent(unittest.TestCase):

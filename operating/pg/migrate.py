@@ -126,7 +126,7 @@ def set_embedding(conn: psycopg.Connection, model: str, dim: int | None = None) 
     """Switch the vector columns to ``model``'s dimension in one transaction: drop the
     HNSW indexes, null every embedding of another model (they must be re-embedded),
     retype both vector columns, rebuild the indexes, record the model. Same model and
-    dimension: a no-op."""
+    dimension: a no-op. This reset only supports the inline layout."""
     dim = dim if dim is not None else config.embed_dim(model)
     render("{{embed_dim}}{{embed_model}}", {"embed_dim": dim, "embed_model": model})
     with conn.transaction():
@@ -134,6 +134,21 @@ def set_embedding(conn: psycopg.Connection, model: str, dim: int | None = None) 
         current = conn.execute("SELECT model, dim FROM search.embedding_config").fetchone()
         if current == (model, dim):
             return {"changed": False, "model": model, "dim": dim, "cleared": 0}
+        # chunk_vectors.switch takes LOCK_KEY too. Read the singleton under that
+        # lock, never from the reader cache. A reset here would change the model
+        # without retyping the active narrow vectors. Only pre-0052 has neither table.
+        has_mode, has_vectors = conn.execute(
+            "SELECT to_regclass('search.vector_mode') IS NOT NULL, "
+            "to_regclass('search.chunk_vectors') IS NOT NULL").fetchone()
+        if has_mode:
+            modes = conn.execute("SELECT mode FROM search.vector_mode WHERE singleton "
+                                 "FOR SHARE").fetchall()
+            if modes == [("narrow",)]:
+                raise MigrationError("embedding_reset_unsupported_in_narrow_mode")
+            if modes != [("chunks",)]:
+                raise MigrationError("embedding_reset_invalid_vector_mode")
+        elif has_vectors:
+            raise MigrationError("embedding_reset_missing_vector_mode")
         conn.execute("DROP INDEX IF EXISTS search.chunks_embedding_hnsw")
         conn.execute("DROP INDEX IF EXISTS search.chunks_embedding_bq_hnsw")
         drop_chunks_kind_hnsw(conn)

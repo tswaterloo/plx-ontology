@@ -76,8 +76,9 @@ class SearchAndNarrowTests(unittest.TestCase):
         # leave the files leg room for its own text pass
         # owner 12-08: every wait is the one safety ceiling; both fit the files leg
         self.assertLessEqual(ots.ATTACH_WAIT_FULL_SECONDS, ots.ATTACH_WAIT_FEW_SECONDS)
-        self.assertLess(ots.ATTACH_WAIT_FEW_SECONDS + ots.SP_TEXT_MAX_MS / 1000,
-                        search.SOURCE_TIMEOUT_DEFAULT_SECONDS)
+        # (the one ceiling, so the sum is at most the leg's own ceiling, not under it)
+        self.assertLessEqual(ots.ATTACH_WAIT_FEW_SECONDS + ots.SP_TEXT_MAX_MS / 1000,
+                             search.SOURCE_TIMEOUT_DEFAULT_SECONDS)
 
     def test_sql_narrow_or_with_mentions_handle_array_narrows_both_branches(self) -> None:
         ix = sn.Indexed(
@@ -300,7 +301,7 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
             _reader=lambda actor: (None, None),
             _full=lambda actor: True,
             _comms_settings=lambda scope, actor: {},
-            _scoped=lambda conn, door, work, extra=None: work(_FakePg()),
+            _scoped=lambda conn, door, work, extra=None, **kw: work(_FakePg()),
         )
         pkg = otp.PackageTools(SimpleNamespace(), sql_tool=fake_sql)
         with mock.patch.object(ots, "reader_grant", lambda scope, full=True: "g"), \
@@ -437,7 +438,7 @@ class LinkTruthAndLatencyTests(unittest.TestCase):
             _reader=lambda actor: (None, None),
             _full=lambda actor: True,
             _comms_settings=lambda scope, actor: {},
-            _scoped=lambda conn, door, work, extra=None: work(_FakePg()),
+            _scoped=lambda conn, door, work, extra=None, **kw: work(_FakePg()),
         )
         pkg = otp.PackageTools(SimpleNamespace(), sql_tool=fake_sql)
         with mock.patch.object(ots, "reader_grant", lambda scope, full=True: "g"), \

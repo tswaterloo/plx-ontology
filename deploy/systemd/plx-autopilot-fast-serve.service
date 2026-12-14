@@ -14,10 +14,10 @@ Type=simple
 User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
-EnvironmentFile=-@PLX_HOME@/.config/plx/proactive.env
+EnvironmentFile=-@PLX_SETTINGS@/proactive.env
 # the consumer re-checks this file before each cycle and ends when it changed (a new people
 # exclusion or PLX_AUTOPILOT_OFF), so Restart=always starts it over the new values
-Environment=PLX_PROACTIVE_ENV=@PLX_HOME@/.config/plx/proactive.env
+Environment=PLX_PROACTIVE_ENV=@PLX_SETTINGS@/proactive.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 # bound glibc per-thread malloc arenas (matches plx-api.service)
 Environment=MALLOC_ARENA_MAX=4
@@ -28,11 +28,14 @@ Environment=MALLOC_ARENA_MAX=4
 # model-drafted item dropped as draft_model_off).
 # the chat ask reader (operating.chat_ask_model): claude -p on the user's own login
 Environment=PLX_CHAT_ASK_MODEL=haiku
+# the model decides which events get work (operating.autopilot_propose): haiku reads first, opus what it is not sure of
+Environment=PLX_AUTOPILOT_PROPOSE_MODEL=haiku
+Environment=PLX_AUTOPILOT_PROPOSE_STRONG_MODEL=opus
 # reply drafts for the people who switched them on (operating/autopilot_drafter.py)
 Environment=PLX_AUTOPILOT_DRAFT_MODEL=opus
 # look-ups as the person the draft is for (operator_api.autopilot_context.Lookup): the
 # session secret and the readers file; either absent: no look-up, the plain draft
-EnvironmentFile=-@PLX_HOME@/.config/plx/workbench-session.env
+EnvironmentFile=-@PLX_SECRETS@/workbench-session.env
 Environment=PLX_AUTOPILOT_READERS_FILE=@PLX_HOME@/.config/plx/autopilot-readers.json
 Environment=PLX_AUTOPILOT_HOST_CONFIG=@PLX_HOME@/.config/plx/workbench-host-vince/host.json
 Environment=PLX_AUTOPILOT_HOST_STATE=/data/plx-state
@@ -42,7 +45,7 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PLX_AUTOPILOT_EVQ=1
 # the person's memory and template for each draft (operator_api.autopilot_context), and
 # from plx.env only the allowlisted names (autopilot_context.ENV_ALLOWED)
-Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_HOME@/.config/plx/plx.env
+Environment=PLX_AUTOPILOT_ENV_FILE=@PLX_SECRETS@/plx.env
 Environment=PLX_AUTOPILOT_MEMORY_DSN=postgresql:///plx
 # a new release: the consumer ends and Restart=always runs it on that release
 Environment=PLX_RELEASE_CURRENT=@PLX_CURRENT@

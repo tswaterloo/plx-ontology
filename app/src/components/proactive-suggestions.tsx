@@ -17,6 +17,7 @@ import { OpenRing, StatusGlyph } from "./ui/glyphs";
 import { LoadProblem, StaleNote } from "./ui/notice";
 import { SkeletonRows } from "./ui/skeleton";
 import { StatusWord } from "./ui/status-badge";
+import { useLater } from "@/lib/use-later";
 
 /** "ETA confirmed?" in at most three words and a status. Unknown answers fail closed. */
 export function etaBadge(eta: SuggestionEta | null | undefined): { status: Status; label: string } | null {
@@ -74,12 +75,13 @@ export function draftText(d: SuggestionDraft): string {
 
 /** The draft as a lifted mail sheet: who it goes to, its subject and body; copied whole, never sent from here. */
 function Draft({ draft }: { draft: SuggestionDraft }) {
+  const later = useLater();
   const [copied, setCopied] = useState(false);
   const copy = () => {
     navigator.clipboard?.writeText(draftText(draft)).then(
       () => {
         setCopied(true);
-        setTimeout(() => setCopied(false), 2000);
+        later(() => setCopied(false), 2000);
       },
       () => undefined,
     );

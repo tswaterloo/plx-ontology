@@ -31,9 +31,14 @@ FINANCE_EVERY = 5      # every fifth of them finance-marked (OPS may not see it)
 
 def build():
     s = tbv.build()
+    # suppliers held once under one name (the fixture's Croda is held under names its copies
+    # state differently, so its orders name no supplier: value_copies, never a pick); every
+    # fourth order names none, as an order with no supplier link does
+    named = [tbv.obj(s, "Supplier", "portal.app_supplier", f"ls{i}",
+                     {"name": f"Late Supplier {i}", "code": f"LS{i}"}) for i in range(3)]
     for k in range(MORE):
         due = (tbv.AS_OF - dt.timedelta(days=10 + k)).isoformat()
-        tbv.purchase(s, f"pl{k}", f"PO-L{k:02d}", None, due, [("2", "0")],
+        tbv.purchase(s, f"pl{k}", f"PO-L{k:02d}", (named + [None])[k % 4], due, [("2", "0")],
                      markings='["finance"]' if k % FINANCE_EVERY == 0 else "[]")
     s.conn.commit()
     return s
@@ -54,6 +59,10 @@ class PageDoor(unittest.TestCase):
         budget = mock.patch.dict(os.environ, {"PLX_STATE_DIR": tempfile.mkdtemp()})
         budget.start()
         cls.addClassCleanup(budget.stop)
+        # the build's disk floor is the host's, not what this module tests
+        floor = mock.patch.dict(os.environ, {"PLX_BIZ_MIN_FREE_GB": "0"})
+        floor.start()
+        cls.addClassCleanup(floor.stop)
         cls.store = build()
         cls.dsn = pg_store_mode._load("", cls.store.conn)
         with psycopg.connect(cls.dsn, autocommit=True) as c:
@@ -173,157 +182,6 @@ class PageDoor(unittest.TestCase):
             self.assertEqual(out["ids"][h]["object_type"], "PurchaseOrder")
             self.assertTrue(out["ids"][h]["object_id"].startswith("PurchaseOrder:"))
 
-    # ---- the SQL alerts through the same door ------------------------------------------
-
-    def alerts(self, actor, rules="po_late"):
-        out = self.page({"reads": [
-            {"name": "alerts_open", "params": {"rules": rules, "closed": "", "limit": pr.MAX_ROWS,
-                                               "offset": 0}},
-            {"name": "alerts_count", "params": {"rules": rules, "closed": ""}}]}, actor)
-        self.assertNotIn("error", out, out)
-        got = out["reads"]["alerts_open"]
-        handles = {r[got["columns"].index("handle")] for r in got["rows"]}
-        counts = {r[0]: r[1] for r in out["reads"]["alerts_count"]["rows"]}
-        self.assertEqual(sum(counts.values()), len(handles))
-        return handles, out
-
-    def test_alerts_a_reader_sees_are_exactly_the_records_it_may_read(self):
-        """The page's alerts view (``alerts.page_view_ddl``) shows an alert only when the
-        reader holds its record's class, every class it was computed from and each shown
-        column's class; a mail alert (no record class) never; a column class no longer
-        known hides it. Each reader's late-PO alerts equal its own late-PO list."""
-        import psycopg
-        from operating.pg import alerts as al
-        got = al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-        self.assertEqual(got[0]["status"], "ok", got)
-        truth = {r[0] for r in self.truth("SELECT handle FROM {biz}.purchase_orders "
-                                          "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
-        self.assertGreaterEqual(len(truth), MORE)
-        for actor in (FULL, OPS, NOBODY):
-            with self.subTest(actor=sorted(actor.principals)):
-                listed = self.page({"reads": [{"name": "late_po_list", "params": {"closed": "", "alive": "", 
-                    "limit": pr.MAX_ROWS, "offset": 0}}]}, actor)["reads"]["late_po_list"]
-                mine = {r[listed["columns"].index("handle")] for r in listed["rows"]} & truth
-                handles, out = self.alerts(actor)
-                self.assertEqual(handles, mine)
-        full, _ = self.alerts(FULL)
-        ops, out = self.alerts(OPS)
-        self.assertTrue(ops and ops < full)
-        text = json.dumps(out, default=str)
-        for word in ["PO-FIN"] + list(tbv.SECRET):
-            self.assertNotIn(word, text)
-        # one alert OPS sees, computed also from a row of a class OPS lacks: hidden from OPS
-        some = sorted(ops)[0]
-        hidden_cls = self.truth("SELECT access_class FROM {biz}.purchase_orders WHERE "
-                                "handle = ANY(%s)", (sorted(full - ops),))[0][0]
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            c.execute(f"UPDATE {bv.SCHEMA}.alerts SET needs = needs || %s::smallint "
-                      "WHERE handle = %s", (hidden_cls, some))
-            self.assertNotIn(some, self.alerts(OPS)[0])
-            self.assertIn(some, self.alerts(FULL)[0])
-            # a column class the door no longer knows: nobody
-            c.execute(f"UPDATE {bv.SCHEMA}.alerts SET col_needs = '{{987654}}' "
-                      "WHERE handle = %s", (some,))
-            self.assertNotIn(some, self.alerts(FULL)[0])
-            # a mail alert (comms units, no record class) is never on a page through here
-            c.execute(f"INSERT INTO {bv.SCHEMA}.alerts (rule, kind, record_table, handle, why, "
-                      "since, first_seen, last_seen, state, access_class, needs, units, ai_ok) "
-                      "VALUES ('po_late', 'reply_owed', 'emails', 'mail-1', 'w', now(), now(), "
-                      "now(), 'open', NULL, '{}', '{1}', true)")
-            self.assertNotIn("mail-1", self.alerts(FULL)[0])
-            # the AI's door has no alerts view at all
-            out = door.SqlTool(self.base()).call("plx.sql", {"sql": "SELECT * FROM alerts"},
-                                                 FULL)
-            self.assertIn("error", out)
-            c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE handle = 'mail-1'")
-        self.assertEqual(self.alerts(FULL, rules="no_such_rule")[0], set())
-
-    def test_an_excluded_persons_record_never_titles_an_alert(self):
-        """The people exclusion reaches the alert's title (``subject``, read from the
-        ``records`` view) in the same read: with the record's own object an excluded
-        person's, no reader, the owner included, gets its name anywhere in the alerts read,
-        and the name is back once the exclusion is lifted."""
-        import psycopg
-        from operating.pg import alerts as al
-        self.assertEqual(al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})[0]["status"],
-                         "ok")
-        some = sorted(self.alerts(OPS)[0])[0]
-        own = self.truth("SELECT object_ids FROM {biz}.lineage WHERE view = "
-                         "'purchase_orders' AND handle = %s", (some,))[0][0]
-        self.assertTrue(own)
-        name = "Excluded Title PO 4242"
-
-        def said(actor):
-            return json.dumps(self.alerts(actor)[1]["reads"]["alerts_open"], default=str)
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            before = c.execute(f"SELECT record_id, label FROM {bv.SCHEMA}.records "
-                               "WHERE handle = %s", (some,)).fetchall()
-            self.assertTrue(before)
-            c.execute(f"UPDATE {bv.SCHEMA}.records SET label = %s WHERE handle = %s",
-                      (name, some))
-            try:
-                for actor in (FULL, OPS):
-                    self.assertIn(json.dumps(name), said(actor), actor)
-                c.execute("INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, "
-                          "reason) VALUES ('t-excl-title', %s, 'participant')", (own[0],))
-                try:
-                    for actor in (FULL, OPS):
-                        self.assertNotIn(name, said(actor), actor)
-                        self.assertNotIn(some, said(actor), actor)
-                finally:
-                    c.execute("DELETE FROM ontology.people_excluded_objects "
-                              "WHERE l1_handle = 't-excl-title'")
-                self.assertIn(json.dumps(name), said(FULL))
-            finally:
-                for rid, label in before:
-                    c.execute(f"UPDATE {bv.SCHEMA}.records SET label = %s WHERE record_id = %s",
-                              (label, rid))
-
-    def test_an_alert_is_titled_by_its_records_own_name_as_the_reader_may_see_it(self):
-        """``subject``: the alerted record's ``records`` label (#26: rows said "Portal
-        customer"), read through the reader's own records view: a record row the reader may
-        not read leaves it empty (the row is then titled by its kind), never its name."""
-        import psycopg
-        from operating.pg import alerts as al
-        self.assertEqual(al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})[0]["status"],
-                         "ok")
-        names = dict(self.truth("SELECT handle, label FROM {biz}.records WHERE type = "
-                                "'PurchaseOrder' ORDER BY record_id DESC"))
-
-        def subjects(actor):
-            got = self.alerts(actor)[1]["reads"]["alerts_open"]
-            cols = got["columns"]
-            return {r[cols.index("handle")]: r[cols.index("subject")] for r in got["rows"]}
-        full = subjects(FULL)
-        self.assertTrue(full)
-        for handle, subject in full.items():
-            self.assertEqual(subject, names[handle], handle)
-        ops = subjects(OPS)
-        self.assertTrue(ops)
-        some = sorted(ops)[0]
-        hidden_cls = self.truth("SELECT access_class FROM {biz}.purchase_orders WHERE "
-                                "handle = ANY(%s)", (sorted(set(full) - set(ops)),))[0][0]
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            before = c.execute(f"SELECT access_class FROM {bv.SCHEMA}.records WHERE handle = %s",
-                               (some,)).fetchall()
-            c.execute(f"UPDATE {bv.SCHEMA}.records SET access_class = %s WHERE handle = %s",
-                      (hidden_cls, some))
-            try:
-                ops = subjects(OPS)
-                self.assertIn(some, ops)             # the alert itself is still the reader's
-                self.assertIsNone(ops[some])         # its record's name is not
-                item = ps.alert_item({"rule": "po_late", "kind": "late", "handle": some,
-                                      "subject": ops[some], "why": "", "record_table":
-                                      "purchase_orders"},
-                                     {some: {"object_id": "PurchaseOrder:x",
-                                             "object_type": "PurchaseOrder"}}, 1, None)
-                self.assertEqual(item.subject_label, "Purchase order")
-                self.assertEqual(subjects(FULL)[some], names[some])
-            finally:
-                for (cls_,) in before[:1]:
-                    c.execute(f"UPDATE {bv.SCHEMA}.records SET access_class = %s "
-                              "WHERE handle = %s", (cls_, some))
-
     # ---- input: unknown or unexpected fails closed --------------------------------------
 
     def test_unknown_reads_and_parameters_are_refused_before_any_sql(self):
@@ -366,12 +224,12 @@ class PageDoor(unittest.TestCase):
 
         def spy(pg, reader, work, seconds, **kw):
             seen.append(reader)
-            # a person's page: the page views; its freshness check reads the build stamps,
-            # a raw relation, so the page's internal role (C9)
+            # a person's page: the page views; a read of a raw relation (the quiet test reads
+            # the records and their links) runs as the page's internal role (C9)
             self.assertEqual(kw, {"person": True, "raw": True})
             return real(pg, reader, work, seconds, **kw)
         with mock.patch.object(door, "scoped_read", spy):
-            self.assertNotIn("error", self.page({"reads": [{"name": "late_po_count", "params": {"closed": "", "alive": ""}}]},
+            self.assertNotIn("error", self.page({"reads": [{"name": "late_po_stale_count", "params": {"closed": "", "alive": ""}}]},
                                                 OPS, base))
         # plx.sql's door exactly (the same grant, decided in the read's own transaction);
         # none of the communications views' settings (``COMMS_SETTINGS``) beside it
@@ -465,26 +323,6 @@ class PageDoor(unittest.TestCase):
                 return lambda: None
         return Screens(), SimpleNamespace(key="r", display_name="Pat Reader", session=None)
 
-    def assert_sidebar_is_the_late_list(self, screens, reader):
-        """The sidebar's count and suppliers equal the reader's whole late list paged."""
-        from collections import Counter
-        listed, offset = [], 0
-        while True:
-            pg = screens.late_list(reader, offset=offset, limit=25)
-            listed += pg.items
-            offset = pg.next_offset
-            if not pg.more:
-                break
-        by = Counter(p.supplier for p in listed if p.supplier)
-        side = screens.sidebar(reader)
-        self.assertEqual(side.late_total, len(listed))
-        self.assertEqual(side.supplier_total, len(by))
-        from operator_api.backend_screens import SIDEBAR_SUPPLIERS
-        self.assertEqual([(s.supplier, s.late) for s in side.late_suppliers],
-                         sorted(by.items(), key=lambda kv: (-kv[1], kv[0]))[:SIDEBAR_SUPPLIERS])
-        self.assertFalse(side.partial)
-        return side
-
     def test_home_and_late_list_numbers_are_the_truth_for_each_reader(self):
         from operator_api.serving import LATE_LIST_LIMIT
         late_all = self.truth("SELECT count(*) FROM {biz}.purchase_orders "
@@ -498,17 +336,21 @@ class PageDoor(unittest.TestCase):
                     home = screens.home(reader)
                     ms = (time.monotonic() - t0) * 1000
                     na = home.needs_attention
-                    self.assertEqual((na.status, na.late_total), ("read", total))
-                    self.assertEqual([p.label for p in na.late_pos],
+                    # Home's late count is the model's pinned answer (12-09), never the late
+                    # measure: none here (no tile store), so no count and no list, said
+                    self.assertEqual((na.late_total, na.late_pos), (None, []))
+                    self.assertNotEqual(na.status, "read")
+                    self.assertLess(ms, 2000)
+                    # the late view's facts (the orders past a stated date the model's rows
+                    # are matched to) are the reader's door rows, each opening its PO page
+                    first = screens.late_list(reader, offset=0, limit=LATE_LIST_LIMIT).items
+                    self.assertEqual([p.label for p in first],
                                      [ps._numbered("PO", n)
                                       for n in self.late_list(actor, LATE_LIST_LIMIT)])
-                    # each opens its PO page through the door (not the old record page)
                     self.assertTrue(all(p.object_id.startswith("PurchaseOrder:")
                                         and p.open_url == ps.account_url(
                                             "purchase_order", p.sources[0].handle)
-                                        for p in na.late_pos), [p.open_url
-                                                                for p in na.late_pos])
-                    self.assertLess(ms, 2000)
+                                        for p in first), [p.open_url for p in first])
                     seen, offset = [], 0
                     while True:
                         page = screens.late_list(reader, offset=offset, limit=25)
@@ -519,8 +361,8 @@ class PageDoor(unittest.TestCase):
                             break
                     self.assertEqual(len(seen), total)
                     self.assertEqual(len(set(seen)), total)
-                    side = self.assert_sidebar_is_the_late_list(screens, reader)
-                    self.assertTrue(side.late_suppliers)   # the fixture's own suppliers
+                    side = screens.sidebar(reader)   # no answer: no count, never the measure's
+                    self.assertEqual((side.late_total, side.late_suppliers), (None, []))
             one = screens.late_list(reader, offset=0, limit=25).items[0]
             self.assertTrue(one.amount is None or one.amount.currency)
 
@@ -704,283 +546,74 @@ class PageDoor(unittest.TestCase):
             with mock.patch.object(pr.PageReads, "call", return_value={
                     "error": {"code": "timeout", "message": "x"}}):
                 home = screens.home(reader)
-                self.assertEqual(home.needs_attention.status, "unavailable")
+                self.assertNotEqual(home.needs_attention.status, "read")
                 self.assertIsNone(home.needs_attention.late_total)
                 self.assertEqual(home.needs_attention.late_pos, [])
                 with self.assertRaises(errors.UserFacing):
                     screens.late_list(reader)
 
-    def test_alerts_switch_home_watching_and_late_list_show_only_on_types_a_reader_may_read(self):
-        """PLX_ALERTS_SQL=1: Home's late POs are the po_late alerts the reader may see, its
-        at-risk list and the briefing (Watching) hold only types on for the reader (an
-        off type such as customer_order_open_long never, though it is open), each type
-        pages without loss, NOBODY sees nothing, and a failed read says unavailable."""
-        import psycopg
-        from operating.pg import alerts as al
+    def test_alerts_switch_home_and_late_list_show_only_the_orders_a_reader_may_read(self):
+        """PLX_ALERTS_SQL=1: the late view's facts are the orders past a stated date the reader's
+        door shows (no alert rows): the list pages without loss, NOBODY sees nothing; Home's
+        and the sidebar's late count is the model's pinned answer (none asked here: no count,
+        never the measure's); Home's at-risk lines are the reader's own model alerts (none
+        judged here: none, never another rule's), and a failed read says unavailable."""
         from operator_api import errors
-        got = al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-        self.assertEqual(got[0]["status"], "ok", got)
-        late = {r[0]: r[1] for r in self.truth(
-            "SELECT handle, access_class FROM {biz}.purchase_orders "
+        truth = {r[0] for r in self.truth(
+            "SELECT handle FROM {biz}.purchase_orders "
             "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
-        one = sorted(late)[0]
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            for rule, kind in (("lot_on_hold", "quality_hold"),
-                               ("customer_order_open_long", "customer_order_late")):
-                self.put_alert(c, rule, kind, one, late[one])
-        try:
-            with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
-                self.assertNotIn("customer_order_open_long", __import__(
-                    "operator_api.page_sql", fromlist=["x"]).alert_types())
-                for actor in (FULL, OPS, NOBODY):
-                    with self.subTest(actor=sorted(actor.principals)):
-                        handles, _ = self.alerts(actor)
-                        sees_one = one in self.alerts(actor, "lot_on_hold")[0]
-                        screens, reader = self.screens(actor)
-                        na = screens.home(reader).needs_attention
-                        self.assertEqual((na.status, na.late_total), ("read", len(handles)))
-                        # Home still reads the reader's other screens ahead
-                        self.assertEqual(screens.warmed, ["r"])
-                        self.assertEqual([r.kind for r in na.at_risk],
-                                         ["quality_hold"] if sees_one else [])
-                        b = screens.briefing(reader)
-                        self.assertEqual(b.status, "read")
-                        # (the rules this fixture never ran are groups saying unavailable)
-                        counts = {g.event_type: g.count for g in b.groups if g.count}
-                        self.assertTrue(all(g.unavailable for g in b.groups if not g.count))
-                        self.assertEqual(counts, {k: v for k, v in (
-                            ("po_late", len(handles)), ("lot_on_hold", int(sees_one))) if v})
-                        self.assertEqual(b.count, len(handles) + int(sees_one))
-                        self.assertNotIn("customer_order_open_long",
-                                         json.dumps(b.model_dump(), default=str))
-                        seen, offset = [], 0
-                        while True:
-                            page = screens.briefing_items(reader, "po_late", offset=offset,
-                                                          limit=7)
-                            self.assertEqual(page.total, len(handles))
-                            seen += [i.sources[0].handle for i in page.items]
-                            offset += len(page.items)
-                            if not page.more:
-                                break
-                        self.assertEqual(sorted(seen), sorted(handles))
-                        listed, offset = [], 0
-                        while True:
-                            pg = screens.late_list(reader, offset=offset, limit=25)
-                            self.assertEqual(pg.total, len(handles))
-                            listed += [p.sources[0].handle for p in pg.items]
-                            offset = pg.next_offset
-                            if not pg.more:
-                                break
-                        self.assertEqual(sorted(listed), sorted(handles))
-                        side = self.assert_sidebar_is_the_late_list(screens, reader)
-                        if actor is NOBODY:
-                            self.assertEqual((side.late_total, side.late_suppliers), (0, []))
-                            self.assertEqual((b.count, na.late_total, na.at_risk), (0, 0, []))
-                screens, reader = self.screens(FULL)
-                with mock.patch.object(pr.PageReads, "call", return_value={
-                        "error": {"code": "timeout", "message": "x"}}):
-                    home = screens.home(reader)
-                    self.assertEqual((home.needs_attention.status,
-                                      home.needs_attention.late_pos,
-                                      home.needs_attention.at_risk), ("unavailable", [], []))
-                    self.assertEqual(screens.briefing(reader).status, "unavailable")
-                    with self.assertRaises(errors.UserFacing):
-                        screens.late_list(reader)
-                    # the sidebar not read: no count at all, never "0 late"
+        self.assertGreaterEqual(len(truth), MORE)
+        with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
+            for actor in (FULL, OPS, NOBODY):
+                with self.subTest(actor=sorted(actor.principals)):
+                    listed_by_door = self.page({"reads": [{"name": "late_po_list", "params": {
+                        "closed": "", "alive": "", "limit": pr.MAX_ROWS, "offset": 0}}]},
+                        actor)["reads"]["late_po_list"]
+                    handles = {r[listed_by_door["columns"].index("handle")]
+                               for r in listed_by_door["rows"]} & truth
+                    screens, reader = self.screens(actor)
+                    na = screens.home(reader).needs_attention
+                    self.assertEqual((na.late_total, na.late_pos), (None, []))
+                    # Home still reads the reader's other screens ahead
+                    self.assertEqual(screens.warmed, ["r"])
+                    self.assertEqual(na.at_risk, [])
+                    listed, offset = [], 0
+                    while True:
+                        pg = screens.late_list(reader, offset=offset, limit=25)
+                        self.assertEqual(pg.total, len(handles))
+                        listed += [p.sources[0].handle for p in pg.items]
+                        offset = pg.next_offset
+                        if not pg.more:
+                            break
+                    self.assertEqual(sorted(listed), sorted(handles))
                     side = screens.sidebar(reader)
                     self.assertEqual((side.late_total, side.late_suppliers), (None, []))
-        finally:
-            with psycopg.connect(self.dsn, autocommit=True) as c:
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_open_long')")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_open_long')")
+                    if actor is NOBODY:
+                        self.assertEqual(listed, [])
+            screens, reader = self.screens(FULL)
+            with mock.patch.object(pr.PageReads, "call", return_value={
+                    "error": {"code": "timeout", "message": "x"}}):
+                home = screens.home(reader)
+                self.assertEqual((home.needs_attention.status,
+                                  home.needs_attention.late_pos,
+                                  home.needs_attention.at_risk), ("unavailable", [], []))
+                with self.assertRaises(errors.UserFacing):
+                    screens.late_list(reader)
+                # the sidebar not read: no count at all, never "0 late"
+                side = screens.sidebar(reader)
+                self.assertEqual((side.late_total, side.late_suppliers), (None, []))
 
 
     # ---- the alerts at READ time: exclusion, markings, staleness, runs, routing ------------
 
-    def put_alert(self, c, rule, kind, handle, cls, *, ran=True):
-        """An open alert on a purchase order row (its own source row) and its rule's run."""
-        c.execute(f"INSERT INTO {bv.SCHEMA}.alerts (rule, kind, record_table, handle, why, "
-                  "since, first_seen, last_seen, state, access_class, needs, ai_ok, "
-                  "source_table, sources, objects) VALUES (%s, %s, 'purchase_orders', %s, "
-                  "'held', now(), now(), now(), 'open', %s, '{}', true, 'purchase_orders', "
-                  "ARRAY[%s], '{}')", (rule, kind, handle, cls, handle))
-        if ran:
-            c.execute(f"INSERT INTO {bv.SCHEMA}.alert_runs (rule, run_at, status, ok_at) "
-                      "VALUES (%s, now(), 'ok', now()) ON CONFLICT (rule) DO UPDATE SET "
-                      "ok_at = now(), status = 'ok'", (rule,))
-
-    def po_row(self, actor, handle):
-        out = self.page({"reads": [{"name": "purchase_order", "params": {"handle": handle}}]},
-                        actor)
-        got = out["reads"]["purchase_order"]
-        return [dict(zip(got["columns"], r)) for r in got["rows"]]
-
-    def test_alerts_follow_the_people_exclusion_and_markings_at_read_time(self):
-        """Excluded data is never shown, with no lag. The person exclusion
-        growing hides an alert computed from one of its objects in the same read (before
-        the tables follow it, before the rule runs again); a marking tightened in place on
-        the record row hides it from exactly the readers the door now withholds the shown
-        column from; nothing of the stored alert changed in between."""
-        import psycopg
-        from operating.pg import alerts as al
-        from operating.pg import door as pg_door
-        self.assertEqual(al.run(self.dsn, ["po_late"], schema=bv.SCHEMA,
-                               owners={})[0]["status"], "ok")
-        full, ops = self.alerts(FULL)[0], self.alerts(OPS)[0]
-        some = sorted(ops)[0]
-        objs, stored = self.truth("SELECT objects, col_needs FROM {biz}.alerts WHERE "
-                                  "rule = 'po_late' AND handle = %s", (some,))[0]
-        own = self.truth("SELECT object_ids FROM {biz}.lineage WHERE view = "
-                         "'purchase_orders' AND handle = %s", (some,))[0][0]
-        self.assertTrue(own and set(own) <= set(objs), (own, objs))
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            c.execute("INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, "
-                      "reason) VALUES ('t-excl', %s, 'participant')", (own[0],))
-            try:
-                for actor in (FULL, OPS):
-                    self.assertNotIn(some, self.alerts(actor)[0])
-                self.assertLessEqual(self.alerts(FULL)[0], full - {some})
-            finally:
-                c.execute("DELETE FROM ontology.people_excluded_objects "
-                          "WHERE l1_handle = 't-excl'")
-            self.assertIn(some, self.alerts(OPS)[0])
-            # a marking on a shown column (supplier) tightened in place, the door's views
-            # made again as an in-place marking change makes them; no rule run
-            old = c.execute(f"SELECT col_class FROM {bv.SCHEMA}.purchase_orders WHERE "
-                            "handle = %s", (some,)).fetchone()[0]
-            c.execute(f"INSERT INTO {bv.SCHEMA}.col_classes (id, marks, needs) VALUES "
-                      "(4242, %s, '{}') ON CONFLICT (id) DO NOTHING",
-                      (json.dumps({"supplier": json.dumps(["t-no-reader-holds-this"])}),))
-
-            def remark(col_class):
-                c.execute(f"UPDATE {bv.SCHEMA}.purchase_orders SET col_class = %s "
-                          "WHERE handle = %s", (col_class, some))
-                with c.transaction():
-                    pg_door.recount(c, bv.SCHEMA, "purchase_orders")
-                    sql_views.create(c, bv.VIEWS["purchase_orders"], bv.SCHEMA)
-            remark(4242)
-            try:
-                hidden_from = []
-                for actor in (FULL, OPS):
-                    row = self.po_row(actor, some)
-                    withheld = bool(row) and "supplier" in (row[0]["withheld"] or [])
-                    self.assertEqual(some in self.alerts(actor)[0], bool(row) and not withheld,
-                                     (sorted(actor.principals), row))
-                    if withheld:
-                        hidden_from.append(actor)
-                self.assertTrue(hidden_from, "the tightened marking withheld from nobody")
-                self.assertEqual(self.truth("SELECT col_needs FROM {biz}.alerts WHERE "
-                                            "rule = 'po_late' AND handle = %s", (some,))[0][0],
-                                 stored)
-            finally:
-                remark(old)
-                c.execute(f"DELETE FROM {bv.SCHEMA}.col_classes WHERE id = 4242")
-                with c.transaction():
-                    pg_door.recount(c, bv.SCHEMA, "purchase_orders")
-                    sql_views.create(c, bv.VIEWS["purchase_orders"], bv.SCHEMA)
-            self.assertIn(some, self.alerts(OPS)[0])
-
-    def test_a_rule_not_run_for_two_cycles_says_unavailable_since_never_old_items(self):
-        import psycopg
-        from operating.pg import alerts as al
-        from operator_api import errors
-        self.assertEqual(al.run(self.dsn, ["po_late"], schema=bv.SCHEMA,
-                               owners={})[0]["status"], "ok")
-        late = {r[0]: r[1] for r in self.truth(
-            "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
-        one = sorted(late)[0]
-        ago = f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - %s * interval '1 minute' " \
-              "WHERE rule = 'po_late'"
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
-            try:
-                with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
-                    screens, reader = self.screens(FULL)
-                    c.execute(ago, (al.STALE_MINUTES - 1,))    # within two cycles: current
-                    self.assertEqual(screens.home(reader).needs_attention.status, "read")
-                    self.assertTrue(self.alerts(FULL)[0])
-                    c.execute(ago, (al.STALE_MINUTES + 1,))    # past them: never shown
-                    self.assertEqual(self.alerts(FULL)[0], set())
-                    self.assertEqual(screens.home(reader).needs_attention.status,
-                                     "unavailable")
-                    with self.assertRaises(errors.UserFacing) as cm:
-                        screens.late_list(reader)
-                    self.assertEqual(cm.exception.code, "alerts_stale")
-                    self.assertIn("unavailable since", cm.exception.message)
-                    self.assertIn(" ET", cm.exception.message)
-                    with self.assertRaises(errors.UserFacing) as cm:
-                        screens.briefing_items(reader, "po_late")
-                    self.assertEqual(cm.exception.code, "alerts_stale")
-                    # nor a sidebar count from the stale rule
-                    self.assertIsNone(screens.sidebar(reader).late_total)
-                    b = screens.briefing(reader)
-                    groups = {g.event_type: g for g in b.groups}
-                    self.assertTrue(groups["po_late"].unavailable)
-                    self.assertEqual(groups["po_late"].count, 0)
-                    self.assertIsNotNone(groups["po_late"].unavailable_since)
-                    self.assertNotIn("po_late", {i.event_type for i in b.items})
-                    self.assertEqual((groups["lot_on_hold"].count,
-                                      groups["lot_on_hold"].unavailable), (1, False))
-                    self.assertIsNotNone(groups["lot_on_hold"].as_of)
-                    self.assertEqual((b.count, b.refreshing), (1, True))
-                    self.assertEqual(b.checked_on, groups["po_late"].unavailable_since)
-                    # never finished at all: unavailable, since nothing
-                    c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule = 'po_late'")
-                    g = {g.event_type: g for g in screens.briefing(reader).groups}["po_late"]
-                    self.assertEqual((g.unavailable, g.unavailable_since), (True, None))
-                    # a failed or blocked run keeps the last finished one's time
-                    al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-                    c.execute(f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval "
-                              "'2 hours' WHERE rule = 'po_late'")
-                    kept = c.execute(f"SELECT ok_at FROM {bv.SCHEMA}.alert_runs WHERE "
-                                     "rule = 'po_late'").fetchone()[0]
-                    c.execute(f"ALTER TABLE {bv.SCHEMA}.purchase_orders RENAME TO po_away")
-                    try:
-                        got = al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-                    finally:
-                        c.execute(f"ALTER TABLE {bv.SCHEMA}.po_away RENAME TO purchase_orders")
-                    self.assertEqual(got[0]["status"], "blocked")
-                    self.assertEqual(c.execute(f"SELECT ok_at FROM {bv.SCHEMA}.alert_runs "
-                                               "WHERE rule = 'po_late'").fetchone()[0], kept)
-            finally:
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule = 'lot_on_hold'")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule = 'lot_on_hold'")
-                al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-
-    def test_a_run_never_drops_the_page_view_nor_waits_on_a_reader(self):
-        """The runner keeps the page view (no drop and create per run, no ALTER when the
-        columns are there): a run finishes while a reader holds the view open, and the view
-        is the same object after it."""
-        import psycopg
-        from operating.pg import alerts as al
-        al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-        page = sql_views.page_schema(bv.SCHEMA)
-        oid = f"SELECT to_regclass('{page}.alerts')::oid"
-        before = self.truth(oid)[0][0]
-        self.assertIsNotNone(before)
-        with psycopg.connect(self.dsn) as reader:
-            reader.execute(f"SELECT count(*) FROM {page}.alerts")      # holds its locks
-            done = []
-            t = threading.Thread(target=lambda: done.append(al.run(
-                self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})), daemon=True)
-            t.start()
-            t.join(60)
-            self.assertFalse(t.is_alive(), "a run waited on a reader of the page view")
-            reader.rollback()
-        self.assertEqual(done[0][0]["status"], "ok")
-        self.assertEqual(self.truth(oid)[0][0], before)
-
-    def test_alerts_switch_a_failed_type_read_says_unavailable_never_500(self):
+    def test_alerts_switch_a_failed_judged_read_says_unavailable_never_500(self):
         from operator_api import errors
         with mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
             screens, reader = self.screens(FULL)
-            with mock.patch.object(pr.PageReads, "call", return_value={
-                    "error": {"code": "timeout", "message": "x"}}):
+            with mock.patch.object(ps, "judged_alerts",
+                                   return_value=("unavailable", [], None, "down")):
                 with self.assertRaises(errors.UserFacing) as cm:
-                    screens.briefing_items(reader, "po_late")
+                    screens.briefing_items(reader, "model_alert")
                 self.assertEqual(cm.exception.code, "alerts_not_read")
 
     def test_alerts_switch_a_failed_routing_read_says_unavailable_never_empty_complete(self):
@@ -993,279 +626,8 @@ class PageDoor(unittest.TestCase):
                     self.assertEqual(got.status, "unavailable")
                     self.assertFalse(got.complete)
                     with self.assertRaises(errors.UserFacing) as cm:
-                        screens.briefing_items(reader, "po_late")
+                        screens.briefing_items(reader, "model_alert")
                     self.assertEqual(cm.exception.code, "alerts_not_read")
-
-    def test_alerts_switch_respects_the_readers_routing_and_own_types(self):
-        """A type routed to other departments is counted as other teams', never listed; an
-        off type is listed only for a reader whose own watch rule names it."""
-        import tempfile
-        import psycopg
-        from pathlib import Path
-        from operating import briefing as bf
-        from operating import watchlists as wl
-        from operating.pg import alerts as al
-        al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-        late = {r[0]: r[1] for r in self.truth(
-            "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
-        one = sorted(late)[0]
-        full = self.alerts(FULL)[0]
-        with psycopg.connect(self.dsn, autocommit=True) as c, \
-                tempfile.TemporaryDirectory() as tmp, \
-                mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
-            self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
-            self.put_alert(c, "customer_order_at_risk", "customer_order_at_risk", one, late[one])
-            try:
-                # a reader who chose quality holds (not purchasing): their choice, never a department
-                quality = bf.Routing().choosing(chosen=("lot_on_hold",))
-                screens, reader = self.screens(FULL, routing=quality)
-                b = screens.briefing(reader)
-                self.assertEqual({g.event_type for g in b.groups}, {"lot_on_hold"})
-                self.assertEqual((b.count, b.other_teams), (1, len(full)))
-                self.assertEqual(screens.briefing_items(reader, "po_late").total, 0)
-                na = screens.home(reader).needs_attention
-                self.assertEqual([r.kind for r in na.at_risk], ["quality_hold"])
-                # nothing routed (rights unresolved): nothing listed
-                screens, reader = self.screens(FULL, routing=bf.Routing(basis="x"))
-                self.assertEqual(screens.briefing(reader).groups, [])
-                # an off type: only with the reader's own watch rule naming it
-                screens, reader = self.screens(FULL)
-                path = Path(tmp) / "w.sqlite"
-                ctx = SimpleNamespace(path=path, reader="r")
-                with mock.patch("operator_api.watch.view_context", return_value=ctx):
-                    b = screens.briefing(reader)
-                    self.assertNotIn("customer_order_at_risk", {g.event_type for g in b.groups})
-                    wl.WatchStore(path).add_rule("r", "late customer orders", {
-                        "schema": wl.RULE_SCHEMA, "signal": {"kinds": [
-                            "customer_order_at_risk"]}}, "late customer orders")
-                    b = screens.briefing(reader)
-                    self.assertEqual({g.event_type: g.count for g in b.groups}
-                                     .get("customer_order_at_risk"), 1)
-                    self.assertEqual(screens.briefing_items(
-                        reader, "customer_order_at_risk").total, 1)
-                    # another reader's rule switches nothing on for this one (a fresh
-                    # server: the reader's scope is kept for a screen's burst of reads)
-                    screens, reader = self.screens(FULL)
-                    other = SimpleNamespace(path=path, reader="someone-else")
-                    with mock.patch("operator_api.watch.view_context", return_value=other):
-                        self.assertNotIn("customer_order_at_risk",
-                                         {g.event_type for g in screens.briefing(reader).groups})
-            finally:
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_at_risk')")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_at_risk')")
-
-    def test_alerts_switch_suggestion_cards_are_the_alerts_home_lists(self):
-        """PLX_ALERTS_SQL=1: the suggestion cards are made from the reader's open SQL
-        alerts of the suggestion types, so each card's subject is a late PO Home lists for
-        that reader (FULL, OPS without the finance-marked ones, NOBODY none); a type off
-        for the reader (customer_order_at_risk) or no suggestion (lot_on_hold) never; nothing
-        routed, nothing; a stale rule is not complete; a failed read is unavailable."""
-        import psycopg
-        from operating import briefing as bf
-        from operating import proactive_suggestions as sug
-        from operating.pg import alerts as al
-        # every suggestion rule runs, as on the timer: a type with no finished run would
-        # make the list incomplete
-        rules = ["po_late", "po_due", "po_undated", "eta_slipped", "negative_margin",
-                 "customer_order_at_risk"]
-        got = al.run(self.dsn, rules, schema=bv.SCHEMA, owners={})
-        self.assertEqual({g["status"] for g in got}, {"ok"}, got)
-        late = {r[0]: r[1] for r in self.truth(
-            "SELECT handle, access_class FROM {biz}.purchase_orders "
-            "WHERE " + where_sql("late_purchase_orders") + " AND days_late > 0")}
-        one = sorted(late)[0]
-        with psycopg.connect(self.dsn, autocommit=True) as c, \
-                mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
-            self.put_alert(c, "lot_on_hold", "quality_hold", one, late[one])
-            self.put_alert(c, "customer_order_at_risk", "customer_order_at_risk", one, late[one])
-            # customer_order_late is on by default and a suggestion type: its rule has run
-            # and found nothing for this reader's rows
-            c.execute(f"INSERT INTO {bv.SCHEMA}.alert_runs (rule, run_at, status, ok_at) "
-                      "VALUES ('customer_order_late', now(), 'ok', now()) "
-                      "ON CONFLICT (rule) DO UPDATE SET ok_at = now(), status = 'ok'")
-            try:
-                for actor in (FULL, OPS, NOBODY):
-                    with self.subTest(actor=sorted(actor.principals)):
-                        handles, _ = self.alerts(actor)
-                        screens, reader = self.screens(actor)
-                        out = ps.alert_suggestion_items(screens, reader, sug.KIND_OF_TYPE)
-                        # every page-path rule is current and no mail rule is a suggestion
-                        # type any more (vendor_no_reply: measured 1 of 6), so it is complete
-                        self.assertEqual((out["status"], out["complete"],
-                                          out["unavailable_types"]), ("read", True, []))
-                        items = out["items"]
-                        self.assertEqual({i["event_type"] for i in items},
-                                         {"po_late"} if handles else set())
-                        self.assertEqual(sorted(i["sources"][0]["handle"] for i in items),
-                                         sorted(handles))    # each once, none hidden
-                        home = screens.home(reader).needs_attention
-                        built = sug.build(items, labels={}, trails={}, late_drafts={})
-                        self.assertEqual(built["total"], len(handles))
-                        self.assertEqual(built["collapsed"], {})
-                        self.assertTrue({s["subject"]["object_id"]
-                                         for s in built["suggestions"]}
-                                        <= {p.object_id for p in home.late_pos})
-                self.assertGreater(len(self.alerts(FULL)[0]), len(self.alerts(OPS)[0]))
-                # nothing routed (rights unresolved): no cards, never an error
-                screens, reader = self.screens(FULL, routing=bf.Routing(basis="x"))
-                self.assertEqual(ps.alert_suggestion_items(
-                    screens, reader, sug.KIND_OF_TYPE)["items"], [])
-                # a type the registry does not know is never asked for
-                screens, reader = self.screens(FULL)
-                self.assertEqual(ps.alert_suggestion_items(
-                    screens, reader, {"no_such_rule"})["items"], [])
-                # the rule's last run too old: its alerts are left out, not complete
-                c.execute(f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval "
-                          "'3 days' WHERE rule = 'po_late'")
-                screens, reader = self.screens(FULL)
-                out = ps.alert_suggestion_items(screens, reader, sug.KIND_OF_TYPE)
-                self.assertEqual((out["status"], out["complete"], out["items"]),
-                                 ("read", False, []))
-                # the read fails: unavailable, never an empty, complete list
-                screens, reader = self.screens(FULL)
-                with mock.patch.object(ps, "read", side_effect=ps.PageDoorUnavailable("x")):
-                    out = ps.alert_suggestion_items(screens, reader, sug.KIND_OF_TYPE)
-                self.assertEqual((out["status"], out["complete"]), ("unavailable", False))
-                # a suggested type this path cannot show (a mail rule) is said unavailable
-                screens, reader = self.screens(FULL)
-                from operating import alert_kinds as ak
-                real = ak.suggested
-                with mock.patch.object(ak, "suggested",
-                                       lambda t: t == "vendor_no_reply" or real(t)):
-                    out = ps.alert_suggestion_items(screens, reader, {"vendor_no_reply"})
-                self.assertEqual((out["items"], out["complete"], out["unavailable_types"]),
-                                 ([], False, ["vendor_no_reply"]))
-            finally:
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_at_risk')")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule IN "
-                          "('lot_on_hold', 'customer_order_at_risk', 'customer_order_late')")
-                al.run(self.dsn, rules, schema=bv.SCHEMA, owners={})
-
-    def test_alerts_late_po_includes_newly_late_po_when_view_is_newer_than_alert_run(self):
-        """When ``purchase_orders`` rebuilds (e.g. midnight ET rollover) before the 15-min
-        ``po_late`` alert timer runs, ``alerts_late_po_*`` includes newly-late rows from
-        the reader's guarded ``purchase_orders`` view while ``po_late`` is fresh, and still
-        fails closed once ``po_late`` goes stale."""
-        import psycopg
-        from operating.pg import alerts as al
-        al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-        late_handles, _ = self.alerts(FULL)
-        self.assertTrue(late_handles)
-        dropped = sorted(late_handles)[0]
-        with psycopg.connect(self.dsn, autocommit=True) as c, \
-                mock.patch.dict("os.environ", {"PLX_ALERTS_SQL": "1"}):
-            old_built = c.execute(
-                f"SELECT built_at FROM {bv.SCHEMA}.state WHERE view = 'purchase_orders'"
-            ).fetchone()[0]
-            try:
-                # Simulate purchase_orders rebuilding after po_late's last run with a newly
-                # late PO not yet present in biz.alerts.
-                c.execute(
-                    f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule = 'po_late' AND handle = %s",
-                    (dropped,),
-                )
-                c.execute(
-                    f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval '10 minutes' "
-                    "WHERE rule = 'po_late'"
-                )
-                c.execute(
-                    f"UPDATE {bv.SCHEMA}.state SET built_at = %s WHERE view = 'purchase_orders'",
-                    (dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),),
-                )
-                screens, reader = self.screens(FULL)
-                total, items, _as_of = ps.alert_late_pos(screens, reader, limit=200)
-                self.assertEqual(total, len(late_handles))
-                self.assertIn(dropped, {i.sources[0].handle for i in items if i.sources})
-                sup_total, _by_sup, _n_sup = ps.late_suppliers(screens, reader)
-                self.assertEqual(sup_total, len(late_handles))
-                # Once po_late goes stale (> STALE_MINUTES), fail closed as before.
-                c.execute(
-                    f"UPDATE {bv.SCHEMA}.alert_runs SET ok_at = now() - interval '3 days' "
-                    "WHERE rule = 'po_late'"
-                )
-                with self.assertRaises(Exception) as ctx:
-                    ps.alert_late_pos(screens, reader, limit=200)
-                self.assertEqual(getattr(ctx.exception, "code", None), "alerts_stale")
-            finally:
-                c.execute(
-                    f"UPDATE {bv.SCHEMA}.state SET built_at = %s WHERE view = 'purchase_orders'",
-                    (old_built,),
-                )
-                al.run(self.dsn, ["po_late"], schema=bv.SCHEMA, owners={})
-
-    def test_at_risk_card_is_visible_through_the_page_door_and_follows_the_exclusion(self):
-        """customer_order_at_risk rests on a late PO's chain but its alert is a row of
-        sales_orders: the page view must show it (sources = the order's own handle) to a
-        reader who holds both rows, and the exclusion of the late PO's own object hides it
-        (the PO's lineage objects are recorded on the alert)."""
-        import psycopg
-        from operating.pg import alerts as al
-        late = self.truth("SELECT p.handle FROM {biz}.purchase_orders p WHERE "
-                          + where_sql("late_purchase_orders", alias="p")
-                          + " AND p.status = 'open' ORDER BY 1 LIMIT 1")
-        self.assertTrue(late)
-        po = late[0][0]
-        pobj = self.truth("SELECT object_ids[1] FROM {biz}.lineage WHERE view = "
-                          "'purchase_orders' AND handle = %s", (po,))[0][0]
-        links = [("PurchaseOrderLine.line_of", "L:z", pobj), ("PurchaseOrderLine.for_item", "L:z", "I:z"),
-                 ("AssemblyOrderComponent.uses_item", "C:z", "I:z"),
-                 ("AssemblyOrderComponent.component_of", "C:z", "AO:z"),
-                 ("AssemblyOrderAllocation.allocates", "AL:z", "AO:z"),
-                 ("AssemblyOrderAllocation.for_order_line", "AL:z", "OL:z"),
-                 ("SalesOrderLine.line_of", "OL:z", "SO:z")]
-        with psycopg.connect(self.dsn, autocommit=True) as c:
-            cols = [r[0] for r in c.execute(
-                "SELECT column_name FROM information_schema.columns WHERE table_schema = %s "
-                "AND table_name = 'sales_orders' ORDER BY ordinal_position", (bv.SCHEMA,))]
-            self.assertTrue({"handle", "order_number", "status", "required_date", "of_record"}
-                            <= set(cols))
-            try:
-                src = c.execute(f"SELECT handle FROM {bv.SCHEMA}.sales_orders ORDER BY 1 "
-                                "LIMIT 1").fetchone()[0]
-                lst = ", ".join(f"r.{k}" for k in cols if k != "handle")
-                c.execute(f"INSERT INTO {bv.SCHEMA}.sales_orders (handle, {', '.join(k for k in cols if k != 'handle')}) "
-                          f"SELECT 'zz-so', {lst} FROM {bv.SCHEMA}.sales_orders r WHERE r.handle = %s",
-                          (src,))
-                c.execute(f"UPDATE {bv.SCHEMA}.sales_orders SET status = 'open', "
-                          "order_type = 'order', open_state = 'live', "
-                          "required_date = %s, of_record = true, order_number = 'ZZ1' "
-                          "WHERE handle = 'zz-so'", (tbv.AS_OF - dt.timedelta(days=400),))
-                c.execute(f"INSERT INTO {bv.SCHEMA}.lineage (view, handle, object_ids, systems, copies) "
-                          "VALUES ('sales_orders', 'zz-so', ARRAY['SO:z'], ARRAY['sage'], 1)")
-                for n, (k, a, b) in enumerate(links):
-                    c.execute("INSERT INTO ontology.link_rows (link_id, link_type, from_object, "
-                              "to_object, tier, binding_kind, why_not, markings, recorded_at, reason, "
-                              "evidence_handles) "
-                              "VALUES (%s, %s, %s, %s, 'verified', 'test', '', '[]', '2026-01-01', 'test', '[]')",
-                              (f"zz-{n}", k, a, b))
-                got = al.run(self.dsn, ["customer_order_at_risk"], schema=bv.SCHEMA, owners={},
-                             day=tbv.AS_OF.isoformat())
-                self.assertEqual(got[0]["status"], "ok", got)
-                stored = self.truth("SELECT source_table, sources, objects FROM {biz}.alerts "
-                                    "WHERE rule = 'customer_order_at_risk' AND handle = 'zz-so'")
-                self.assertEqual(len(stored), 1, stored)
-                self.assertEqual((stored[0][0], list(stored[0][1])), ("sales_orders", ["zz-so"]))
-                self.assertTrue({"SO:z", pobj} <= set(stored[0][2]), stored)
-                handles, _ = self.alerts(FULL, "customer_order_at_risk")
-                self.assertIn("zz-so", handles)
-                c.execute("INSERT INTO ontology.people_excluded_objects (l1_handle, object_id, "
-                          "reason) VALUES ('t-excl-po', %s, 'participant')", (pobj,))
-                try:
-                    self.assertNotIn("zz-so", self.alerts(FULL, "customer_order_at_risk")[0])
-                finally:
-                    c.execute("DELETE FROM ontology.people_excluded_objects "
-                              "WHERE l1_handle = 't-excl-po'")
-            finally:
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alerts WHERE rule = 'customer_order_at_risk'")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.alert_runs WHERE rule = 'customer_order_at_risk'")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.sales_orders WHERE handle = 'zz-so'")
-                c.execute(f"DELETE FROM {bv.SCHEMA}.lineage WHERE handle = 'zz-so'")
-                c.execute("DELETE FROM ontology.link_rows WHERE link_id LIKE 'zz-%'")
-
 
 if __name__ == "__main__":
     unittest.main()
@@ -1393,7 +755,6 @@ class ColdReaderBudget(unittest.TestCase):
         self.assertEqual(asked, [watch.WATCH_SECONDS, ps.PAGE_COLD_TIMEOUT])
 
 
-from operating.pg.alerts import RULES
 
 
 class AlertRunsAsScreenInput(unittest.TestCase):
@@ -1401,9 +762,10 @@ class AlertRunsAsScreenInput(unittest.TestCase):
 
     def pool(self, rows):
         class Conn:
-            def execute(self_, sql):
+            def execute(self_, sql, params=None):
                 self.sql = sql
-                return SimpleNamespace(fetchall=lambda: rows())
+                return SimpleNamespace(fetchall=lambda: rows(),
+                                       fetchone=lambda: (rows() or [None])[0])
 
             def __enter__(self_):
                 return self_
@@ -1412,28 +774,14 @@ class AlertRunsAsScreenInput(unittest.TestCase):
                 return False
         return SimpleNamespace(connection=lambda: Conn())
 
-    def test_the_value_moves_when_a_rule_goes_stale_and_is_held_between_reads(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        ok = [now]
-        backend = SimpleNamespace(pg_dsn="x")
-        backend.pg = lambda: self.pool(lambda: [(r, ok[0]) for r in RULES])
-        with mock.patch.object(ps, "_paged", lambda name: True):
-            before = ps.runs_fresh(backend)
-            self.assertIn(("po_late", True), before)
-            ok[0] = now - dt.timedelta(hours=3)          # the rules stopped running
-            self.assertEqual(ps.runs_fresh(backend), before)   # held for RUNS_SECONDS
-            backend.__dict__.pop("_runs_fresh")
-            after = ps.runs_fresh(backend)
-            self.assertNotEqual(after, before)
-            self.assertIn(("po_late", False), after)
 
     def test_an_old_held_value_is_read_again_off_the_request_and_never_served_past_its_age(self):
         now = dt.datetime.now(dt.timezone.utc)
         ok = [now]
         reads = []
         backend = SimpleNamespace(pg_dsn="x")
-        backend.pg = lambda: self.pool(lambda: reads.append(1) or [(r, ok[0]) for r in RULES])
-        with mock.patch.object(ps, "_paged", lambda name: True):
+        backend.pg = lambda: self.pool(lambda: reads.append(1) or [(ok[0],)])    # the model run's ok_at
+        if True:
             before = ps.runs_fresh(backend)
             ok[0] = now - dt.timedelta(hours=3)          # the rules stopped running
             at, held = backend.__dict__["_runs_fresh"]
@@ -1451,7 +799,7 @@ class AlertRunsAsScreenInput(unittest.TestCase):
             ok[0] = now
             at, held = backend.__dict__["_runs_fresh"]
             backend.__dict__["_runs_fresh"] = (at - ps.RUNS_SECONDS - 1, held)
-            self.assertIn(("po_late", True), ps.runs_fresh(backend))
+            self.assertEqual(ps.runs_fresh(backend), ("judged", str(now)))
 
     def test_an_unreadable_table_is_one_constant_never_a_failure(self):
         backend = SimpleNamespace(pg_dsn="x", pg=lambda: 1 / 0)
@@ -1459,124 +807,17 @@ class AlertRunsAsScreenInput(unittest.TestCase):
         self.assertEqual(ps.runs_fresh(SimpleNamespace(pg_dsn=None)), "unread")
 
 
-class AlertNextStep(unittest.TestCase):
-    """An alert carries its kind's own next step (the one the briefing's items say); a kind
-    with none keeps the plain step, never another kind's."""
-
-    def item(self, rule: str):
-        row = {"rule": rule, "kind": "x", "handle": "api://public.app_batch/1", "topic": "",
-               "why": "Batch B1 is on quality hold.", "first_seen": None,
-               "record_table": "batches"}
-        return ps.alert_item(row, {}, 1, None)
-
-    def test_each_kind_says_its_own_step(self):
-        from typing import get_args
-        from operating.briefing import NEXT_ACTIONS
-        from operator_api import models as m
-        listed = set(get_args(m.BriefingItem.model_fields["event_type"].annotation))
-        for rule in [r for r in RULES if r in listed]:
-            got = self.item(rule).next_action
-            self.assertEqual((got.text, got.rule),
-                             NEXT_ACTIONS.get(rule, ("Open the record and check it.", rule)), rule)
-        hold = self.item("lot_on_hold").next_action
-        self.assertEqual(hold.rule, "hold_ask_quality")
-        self.assertTrue(hold.text.startswith("Ask Quality"))
-        without = {k: v for k, v in NEXT_ACTIONS.items() if k != "lot_on_hold"}
-        with mock.patch.dict(NEXT_ACTIONS, without, clear=True):
-            self.assertEqual(self.item("lot_on_hold").next_action.text,
-                             "Open the record and check it.")
-
-
 def _late_none(*a, **k):
     from operator_api.late_page import LatePage
     return LatePage(0, [], None, [])
 
 
-class HomeLateCardIsTheListsRead(unittest.TestCase):
-    """Home's late card holds no count of its own: its total, its listed orders, its as-of and
-    its no-sign-of-life count are the late list's one read (``late_page``)."""
-
-    def test_the_card_states_what_late_page_states(self):
-        from operator_api import models as m
-        from operator_api.late_page import LatePage
-        now = dt.datetime.now(dt.timezone.utc)
-        calls = []
-
-        def page(backend, reader, **kw):
-            calls.append(kw)
-            return LatePage(43, ["po"], "2026-12-06T00:00:00+00:00", [
-                m.LateBucket(id="stale", label="No sign of life", count=7, kind="no_sign_of_life")])
-        rows = {"alert_runs": [{"rule": r, "ok_at": now} for r in RULES], "late_po_candidates": [],
-                "alerts_count": [], "alerts_open": []}
-        scope = SimpleNamespace(enabled=(), routing=None)
-        with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
-                mock.patch.object(ps, "alert_types", lambda *a, **k: ["po_late"]), \
-                mock.patch.object(ps, "late_page", page), \
-                mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
-            got = ps.alert_home(None, None, limit=5)
-        self.assertEqual((got[0], got[1], got[2], got[6]),
-                         (43, ["po"], "2026-12-06T00:00:00+00:00", 7))
-        self.assertEqual([(c["alerts"], c["offset"], c["limit"]) for c in calls], [(True, 0, 5)])
 
 
-class HomeRefreshingTypes(unittest.TestCase):
-    """Live 11-21 walk: Home said "Refreshing" for good and the app asked for it again
-    every few seconds: needs_my_reply (a mail rule, which this page path never pages, so
-    its run is never "current" here) counted as a stale Home type. As in the briefing, only
-    a paged type whose rule is not current holds Home in refreshing."""
-
-    def test_a_mail_type_never_holds_home_in_refreshing(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        ok = [{"rule": r, "ok_at": now} for r in RULES]   # every rule just finished
-        rows = {"alerts_late_po_count": [{"late": 0}], "alerts_late_po_list": [],
-                "late_po_candidates": [],
-                "alert_runs": ok, "alerts_count": [], "alerts_open": []}
-        scope = SimpleNamespace(enabled=(), routing=None)
-        types = ["needs_my_reply", "lot_on_hold", "po_late"]
-        self.assertTrue(RULES["needs_my_reply"].comms)
-        with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
-                mock.patch.object(ps, "alert_types", lambda *a, **k: types), \
-                mock.patch.object(ps, "routed", lambda *a: True), \
-                mock.patch.object(ps, "late_page", _late_none), \
-                mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
-            stale = ps.alert_home(None, None, limit=5)[4]
-            self.assertEqual(stale, {})
-            # a paged type not current still does
-            rows["alert_runs"] = [r for r in ok if r["rule"] != "lot_on_hold"]
-            self.assertEqual(ps.alert_home(None, None, limit=5)[4], {"lot_on_hold": None})
 
 
-class HomeAtRiskTotal(unittest.TestCase):
-    """Home lists the first ``limit`` open alerts of its types and says how many there are
-    in all (live 11-22: 12 listed, no total, a limit of 25)."""
 
-    def test_the_total_is_every_open_alert_the_reader_may_read_not_the_listed_ones(self):
-        now = dt.datetime.now(dt.timezone.utc)
-        ok = [{"rule": r, "ok_at": now} for r in RULES]
-        listed = [{"rule": "price_below_cost", "kind": "margin_loss", "record_table": "x",
-                   "handle": f"h{i}", "topic": "", "why": "w", "since": now, "first_seen": now,
-                   "subject": "S"} for i in range(5)]
-        rows = {"alerts_late_po_count": [{"late": 0}], "alerts_late_po_list": [],
-                "late_po_candidates": [],
-                "alert_runs": ok, "alerts_open": listed,
-                "alerts_count": [{"rule": "price_below_cost", "open": 67, "oldest": now},
-                                 {"rule": "lot_on_hold", "open": 4, "oldest": now}]}
-        scope = SimpleNamespace(enabled=(), routing=None)
-        with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
-                mock.patch.object(ps, "alert_types",
-                                  lambda *a, **k: ["price_below_cost", "lot_on_hold", "po_late"]), \
-                mock.patch.object(ps, "routed", lambda *a: True), \
-                mock.patch.object(ps, "late_page", _late_none), \
-                mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
-            got = ps.alert_home(None, None, limit=5)
-        self.assertEqual((len(got[3]), got[5]), (5, 71))
-        rows["alerts_count"] = []                 # nothing counted: never fewer than listed
-        with mock.patch.object(ps, "reader_scope", lambda *a: scope), \
-                mock.patch.object(ps, "alert_types", lambda *a, **k: ["price_below_cost", "po_late"]), \
-                mock.patch.object(ps, "routed", lambda *a: True), \
-                mock.patch.object(ps, "late_page", _late_none), \
-                mock.patch.object(ps, "read", lambda *a, **k: (rows, {})):
-            self.assertEqual(ps.alert_home(None, None, limit=5)[5], 5)
+
 
 
 class RoutingLatenessAndCosAlerts(unittest.TestCase):
@@ -1592,23 +833,6 @@ class RoutingLatenessAndCosAlerts(unittest.TestCase):
         self.assertTrue(ps.routed("lot_on_hold", bf.Routing(basis="not_an_employee", everything=True)))
         self.assertFalse(ps.routed("lot_on_hold", None))
 
-    def test_cos_system_monitoring_reply_alerts_are_dropped_while_business_stays(self):
-        now = dt.datetime(2026, 11, 26, 6, 0, tzinfo=dt.timezone.utc)
-        for why in (
-            'cos@petrasoap.com wrote "Email relay failed on staging (email-relay)" on Nov 25.',
-            'cos@petrasoap.com wrote "Storage finalize failed on staging (storage-finalize)" on Nov 25.',
-            'cos@petrasoap.com wrote "Work-routing GHA dispatch failed (relay)" on Nov 25.',
-            'cos@petrasoap.com wrote "Work-routing GHA dispatch recovered (relay)" on Nov 25.',
-        ):
-            row = {"rule": "needs_my_reply", "kind": "reply_owed", "since": now, "why": why}
-            self.assertTrue(ps._drop_reply_alert(row, now=now), why)
-        real_cos = {
-            "rule": "needs_my_reply",
-            "kind": "reply_owed",
-            "since": now,
-            "why": 'cos@petrasoap.com wrote "[ACTION REQUIRED] New Sourcing Request: Bluzen" on Nov 25.',
-        }
-        self.assertFalse(ps._drop_reply_alert(real_cos, now=now))
 
     def test_copy_of_record_so_and_late_bc_only_po_days_late_consistently(self):
         self.assertIsNone(ps._sales_order_live_days_late({"status": "open", "open_state": "copy_of_record", "days_late": 42}))

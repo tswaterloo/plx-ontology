@@ -34,6 +34,7 @@ Stdlib only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -696,20 +697,72 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+def _share_projection_store(path: Path) -> None:
+    """Restore api_user_setup.sh's grant after a kept writer resets the DB to 0600.
+
+    SQLite copies the DB mode to new sidecars. A private WAL created by the API
+    prevents the jobs user from attaching the DB even with mode=ro.
+    """
+    import grp
+    import os
+    import stat
+
+    parent = path.parent.lstat()
+    if not stat.S_ISDIR(parent.st_mode) or stat.S_IMODE(parent.st_mode) not in (0o3770, 0o3775):
+        return
+    try:
+        group = grp.getgrnam(os.environ.get("PLX_STATE_GROUP") or "plx-state").gr_gid
+    except KeyError:
+        return
+    if parent.st_gid != group or parent.st_uid != os.geteuid():
+        return
+    for suffix in ("", "-wal", "-shm"):
+        file = path.with_name(path.name + suffix)
+        try:
+            # Pin the inode without opening it for I/O. Closing another ordinary
+            # descriptor for a SQLite file would release this process's POSIX locks.
+            fd = os.open(file, os.O_PATH | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            continue  # SQLite removes sidecars when the last connection closes
+        try:
+            info = os.fstat(fd)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == parent.st_uid \
+                    and info.st_gid == group and info.st_nlink == 1 \
+                    and stat.S_IMODE(info.st_mode) == 0o600:
+                os.chmod(f"/proc/self/fd/{fd}", 0o660)
+        finally:
+            os.close(fd)
+
+
+def open_projection_stores(stack: contextlib.ExitStack, state: Path,
+                           blobs: Iterable[str | Path], *, fields: bool = False) -> None:
+    """Open the migration's kept stores, restoring shared modes before the build runs."""
+    from integrations.captured_text import kept_readings
+    from integrations.kept_members import kept_members
+    from ontology.project_incremental import FIELDS, MEMBERS, READINGS
+
+    projection = state / "projection"
+    stack.enter_context(kept_readings(projection / READINGS))
+    _share_projection_store(projection / READINGS)
+    members = stack.enter_context(kept_members(projection / MEMBERS, blobs))
+    if members is not None:
+        _share_projection_store(projection / MEMBERS)
+    if fields:
+        from ontology import project
+        from ontology.document_fields import kept_fields
+        stack.enter_context(kept_fields(projection / FIELDS, project.derivation_code()))
+        _share_projection_store(projection / FIELDS)
+
+
 def build_from_state(plan: Mapping[str, Any], new: Any, state: Path, out: Path, *,
                      dsn: str | None = None) -> dict[str, Any]:
     """:func:`build_layer` over a host state directory's captures, read-only (the Portal
     mirror and every capture store the affected units read), with the build's kept
     readings of captured files (``projection/readings.sqlite``, member readings and
     document fields): a file is read again only when no reading of it is kept."""
-    import contextlib
     import os
-    from integrations.captured_text import kept_readings
-    from integrations.kept_members import kept_members
     from ontology import project
     from ontology.delta import _internal_domains
-    from ontology.document_fields import kept_fields
-    from ontology.project_incremental import FIELDS, MEMBERS, READINGS
     from operating.host import state_captures
     from operating.pg import config
     from operating.pg.ontology_migrate import delta_mark, served_schema
@@ -724,7 +777,6 @@ def build_from_state(plan: Mapping[str, Any], new: Any, state: Path, out: Path, 
                 for b in t.get("bindings", [])}
     wanted = {bindings[b]["source"] for b in plan["deps"] if b in bindings}
     mark = delta_mark(dsn)   # before the snapshot: anything later is queued at the apply
-    projection = state / "projection"
     with contextlib.ExitStack() as stack:
         sources: dict[str, Any] = {}
         mirror = state / "case-runtime" / "source-mirror.sqlite"
@@ -735,9 +787,7 @@ def build_from_state(plan: Mapping[str, Any], new: Any, state: Path, out: Path, 
         never = require_sources(wanted, sources, served_families(dsn))
         blobs = [s.blobs for s in sources.values()
                  if isinstance(getattr(s, "blobs", None), (str, Path))]
-        stack.enter_context(kept_readings(projection / READINGS))
-        stack.enter_context(kept_members(projection / MEMBERS, blobs))
-        stack.enter_context(kept_fields(projection / FIELDS, project.derivation_code()))
+        open_projection_stores(stack, state, blobs, fields=True)
         report = build_layer(plan, new, sources, out, delta_mark=mark,
                              sequence=next_sequence(dsn))
     report["sources"] = sorted(sources)

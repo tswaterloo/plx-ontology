@@ -4,8 +4,6 @@ referenced in emails, Teams chats, or user prompts (wrapping ``operating.web_lin
 Security:
 - Strictly refuses loopback, RFC1918 private, link-local / cloud IMDS (169.254.169.254),
   Tailscale/CGNAT, non-http(s) schemes, and redirect-to-private-IP hops.
-- Screens fetched text through the backend's people-exclusion / Freightcom guard
-  (``_pw_withheld``) when available before returning to the model.
 - Read-only; writes nothing anywhere.
 """
 from __future__ import annotations
@@ -45,20 +43,7 @@ def call(backend: Any, reader: Any, args: Mapping[str, Any]) -> dict[str, Any]:
         return {"ok": False, "error": "missing_url", "reason": "url is required"}
     raw_max = args.get("max_chars")
     max_chars = int(raw_max) if isinstance(raw_max, int) and 500 <= raw_max <= 24000 else web_link_reader.DEFAULT_MAX_CHARS
-    res = web_link_reader.fetch_web_link(url, max_chars=max_chars)
-    if not res.get("ok"):
-        return res
-    withheld_fn = getattr(backend, "_pw_withheld", None)
-    if callable(withheld_fn):
-        try:
-            guard_fn = getattr(backend, "_instruct_guard", None)
-            guard = guard_fn(reader) if callable(guard_fn) else None
-            why = withheld_fn(f"{res.get('title', '')}\n{res.get('text', '')}", guard)
-            if why:
-                return {"ok": False, "url": url, "error": "content_withheld", "reason": str(why)}
-        except Exception:  # noqa: BLE001 - fail closed if screen errors
-            return {"ok": False, "url": url, "error": "content_withheld", "reason": "screen_failed"}
-    return res
+    return web_link_reader.fetch_web_link(url, max_chars=max_chars)
 
 
 def tool(backend: Any, reader: Any) -> Any:

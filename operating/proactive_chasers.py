@@ -363,7 +363,7 @@ class _Chases:
             if not _OID.fullmatch(sender) or said.get("kind") != "user":
                 self.skipped["sender_unknown"] += 1   # an app, a bot or no sender
                 return None
-            if not self.people.identity_clear(sender):
+            if not self.people.participant_clear(sender):
                 self.skipped["sender_not_cleared"] += 1
                 return None
             if not self.staff:
@@ -380,7 +380,7 @@ class _Chases:
                 self.skipped["sender_unknown"] += 1
                 return None
             if self.internal(sender):
-                if not self.people.identity_clear(sender):
+                if not self.people.participant_clear(sender):
                     self.skipped["sender_not_cleared"] += 1
                 return None   # ours: never a customer's chase
             if AUTOMATED.search(sender):
@@ -388,10 +388,6 @@ class _Chases:
                 return None
             when = _instant(_words(entry, "sent_at", "received_at"))
             body = _words(entry, "body_preview") or ""
-            from .assist_readings import is_automated_system_alert
-            if is_automated_system_alert(sender=sender, subject=subject, message=body):
-                self.skipped["automated_sender"] += 1
-                return None
             dedupe = (_words(entry, "internet_message_id") or oid).strip().casefold()
         if when is None:
             self.skipped["message_undated"] += 1

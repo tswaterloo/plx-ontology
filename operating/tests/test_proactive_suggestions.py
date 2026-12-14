@@ -21,7 +21,12 @@ def item(rank, event_type="po_late", oid=PO, days=10, **extra):
             "object_type": oid.split(":")[0], "summary": extra.pop(
                 "summary", "An open purchase order needed by 2026-07-14 has no supplier "
                            "confirmation"),
-            "citations": [H], "facts": {"days": days, **extra.pop("facts", {})},
+            "citations": [H], "facts": {
+                "days": days,
+                # the due date the engine judged it on, carried as a cited fact
+                # (proactive_engine_purchasing._due_event through the briefing)
+                "due_date": {"value": "2026-07-14", "basis": "requested", "citation": H},
+                **extra.pop("facts", {})},
             "next_action": {"text": "Ask the supplier.", "rule": "late_ask_supplier"},
             **extra}
 
@@ -132,9 +137,11 @@ class Drafts(unittest.TestCase):
         self.assertEqual((facts["need_date"]["value"], facts["need_date"]["citation"]),
                          ("2026-08-01", H + "#due"))
         self.assertEqual(facts["order_number"]["citation"], H + "#fm")
-        # no trail due and no draft due: no due date at all, never the line's date
-        out = card([item(1, summary="An open purchase order")],
-                   late_drafts={PO: draft})["suggestions"][0]
+        # no trail due, no draft due and a finding carrying none: no due date at all,
+        # never the line's date
+        bare = item(1, summary="An open purchase order")
+        bare["facts"].pop("due_date")
+        out = card([bare], late_drafts={PO: draft})["suggestions"][0]
         self.assertIn("Our purchase order PO100 is open.", out["draft"]["body"])
 
     def test_unknown_eta_never_claims_there_is_no_confirmation(self):
@@ -193,6 +200,25 @@ class Ranking(unittest.TestCase):
                           for c in out["suggestions"]], ["s", "l", "d", "u", "x"])
         customer = out["suggestions"][0]["draft"]["body"]
         self.assertNotIn("waiting", customer)   # nothing is said that no record states
+
+    def test_the_need_date_is_the_findings_cited_fact_never_its_summarys_words(self):
+        # 12-11: the summary says the day without its year ("Tue 14 Jul"); reading the date
+        # from its words never matched, and drafts silently lost the need date
+        draft = {"facts": [{"fact": "order_number", "value": "PO100", "citation": H}]}
+        with_fact = card([item(1, summary="An open purchase order needed by Tue 14 Jul has "
+                                          "no supplier confirmation")],
+                         late_drafts={PO: draft})["suggestions"][0]["draft"]
+        self.assertIn(say_date("2026-07-14"), with_fact["body"])
+        self.assertIn({"fact": "need_date", "value": "2026-07-14", "citation": H},
+                      [{k: f.get(k) for k in ("fact", "value", "citation")}
+                       for f in with_fact["facts"]])
+        # no due-date fact: the words state none, so no date is read (never guessed)
+        without = item(1, summary="An open purchase order needed by 2026-07-14 has no "
+                                  "supplier confirmation")
+        without["facts"].pop("due_date")
+        body = card([without], late_drafts={PO: draft})["suggestions"][0]["draft"]["body"]
+        self.assertNotIn(say_date("2026-07-14"), body)
+        self.assertIn("Our purchase order PO100 is open", body)
 
     def test_lines_naming_no_item_are_listed_by_quantity(self):
         draft = {"facts": [{"fact": "ordered_quantity", "value": "5", "unit": "KG",

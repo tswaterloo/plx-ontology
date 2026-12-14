@@ -154,9 +154,10 @@ describe("a tile shows its work", () => {
     fireEvent.click(screen.getByTestId("tile-how-calc-team_output"));
     const shown = await screen.findByTestId("insight-work-team_output");
     expect(shown).toHaveTextContent("Reads emails, staff");
-    expect(shown).toHaveTextContent("2 further filters are in the whole query (Show query)");
-    // the statement itself is in the same panel, for the builder
-    expect((await screen.findByTestId("glass-box-sql-team_output"))).toHaveTextContent("SELECT person, mail_sent FROM x");
+    expect(shown).toHaveTextContent("2 further filters are in the whole query");
+    // the statement itself is never shown (owner 12-09)
+    expect(screen.queryByTestId("glass-box-sql-team_output")).toBeNull();
+    expect(document.body).not.toHaveTextContent("SELECT person");
     fireEvent.click(screen.getByRole("button", { name: "NOT is_bulk" }));
     fireEvent.click(screen.getByRole("button", { name: "Take out" }));
     await waitFor(() => expect(screen.getByTestId("filtered-team_output")).toBeTruthy());
@@ -757,7 +758,7 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(tile.getAttribute("data-bento-size")).toBe("m");
   });
 
-  it("renders Executive KPI summary for KPI tiles and shows a builder the SQL inside How it's calculated", async () => {
+  it("renders Executive KPI summary for KPI tiles and shows no statement inside How it's calculated (owner 12-09)", async () => {
     const kpiTile = {
       ...base,
       id: "kpi_rev",
@@ -786,7 +787,8 @@ describe("Bento grid resize, KPI cards, SQL inspector, and Benchmarks tab", () =
     expect(screen.getByTestId("resize-handle-kpi_rev")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("tile-how-calc-kpi_rev"));
-    expect(screen.getByTestId("glass-box-sql-kpi_rev")).toHaveTextContent("SELECT month, revenue FROM monthly_rev");
+    expect(screen.queryByTestId("glass-box-sql-kpi_rev")).toBeNull();
+    expect(document.body).not.toHaveTextContent("SELECT month, revenue");
   });
 
   it("resizes tiles via the 1-click Layout popover and keeps corner drag free of conflicting click jumps", async () => {

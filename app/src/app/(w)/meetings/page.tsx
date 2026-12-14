@@ -1,9 +1,9 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { Suspense } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 import { Upcoming } from "@/components/meetings/upcoming";
 import { Toolbar } from "@/components/ui/toolbar";
 import { PageIntro } from "@/components/ui/page-intro";
@@ -11,10 +11,10 @@ import { cn } from "@/lib/cn";
 import { prefetchMeetingsTab } from "@/lib/api";
 import { hoverPrefetchProps } from "@/lib/prefetch";
 
-const loadWeeklyReview = () => import("@/components/meetings/weekly");
-const loadFollowUp = () => import("@/components/meetings/follow-up");
-const WeeklyReview = dynamic(() => loadWeeklyReview().then((m) => m.WeeklyReview));
-const MyActionItemsPanel = dynamic(() => loadFollowUp().then((m) => m.MyActionItemsPanel));
+const WeeklyReview = fastLazy(() => import("@/components/meetings/weekly").then((m) => m.WeeklyReview));
+const MyActionItemsPanel = fastLazy(() => import("@/components/meetings/follow-up").then((m) => m.MyActionItemsPanel));
+const loadWeeklyReview = () => WeeklyReview.preload();
+const loadFollowUp = () => MyActionItemsPanel.preload();
 
 const VIEWS = [
   { view: "upcoming", label: "Upcoming" },
@@ -41,6 +41,7 @@ function Meetings() {
           {VIEWS.map((v) => (
             <Link
               key={v.view}
+              prefetch={false}
               href={v.view === "upcoming" ? "/meetings" : `/meetings?view=${v.view}`}
               role="tab"
               aria-selected={view === v.view}

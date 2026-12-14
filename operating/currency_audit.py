@@ -974,10 +974,12 @@ def compute_currency_audit(
     since: str,
     until: str,
     as_of: Optional[str] = None,
+    exclude_pilot: bool = False,
 ) -> CurrencyAuditReport:
     """Compute monthly and YTD USD | CAD | Functional CAD totals from invoice-line rows.
 
-    Pilot rows (``pilot=True`` or ``invoice_pilot=True``) are strictly excluded. USD rows
+    Pilot rows (``pilot=True`` or ``invoice_pilot=True``) are counted like any other
+    (``exclude_pilot=False``, the named choice: True leaves them out). USD rows
     lacking a positive invoice exchange rate are never converted with a guessed rate and are
     counted in ``missing_rate_count`` and ``missing_rate_usd``.
     """
@@ -985,7 +987,7 @@ def compute_currency_audit(
     by_month: dict[str, dict[str, Any]] = _defaultdict(_new_audit_acc)
 
     for row in rows:
-        if row.get("pilot") is True or row.get("invoice_pilot") is True:
+        if exclude_pilot and (row.get("pilot") is True or row.get("invoice_pilot") is True):
             continue
         mkey = _audit_month_key(row.get("invoice_date"))
         if not mkey:

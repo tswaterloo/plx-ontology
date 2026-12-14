@@ -160,14 +160,26 @@ class LinkPartitionTests(unittest.TestCase):
                 "SELECT c.relname, c.relfilenode FROM pg_inherits i JOIN pg_class c ON "
                 "c.oid = i.inhrelid WHERE i.inhparent = 'ontology.link_rows'::regclass"))
 
+    def grants(self):
+        """The served table's grants (a role's privileges, the owner's own left out): the
+        migrations' default privileges give readers SELECT on every new ontology table."""
+        with self.conn() as c:
+            got = sorted(c.execute(
+                "SELECT a.grantee::regrole::text, a.privilege_type FROM pg_class t, "
+                "aclexplode(t.relacl) a WHERE t.oid = 'ontology.link_rows'::regclass "
+                "AND a.grantee <> t.relowner").fetchall())
+        self.assertTrue(got)   # the fixture holds at least the default reader grant
+        return got
+
     def convert(self, n, buckets=2, finish=True):
         """BIG (2n rows) alone, the three others in ``buckets`` shared partitions; the
         old table dropped (``finish``) unless the undo is under test."""
         self.load(_rows(n))
-        before, reads = self.snapshot(), self.reads()
+        before, reads, grants = self.snapshot(), self.reads(), self.grants()
         out = self.lp.convert(self.s, own_min=2 * n, buckets=buckets)
         self.assertEqual(self.snapshot(), before)
         self.assertEqual(self.reads(), reads)
+        self.assertEqual(self.grants(), grants)   # every reader keeps its grant
         if finish:
             self.lp.finish(self.s)
         return out

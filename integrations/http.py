@@ -5,15 +5,20 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import json
+import os
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
-from urllib.request import HTTPRedirectHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 
 class SourceUnavailable(RuntimeError):
     """Source cannot be read or did not return its documented contract."""
+
+
+class SourceResponseTooLarge(SourceUnavailable):
+    """A bounded GET exceeded its response limit."""
 
 
 class SourceHttpError(SourceUnavailable):
@@ -71,6 +76,10 @@ def _http_error(exc: HTTPError) -> SourceHttpError:
                            retry_after_seconds=delay, error_code=code)
 
 
+# the public-web proxy of ``get_web_bytes`` (``plx.read_web_link``), set by the host
+WEB_PROXY_ENV = "PLX_WEB_PROXY"
+
+
 class _NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise SourceUnavailable("read-only source redirected; refusing credential forwarding")
@@ -103,8 +112,14 @@ def get_web_bytes(
     if not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 60:
         raise ValueError("web timeout must be 0..60 seconds")
     request = Request(url, headers=dict(headers), method="GET")
+    # the egress proxy's web listener (deploy/egress/egress_proxy.py) when the host sets it:
+    # public pages leave through it, never through the services' allowlist-only proxy
+    web_proxy = os.environ.get(WEB_PROXY_ENV, "").strip()
+    handlers: list[Any] = [_HoldRedirect()]
+    if web_proxy:
+        handlers.append(ProxyHandler({"http": web_proxy, "https": web_proxy}))
     try:
-        with build_opener(_HoldRedirect()).open(request, timeout=timeout_seconds) as response:
+        with build_opener(*handlers).open(request, timeout=timeout_seconds) as response:
             status = int(getattr(response, "status", 200) or 200)
             ctype = str(response.headers.get("Content-Type") or "").split(";")[0].strip().lower()
             raw = read_bounded(response, max_bytes + 1, timeout_seconds)
@@ -133,15 +148,44 @@ def check_https_base(url: str) -> None:
         raise ValueError("source base URL must contain only an HTTPS origin")
 
 
-def get_json(url: str, headers: Mapping[str, str], *, max_bytes: int = 4_000_000,
-             timeout_seconds: float = 15) -> Any:
-    """Perform one GET, never follow a redirect, and omit credentials from errors."""
+def _source_get_request(url: str, headers: Mapping[str, str], max_bytes: int,
+                        timeout_seconds: float) -> "Request":
     check_https_origin(url)
     if not isinstance(max_bytes, int) or not 1 <= max_bytes <= 28_000_000:
         raise ValueError("source response bound must be 1..28 MB")
     if not isinstance(timeout_seconds, (int, float)) or not 0 < timeout_seconds <= 60:
         raise ValueError("source timeout must be 0..60 seconds")
-    request = Request(url, headers=dict(headers), method="GET")
+    return Request(url, headers=dict(headers), method="GET")
+
+
+def get_https_bytes(url: str, headers: Mapping[str, str], *, max_bytes: int = 4_000_000,
+                    timeout_seconds: float = 15,
+                    opener: Callable[[Request, float], bytes] | None = None) -> bytes:
+    """One bounded HTTPS GET requiring 200. Keep status and transport failures distinct.
+
+    The caller validates the credential destination. A test opener supplies the
+    bytes of a successful response or raises the corresponding transport error.
+    """
+    request = _source_get_request(url, headers, max_bytes, timeout_seconds)
+    if opener is not None:
+        raw = opener(request, timeout_seconds)
+    else:
+        with build_opener(_HoldRedirect()).open(request, timeout=timeout_seconds) as response:
+            status = getattr(response, "status", None)
+            if type(status) is not int or not 100 <= status <= 599:
+                raise SourceUnavailable("missing or invalid HTTP status")
+            if status != 200:
+                raise SourceHttpError("unexpected source GET status", status=status)
+            raw = read_bounded(response, max_bytes + 1, timeout_seconds)
+    if len(raw) > max_bytes:
+        raise SourceResponseTooLarge("source response exceeds configured bound")
+    return raw
+
+
+def get_json(url: str, headers: Mapping[str, str], *, max_bytes: int = 4_000_000,
+             timeout_seconds: float = 15) -> Any:
+    """Perform one GET, never follow a redirect, and omit credentials from errors."""
+    request = _source_get_request(url, headers, max_bytes, timeout_seconds)
     try:
         with build_opener(_NoRedirect()).open(request, timeout=timeout_seconds) as response:
             raw = read_bounded(response, max_bytes + 1, timeout_seconds)

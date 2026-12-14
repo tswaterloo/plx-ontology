@@ -536,6 +536,39 @@ def _fake_text(content, record, *, max_chars=None, defer_ocr=False):
     return "extracted_ocr", "the scanned pages read"
 
 
+class OcrRefillBudgetTests(ThroughputCase):
+    def test_expired_or_draining_skips_even_forced_refill(self):
+        capture = self.capture(budget_seconds=10, monotonic=lambda: 0)
+        queue = capture_mail._OcrQueue(self.store, 1, capture._budget_spent)
+        self.addCleanup(queue.close)
+        with mock.patch.object(self.store, "text_unread_page") as page:
+            with mock.patch.object(capture_mail.drain, "requested", return_value=True):
+                self.assertEqual(queue.refill(force=True), 0)
+            with mock.patch.object(capture, "_monotonic", return_value=10):
+                self.assertEqual(queue.refill(), 0)
+                self.assertEqual(queue.refill(force=True), 0)
+            page.assert_not_called()
+            self.assertFalse(queue.busy())
+            self.assertEqual(queue.counts["queued"], 0)
+
+    def test_in_budget_refill_resumes_at_cursor_after_skipped_page(self):
+        spent = mock.Mock(return_value=False)
+        queue = capture_mail._OcrQueue(self.store, 1, spent)
+        self.addCleanup(queue.close)
+        cursor = (42, "scan")
+        with mock.patch.object(self.store, "text_unread_page",
+                               side_effect=[([], cursor), ([], None)]) as page:
+            queue.refill(force=True)
+            spent.return_value = True
+            queue.refill(force=True)
+            self.assertEqual(page.call_count, 1)
+            spent.return_value = False
+            queue.refill(force=True)
+            page.assert_called_with(None, None, capture_mail.OCR_BACKLOG_PER_RUN, cursor)
+            queue.refill(force=True)
+            self.assertEqual(page.call_count, 2)
+
+
 class OcrBesideTheCaptureTests(ThroughputCase):
     def setUp(self) -> None:
         super().setUp()

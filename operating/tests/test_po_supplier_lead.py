@@ -1,16 +1,13 @@
-"""Open purchase orders no record dates, expected from the supplier's lead time.
+"""No date is ever worked out for a purchase order (12-08 owner: "strip, don't add"): a date
+a system stated (a record's requested-by or line date, the supplier's confirmed date) dates an
+order, and nothing else. Until 12-08 the reader dated an order no record dated by its order day
+plus a lead time (the order's own, or the supplier item's ``lead_time_days``): 39 of 44
+non-pilot "late" POs were late only against such an invented date, written in requested_date.
 
-Served 12-06: 123 of 142 open POs had no requested-by date, supplier date or usable order
-lead time in any system, while the supplier's item record (``SupplierItem.lead_time_days``:
-the Portal's supplier product, FileMaker's raw material / packaging supplier rows) states a
-lead time for the items on 76 of them. The one purchase-order reader (``po_status``) then
-dates such an order by each open line's order day plus the lead time of the supplier item
-both the line's item and the order's supplier name, as a stated lower-trust basis
-(``supplier_lead_time``), used only when nothing else dates the order.
-
-Checked at the boundary: the ``purchase_orders`` and ``purchase_order_lines`` views (basis,
-date, verdict, days late; a restricted reader; 1/10/60 orders), ``plx.process``'s lateness
-entry (the per-reader source), and that every place saying a basis in words knows each one.
+Checked at the boundary: the ``purchase_orders`` and ``purchase_order_lines`` views (an order
+only a lead time could date is undated, its lines carry no expected date; a stated date still
+governs; 1/10/60 orders each once), ``plx.process``'s lateness entry (per reader), and that
+every place saying a basis in words knows exactly the stated bases.
 """
 from __future__ import annotations
 
@@ -170,72 +167,30 @@ class SupplierLeadViews(unittest.TestCase):
                          json.dumps(out)[:1500])
         return out
 
-    def test_an_order_nothing_dates_is_expected_by_the_suppliers_lead_time(self):
+    def test_an_order_only_a_lead_time_could_date_is_undated(self):
         rows = self.orders()
-        late = rows["PO-SL"]
-        self.assertEqual((late["status"], late["verdict"], str(late["requested_date"]),
-                          late["date_basis"], late["days_late"]),
-                         ("open", "late", "2026-11-11", "supplier_lead_time", 6))
-        soon = rows["PO-SLF"]
-        self.assertEqual((soon["verdict"], str(soon["requested_date"]), soon["date_basis"],
-                          soon["days_late"]),
-                         ("neither", "2026-11-25", "supplier_lead_time", None))
-        # a received line says nothing; the open one (P1, 10 days) dates the order
-        mig = rows["PO-MIG"]
-        self.assertEqual((str(mig["requested_date"]), mig["date_basis"], mig["days_late"]),
-                         ("2026-10-11", "supplier_lead_time", 37))
-        rcv = rows["PO-RCV"]
-        self.assertEqual((str(rcv["requested_date"]), rcv["date_basis"], rcv["days_late"]),
-                         ("2026-11-12", "supplier_lead_time", 5))
+        for number in ("PO-SL", "PO-SLF", "PO-MIG", "PO-RCV", "PO-FIN", "PO-OTH", "PO-AMB",
+                       "PO-PART"):
+            with self.subTest(number=number):
+                row = rows[number]
+                self.assertEqual((row["status"], row["verdict"], row["verdict_reason"],
+                                  row["requested_date"], row["date_basis"], row["days_late"]),
+                                 ("open", "unknown", "no_requested_date", None, None, None))
+        cols = {c.name for c in bv.VIEWS["purchase_orders"].cols}
+        self.assertFalse({"estimated_date", "estimate_basis"} & cols)
 
-    def test_a_stated_date_wins_and_nothing_is_guessed(self):
+    def test_a_stated_date_still_governs(self):
         rows = self.orders()
         self.assertEqual((rows["PO-REQ"]["date_basis"], str(rows["PO-REQ"]["requested_date"])),
                          ("header_requested_date", "2026-12-01"))
-        for number in ("PO-OTH", "PO-AMB", "PO-PART"):
-            with self.subTest(number=number):
-                row = rows[number]
-                self.assertEqual((row["verdict"], row["verdict_reason"], row["requested_date"],
-                                  row["date_basis"]),
-                                 ("unknown", "no_requested_date", None, None))
 
-    def test_each_line_says_its_expected_date_and_basis(self):
-        got = {(r["po_number"], r["item_code"]): (
-            str(r["expected_date"]) if r["expected_date"] else None, r["expected_basis"])
-            for r in self.sql("SELECT po_number, item_code, expected_date, expected_basis "
-                              "FROM biz.purchase_order_lines WHERE po_number NOT LIKE 'PO-B%'")}
-        self.assertEqual(got[("PO-SL", "IT-0")], ("2026-11-11", "supplier_lead_time"))
-        self.assertEqual(got[("PO-REQ", "IT-0")], (None, None))     # the header governs
-        self.assertEqual(got[("PO-AMB", "IT-0")], (None, None))
-        # the order is undated, its P1 line still says when the supplier's lead time puts it
-        self.assertEqual(got[("PO-PART", "IT-0")], ("2026-11-20", "supplier_lead_time"))
-        self.assertEqual(got[("PO-PART", "IT-1")], (None, None))
-        self.assertEqual(got[("PO-RCV", "IT-0")], (None, None))     # received in full
-        self.assertEqual(got[("PO-RCV", "IT-1")], ("2026-11-12", "supplier_lead_time"))
-        self.assertEqual(got[("PO-MIG", "IT-0")], ("2026-10-11", "supplier_lead_time"))
+    def test_no_line_gets_an_expected_date_from_a_lead_time(self):
+        rows = self.sql("SELECT po_number, item_code, expected_date, expected_basis "
+                        "FROM biz.purchase_order_lines")
+        self.assertTrue(rows)
+        self.assertEqual([r for r in rows if r["expected_date"] or r["expected_basis"]], [])
 
-    def test_the_cited_supplier_item_is_read_and_a_reader_without_it_sees_nothing_of_it(self):
-        lineage = {r["po_number"]: r["read_ids"] for r in self.sql(
-            "SELECT t.po_number, l.read_ids FROM biz.purchase_orders t JOIN biz.lineage l ON "
-            "l.view = 'purchase_orders' AND l.handle = t.handle "
-            "WHERE t.po_number IN ('PO-SL', 'PO-FIN')")}
-        self.assertIn("SupplierItem:portal.app_supplier_product:si-1", lineage["PO-SL"])
-        self.assertIn("SupplierItem:portal.app_supplier_product:si-4", lineage["PO-FIN"])
-        self.assertEqual(self.orders()["PO-FIN"]["date_basis"], "supplier_lead_time")
-        cols = ["po_number", "requested_date", "date_basis", "days_late"]
-        for view in ("purchase_orders", "purchase_order_lines"):
-            with self.subTest(view=view):
-                select = cols if view == "purchase_orders" else [
-                    "po_number", "expected_date", "expected_basis"]
-                ask = {"view": view, "select": select, "limit": 200, "where": [
-                    {"field": "po_number", "op": "in", "value": ["PO-SL", "PO-FIN"]}]}
-                full, ops = self.call(ask, FULL), self.call(ask, OPS)
-                self.assertIn("PO-FIN", json.dumps(full))
-                self.assertIn("PO-SL", json.dumps(ops))
-                self.assertNotIn("PO-FIN", json.dumps(ops))
-                self.assertNotIn("si-4", json.dumps(ops))
-
-    def test_every_order_once_and_dated_whatever_the_count(self):
+    def test_every_order_once_and_none_dated_whatever_the_count(self):
         rows = self.sql("SELECT po_number, requested_date, date_basis FROM biz.purchase_orders "
                         "WHERE po_number LIKE 'PO-B%'")
         for n in (1, 10, 60):
@@ -243,11 +198,8 @@ class SupplierLeadViews(unittest.TestCase):
                 mine = [r for r in rows if r["po_number"].startswith(f"PO-B{n}-")]
                 self.assertEqual(len(mine), n)
                 self.assertEqual(len({r["po_number"] for r in mine}), n)
-                self.assertTrue(all(r["date_basis"] == "supplier_lead_time" for r in mine))
-                self.assertEqual(
-                    sorted(str(r["requested_date"]) for r in mine),
-                    sorted((dt.date(2026, 9, 21) + dt.timedelta(days=i)).isoformat()
-                           for i in range(n)))
+                self.assertTrue(all(r["requested_date"] is None and r["date_basis"] is None
+                                    for r in mine))
 
 
 class OneBasisList(unittest.TestCase):
@@ -258,8 +210,12 @@ class OneBasisList(unittest.TestCase):
                                process_lateness)
         from operator_api import models
         bases = set(po_status.BASES)
+        from operator_api import trail
+        # old stored trails keep their lead-time bases, shown and labelled (never made now)
         self.assertEqual(set(typing.get_args(models.DueDate.model_fields["basis"].annotation)),
-                         bases)
+                         bases | set(trail.OLD_LEAD_BASES))
+        self.assertIn("note", models.DueDate.model_fields)
+        self.assertEqual(trail.OLD_METHOD, "worked out from lead time (old method)")
         self.assertEqual(set(process_lateness.GOVERNING), bases)
         self.assertEqual(set(evidence_trail.DUE_BASIS.values()), bases)
         for words in (proactive_suggestions._BASIS_SAID, proactive_suggestions._DUE_SAID,
@@ -272,7 +228,7 @@ class OneBasisList(unittest.TestCase):
 
         def walk(node):
             if isinstance(node, dict):
-                if node.get("enum") and "lead_time" in node["enum"]:
+                if node.get("enum") and {"expected", "vendor_promise"} <= set(node["enum"]):
                     enums.append(set(node["enum"]))
                 for value in node.values():
                     walk(value)
@@ -320,48 +276,26 @@ class ProcessReaderSupplierLead(tp.Mixin, unittest.TestCase):
                              {"from": root, "process": "po_delivery_window"}, actor).result
         return result.get("lateness") or []
 
-    def test_late_by_the_suppliers_lead_time_and_said_so(self):
-        (late,) = self.lateness(*self.store(), tp.STAFF)
-        self.assertEqual((late["late"], late["governing"], late["governing_date"],
-                          late["days_late"]), (True, "supplier_lead_time", "2099-01-15", 17))
-
-    def test_a_reader_who_cannot_read_the_supplier_item_gets_no_date_from_it(self):
-        store, po = self.store(item_markings='["finance"]')
-        (late,) = self.lateness(store, po, tp.STAFF)
-        self.assertEqual(late["governing"], "supplier_lead_time")
-        for entry in self.lateness(store, po, tp.SALES):
-            self.assertNotEqual(entry.get("governing"), "supplier_lead_time", entry)
-            self.assertNotIn("2099-01-15", json.dumps(entry))
-
-    def test_the_orders_own_lead_time_comes_first(self):
-        """Until 12-06 this reader read no order day or lead time at all (the store's rows
-        are no ``Mapping``): an order dated by its own lead time in the views stayed
-        undated here."""
-        store, po = self.store()
-        store.val(po, "lead_time_days", "decimal", "4")
-        (late,) = self.lateness(store, po, tp.STAFF)
-        self.assertEqual((late["governing"], late["governing_date"], late["days_late"]),
-                         ("lead_time", "2099-01-09", 23))
-
-    def test_no_positive_lead_time_dates_nothing(self):
-        for lead in ("0", "-3", "2.5"):
-            with self.subTest(lead=lead):
-                for entry in self.lateness(*self.store(lead=lead), tp.STAFF):
-                    self.assertNotEqual(entry.get("governing"), "supplier_lead_time")
+    def test_no_lead_time_dates_an_order_for_any_reader(self):
+        """Neither the supplier item's lead time nor the order's own dates it, for a reader
+        who may read them all or not: the entry is undated, never 'late by a lead time'."""
+        for markings in ("[]", '["finance"]'):
+            store, po = self.store(item_markings=markings)
+            store.val(po, "lead_time_days", "decimal", "4")
+            for actor in (tp.STAFF, tp.SALES):
+                for entry in self.lateness(store, po, actor):
+                    with self.subTest(markings=markings, actor=actor):
+                        self.assertNotIn(entry.get("governing"),
+                                         ("lead_time", "supplier_lead_time"))
+                        self.assertNotIn("2099-01-15", json.dumps(entry))
+                        self.assertNotIn("2099-01-09", json.dumps(entry))
 
 
 if __name__ == "__main__":
     unittest.main()
 
 
-class LateReasonSaysEstimate(unittest.TestCase):
-    def test_lead_time_estimate_is_said_as_an_estimate(self):
-        from operator_api.late_po_rows import late_reason
-        for basis in ("supplier_lead_time", "lead_time"):
-            text = late_reason({"date_basis": basis}, "2026-11-02", None)
-            self.assertIn("estimate", text)
-            self.assertNotIn("Needed by", text)
-
-    def test_requested_date_still_reads_needed_by(self):
+class LateReasonSaysTheStatedDate(unittest.TestCase):
+    def test_requested_date_reads_needed_by(self):
         from operator_api.late_po_rows import late_reason
         self.assertIn("Needed by", late_reason({"date_basis": "requested"}, "2026-11-02", None))

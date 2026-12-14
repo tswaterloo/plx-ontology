@@ -76,20 +76,21 @@ class Apply(unittest.TestCase):
              "evidence": ["e9"]},                      # no such evidence
             {"note": None, "action": "add", "text": "Ana sends mail.", "evidence": []},
             {"note": None, "action": "add", "text": "Ana writes excluded.person@plx.example",
-             "evidence": ["e1"]},                      # names an excluded person
+             "evidence": ["e1"]},                      # names an excluded person: kept
             {"note": None, "action": "add", "text": "Mail.", "evidence": ["e3"]},
             {"note": "nb-000000000000", "action": "update", "text": "x", "evidence": ["e1"]},
             "not an object"],
             "questions": [{"question": "Which of my purchase orders are late?", "why": "x",
                            "notes": ["new:0"]},
                           {"question": "What is unrelated?", "notes": []}]}, ev)
-        self.assertEqual(got["added"], 3)
-        self.assertEqual(len(got["refused"]), 6, got["refused"])
+        self.assertEqual(got["added"], 4)
+        self.assertEqual(len(got["refused"]), 5, got["refused"])
         self.assertTrue(any("unknown evidence e9" in r for r in got["refused"]))
         self.assertTrue(any("no evidence cited" in r for r in got["refused"]))
         notes = {n["text"]: n for n in self.store.about(ANA)}
         self.assertEqual(set(notes), {"Ana raises the purchase orders.",
-                                      "Suppliers chase Ana for payments.", "Mail."})
+                                      "Suppliers chase Ana for payments.", "Mail.",
+                                      "Ana writes excluded.person@plx.example"})
         first = notes["Ana raises the purchase orders."]
         self.assertEqual((first["source"], first["status"], first["about"]),
                          ("activity", "candidate", ANA))

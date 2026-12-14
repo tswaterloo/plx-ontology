@@ -337,6 +337,33 @@ class FixtureBackend(unittest.TestCase):
             for oid in both:
                 self.assertNotIn(oid, hidden.text)
 
+    def test_the_first_core_read_of_a_number_several_records_hold_is_the_choice(self):
+        """Reproduced (12-10): the app's first read (``?quick=1&core=1``) of a code several
+        customers hold (a Portal, a Sage and two BC cards of LIFE09) answered not found
+        while the page's own read lists them; the core read lists them too, for its
+        reader only."""
+        ops = self.ops.client
+        first = ops.get(f"/api/object/PurchaseOrder/{case_fixtures.PO_NUMBER}")
+        second = ops.get("/api/object/PurchaseOrder/PO5448")
+        both = frozenset({first.json()["object_id"], second.json()["object_id"]})
+        shared = "PO7770002"
+        real = objects.HostAccess.identifier_records
+
+        def two(access, code, object_type):
+            return both if code.upper() == shared else real(access, code, object_type)
+        with mock.patch.object(objects.HostAccess, "identifier_records", two):
+            core = ops.get(f"/api/object/PurchaseOrder/{shared}",
+                           params={"quick": 1, "core": 1})
+            self.assertEqual(core.status_code, 200, core.text)
+            body = m.ObjectPage.model_validate(core.json())
+            self.assertEqual((body.status.state, body.complete), ("choose", True))
+            self.assertEqual({c.object_id for c in body.choices}, set(both))
+            hidden = self.outsider.client.get(f"/api/object/PurchaseOrder/{shared}",
+                                              params={"quick": 1, "core": 1})
+            self.assertEqual(hidden.status_code, 404, hidden.text)
+            for oid in both:
+                self.assertNotIn(oid, hidden.text)
+
     def test_a_source_lists_the_records_citing_it_for_its_reader_only(self):
         ops = self.ops.client
         po = ops.get(f"/api/object/PurchaseOrder/{case_fixtures.PO_NUMBER}").json()
@@ -549,7 +576,7 @@ class FixtureBackend(unittest.TestCase):
         from types import SimpleNamespace
         from unittest import mock
 
-        def stub_ask(backend, reader, request, conversation, ms, files=None):
+        def stub_ask(backend, reader, request, conversation, ms, files=None, **_):
             return m.AnswerPayload(
                 answer_id="d" * 24, question=request.question, outcome="answered",
                 direct_answer="Yes.", hidden=m.Hidden(count=0), freshness=m.Freshness(),
@@ -599,7 +626,7 @@ class FixtureBackend(unittest.TestCase):
         from types import SimpleNamespace
         from unittest import mock
 
-        def held_ask(backend, reader, request, conversation, ms, files=None):
+        def held_ask(backend, reader, request, conversation, ms, files=None, **_):
             HELD.set()          # an Ask is now running in the pool...
             HOLD.wait(60)       # ...until the test lets it finish
             return m.AnswerPayload(
@@ -722,19 +749,18 @@ class FixtureBackend(unittest.TestCase):
             self.assertEqual((got["total"], got["records"]), (0, []))
         self.assertEqual(self.ops.client.get("/api/briefing/unjudged", params={
             "check": "no_such_check"}).status_code, 404)
-        # the late count is Home's
+        # the one late count is the model's pinned answer on Home (not asked here: none); the
+        # briefing states no late count of its own (12-09)
         home = self.ops.client.get("/api/home").json()
-        self.assertEqual(ops["late_total"], home["needs_attention"]["late_total"])
-        # a late purchase order names its supplier as Home's late list names it; nothing
-        # else is given one
-        listed = {p["object_id"]: p.get("supplier") for p in home["needs_attention"]["late_pos"]}
+        self.assertIsNone(ops.get("late_total"))
+        self.assertIsNone(home["needs_attention"]["late_total"])
+        # a late purchase order names its supplier; nothing else is given one (Home's late
+        # list, the model's answer, is not asked here, so there is nothing to compare with)
         for item in ops["items"]:
             if item["object_type"] != "PurchaseOrder":
                 self.assertIsNone(item.get("counterpart"))
-            elif item["object_id"] in listed and listed[item["object_id"]]:
-                self.assertEqual(item["counterpart"], listed[item["object_id"]])
         self.assertTrue(any(i.get("counterpart") for i in ops["items"]
-                            if i["object_id"] in listed), ops["items"])
+                            if i["object_type"] == "PurchaseOrder"), ops["items"])
         self.assertTrue(all(c["words"] for c in ops["checks"]))
         # seen: the next read says when, and nothing first seen before it is new
         seen = self.ops.client.post("/api/briefing/seen", headers={
@@ -803,31 +829,16 @@ class FixtureBackend(unittest.TestCase):
             self.assertEqual((got["status"], got["total"], got["items"]),
                              ("unavailable", 0, []))
 
-    def test_show_all_pages_every_late_order_and_never_another_readers(self):
-        home = self.ops.client.get("/api/home").json()
-        total = home["needs_attention"]["late_total"]
-        seen, offset = [], 0
-        while True:
-            page = self.ops.client.get("/api/late", params={"offset": offset,
-                                                             "limit": 2}).json()
+    def test_the_late_list_is_the_models_answer_never_a_formula_read_unasked(self):
+        """Owner 12-09: Home's late purchase orders are the model's answer when the person asks
+        (``panel_answers``; paging, order and reasons in test_panel_answers). Unasked, nothing is
+        listed and it says so, for every reader; no fixed late list stands in for it."""
+        for who in (self.ops, self.outsider):
+            page = who.client.get("/api/late", params={"offset": 0, "limit": 2}).json()
             m.LateList.model_validate(page)
-            self.assertEqual(page["total"], total)
-            seen += [p["object_id"] for p in page["items"]]
-            offset += len(page["items"])
-            if not page["more"] or not page["items"]:
-                break
-        self.assertEqual(len(seen), total)
-        self.assertEqual(len(set(seen)), total)   # one line per order, none twice
-        # the list states the same data cut-off as Home
-        self.assertIsNotNone(home["freshness"]["as_of"])
-        self.assertEqual(page["as_of"], home["freshness"]["as_of"])
-        self.assertEqual(seen[:len(home["needs_attention"]["late_pos"])],
-                         [p["object_id"] for p in home["needs_attention"]["late_pos"]])
-        # read (and kept) for ops first: the outsider still sees none of it
-        out = self.outsider.client.get("/api/late").json()
-        self.assertEqual((out["total"], out["items"]), (0, []))
-        out_home = self.outsider.client.get("/api/home").json()["needs_attention"]
-        self.assertEqual(out_home["late_pos"], [])
+            self.assertEqual((page["total"], page["items"]), (0, []))
+            self.assertIn(page["answer"]["status"], ("not_asked", "failed"))
+            self.assertTrue(page["answer"]["note"])
 
     def test_card_labels_read_in_one_batch_say_what_each_record_alone_says(self):
         """Speed 11-12: Home, the late list and the briefing labelled each record with one
@@ -840,18 +851,19 @@ class FixtureBackend(unittest.TestCase):
         backend = self.ops.app.state.backend
         page = self.ops.client.get(f"/api/object/PurchaseOrder/{case_fixtures.PO_NUMBER}")
         records = sorted(shown_objects(m.ObjectPage.model_validate(page.json())))
-        records += [p["object_id"] for p in self.ops.client.get(
-            "/api/late", params={"offset": 0, "limit": 100}).json()["items"]]
-        records = sorted(set(records))
-        self.assertGreater(len(records), 2)
 
+        # each reader as a kept screen reads them (``_serving``): the briefing reads through it
+        # (Home's late list is the model's panel since 12-09 and reaches no kept screen)
         readers = {}
         for who, served in (("ops", self.ops), ("outsider", self.outsider)):
             serving = served.app.state.backend._serving
             with mock.patch.object(served.app.state.backend, "_serving",
                                    lambda w, *a, **k: readers.setdefault(who, w) and
                                    serving(w, *a, **k)):
-                served.client.get("/api/late")
+                served.client.get("/api/briefing")
+        self.assertEqual(set(readers), {"ops", "outsider"})
+        records = sorted(set(records))
+        self.assertGreater(len(records), 2)
 
         def alone(view, oid, supplier):
             try:
@@ -957,6 +969,47 @@ UNITS = {"api://public.app_purchase_order/x@g-1": "api:public.app_purchase_order
          "graph-mail://b/SECRET-2@g-1": f"mail:{OID_OK}",
          "graph-mail://c/SECRET-3@g-1": f"mail:{OID_EXCLUDED}",
          "sharepoint://d/SECRET-4": None}
+
+
+class IdentifierRecords(unittest.TestCase):
+    """A bare code names the records of the asked type from the identifier table, however
+    many records of other types carry the same code (an active customer's code is on
+    hundreds of its invoices and receivables: LIFE09, 574 rows, 4 customers, answered not
+    found on 12-10 because the 50-row bound counted every type)."""
+
+    def access(self, rows):
+        import sqlite3
+        conn = sqlite3.connect(":memory:", check_same_thread=False)
+        conn.execute("CREATE TABLE identifiers (normalized TEXT, object_id TEXT, "
+                     "markings TEXT, superseded_at TEXT)")
+        conn.executemany("INSERT INTO identifiers VALUES (?,?,?,?)", rows)
+        store = SimpleNamespace(conn=conn, lock=threading.Lock(),
+                                format_problem=lambda: None)
+        host = SimpleNamespace(per_call=contextlib.nullcontext,
+                               tools=SimpleNamespace(store=store))
+        visible = []
+        return SimpleNamespace(host=host, visible_objects=lambda ids: visible.append(
+            set(ids)) or frozenset(i for i in ids if "hidden" not in i)), visible
+
+    def test_the_asked_type_is_found_past_other_types_rows(self):
+        customers = ['Customer:bc.customers:{"id":"a"}', 'Customer:bc.customers:{"id":"b"}',
+                     'Customer:portal.sage_ar_customer:{"idcust":"LIFE09%20"}']
+        rows = [("LIFE09", f'SalesInvoice:sage.inv:{{"n":{n}}}', "[]", None)
+                for n in range(600)]
+        rows += [("LIFE09", c, "[]", None) for c in customers for _ in range(2)]
+        rows += [("LIFE09", 'Customer:bc.customers:{"id":"old"}', "[]", "2026-01-01"),
+                 ("LIFE09", 'Customer:bc.customers:{"id":"hidden"}', "[]", None)]
+        access, visible = self.access(rows)
+        got = objects.HostAccess.identifier_records(access, "life09", "Customer")
+        self.assertEqual(got, frozenset(customers))   # current, readable, of the type only
+        self.assertEqual(visible, [set(customers) | {'Customer:bc.customers:{"id":"hidden"}'}])
+        self.assertEqual(objects.HostAccess.identifier_records(access, "LIFE09", "Supplier"),
+                         None)   # none of the type: the full find decides
+
+    def test_a_marked_identifier_of_the_type_is_left_to_the_full_find(self):
+        access, _ = self.access([("C1", 'Customer:x:{"id":1}', '["finance"]', None),
+                                 ("C1", 'Customer:x:{"id":2}', "[]", None)])
+        self.assertIsNone(objects.HostAccess.identifier_records(access, "C1", "Customer"))
 
 
 class Mapping(unittest.TestCase):
@@ -1098,9 +1151,11 @@ class Mapping(unittest.TestCase):
         client = Client(create_app(backend, DevAuth(fixture_identity("plx", ["staff:x"])),
                                    secure_cookie=False))
         client.post("/api/auth/dev-login", json={})
-        last = events(client.post("/api/ask", json={"question": "late?"}).text)[-1]
-        self.assertEqual(last, ("error", {"code": "ask_not_served",
-                                          "message": "Ask isn't switched on on this server."}))
+        name, last = events(client.post("/api/ask", json={"question": "late?"}).text)[-1]
+        self.assertEqual((name, last["code"], last["message"], last["reason"]),
+                         ("error", "ask_not_served", "Ask isn't switched on on this server.",
+                          "failed"))
+        self.assertRegex(last["run_id"], r"^[0-9a-f]{24}$")
 
     def test_dev_identity_refusals(self):
         parser = argparse.ArgumentParser()
@@ -1504,180 +1559,6 @@ class HomeFreshnessTest(unittest.TestCase):
                          frozenset())
 
 
-class LateListCountTest(unittest.TestCase):
-    """Home and the late-list answer read one list with one limit and state one count
-    (demo rehearsal 2026-10-31: the answer said 12 "on your home page" while Home showed
-    10). Past the limit the answer says how many more there are; nothing is doubled."""
-
-    def test_home_and_the_answer_list_the_same_orders_and_count(self):
-        from types import SimpleNamespace
-        for total in (1, 10, 15, 60):
-            with self.subTest(total=total):
-                gaps = [{"object_id": f"PurchaseOrder:bc.purchase_orders:{i}",
-                         "object_type": "PurchaseOrder", "days_late": 200 - i,
-                         "summary": "An open purchase order is past its need date",
-                         "citations": []} for i in range(total)]
-                gaps += [dict(gaps[0])]   # an order read twice is counted once
-                inbox = {"status": "read", "run_at": "2026-10-31T01:26:26Z", "gaps": gaps}
-                labels = {g["object_id"]: str(106000 + n) for n, g in enumerate(gaps[:-1])}
-                home, _ = be.attention_items(inbox, labels, suppliers={
-                    gaps[0]["object_id"]: "DSM"})
-                fake = SimpleNamespace(freshness=lambda _base: m.Freshness())
-                answer = be.late_answer(fake, None, m.AskRequest(question="late pos?"),
-                                        inbox, home, "c1", lambda: 0)
-                shown = min(total, be.LATE_LIST_LIMIT)
-                self.assertEqual(len({p.object_id for p in home}), shown)
-                self.assertEqual(len(home), shown)
-                self.assertEqual([s.object_id for s in answer.subjects], [
-                    p.object_id for p in home][:be.MAX_FACTS])
-                self.assertTrue(answer.direct_answer.startswith(
-                    f"{total} purchase order"), answer.direct_answer)
-                self.assertIn("106000 from DSM (200 days)", answer.direct_answer)
-                if total <= be.LATE_LIST_LIMIT:
-                    self.assertIn("All of them are listed below", answer.direct_answer)
-                    self.assertIsNone(answer.list_total)
-                else:
-                    # "The first 12 are listed below": the rest are a "show all" away (GET /api/late)
-                    self.assertIn(f"The first {shown} are listed below", answer.direct_answer)
-                    self.assertEqual(answer.list_total, total)
-
-    def test_no_late_order_is_said_only_when_the_late_rule_ran_over_the_data_served(self):
-        """Live repro (gen 7, 2026-11-02): the inbox's late-PO findings were of the previous
-        generation (held back, ``refreshing``) and the answer said "No purchase order you
-        can see is late", against 23 late in the data. Behind or not run, the rule's list is
-        unknown and the answer says so; run over this data, none late is said."""
-        from types import SimpleNamespace
-        fake = SimpleNamespace(freshness=lambda _base: m.Freshness())
-        base = {"status": "read", "run_at": "2026-11-01T08:14:36Z", "gaps": []}
-        for inbox, said in (
-                ({**base, "refreshing": ["late_or_unconfirmed_po"],
-                  "checked_on": "2026-11-01T08:14:36Z"},
-                 "The late-order check is being re-run on the newest data (last checked "
-                 "2026-11-01), so I can't list late purchase orders yet."),
-                ({**base, "not_run": {"late_or_unconfirmed_po": "blocked"}},
-                 "The late-order check did not run on the newest data, so I can't list "
-                 "late purchase orders yet."),
-                ({**base, "refreshing": ["late_order"]},
-                 "No purchase order you can see is late as of 2026-11-01."),
-                (base, "No purchase order you can see is late as of 2026-11-01.")):
-            answer = be.late_answer(fake, None, m.AskRequest(question="late pos?"), inbox, [],
-                                    "c1", lambda: 0)
-            self.assertEqual(answer.direct_answer, said)
-            self.assertEqual(answer.outcome, "answered" if said.startswith("No ")
-                             else "not_found")
-
-    def test_the_true_total_past_the_inbox_page(self):
-        # The count stopped at the inbox's first page (100)
-        import contextlib
-        from types import SimpleNamespace
-        gaps = [{"object_id": f"PurchaseOrder:bc.purchase_orders:{i}",
-                 "object_type": "PurchaseOrder", "days_late": 500 - i,
-                 "summary": "late", "citations": []} for i in range(150)]
-
-        class View:
-            def gap_inbox(self, *, limit=None):
-                shown = gaps[:limit or 100]
-                return {"status": "read", "gaps": shown, "more": len(shown) < len(gaps)}
-
-            def _request(self):
-                return contextlib.nullcontext()
-
-            def _call(self, tool, arguments):
-                return {"object": {"display": "PO"}, "values": []} \
-                    if tool == "plx.object" else {"objects": []}
-
-        inbox, labels, suppliers = be.WorkspaceBackend._attention(View())
-        self.assertEqual(inbox["late_total"], 150)
-        home, _ = be.attention_items(inbox, labels, suppliers=suppliers)
-        fake = SimpleNamespace(freshness=lambda _base: m.Freshness())
-        answer = be.late_answer(fake, None, m.AskRequest(question="late pos?"), inbox, home,
-                                "c1", lambda: 0)
-        self.assertTrue(answer.direct_answer.startswith("150 purchase orders"))
-        self.assertIn("The first 12 are listed below", answer.direct_answer)
-        self.assertEqual(answer.list_total, 150)
-
-
-class LateWhileTheCheckReruns(unittest.TestCase):
-    """Live (2026-11-11): "is anything late" answered "the late-order check is being
-    re-run ... can't be listed yet" while the Late page listed the late orders. A check
-    that is re-running or did not run on the newest data answers from its last completed
-    result (the Late page's read, each order's sources decided for the reader now) with an
-    "as of" line; with none either, the Ask goes on to a live read (the agent path)."""
-
-    PO, HIDDEN = "PurchaseOrder:bc.purchase_orders:p1", "PurchaseOrder:bc.purchase_orders:p2"
-
-    def backend(self, held_gaps, *, refused=()):
-        import contextlib
-        from types import MethodType, SimpleNamespace
-        refreshing = {"status": "read", "run_at": "2026-11-11T08:00:00Z", "gaps": [],
-                      "refreshing": ["late_or_unconfirmed_po"],
-                      "checked_on": "2026-11-10T08:00:00Z"}
-
-        class Access:
-            def decide(self, handles):
-                # p2's handle refused; any other handle allowed; an unknown one undecided
-                return {h: ({"reason": "restricted"} if h in refused else None)
-                        for h in handles if h.startswith("bc://")}
-
-        view = SimpleNamespace(access=Access(), _request=contextlib.nullcontext,
-                               _can_open=lambda handle: True,
-                               gap_inbox=lambda limit=None: refreshing)
-        fake = SimpleNamespace(
-            _attention_cached=lambda _view: (dict(refreshing), {}, {}),
-            test_named=frozenset, today=None, freshness=lambda _base=None: m.Freshness(),
-            _source=be.WorkspaceBackend._source,
-            _late_held=lambda _view: (refreshing, held_gaps, {self.PO: "PO 1001",
-                                                              self.HIDDEN: "PO 1002"}, {}))
-        for name in ("_late_fallback", "late_job"):
-            setattr(fake, name, MethodType(getattr(be.WorkspaceBackend, name), fake))
-        fake.reads = SimpleNamespace(run=lambda reader, job, timeout=None: job(view))
-        return fake, view
-
-    def gap(self, oid, handle, days):
-        return {"object_id": oid, "object_type": "PurchaseOrder", "kind": "late_order",
-                "days_late": days, "summary": "Past its need date", "citations": [handle]}
-
-    def test_the_late_list_never_says_none_is_late_when_no_findings_were_read(self):
-        """UX walk 11-13: /late said "No late POs" while the alert run had not run on the
-        server (the reader's gap inbox not read). It answers alerts_not_read (404)."""
-        from types import MethodType
-        from operator_api.errors import UserFacing
-        fake, view = self.backend([])
-        fake.reads = SimpleNamespace(run=lambda reader, job, timeout=None: job(view))
-        fake._late_held = lambda _view: ({"status": "not_scheduled", "gaps": []}, [], {}, {})
-        late_list = MethodType(be.WorkspaceBackend._late_list, fake)
-        with self.assertRaises(UserFacing) as refused:
-            late_list(None)
-        self.assertEqual((refused.exception.code, refused.exception.status),
-                         ("alerts_not_read", 404))
-        # read, and nothing late: an empty list, as before
-        fake._late_held = lambda _view: ({"status": "read", "gaps": []}, [], {}, {})
-        page = late_list(None)
-        self.assertEqual((page.total, page.items), (0, []))
-
-
-    def test_the_last_completed_result_lists_only_orders_the_reader_may_see(self):
-        held = [self.gap(self.PO, "bc://x/purchaseOrders/p1@1", 30),
-                self.gap(self.HIDDEN, "bc://x/purchaseOrders/p2@1", 20),
-                self.gap("PurchaseOrder:bc.purchase_orders:p3", "mystery://p3@1", 10)]
-        fake, view = self.backend(held, refused={"bc://x/purchaseOrders/p2@1"})
-        late, total = fake._late_fallback(view)
-        # the refused and the undecided order are never named or counted
-        self.assertEqual((total, [p.object_id for p in late]), (1, [self.PO]))
-        self.assertNotIn("1002", json.dumps([p.model_dump() for p in late]))
-
-    def test_an_order_that_cites_nothing_is_not_shown(self):
-        # All() over no citations let an uncited order through
-        uncited = {**self.gap(self.HIDDEN, "x", 20), "citations": []}
-        fake, view = self.backend([self.gap(self.PO, "bc://x/purchaseOrders/p1@1", 30),
-                                   uncited])
-        late, total = fake._late_fallback(view)
-        self.assertEqual(total, 1)
-        self.assertEqual([p.object_id for p in late], [self.PO])
-        fake, view = self.backend([uncited])
-        self.assertEqual(fake._late_fallback(view), ([], 0))
-
-
 class ResumedAskHostSources(unittest.TestCase):
     """On resume a captured mail original or SharePoint file the
     store leaves to the reader's host (``item_refused``) was counted as open. It is read
@@ -1726,95 +1607,6 @@ class ResumedAskHostSources(unittest.TestCase):
         self.assertIsNone(fake.ask_withheld(reader, many))
         self.assertEqual(set(reads), set(many))
         self.assertEqual(len(reads), len(many))
-
-
-class OrdersAtRiskTests(unittest.TestCase):
-    """Vince's "customer order -> which materials are late": the late list names the
-    customer orders a late PO holds up, and "which customer orders are at risk from late
-    POs" / "what's late for SO 470" answer from the reader's chain findings
-    (``order_at_risk`` and ``po_impact`` gaps), each record of the chain cited. A chain end
-    whose own gap the reader may not see is never named."""
-
-    PO, PO2 = "PurchaseOrder:bc.purchase_orders:p1", "PurchaseOrder:bc.purchase_orders:p2"
-    SO = "SalesOrder:portal.fm_order_entry:o1"
-    CUSTOMER = "Customer:portal.customer:c1"
-
-    def inbox(self, *, order_visible=True, with_ends=True):
-        late = [{"object_id": po, "object_type": "PurchaseOrder", "kind": "late_order",
-                 "days_late": days, "summary": "An open purchase order is past its need date",
-                 "citations": [f"bc://x/purchaseOrders/{po[-2:]}@1"]}
-                for po, days in ((self.PO, 30), (self.PO2, 9))]
-        impact = {"object_id": self.PO, "object_type": "PurchaseOrder", "kind": "po_impact",
-                  "summary": "affects 1 sales order, worst 59 days at risk",
-                  "citations": ["bc://x/purchaseOrders/p1@1", "api://public.assembly_order/9@1"],
-                  "event": {"days": 59, "orders_affected": 1,
-                            **({"orders": [self.SO]} if with_ends else {})}}
-        order = {"object_id": self.SO, "object_type": "SalesOrder", "kind": "order_at_risk",
-                 "summary": "59 days at risk from 1 late purchase order",
-                 "citations": ["bc://x/purchaseOrders/p1@1", "api://public.assembly_order/9@1",
-                               "api://public.order_entry/470@1"],
-                 "follow_up": {"why": "material 2026-11-02 against the required date "
-                                      "2026-09-04."},
-                 "event": {"days": 59, "orders_affected": 1,
-                           **({"pos": [self.PO]} if with_ends else {})}}
-        gaps = late + [impact] + ([order] if order_visible else [])
-        return {"status": "read", "run_at": "2026-11-03T00:04:48Z", "gaps": gaps,
-                "detectors": {"orders_at_risk": "complete"}}
-
-    def view(self, found=()):
-        import contextlib
-        from types import SimpleNamespace
-        names = {self.PO: "PO100099", self.PO2: "PO100120", self.SO: "470",
-                 self.CUSTOMER: "Three Ships"}
-
-        class View:
-            access = SimpleNamespace(decide=lambda hs: {h: None for h in hs})
-
-            def _request(self):
-                return contextlib.nullcontext()
-
-            def _can_open(self, handle):
-                return True
-
-            def _call(_self, tool, arguments):
-                if tool == "plx.object":
-                    return {"object": {"display": names.get(arguments["object_id"], "")}}
-                if tool == "plx.find":
-                    return {"candidates": [{"object": dict(c)} for c in found]}
-                link = arguments["path"][0]["link_type"]
-                ends = [self.CUSTOMER] if (link == be.CUSTOMER_ORDERS
-                                           and arguments["from"] == self.SO) else []
-                return {"objects": [{"object_id": o} for o in ends]}
-        return View()
-
-    def backend(self):
-        from types import SimpleNamespace
-        return SimpleNamespace(freshness=lambda _base: m.Freshness(),
-                               _source=be.WorkspaceBackend._source)
-
-    def test_the_late_list_names_the_customer_order_a_late_po_holds_up(self):
-        inbox = self.inbox()
-        home, _ = be.attention_items(inbox, {self.PO: "PO100099", self.PO2: "PO100120"})
-        answer = be.late_answer(self.backend(), self.view(), m.AskRequest(question="late pos?"),
-                                inbox, home, "c1", lambda: 0)
-        texts = {f.text.split(":")[0]: f for f in answer.facts}
-        self.assertIn("Holds up customer order 470 (59 days at risk).", texts["PO100099"].text)
-        self.assertIn("api://public.assembly_order/9@1",
-                      {s.handle for s in texts["PO100099"].sources})   # the chain, cited
-        self.assertNotIn("Holds up", texts["PO100120"].text)
-        # the order's own gap not shown to this reader: the order is never named
-        hidden = self.inbox(order_visible=False)
-        answer = be.late_answer(self.backend(), self.view(), m.AskRequest(question="late pos?"),
-                                hidden, home, "c1", lambda: 0)
-        self.assertNotIn("470", " ".join(f.text for f in answer.facts))
-        # an older finding with no chain ends: its count, never a guessed order
-        older = self.inbox(with_ends=False)
-        answer = be.late_answer(self.backend(), self.view(), m.AskRequest(question="late pos?"),
-                                older, home, "c1", lambda: 0)
-        po_fact = next(f for f in answer.facts if f.text.startswith("PO100099"))
-        self.assertIn("past its need date. Holds up 1 customer order (worst 59 days at "
-                      "risk).", po_fact.text)
-        self.assertNotIn("470", po_fact.text)
 
 
 class SuggestionRankingTests(unittest.TestCase):

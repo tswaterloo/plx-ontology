@@ -3,6 +3,8 @@ Description=PLX old-mail search store (Postgres 17, socket only, ~/oldmail-store
 After=default.target
 
 [Service]
+# a full copy of the database: never a core dump (the Sparks pipe cores to apport, which honours it)
+LimitCORE=0
 Type=simple
 Environment=LD_LIBRARY_PATH=%h/plx-replica/pg17/lib
 ExecStart=%h/plx-replica/pg17/bin/postgres -D %h/oldmail-store/pg -c config_file=%h/oldmail-store/postgresql.conf

@@ -47,6 +47,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -56,6 +57,8 @@ import threading
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 TABLE = "ontology.own_issued_documents"
 JUDGED = "ontology.own_issued_judged"   # every digest judged (``refresh`` skips them)
@@ -329,6 +332,56 @@ def hidden_ids() -> frozenset[str]:
 def forget() -> None:
     """Drop the loaded ids (the next read re-reads them): after a build, in tests."""
     _HIDDEN.forget()
+    with _READ_OWN_LOCK:
+        _READ_OWN.clear()
+
+
+# ------------------------------------------------------------------ supplier facts
+
+_READ_OWN: dict[str, tuple[float, Any, frozenset[str]]] = {}   # dsn -> (checked, mark, ids)
+_READ_OWN_LOCK = threading.Lock()
+READ_OWN_S = WATERMARK_TTL_S   # the mark is checked this often; the ids reread when it moved
+
+
+def read_as_own() -> frozenset[str]:
+    """The supplier-typed objects a model reading says PLX issued
+    (``document_readings.own_issued_ids``); empty unless Postgres serves. Kept per DSN and
+    reread when the readings' mark (``document_readings.own_issued_mark``: the newest apply
+    run and the row count) moved, checked every ``READ_OWN_S``: an apply in any process
+    reaches every engine within that. Unreadable: logged, and the last read kept (none:
+    empty)."""
+    if not serving():
+        return frozenset()
+    from operating.pg import config
+    dsn = config.dsn()
+    now = time.monotonic()
+    with _READ_OWN_LOCK:
+        kept = _READ_OWN.get(dsn)
+    if kept is not None and now - kept[0] < READ_OWN_S:
+        return kept[2]
+    try:
+        import psycopg
+        from operating import document_readings
+        from operating.pg.pool import when_free
+        with when_free(lambda: psycopg.connect(dsn, connect_timeout=5)) as conn:
+            mark = document_readings.own_issued_mark(conn)
+            got = (kept[2] if kept is not None and kept[1] == mark
+                   else document_readings.own_issued_ids(conn, TYPES))
+    except Exception:  # noqa: BLE001 - logged; the last read stands
+        log.exception("own issued: the documents read as PLX's own could not be read; "
+                      "keeping the last read (%d objects)", len(kept[2]) if kept else 0)
+        return kept[2] if kept else frozenset()
+    with _READ_OWN_LOCK:
+        _READ_OWN[dsn] = (now, mark, got)
+    return got
+
+
+def supplier_excluded_ids() -> frozenset[str]:
+    """The objects no SUPPLIER fact may come from (a supplier's confirmation, promise or
+    invoice): the hide list's rows not yet retired by a reading (``hidden_ids``) and every
+    object a reading says PLX issued (``read_as_own``). The one list the proactive engine,
+    its drafts and the autopilot's events read; a reader-facing view reads ``hidden_ids``."""
+    return hidden_ids() | read_as_own()
 
 
 # ------------------------------------------------------------------ the build

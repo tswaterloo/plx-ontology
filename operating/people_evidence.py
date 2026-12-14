@@ -175,6 +175,11 @@ FROM biz.emails e
 WHERE e.mailbox = %(oid)s AND e.received_at >= %(since_ts)s
 """
 
+# the message tables with their comms columns opened (``comms.relation``: the tables themselves
+# while the switch is off; a statement made at import, the switch is set before a process starts)
+from operating.crypto import comms as _comms  # noqa: E402
+MAIL_SQL = MAIL_SQL.replace("FROM biz.emails e", f"FROM {_comms.relation('emails')} e")
+
 READINGS_SQL = """
 SELECT r.source, r.thread_key, r.said_at, r.from_side, r.needs_act, r.actor_person,
        r.sender_person, r.act, r.act_class, r.promise, r.waiting_on, r.counterpart, r.summary,
@@ -199,6 +204,8 @@ FROM biz.teams_messages t
 WHERE t.sender LIKE %(oid_like)s AND t.sender LIKE '{%%' AND (t.sender::jsonb ->> 'id') = %(oid)s
   AND t.created_at >= %(since_ts)s
 """
+TEAMS_SQL = TEAMS_SQL.replace("FROM biz.teams_messages t",
+                              f"FROM {_comms.relation('teams_messages')} t")
 
 MEETINGS_SQL = """
 SELECT m.handle, m.subject, m.organizer, m.attendees, m.start_at AS at, m.is_organizer,
@@ -206,6 +213,7 @@ SELECT m.handle, m.subject, m.organizer, m.attendees, m.start_at AS at, m.is_org
 FROM biz.meetings m
 WHERE m.mailbox = %(oid)s AND m.start_at >= %(since_ts)s
 """
+MEETINGS_SQL = MEETINGS_SQL.replace("FROM biz.meetings m", f"FROM {_comms.relation('meetings')} m")
 
 APPROVALS_SQL = """
 SELECT i.handle, i.access_class, ac.rec_marks, cc.marks AS col_marks, i.updated_at AS at,

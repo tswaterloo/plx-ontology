@@ -192,7 +192,7 @@ def _context(a: argparse.Namespace) -> tuple[Any, Any, dict, dict]:
     from operating import autopilot as ap, autopilot_replay as rp
     from operating import proactive_engine as pe
     st = ap._store(a.store, a.source)
-    people = pe._people(Path(a.store))
+    people = pe._people(Path(a.store)).for_tuning()   # a score, measure or eval run: partner-touched items barred
     if a.capture_state and (Path(a.capture_state) / "mc-capture" / "capture.sqlite").exists():
         from operating import autopilot_work as aw
         st.autopilot_mc = aw.MCQuestions(a.capture_state)

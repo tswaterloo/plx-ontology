@@ -4,7 +4,8 @@
 // not PO_NUMBER), dates as dates, record numbers that open the record, and the check's working
 // grouped under the query it came from instead of the same statement repeated on every line.
 import { ChevronRight } from "@/lib/icons";
-import type { ReactNode } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
+import { onViewingAs, viewingAs } from "@/lib/view-as";
 
 const ACRONYM = new Set(["po", "pos", "so", "id", "qc", "sku", "uom", "cad", "usd", "eur", "eta", "bc", "mo", "gl", "ap", "ar", "url", "sql", "fm", "coa", "lc", "qa"]);
 
@@ -331,15 +332,64 @@ export function openRecordByNumber(q: string, kind?: string) {
 /** True for a value shaped like a record number (106001, PO100109, BC-12345). */
 export const isRecordNumber = (v: string) => ID_CELL.test(v.replace(/\*\*/g, "").trim());
 
+// Numbers the shell looked up and found no record for: shown as plain text from then on, so a
+// number is never a link that leads nowhere (owner 12-09: "No internal record matched" chips).
+const unmatched = new Set<string>();
+const unmatchedListeners = new Set<() => void>();
+let unmatchedVersion = 0;
+// per reader: a number another person (view-as) could not open may still open as you
+const unmatchedKey = (q: string) => `${viewingAs()?.key ?? "self"}|${q.replace(/\*\*/g, "").trim().toLowerCase()}`;
+
+/** The shell found no record for ``q``: every link on that number becomes plain text. */
+export function markUnmatched(q: string) {
+  const k = unmatchedKey(q);
+  if (!q.trim() || unmatched.has(k)) return;
+  unmatched.add(k);
+  unmatchedVersion += 1;
+  for (const l of unmatchedListeners) l();
+}
+
+/** True when the shell already looked ``q`` up and found no record. */
+export function isUnmatched(q: string): boolean {
+  return unmatched.has(unmatchedKey(q));
+}
+
+/** Re-render when a number is found to match no record (read with ``isUnmatched``). */
+export function useUnmatchedVersion(): number {
+  return useSyncExternalStore(
+    (l) => {
+      unmatchedListeners.add(l);
+      // switching who the app reads as changes which numbers are plain
+      const off = onViewingAs(() => {
+        unmatchedVersion += 1;
+        l();
+      });
+      return () => {
+        unmatchedListeners.delete(l);
+        off();
+      };
+    },
+    () => unmatchedVersion,
+    () => 0,
+  );
+}
+
+/** A record number in text: a link that opens the record, or plain text once the shell found none. */
+export function RecordChip({ value, kind, className = "rec-link" }: { value: string; kind: string; className?: string }): ReactNode {
+  useUnmatchedVersion();
+  if (isUnmatched(value)) return value;
+  return (
+    <button type="button" className={className} title={`Open ${kind} ${value}`} onClick={() => openRecordByNumber(value, kind)}>
+      {value}
+    </button>
+  );
+}
+
 /** A record number in a table: opens the record beside the answer. */
 export function RecordCell({ value, kind }: { value: string; kind: string }): ReactNode {
   const v = value.trim();
   if (!ID_CELL.test(v)) return value;
-  return (
-    <button type="button" className="rec-link" title={`Open ${kind} ${v}`} onClick={() => openRecordByNumber(v, kind)}>
-      {v}
-    </button>
-  );
+  return <RecordChip value={v} kind={kind} />;
 }
 
 // ---- the check's working, grouped under its query ----
@@ -492,10 +542,6 @@ export function Proof({ lines, testId }: { lines: string[]; testId?: string }) {
                 return <div key={`l${j}`}><dt>Figure</dt><dd>{f.raw}</dd></div>;
               })}
             </dl>
-            <details className="proof-sql">
-              <summary><ChevronRight aria-hidden className="size-3.5" strokeWidth={2} />SQL</summary>
-              <pre>{g.sql}</pre>
-            </details>
           </section>
         );
       })}

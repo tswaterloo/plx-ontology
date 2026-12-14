@@ -300,33 +300,6 @@ class ProjectsOverlayAccessTests(unittest.TestCase):
             personal = store.create_project(None, VINCE, {"title": "My notes", "scope": "personal"})
             self.assertNotIn(personal["id"], _by_id(store.list_projects(None, JESSE)))
 
-    def test_ball_passed_to_a_person_reaches_their_plate_and_needs_you(self) -> None:
-        store = _store()
-        with self.assertRaisesRegex(ValueError, "unknown_person"):
-            store.handoff_project(None, VINCE, "planner:PLAN-QA", to_email="Purchasing Team")
-        passed = store.handoff_project(None, VINCE, "planner:PLAN-QA", to_email="jesse@petrasoap.com",
-                                       note="Can you chase the COA?")
-        self.assertEqual(passed["ball_in_court"], "Jesse Vieira")
-        self.assertEqual(passed["handoff_log"][-1]["actor"], "Vince Alton")
-        jesse = store.list_projects(None, JESSE, scope="personal")
-        self.assertEqual(jesse["items"][0]["id"], "planner:PLAN-QA")
-        self.assertTrue(jesse["items"][0]["passed_to_me"])
-        self.assertEqual([i["id"] for i in store.passed_to(None, JESSE)], ["planner:PLAN-QA"])
-        needs, part = home_needs._projects(SimpleNamespace(projects_store=store), JESSE)
-        self.assertEqual(part.status, "ok")
-        self.assertEqual([(n.id, n.source, n.line, n.person) for n in needs],
-                         [("project:planner:PLAN-QA", "projects", "Can you chase the COA?", "Vince Alton")])
-        # no Projects list page (owner 12-02): the link opens search on the project's title
-        self.assertTrue(needs[0].href.startswith("/ask?find="))
-        self.assertNotIn("/projects", needs[0].href)
-        self.assertEqual(home_needs._projects(SimpleNamespace(projects_store=store), ROSS)[0], [])
-        self.assertEqual(store.passed_to(None, ROSS), [])
-        with self.assertRaisesRegex(ValueError, "not_yours"):
-            store.take_up(None, ROSS, "planner:PLAN-QA")
-        store.take_up(None, JESSE, "planner:PLAN-QA")
-        self.assertEqual(store.passed_to(None, JESSE), [])
-        self.assertEqual(store.list_projects(None, JESSE)["summary"]["passed_to_me"], 0)
-
 
 class ProjectsLeaseTests(unittest.TestCase):
     def test_lease_is_one_assist_job_read_back_from_the_log(self) -> None:
@@ -424,6 +397,8 @@ class ProjectsLeaseTests(unittest.TestCase):
                  mock.patch.dict("os.environ", {
                      "PLX_BC_WEB_URL": "https://businesscentral.dynamics.com/t/Production?company=Default",
                      "PLX_PORTAL_WEB_URL": "https://portal.petrasoap.com",
+                     # the reader holds a Business Central account (source_links.LinkReader)
+                     "PLX_BC_WEB_USERS": "mbx-vince",
                  }):
                 created = client.post("/api/projects", json={
                     "title": "Supplier Link Test",

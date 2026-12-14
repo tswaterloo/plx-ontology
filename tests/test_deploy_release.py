@@ -20,9 +20,9 @@ DEPLOY = ROOT / "deploy"
 PG_ONLY_UNITS = (
     "plx-api", "plx-api@", "plx-api-check@", "plx-ai-watcher", "plx-autopilot-fast-serve",
     "plx-autopilot-follow", "plx-proactive", "plx-proactive-inc", "plx-proactive-nightly",
-    "plx-proactive-whole", "plx-vendor-watch", "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
+    "plx-proactive-whole", "plx-delta", "plx-delta-compact", "plx-ontology-pg-follow",
     "plx-search-follow", "plx-search-generation", "plx-rag-backfill", "plx-truth-check",
-    "plx-alerts", "plx-comm-text", "plx-assist-readings", "plx-assist-readings-fresh", "plx-comms-indexes", "plx-daily-changes",
+    "plx-comm-text", "plx-assist-readings", "plx-assist-readings-fresh", "plx-comms-indexes", "plx-daily-changes",
 )
 # The interpreter running the test is the release's Python (lib.sh defaults PLX_VENV to the
 # served host's /data/venv, which a test runner elsewhere, a Spark, does not have).
@@ -288,12 +288,16 @@ class DeployFilesTest(unittest.TestCase):
             self.assertNotIn("USER_UNITS=", install.replace("MOVED_USER_UNITS=", ""))
             activity = Path(tmp, "s", "plx-system-activity.service").read_text()
             self.assertIn("--weeks 13", activity)
-            # the alert rules run after every successful business views refresh and on their
-            # own timer, never ordered behind a refresh (11-18: an 80-min rebuild held the
-            # start and every alert went stale), bounded, and the installer installs and
-            # enables both
+            # the fixed alert rules are retired (12-09): nothing starts them, nothing ships them,
+            # and the installer removes the old units
             views = Path(tmp, "s", "plx-business-views.service").read_text()
-            self.assertRegex(views, r"(?m)^OnSuccess=plx-alerts\.service$")
+            self.assertNotIn("plx-alerts", views)
+            self.assertFalse(Path(tmp, "s", "plx-alerts.service").exists())
+            self.assertFalse(Path(tmp, "s", "plx-alerts.timer").exists())
+            self.assertIn("plx-alerts", install.split('\nRETIRED_SYS_UNITS="', 1)[1].split('"', 1)[0]
+                          .split())
+            self.assertNotIn("plx-alerts", install.split('\nSYS_UNITS="', 1)[1].split('"', 1)[0]
+                             .split())
             # Pass G P0-1: plx-business-views stays throttled in plx-bg.slice so background
             # view refreshes never starve live API/Postgres/T3 serving
             for name in ("plx-business-views",):
@@ -303,16 +307,6 @@ class DeployFilesTest(unittest.TestCase):
                 self.assertRegex(unit, r"(?m)^IOWeight=15$", name)
                 self.assertRegex(unit, r"(?m)^MemoryMax=", name)
             self.assertRegex(views, r"(?m)^Environment=PLX_BIZ_READ_WORKERS=8$")
-            alerts = Path(tmp, "s", "plx-alerts.service").read_text()
-            self.assertIn("-m operating.pg.alerts run", alerts)
-            self.assertRegex(alerts, r"(?m)^Type=oneshot$")
-            self.assertRegex(alerts, r"(?m)^MemoryMax=")
-            self.assertRegex(alerts, r"(?m)^TimeoutStartSec=")
-            self.assertNotRegex(alerts, r"(?m)^After=.*plx-business-views")
-            self.assertRegex(Path(tmp, "s", "plx-alerts.timer").read_text(),
-                             r"(?m)^OnCalendar=")
-            self.assertIn("plx-alerts", install.split('\nSYS_UNITS="', 1)[1].split('"', 1)[0]
-                          .split())
             # the comms text sidecar's refresh: its own timer, Spark runner (compute + apply), installed
             ct = Path(tmp, "s", "plx-comm-text.service").read_text()
             self.assertIn("deploy/spark/comm_text.sh", ct)
@@ -359,7 +353,6 @@ class DeployFilesTest(unittest.TestCase):
             "plx-graph-subscriptions": "AZURE_CLIENT_SECRET",   # token + Graph /subscriptions
             "plx-org-capture": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only directory read
             "plx-mail-links": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only Graph id translation
-            "plx-mail-exclusion-purge": "MICROSOFT_GRAPH_CLIENT_SECRET",   # GET-only Graph exclusion check
         }
         checked = []
         for path in sorted([*(DEPLOY / "systemd").glob("*.service"),
@@ -771,7 +764,15 @@ class ReleaseTest(unittest.TestCase):
             node.mkdir(parents=True)
             builds = Path(tmp, "builds.log")
             Path(node, "node").write_text(
-                f"#!/bin/sh\nmkdir -p .next && date +%s%N > .next/BUILD_ID && "
+                "#!/bin/sh\n"
+                'if [ "$1" = scripts/precompress-static.mjs ]; then\n'
+                '  [ "$PLX_PRECOMPRESS_WORKERS" = 2 ] && [ -f .next/BUILD_ID ] || exit 2\n'
+                '  grep -q fail "$1" && exit 3\n'
+                f'  echo compressed >> {builds}\n'
+                '  echo sidecar > .next/static/chunk.js.br\n'
+                '  exit 0\n'
+                'fi\n'
+                f"mkdir -p .next/static && date +%s%N > .next/BUILD_ID && "
                 f"echo built >> {builds}\n")
             Path(node, "npm").write_text("#!/bin/sh\nmkdir -p node_modules\n")
             for f in ("node", "npm"):
@@ -811,6 +812,33 @@ class ReleaseTest(unittest.TestCase):
             third = run("build", "HEAD")
             self.assertEqual(builds.read_text().count("built"), 2)
             self.assertNotEqual(profile(third)["app_tree"], profile(second)["app_tree"])
+            self.assertNotIn("compressed", builds.read_text())  # pre-sidecar app
+
+            Path(repo, "app", "scripts").mkdir()
+            commit("app/scripts/precompress-static.mjs", "enabled")
+            fourth = run("build", "HEAD")
+            run("switch", fourth)
+            self.assertEqual(builds.read_text().count("compressed"), 1)
+            commit("code.txt", "another backend edit")
+            fifth = run("build", "HEAD")
+            self.assertEqual(builds.read_text().count("compressed"), 1)
+            static = Path(tmp, "rel", fifth, "app/.next/static")
+            self.assertEqual((static / "chunk.js.br").read_text(), "sidecar\n")
+            self.assertTrue(static.stat().st_mode & 0o001)
+            self.assertTrue((static / "chunk.js.br").stat().st_mode & 0o004)
+
+            # The current tree was packaged with an older release tool.
+            Path(tmp, "rel", fourth, "app/.next/PLX_PRECOMPRESSED").unlink()
+            commit("code.txt", "legacy build copied")
+            run("build", "HEAD")
+            self.assertEqual(builds.read_text().count("compressed"), 2)
+            self.assertEqual(builds.read_text().count("built"), 3)
+
+            commit("app/scripts/precompress-static.mjs", "fail")
+            failed = subprocess.run([tool, "build", "HEAD"], env=env, text=True, capture_output=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertIn("app static compression failed", failed.stderr)
+            self.assertEqual(Path(tmp, "rel", "current").resolve().name, fourth)
 
     def test_a_sealed_release_is_built_unprivileged_and_never_switched_to_once_writable(self
                                                                                         ) -> None:
@@ -990,6 +1018,32 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(out.stdout.split(), ["pruned", "r3"])
 
 
+    def test_prune_keeps_two_by_default_and_a_release_named_in_a_process_s_arguments(self) -> None:
+        """Owner 12-13: current and previous are enough; a process started as
+        ``python3 <release>/x.py`` from elsewhere still holds its release."""
+        with tempfile.TemporaryDirectory() as tmp:
+            rel = Path(tmp, "rel")
+            for i, rid in enumerate(f"r{i}" for i in range(6)):
+                Path(rel, rid).mkdir(parents=True)
+                Path(rel, rid, "RELEASE.json").write_text("{}")
+                os.utime(Path(rel, rid), (1_000_000 + i, 1_000_000 + i))
+            os.symlink("r5", rel / "current")
+            os.symlink("r4", rel / "previous")
+            proc = Path(tmp, "proc")
+            Path(proc, "10").mkdir(parents=True)
+            os.symlink(tmp, proc / "10" / "cwd")
+            Path(proc, "10", "cmdline").write_bytes(
+                b"python3\0" + str(rel / "r1" / "tool.py").encode() + b"\0")
+            env = {**os.environ, "PLX_DEPLOY_ENV": "/nonexistent", "PLX_RELEASES": str(rel),
+                   "PLX_STATE": f"{tmp}/state", "PLX_RELEASE_OWNER": "", "PLX_PROC": str(proc)}
+            out = subprocess.run([str(DEPLOY / "release" / "plx-release"), "prune"],
+                                 env=env, text=True, capture_output=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertEqual(sorted(p.name for p in rel.iterdir()
+                                    if p.is_dir() and not p.is_symlink()), ["r1", "r4", "r5"])
+            self.assertEqual(sorted(out.stdout.split()[1::2]), ["r0", "r2", "r3"])
+            self.assertTrue((rel / "current").is_symlink() and (rel / "previous").is_symlink())
+
     def test_prune_with_no_readable_process_prunes_nothing(self) -> None:
         # the API's processes run as their own user: a caller who can read none of the
         # working directories must not take "no process" for "no release in use"
@@ -1063,14 +1117,20 @@ class ReleaseRestart(unittest.TestCase):
                     mint: str = "canary", release_mint: bool = False,
                     release_owner: str = "", probe: str | None = None,
                     mint_version: int = 0, release_mint_version: int = 0,
-                    measures: tuple[str, str] | None = None, follow: int | None = None
-                    ) -> subprocess.CompletedProcess:
+                    measures: tuple[str, str] | None = None, follow: int | None = None,
+                    host_install: int | None = None) -> subprocess.CompletedProcess:
         tmp = self.tmp = tempfile.mkdtemp()
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", tmp]))
         rel = Path(tmp, "rel")
         for rid in ("old", "new"):
             Path(rel, rid).mkdir(parents=True)
             Path(rel, rid, "RELEASE.json").write_text("{}")
+            if host_install is not None:   # each release's host installer, exiting so
+                tool = Path(rel, rid, "deploy", "ops", "host", "install.py")
+                tool.parent.mkdir(parents=True)
+                tool.write_text("import sys\nprint('diff of', sys.argv[1:])\n"
+                                f"print('host config of release ' + sys.argv[2] + ' done')\n"
+                                f"sys.exit({host_install})\n")
             if measures is not None:   # (old, new): each release's measure catalogue
                 Path(rel, rid, "operating").mkdir()
                 Path(rel, rid, "operating", "measures.json").write_text(
@@ -1160,6 +1220,8 @@ class ReleaseRestart(unittest.TestCase):
                         "PLX_VENV": str(venv.parent), "PLX_WORKBENCH_API_KEY": "k3y"})
         if probe is not None:
             env["PLX_RELEASE_AUTH_PROBE"] = probe
+        if host_install is not None:
+            env["PLX_RELEASE_HOST_INSTALL"] = "1"   # this root is a test's: only the stub runs
         if preflight is not None:
             env["PLX_RELEASE_PREFLIGHT"] = preflight
         got = subprocess.run([str(DEPLOY / "release" / "plx-release"), *args],
@@ -1348,6 +1410,26 @@ class ReleaseRestart(unittest.TestCase):
         self.assertNotEqual(got.returncode, 0)
         self.assertEqual(self.current, "new")
 
+    def test_a_switch_installs_its_host_config_and_never_fails_on_it(self) -> None:
+        """12-14: every deploy installs the release's reviewed host config, so
+        host drift never outlives a switch; the installer's diff goes to a per-install log,
+        one line to history.log; a failed install is said and the switch still stands."""
+        for code in (0, 1):
+            got = self.run_release("switch", "old", host_install=code)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            self.assertEqual(self.current, "old")
+            self.assertIn(f"host install of old: exit {code}: host config of release old done",
+                          self.history)
+            logs = list(Path(self.tmp, "rel", "host-install").glob("old-*.log"))
+            self.assertEqual(len(logs), 1)
+            self.assertIn("diff of ['--release', 'old']", logs[0].read_text())
+            (self.assertNotIn if code == 0 else self.assertIn)("was not fully installed",
+                                                               got.stderr)
+        got = self.run_release("rollback", host_install=0)   # a rollback installs its release
+        self.assertIn("host install of old: exit 0", self.history)
+        got = self.run_release("switch", "old")               # a test's release root: off
+        self.assertIn("host install of old off (PLX_RELEASE_HOST_INSTALL=auto", self.history)
+
 
 class ProactiveIncRunnerTest(unittest.TestCase):
     """deploy/spark/proactive_inc.sh: fails loudly when RELEASE.json cannot be read or sha is
@@ -1392,6 +1474,59 @@ class ProactiveIncRunnerTest(unittest.TestCase):
         )
         spark_stub.chmod(0o755)
         return runner, calls, py_stub, spark_stub
+
+    def test_incremental_scope_memory_options(self):
+        from deploy.spark.spark_run_spec import build
+
+        # Run the wrapper with its normal prepare stub and only the launcher's
+        # argument parser and remote arithmetic. No SSH, systemd or live state.
+        text = (DEPLOY / "spark/spark_run.sh").read_text()
+        parse = text[text.index("host=$"):text.index("top=$(git")]
+        calc = text[text.index("cap=\\$((mem-"):text.index("  exec systemd-run --user")]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runner, _, py, stub = self._setup(root, json.dumps({"sha": "a" * 40}))
+            stub.write_text("#!/bin/bash\nset -eu\n" + parse +
+                            'remote="' + calc + ' echo \\$cap \\$high"\n'
+                            'limits=$(bash -eu -c "$remote")\n'
+                            'printf "%s\\0" "$limits" "$cpu_weight" "$swap_max" '
+                            '"$name" "$state" "$pg" "$@" > "$REPORT"\n')
+            report = root / "args"
+            env = dict(PATH="/usr/bin:/bin", INC_PYTHON=str(py), INC_SPARK_RUN=str(stub),
+                       REPORT=str(report), INC_APPLY="0", mem="53")
+
+            def launch(**overrides):
+                cfg = dict(env, **overrides)
+                subprocess.run(["bash", str(runner), str(root / "state"), str(root / "out")],
+                               env=cfg, check=True, capture_output=True, timeout=10)
+                limits, weight, swap, name, state, pg, *cmd = report.read_bytes().decode().split("\0")[:-1]
+                spec = build(["0", "0", "0", *cmd], dict(cfg, SPEC_NAME=name, SPEC_SHA="a"*40,
+                             SPEC_TREE="/repo", SPEC_CWD="/repo", SPEC_STATE=state, SPEC_PG=pg),
+                             exclusion=lambda _: {})
+                self.assertEqual((name, state, pg), ("plx-proactive-inc", "copy", "standby"))
+                self.assertEqual((weight, swap), ("60", "512M"))
+                self.assertEqual(spec["cmd"][:3], ["env", "PLX_ONTOLOGY_PG=only",
+                                                  "PLX_PROACTIVE_INC_MAX_CAPTURE_LAG_S=3600"])
+                self.assertIn("operating.proactive_incremental", spec["cmd"])
+                key = "PLX_PROACTIVE_MEMORY_SHARE"
+                share = next((a.split("=", 1)[1] for a in cmd if a.startswith(key+"=")),
+                             spec["env"].get(key))
+                cap = next((a.split("=", 1)[1] for a in cmd
+                            if a.startswith("PLX_PROACTIVE_GATE_BYTES=")), None)
+                return limits, share, cap
+
+            old = str(8 * 1024**3)
+            self.assertEqual(launch(), ("10 9", None, old))
+            self.assertEqual(launch(mem="29"), ("9 7", None, old))
+            self.assertEqual(launch(mem="24"), ("4 3", None, old))
+            self.assertEqual(launch(SPARK_HOST="sb4ec", mem="33"), ("9 7", None, None))
+            self.assertEqual(launch(SPARK_MEM_CAP_GB="8"), ("8 6", None, None))
+            self.assertEqual(launch(PLX_PROACTIVE_MEMORY_SHARE="0.4"), ("10 8", "0.4", None))
+            self.assertEqual(launch(SPARK_MEM_RESERVE_GB="24"), ("10 8", None, None))
+            for bad in ("91", "90;exit 0", "090", "0"):
+                got = subprocess.run([str(stub), "--mem-high-percent", bad, "--", "true"],
+                                     env=env, capture_output=True, timeout=10)
+                self.assertEqual(got.returncode, 2)
 
     def test_missing_or_empty_release_sha_fails_loudly(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1657,30 +1792,21 @@ class SearchFollowRunnerTest(unittest.TestCase):
                 self.assertIn(f"pwd={rel_root} ", line)
                 self.assertTrue(line.endswith(f"py={rel_root}:/existing/site"), line)
 
-    def test_vendor_watch_timer_decoupled_and_bc_go_live_date_aligned(self) -> None:
-        """plx-vendor-watch runs --refresh never every 30 min decoupled from proactive-whole,
-        and PLX_BC_GO_LIVE_DATE matches plan-resident across plx-api, plx-api@ and vendor-watch."""
+    def test_bc_go_live_date_aligned(self) -> None:
+        """PLX_BC_GO_LIVE_DATE matches plan-resident across plx-api and plx-api@ (plx-vendor-watch,
+        disabled and never run, was retired 12-13)."""
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp, "deploy.env")
             env.write_text("PLX_USER=someone\nPLX_HOME=/srv/someone\nPLX_RELEASES=/srv/rel\n")
             subprocess.run(["python3", str(DEPLOY / "render.py"), "--out", f"{tmp}/out",
                             "--env", str(env)], check=True, capture_output=True)
             out = Path(tmp, "out")
-            vw_svc = (out / "plx-vendor-watch.service").read_text()
-            vw_tmr = (out / "plx-vendor-watch.timer").read_text()
-            self.assertIn("-m operating.vendor_watch", vw_svc)
-            self.assertIn("--refresh never", vw_svc)
-            self.assertIn("Environment=PLX_ONTOLOGY_PG=only", vw_svc)
-            self.assertRegex(vw_svc, r"(?m)^Nice=10$")
-            self.assertRegex(vw_svc, r"(?m)^MemoryMax=6G$")
-            self.assertNotIn("--pass-wait-seconds", vw_svc)
-            self.assertIn("OnCalendar=*:05,35:00", vw_tmr)
 
             plan_sh = (DEPLOY / "ops" / "install_plan_resident.sh").read_text()
             m_date = re.search(r"PLX_BC_GO_LIVE_DATE=(\d{4}-\d{2}-\d{2})", plan_sh)
             self.assertIsNotNone(m_date)
             go_live = m_date.group(1)
-            for unit_name in ("plx-api.service", "plx-api@.service", "plx-vendor-watch.service"):
+            for unit_name in ("plx-api.service", "plx-api@.service"):
                 text = (out / unit_name).read_text()
                 self.assertIn(f"Environment=PLX_BC_GO_LIVE_DATE={go_live}", text, unit_name)
 
@@ -1711,6 +1837,18 @@ class UnitConfigChangedTest(unittest.TestCase):
         self.assertEqual(self._run(touch_after=True), 0)
         self.assertEqual(self._run(touch_after=False), 1)
         self.assertEqual(self._run(touch_after=False, reload_needed="yes"), 0)
+
+
+def setUpModule():
+    # the service accounts deploy/service-users.json names, on a test host that lacks them
+    from tests import hermetic_accounts
+    hermetic_accounts.install()
+
+
+def tearDownModule():
+    from tests import hermetic_accounts
+    hermetic_accounts.uninstall()
+
 
 if __name__ == "__main__":
     unittest.main()

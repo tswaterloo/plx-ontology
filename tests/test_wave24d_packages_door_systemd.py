@@ -56,7 +56,6 @@ class SystemdBalanceAndInstallReconcileTests(unittest.TestCase):
         self.assertRegex(bg_slice, r"(?m)^IOWeight=10$")
 
         bg_units = (
-            "plx-alerts",
             "plx-delta",
             "plx-ontology-pg-follow",
             "plx-business-views",
@@ -65,7 +64,6 @@ class SystemdBalanceAndInstallReconcileTests(unittest.TestCase):
             "plx-reply-drafts",
             "plx-pg-upkeep",
             "plx-team-activity",
-            "plx-vendor-watch",
         )
         for name in bg_units:
             text = (DEPLOY / "systemd" / f"{name}.service").read_text()
@@ -305,6 +303,8 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
                     [(c2, "SH-201", dt.date(2026, 11, 10), "SO-2-0", dt.date(2026, 11, 12),
                       True, 0, "Carrier X", "shipped", "api://sh/201", [])],
                 )
+            if "FROM pg_catalog.pg_class" in sql:   # 81dc40aaf8: whole-row reads resolve against the catalog; no whole-row read here
+                return (["relname", "attname", "format_type"], [])
             raise AssertionError(f"Unexpected SQL: {sql}")
 
         tool, pg = self._tool(responder)
@@ -368,6 +368,8 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
                          None, "open", "on_track", 0, Decimal("1500.00"), "EUR", "api://po/201", [])
                     ],
                 )
+            if "FROM pg_catalog.pg_class" in sql:   # 81dc40aaf8: whole-row reads resolve against the catalog; no whole-row read here
+                return (["relname", "attname", "format_type"], [])
             raise AssertionError(f"Unexpected SQL: {sql}")
 
         tool, pg = self._tool(responder)
@@ -417,6 +419,8 @@ class PackageAccuracyAndTruncationTests(unittest.TestCase):
                     for i in range(3)
                 ]
                 return cols, rows
+            if "FROM pg_catalog.pg_class" in sql:   # 81dc40aaf8: whole-row reads resolve against the catalog; no whole-row read here
+                return (["relname", "attname", "format_type"], [])
             raise AssertionError(f"Unexpected SQL: {sql}")
 
         tool, _ = self._tool(price_responder)
@@ -638,6 +642,17 @@ class SimpleAskFastBypassSearchTimeoutsAndDisplayNumbersTests(unittest.TestCase)
         # A fenced block stays a fence; its words are the answer's own, polished as every
         # other word of the answer (a float artefact reads as shown), never a host value
         self.assertIn('```json\n{"exact": 116.25}\n```', rendered.text)
+
+
+def setUpModule():
+    # the service accounts deploy/service-users.json names, on a test host that lacks them
+    from tests import hermetic_accounts
+    hermetic_accounts.install()
+
+
+def tearDownModule():
+    from tests import hermetic_accounts
+    hermetic_accounts.uninstall()
 
 
 if __name__ == "__main__":

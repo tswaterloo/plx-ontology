@@ -107,7 +107,7 @@ SINK_METHODS = {"ActionsMixin.action_confirm", "PreparedWritesMixin.prepared_con
                 "AutopilotAreaMixin.autopilot_mode", "AutopilotAreaMixin.autopilot_pause",
                 "AutopilotAreaMixin.autopilot_undo", "AutopilotStudioMixin.autopilot_set_mode",
                 "AssistSwitchMixin.autopilot_always", "InstructMixin.upload_approve",
-                "InstructMixin.sharepoint_upload_artifact", "TeamsConnectMixin.teams_connect",
+                "SharePointSaveMixin.sharepoint_upload_artifact", "TeamsConnectMixin.teams_connect",
                 "TeamsConnectMixin.teams_disconnect"}
 
 
@@ -242,6 +242,9 @@ class WalkSession(ServiceLoginFixture):
                          "ops_walk_route_unclassified")
         self.assertEqual(sl.walk_refusal("PUT", None), "ops_walk_route_unclassified")
         self.assertIsNone(sl.walk_refusal("GET", "/api/a-new-route"))
+        # 12-09 walk D2: Home says which tiles are on screen, so their answers refresh; the
+        # walk was refused it (403) because the tile routes were never classified
+        self.assertIsNone(sl.walk_refusal("POST", "/api/tiles/seen"))
 
     def test_the_walk_is_its_readers_own_session_named_on_what_it_records(self):
         walk = si.employee_session(self.resolver(), channel=si.CHANNEL_CONSOLE,

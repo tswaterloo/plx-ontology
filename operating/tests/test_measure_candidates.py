@@ -173,9 +173,8 @@ class MeasureCandidatesTests(unittest.TestCase):
         self.assertIn("sales_invoice_lines", sql)
         self.assertEqual(cited["id"], "item_revenue_governed")
         self.assertEqual(cited["name"], "Item revenue")
-        # Listing and prompt lines include it immediately!
-        self.assertIn("item_revenue_governed", {m["id"] for m in ms.listing()["measures"]})
-        self.assertTrue(any("item_revenue_governed" in line for line in ms.lines()))
+        # the governed set holds it immediately
+        self.assertIn("item_revenue_governed", ms.measures())
         # Git-tracked measures.json is untouched!
         self.assertEqual(ms.CATALOGUE.read_text(encoding="utf-8"), before_json)
 
@@ -220,18 +219,6 @@ class MeasureCandidatesTests(unittest.TestCase):
         self.assertEqual(dismissed["status"], "dismissed")
         self.assertEqual(dismissed["dismiss_reason"], "Duplicate of open orders")
         self.assertEqual(dismissed["reviewed_by"], "Owner")
-
-    def test_approve_refuses_built_in_report_id_collision(self) -> None:
-        report_id = next(iter(ms.reports()))
-        cand = self.store.capture(
-            sql="SELECT status, count(*) FROM sales_orders GROUP BY status",
-            title="Report collision",
-            guard=self.guard,
-        )
-        with self.assertRaises(mc.CandidateError) as caught:
-            self.store.approve(cand["id"], reviewer_name="Owner", edits={"id": report_id}, guard=self.guard)
-        self.assertEqual(caught.exception.code, "measure_id_exists")
-        self.assertEqual(caught.exception.status, 409)
 
     def test_schema_qualified_tables_rejected_at_capture_promote_and_validate(self) -> None:
         bad_queries = (

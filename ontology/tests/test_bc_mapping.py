@@ -397,13 +397,30 @@ class BcMappingSchema(unittest.TestCase):
         self.assertIn("BcEntityMapping binding portal.app_bc_entity_map: unknown relation "
                       "'public.app_bc_entity_map' (not in the reporting-API catalog)",
                       caught.exception.errors)
-        # The other pending files still refuse against the pinned catalog.
+        # The pending Warehouse and InventoryLot bindings are retired (12-10): the pinned
+        # catalog serves app_warehouse and app_inventory_lot, bound as generated types since
+        # 12-06, and with the pending files loaded they keep those types and their links.
+        pending = s.load_schema(catalog=s.load_catalog(), include_pending=True)
+        for kept in ("RelPublicAppWarehouse", "RelPublicAppInventoryLot"):
+            self.assertIn(kept, pending.object_types)
+        for link in ("RelPublicAppZone.warehouse", "RelPublicAppInventoryTransaction.lot"):
+            self.assertIn(link, pending.link_types)
+        for retired in ("Warehouse", "InventoryLot"):
+            self.assertEqual(pending.object_types[retired]["bindings"], [])
+        # A pending binding naming a relation the catalog lacks still refuses, by name.
+        docs = s.load_documents(include_pending=True)
+        probe = []
+        for name, doc in docs:
+            doc = copy.deepcopy(doc)
+            for t in doc.get("object_types", []) if name.startswith("pending/") else ():
+                for b in t["bindings"]:
+                    if b["id"] == "portal.app_user":
+                        b["relation"] = "public.app_no_such"
+            probe.append((name, doc))
         with self.assertRaises(s.SchemaLoadError) as caught:
-            s.load_schema(catalog=s.load_catalog(), include_pending=True)
-        self.assertIn("Warehouse binding portal.app_warehouse: unknown relation "
-                      "'public.app_warehouse' (not in the reporting-API catalog)",
-                      caught.exception.errors)
-        self.assertFalse([e for e in caught.exception.errors if "app_bc_entity_map" in e])
+            s.compile_documents(probe, catalog=s.load_catalog())
+        self.assertTrue(any("portal.app_user: unknown relation 'public.app_no_such'" in e
+                            for e in caught.exception.errors), caught.exception.errors)
 
     def test_a_pending_type_keeps_its_placeholders_markings(self):
         docs = s.load_documents(include_pending=True)
@@ -411,19 +428,26 @@ class BcMappingSchema(unittest.TestCase):
         for name, doc in docs:
             doc = copy.deepcopy(doc)
             for t in doc.get("object_types", []):
-                if t["id"] == "Warehouse" and not name.startswith("pending/"):
+                if t["id"] == "PortalUser" and not name.startswith("pending/"):
                     t["markings"] = ["finance"]
             marked.append((name, doc))
         compiled = s.compile_documents(marked, catalog=catalog_serving_entity_map())
-        self.assertEqual(compiled.pending_types["Warehouse"], "pending/bc_warehouse.json")
-        replaced = compiled.object_types["Warehouse"]
+        self.assertEqual(compiled.pending_types["PortalUser"], "pending/people_lots.json")
+        replaced = compiled.object_types["PortalUser"]
         self.assertTrue(replaced["bindings"])
-        self.assertEqual(replaced["markings"], ["finance"])
+        # the placeholder's marking joins the pending declaration's own (PortalUser: pii)
+        own = next(t for n, d in docs if n == "pending/people_lots.json"
+                   for t in d["object_types"] if t["id"] == "PortalUser").get("markings", [])
+        self.assertEqual(replaced["markings"], sorted({"finance", *own}))
+        self.assertIn("finance", replaced["markings"])
 
     def test_pending_report_names_the_unserved_relation(self):
         report = s.pending_report(s.load_catalog())
-        (entry,) = [e for e in report if e["relation"] == "public.app_warehouse"]
-        self.assertEqual((entry["served"], entry["upstream_ask"]), (False, "Q3"))
+        (entry,) = [e for e in report if e["relation"] == "public.app_user"]
+        self.assertEqual((entry["served"], entry["upstream_ask"]), (True, "Q3"))   # served now
+        # the retired bindings (12-10) bind no relation any more
+        self.assertFalse([e for e in report if e["relation"] in ("public.app_warehouse",
+                                                                 "public.app_inventory_lot")])
         # Promoted: the entity map is no pending relation any more.
         self.assertFalse([e for e in report if e["relation"] == "public.app_bc_entity_map"])
 

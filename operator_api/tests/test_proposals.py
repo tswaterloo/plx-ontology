@@ -142,7 +142,6 @@ class ProposalBoundaryTests(unittest.TestCase):
         view = SimpleNamespace(_request=contextlib.nullcontext)
         backend = SimpleNamespace(today=None, page_cache=None)
         with mock.patch("operator_api.trail.for_page", lambda *a, **k: full.trail), \
-                mock.patch.object(be, "listed_late", lambda *a, **k: None), \
                 mock.patch.object(be, "kept_section",
                                   lambda b, v, page, name: late if name == "late" else None):
             section = be.read_section(backend, view, quick, "trail")

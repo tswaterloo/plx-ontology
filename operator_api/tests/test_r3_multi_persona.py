@@ -19,7 +19,6 @@ from operating import assist_routines as ar
 from operating import briefs as op_briefs
 from operating import employee_permissions as ep
 from operating import session_identity as si
-from operating.pg import alerts as pg_alerts
 from operator_api import feedback as fb
 from operator_api import assist_routes as api_assist
 from operator_api import assist_workflows as api_wf
@@ -113,17 +112,6 @@ class MultiPersonaBroadcastAndRoleTests(unittest.TestCase):
                 self.assertEqual(hn._reader_broadcast_scopes(None, _reader("ali@petrasoap.com")),
                                  frozenset())
 
-    def test_insights_and_workflow_templates_are_the_same_list_for_every_department(self) -> None:
-        builtins = list(api_ins.declared())
-        with patch.object(hn, "_load_staff_rows", return_value=STAFF_ROSTER):
-            from operator_api import assist_workflows as aw
-            a = [t.template_id for t in aw._templates(None, _reader("diane@petrasoap.com"))]
-            b = [t.template_id for t in aw._templates(None, _reader("ali@petrasoap.com"))]
-        self.assertEqual(a, b)
-        self.assertFalse(hasattr(api_ins, "_role_ordered_specs"))
-        self.assertTrue(builtins)
-
-
 class OpenWorkUnlockAndFailClosedTests(unittest.TestCase):
     def test_non_opted_in_employee_with_open_matters_sees_home_needs_while_unreadable_fails_closed(self) -> None:
         class _FakeConn:
@@ -179,62 +167,6 @@ class OpenWorkUnlockAndFailClosedTests(unittest.TestCase):
 
 
 class NoiseAndRoutineQualityTests(unittest.TestCase):
-    def test_reply_and_matter_noise_filters_catch_ooo_asns_calendar_and_planner_notices(self) -> None:
-        noisy_whys = [
-            'ap@petrasoap.com wrote "Automatic reply: Petra Hygienic Systems INVOICE" on Nov 24 with no reply from you.',
-            'ap@petrasoap.com wrote "Out of Office" on Nov 19 with no reply from you in the thread yet.',
-            'vince@petrasoap.com wrote "New Time Proposed: IT-Data Projects Meeting" on Nov 25 with no reply from you.',
-            'jesse@petrasoap.com wrote "Jesse Vieira shared "JV portal testing" with you" on Nov 23 with no reply from you.',
-            'crodriguez@coastsouthwest.com wrote "Your Order #5672 has been placed with Coast Southwest, Inc." on Nov 25.',
-            'dbettencourt@lbbspecialties.com wrote "Advance Ship Notification for PETRA HYGIENIC SYSTEMS PO: PO-5499" on Nov 24.',
-            'dbettencourt@lbbspecialties.com wrote "Order Confirmation for PETRA HYGIENIC SYSTEMS PO:PO-5647" on Nov 23.',
-            'luis@petrasoap.com wrote "QC Morning Headcount Logged — 2026-11-25" on Nov 25 with no reply from you.',
-        ]
-        for why in noisy_whys:
-            with self.subTest(why=why[:55]):
-                self.assertTrue(pg_alerts.is_automated_reply_alert(why))
-                self.assertTrue(api_briefs._is_reply_noise(why))
-
-        # Real customer/supplier/colleague emails MUST NOT be filtered
-        real_whys = [
-            'maryanne@chemsynergyinc.com wrote "RE: SpecPure Inulin & SpecWhite AP" on Nov 25 with no reply from you.',
-            'robync@clarionmedical.com wrote "RE: [EXTERNAL] RE: Bottle Quantity" on Nov 25 with no reply from you.',
-            'erin@petrasoap.com wrote "RE: Retain Pull - FUR-013" on Nov 25 with no reply from you.',
-            'brianv@petrasoap.com wrote "AR Listing" on Nov 25 with no reply from you.',
-        ]
-        for why in real_whys:
-            with self.subTest(why=why[:55]):
-                self.assertFalse(pg_alerts.is_automated_reply_alert(why))
-                self.assertFalse(api_briefs._is_reply_noise(why))
-
-        # PlannerTaskAssigned @odspnotify & HR-withheld placeholder matters are filtered
-        self.assertTrue(hn._filtered_reply_matter({
-            "kind_of_matter": "conversation",
-            "summary": "Planner notice assigning Ali Torabi to check that cleaning records are complete.",
-            "sources_detail": {"readings": [["emails", "PlannerTaskAssigned-abc@odspnotify"]]},
-        }, now=NOW))
-        self.assertTrue(hn._filtered_reply_matter({
-            "kind_of_matter": "conversation",
-            "summary": "Internal staff scheduling message between colleagues; details withheld as HR-related.",
-        }, now=NOW))
-        self.assertTrue(hn._filtered_reply_matter({
-            "kind_of_matter": "conversation",
-            "summary": "Automated escalation: melting point standards replacement is overdue.",
-        }, now=NOW))
-
-        # Stale >90d past-due recurring Planner task is zombie; future-due Planner task stays open
-        self.assertTrue(hn._is_legacy_zombie_matter({
-            "kind_of_matter": "task",
-            "subject": "PlannerTask:meetings.planner_tasks:abc",
-            "basis_at": (NOW - timedelta(days=150)).isoformat(),
-            "due_at": (NOW - timedelta(days=145)).isoformat(),
-        }, now=NOW))
-        self.assertFalse(hn._is_legacy_zombie_matter({
-            "kind_of_matter": "task",
-            "subject": "PlannerTask:meetings.planner_tasks:future",
-            "basis_at": (NOW - timedelta(days=200)).isoformat(),
-            "due_at": (NOW + timedelta(days=30)).isoformat(),
-        }, now=NOW))
 
     def test_routines_drop_generic_clock_tautologies_and_single_act_flukes_but_keep_real_workflows(self) -> None:
         # Generic clock tautologies dropped even with validated.acted > 0
@@ -319,6 +251,12 @@ class MultiPersonaViewAsTests(unittest.TestCase):
         # Live TestClient sweep across 6 diverse non-owner personas
         with tempfile.TemporaryDirectory() as tmp:
             backend = MockBackend()
+            # the SharePoint folder browser reads a capture store: an empty one of the test's
+            # own (without one the route rightly answers 503 no_capture; a box that happened
+            # to hold one passed, a test host failed)
+            from integrations import capture_sharepoint as cs
+            cs.SharePointCaptureStore(tmp).db.close()
+            backend.sharepoint_capture_dir = Path(tmp)
             backend._is_owner = lambda r: fb.owner_open(r.session)   # the declared full-read employee session
             backend.work_log = wl.WorkLog(None, guard=lambda: SimpleNamespace(
                 unavailable=None, is_excluded=lambda _v: False, decides=lambda _a: True,

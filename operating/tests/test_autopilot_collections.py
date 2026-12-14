@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from operating import autopilot as ap
+from operating.autopilot_propose import routes
 from operating import autopilot_handlers
 from operating import autopilot_reading
 from operating import autopilot_collections as ac
@@ -23,6 +24,55 @@ from operating.tests.test_proactive_threads import BOSS, OURS, mail, people
 FIN = '["finance"]'
 DAY = date(2026, 10, 21)
 PAYER = "pat.jones@synth-customer.example"
+
+
+class Reader:
+    """The reading model's stand-in for payment mail (``autopilot_collections.read_mail``): a
+    test double that marks what a model would read in these synthetic messages, quoting the
+    words it marks; ``seen`` keeps every message it was given."""
+
+    def __init__(self, fail: bool = False, unbound: bool = False) -> None:
+        self.fail, self.unbound, self.seen = fail, unbound, []
+
+    def __call__(self, batch):
+        from operating.proactive_commitments import due_date
+        self.seen.extend(batch)
+        if self.fail:
+            return None
+        out = []
+        for n, m in enumerate(batch, 1):
+            # the message's own words (its subject line is no statement of what happened)
+            t = (m.get("text") or "").lower().split("\n", 1)[-1]
+            got = {"n": n, "chase": m["ours"] and ("past due" in t or "remit" in t),
+                   "paid": "was sent" in t or "paid in full" in t or "remittance" in t,
+                   "promise": "will pay" in t or "will be sent" in t,
+                   "dispute": "doesn't match" in t or ("dispute" in t and "not disputed" not in t),
+                   "credit": "credit note" in t, "promise_day": ""}
+            got["about_payment"] = any(got[k] for k in ("chase", "paid", "promise")) or any(
+                w in t for w in ("invoice", "statement", "payment", "remit"))
+            if got["promise"]:
+                day = due_date(m["text"], m["day"])[0]
+                got["promise_day"] = day.isoformat() if day else ""
+            own = (m.get("text") or "").split("\n", 1)[-1]
+            got["quote"] = "not in the message" if self.unbound else own[:60]
+            out.append(got)
+        return out
+
+
+class Writer:
+    """The drafting model's stand-in (``Writer.ask_json``): a plain subject, opening and ask
+    with no figure of its own; ``extra`` adds one unasked; ``prompts`` keeps each prompt."""
+
+    def __init__(self, extra: str = "") -> None:
+        self.extra, self.prompts = extra, []
+
+    def ask_json(self, prompt, read):
+        import json
+        self.prompts.append(prompt)
+        return read(json.dumps({"subject": "Invoices past due",
+                                "opening": "A reminder that the invoices below are past due:",
+                                "ask": "Could you let me know when we can expect payment?"
+                                       + (f" {self.extra}" if self.extra else "")})), ""
 
 
 def registry(**params: int) -> dict:
@@ -72,8 +122,11 @@ class Collections(World):
         self.w.link("Email.mentions_customer", made, cust, tier="lead")
         return made
 
-    def prepare(self, st, reg=None, *, who=None):
+    def prepare(self, st, reg=None, *, who=None, reader=None, writer="stand-in"):
+        """``writer`` None: the environment's drafting model (a test sets it off)."""
         reg = reg or registry()
+        st.collections_read = reader if reader is not None else Reader()
+        st.collections_write = Writer() if writer == "stand-in" else writer
         events = ac.collection_events(st, reg, DAY, who or people())
         work = {tuple(e["customer"]): ap._prepare(st, spec_of(reg), e, DAY, (), 30)
                 for e in events}
@@ -94,10 +147,9 @@ class Collections(World):
         st = self.store()
         events, work = self.prepare(st)
         self.assertEqual([tuple(e["customer"]) for e in events], [("sage", "SYNTHCUST")])
-        self.assertTrue(ap.matches(spec_of(registry())["when"], events[0]))
+        self.assertTrue(routes({**spec_of(registry()), "enabled": True}, events[0]))
         prepared = work[("sage", "SYNTHCUST")]
         w = prepared["work"]
-        self.assertEqual(w["tone"], "reminder")
         self.assertEqual([(i["invoice"], i["balance"], i["currency"], i["days_overdue"])
                           for i in w["invoices"]],
                          [("SYN-IN-1001", "1234.50", "CAD", 12),
@@ -118,7 +170,7 @@ class Collections(World):
             self.assertNotIn(gone, body)
         self.assertIsNone(msg["in_reply_to"])
         self.assertTrue(msg["copy_check"]["ok"])
-        self.assertIn("SYN-IN-1001", msg["subject"])
+        self.assertEqual(msg["subject"], "Invoices past due")      # the drafting model's words
         # finance-marked, cited, the mailbox's audience carried, nothing that writes or sends
         self.assertIn("finance", prepared["markings"])
         self.assertIn(f"mail:{OURS_OID}", prepared["audiences"])
@@ -141,10 +193,12 @@ class Collections(World):
         self.assertIn("- Total past due: 0.30 USD", w["draft"]["body"])
         self.assertIn("- Total past due: 100.10 CAD", w["draft"]["body"])
 
-    def test_tone_follows_age_and_our_earlier_chases(self):
-        cases = {"SYNA": (45, None, "firm"), "SYNB": (70, None, "final"),
-                 "SYNC": (12, 8, "firm"), "SYND": (10, 3, None)}
-        for i, (code, (late, chased, _tone)) in enumerate(sorted(cases.items())):
+    def test_no_tone_ladder_the_letter_is_written_from_the_case(self):
+        """Audit 12-08 F8: 30 and 60 days set "firm" and "final" ("This is our final notice
+        ... call me today"). Now the drafting model writes the subject, opening and ask from
+        the case (how late, our earlier reminders); the invoice lines are the records' own."""
+        cases = {"SYNA": (45, None), "SYNB": (70, None), "SYNC": (12, 8), "SYND": (10, 3)}
+        for i, (code, (late, chased)) in enumerate(sorted(cases.items())):
             cust = self.holder(code)
             address = f"pat.{code.lower()}@synth-{code.lower()}.example"
             self.doc(f"SYN-{code}-1", code, due=DAY - timedelta(days=late))
@@ -153,22 +207,45 @@ class Collections(World):
             if chased:
                 self.from_us(cust, f"Invoice SYN-{code}-1 is past due, please remit.",
                              days_ago=chased, to=(address,), n=i, conv=f"c{i}")
-        _e, work = self.prepare(self.store())
-        got = {k[1]: (w.get("work") or {}).get("tone") or w.get("skip")
-               for k, w in work.items()}
-        self.assertEqual(got, {"SYNA": "firm", "SYNB": "final", "SYNC": "firm",
+        writer = Writer()
+        _e, work = self.prepare(self.store(), writer=writer)
+        got = {k[1]: "drafted" if w.get("work") else w.get("skip") for k, w in work.items()}
+        self.assertEqual(got, {"SYNA": "drafted", "SYNB": "drafted", "SYNC": "drafted",
                                "SYND": "chased_recently"})
-        # firm by age alone: a new message under the tone's own subject, never "second"
-        alone = work[("sage", "SYNA")]["work"]["draft"]
-        self.assertIsNone(alone["in_reply_to"])
-        self.assertEqual(alone["subject"], "Past due: invoice SYN-SYNA-1")
-        final = work[("sage", "SYNB")]["work"]["draft"]
-        self.assertIn("final notice", final["body"])
-        self.assertIn("Please arrange payment by Wed 28 Oct.", final["body"])
-        # a follow-up replies in the conversation it was chased in
+        old = work[("sage", "SYNB")]["work"]
+        self.assertNotIn("tone", old)
+        self.assertNotIn("final notice", old["draft"]["body"].lower())
+        self.assertIn("- Invoice SYN-SYNB-1, dated ", old["draft"]["body"])
+        self.assertIn("days past due, the oldest: 70", " ".join(writer.prompts))
+        self.assertIn("never a deadline, a \"final notice\"", writer.prompts[0])
+        # a follow-up replies in the conversation it was chased in, and the case says so
         firm = work[("sage", "SYNC")]["work"]
         self.assertEqual(firm["draft"]["in_reply_to"], firm["chases"][-1]["object_id"])
         self.assertEqual(firm["draft"]["subject"], "Re: Past due invoices")
+        self.assertTrue(any("reminders we already sent about these: 1" in p for p in writer.prompts))
+
+    def test_no_model_or_an_unread_or_unbound_message_drafts_nothing(self):
+        cust = self.holder()
+        self.doc("SYN-IN-7001", due=DAY - timedelta(days=20))
+        self.from_customer(cust, "the pricing on invoice SYN-IN-7001 doesn't match our PO",
+                           days_ago=2)
+        for reader, why in ((Reader(fail=True), "payment_mail_unread"),
+                            (Reader(unbound=True), "payment_mail_unread"),
+                            (Reader(), "dispute_in_thread")):
+            with self.subTest(why=why):
+                _e, work = self.prepare(self.store(), reader=reader)
+                self.assertEqual(work[("sage", "SYNTHCUST")].get("skip"), why)
+        # no dispute in the thread: no drafting model means no letter, never a template
+        cust2 = self.holder("SYNTHTWO")
+        self.doc("SYN-IN-7101", "SYNTHTWO", due=DAY - timedelta(days=20))
+        self.from_customer(cust2, "Can you send a copy of invoice SYN-IN-7100?", days_ago=30,
+                           sender="pat.two@synth-two.example", n=5, conv="c5")
+        st = self.store()
+        _e, work = self.prepare(st, writer=Writer(extra="Pay 999 by 2026-10-30."))
+        self.assertEqual(work[("sage", "SYNTHTWO")].get("skip"), "figure_not_in_material")
+        with mock.patch.dict("os.environ", {"PLX_AUTOPILOT_DRAFT_MODEL": "off"}):
+            _e, work = self.prepare(self.store(), writer=None)
+        self.assertEqual(work[("sage", "SYNTHTWO")].get("skip"), "draft_model_off")
 
     # ------------------------------------------------------------------ holds
 
@@ -214,8 +291,8 @@ class Collections(World):
         paid = work[("sage", "SYNPAY")]["work"]
         self.assertEqual([i["invoice"] for i in paid["invoices"]], ["SYN-SYNPAY-2"])
         self.assertEqual([h["reason"] for h in paid["held"]], ["payment_reported"])
-        # a lapsed promise: chased, firmly
-        self.assertEqual(work[("sage", "SYNOLD")]["work"]["tone"], "firm")
+        # a lapsed promise: drafted, the case says the promised day passed
+        self.assertIn("draft", work[("sage", "SYNOLD")]["work"])
         self.assertEqual(len(work[("sage", "SYNNEG")]["work"]["invoices"]), 2)
 
     def test_a_remittance_received_after_the_due_date_holds_its_invoice(self):
@@ -258,6 +335,10 @@ class Collections(World):
                     subject="Paid", mailbox=APPROVER_OID, conversation="p2", n=77)
         self.w.link("Email.sent_by_customer", told, cust)
         reg = registry()
+        reader = Reader()
+        self.enterContext(mock.patch.object(ac, "_reader", return_value=reader))
+        self.enterContext(mock.patch("operating.autopilot_drafter.from_environ",
+                                     return_value=Writer()))
         off = self.cycle([], registry=ap.load_registry(), as_of=DAY)
         q = self.queue()
         self.assertIsNone(q.meta("collections_due_day"))      # off: no day marked
@@ -305,11 +386,11 @@ class Collections(World):
 
     # ------------------------------------------------------------------ people, fail closed
 
-    def test_the_excluded_person_and_an_uncleared_mailbox_are_never_read(self):
+    def test_the_excluded_persons_own_mailbox_is_never_read_but_mail_they_are_copied_on_is(self):
         cust = self.holder()
         self.doc("SYN-IN-4001", due=DAY - timedelta(days=20))
-        # the newest payment mail copies the excluded person: dropped whole, so the address
-        # it would give is never used
+        # the newest payment mail copies the excluded person: who took part decides nothing,
+        # so it is the newest mail and its address is the one used
         self.from_us(cust, "Invoice SYN-IN-4001 is past due.", days_ago=12,
                      to=("other.person@synth-customer.example",), cc=(BOSS,), n=1)
         hidden = mail(self.w, DAY - timedelta(days=11), sender="ann.lee@synth-customer.example",
@@ -320,7 +401,7 @@ class Collections(World):
         st = self.store()
         events, work = self.prepare(st)
         w = work[("sage", "SYNTHCUST")]["work"]
-        self.assertEqual(w["draft"]["to"], [{"address": PAYER}])
+        self.assertEqual(w["draft"]["to"], [{"address": "other.person@synth-customer.example"}])
         self.assertNotIn(f"mail:{EXCLUDED_OID}", work[("sage", "SYNTHCUST")]["audiences"])
         self.assertNotIn(EXCLUDED_OID, [e.get("owner_hint") for e in events])
         self.assertGreaterEqual(st.collection_counts["message_not_cleared"], 1)
@@ -333,8 +414,8 @@ class Collections(World):
         self.assertEqual(ac.collection_events(st, registry(), DAY, people(unavailable=True)), [])
         self.assertEqual(ac.collection_events(st, registry(), DAY, None), [])
         self.assertEqual(ac.collection_events(st, ap.load_registry(), DAY, people()), [])
-        for bad in ({"grace_days": "3"}, {"grace_days": 40}, {"bogus_days": 1},
-                    {"firm_days": True}):
+        for bad in ({"grace_days": "3"}, {"mail_days": 0}, {"bogus_days": 1},
+                    {"firm_days": 30}):
             reg = registry()
             spec_of(reg)["params"].update(bad)
             self.assertEqual(ac.collection_events(st, reg, DAY, people()), [], bad)
@@ -358,7 +439,7 @@ class Collections(World):
                  "status": ac.HANDLER}
         self.assertEqual([s["id"] for s in registry()["autopilots"]
                           if s["on"] == "record.due"
-                          and ap.matches(s.get("when") or {}, event)], ["collection_draft"])
+                          and routes({**s, "enabled": True}, event)], ["collection_draft"])
 
     # ------------------------------------------------------------------ cardinality
 
@@ -390,6 +471,12 @@ class Collections(World):
                 self.assertEqual({w["draft"]["to"][0]["address"] for w in drafted},
                                  {f"pat.c{i}@synth-c{i}.example" for i in range(n)})
                 self.assertLess(took, 60)
+
+
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
 
 
 if __name__ == "__main__":

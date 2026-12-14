@@ -337,9 +337,16 @@ class Ctx:
 
 # ---- the run -------------------------------------------------------------------------------
 
+# owner and group read (the group is the state dir's, plx-state, by its setgid bit): the
+# reliability alarms and the nightly quality watch read this file as other users of that
+# group; at 0600 both read nothing and said "has not run" (12-10)
+STATUS_MODE = 0o640
+
+
 def _write(path: Path, value: Mapping[str, Any]) -> None:
     tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, STATUS_MODE)
+    os.fchmod(fd, STATUS_MODE)   # the process umask never narrows it
     with os.fdopen(fd, "w") as handle:
         json.dump(value, handle, indent=1)
     os.replace(tmp, path)

@@ -160,6 +160,9 @@ def due_events(st: Any, registry: Mapping[str, Any], as_of: date, people: Any = 
 
 
 def h_qc_entry(ctx: Any, event: Mapping[str, Any]) -> dict[str, Any]:
+    """The QC results to enter for a batch made (the tests its row still has empty, beside
+    the same product's earlier results), or the entered results to check and release.
+    Nothing is written."""
     batch = event["object_id"]
     kind = (event.get("fields") or {}).get("entry") or "test"
     head = ctx.read([batch], HEAD + tuple(result_columns())).get(batch) or {}

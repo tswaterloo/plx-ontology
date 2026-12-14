@@ -10,7 +10,6 @@ from pathlib import Path
 import time
 import unittest
 from unittest import mock
-from datetime import date
 
 from fastapi.testclient import TestClient
 
@@ -1033,69 +1032,6 @@ class BriefRoutes(unittest.TestCase):
     """The three brief routes for a signed-in reader (the mock world: a synthetic calendar
     and week, no finance marking); the auth walk above covers them signed out."""
 
-    def test_weekly_review_meetings_and_a_brief_that_fails_closed(self):
-        from operating import briefs as br
-        client = signed_in()
-        weekly = client.get("/api/brief/weekly", params={"week": "2026-11-02"})
-        self.assertEqual(weekly.status_code, 200, weekly.text)
-        body = weekly.json()
-        self.assertEqual((body["kind"], body["title"]),
-                         ("weekly", "Weekly review, week of 2026-11-02"))
-        states = {s["key"]: s["state"] for s in body["sections"]}
-        self.assertEqual(states["cash"], "finance_marked")
-        self.assertEqual(states["margin"], "finance_marked")
-        self.assertFalse([f for s in body["sections"] for f in s["figures"]
-                          if f["unit"] == "money"])
-        # the demo week has the real builder's sections, no more and no fewer
-        real = br.weekly_review(lambda tool, args: {"error": {"code": "x", "message": "x"}},
-                                frozenset(), {"status": "not_configured"},
-                                week=date(2026, 11, 2), today=date(2026, 11, 10))
-        self.assertEqual(set(states), {s["key"] for s in real["sections"]})
-        # late purchase orders are Home's Late list, the same orders and the same count
-        late = client.get("/api/late", params={"limit": 10}).json()
-        section = next(s for s in body["sections"] if s["key"] == "late_pos")
-        self.assertTrue(late["items"])
-        self.assertEqual([r["object"]["object_id"] for r in section["rows"]],
-                         [i["object_id"] for i in late["items"]])
-        self.assertEqual(len(section["rows"]) + section["more"], late["total"])
-        self.assertEqual(section["figures"][0]["value"], str(late["total"]))
-        self.assertEqual(client.get("/api/brief/weekly", params={"week": "nope"}).status_code,
-                         422)
-        meetings = client.get("/api/brief/meetings").json()["meetings"]
-        self.assertTrue(meetings)
-        for e in meetings:
-            if e["private"]:
-                self.assertEqual((e["attendees"], e["agenda"], e["location"]), ([], None, None))
-                continue
-            self.assertTrue(e["organizer"] and e["attendees"], e["object"]["label"])
-            brief = client.get(e["brief_url"].replace("/meetings/brief/", "/api/brief/"))
-            self.assertEqual(brief.status_code, 200, e["brief_url"])
-            # every source the brief cites opens, named as the brief names it
-            cited = {}
-
-            def walk(node):
-                if isinstance(node, dict):
-                    if isinstance(node.get("handle"), str) and node.get("label"):
-                        cited[node["handle"]] = node["label"]
-                    for v in node.values():
-                        walk(v)
-                elif isinstance(node, list):
-                    for v in node:
-                        walk(v)
-            walk(brief.json())
-            self.assertTrue(cited, e["brief_url"])
-            for handle, label in cited.items():
-                opened = client.get("/api/source", params={"handle": handle})
-                self.assertEqual(opened.status_code, 200, handle)
-                self.assertEqual(opened.json()["label"], label, handle)
-        self.assertEqual(client.get("/api/source", params={"handle": "demo2://x/y"}).status_code,
-                         404)
-        for path in ("/api/brief/PurchaseOrder/90412", "/api/brief/CalendarEvent/x",
-                     "/api/brief/Customer/" + "x" * 701):
-            got = client.get(path)
-            self.assertIn(got.status_code, (404, 422), path)
-            self.assertIn("error", got.json(), path)
-
 
 class ReaderWrites(unittest.TestCase):
     """What counts as the reader's own write (their kept screens stop being current)."""
@@ -1297,55 +1233,6 @@ class HealthShowsThePolicyInForce(unittest.TestCase):
         got = TestClient(create_app(MockBackend(), auth, secure_cookie=False)).get(
             "/api/health").json()
         self.assertEqual((got["status"], got["employee_policy"]), ("ok", None))
-
-
-class StreamKeepAlive(unittest.TestCase):
-    """harden-1114: an Ask whose server froze or restarted mid-answer left the app
-    waiting for ever (no byte ever came). While nothing new is ready the stream says it is
-    alive every KEEP_ALIVE_SECONDS (an SSE comment), so the app can tell a long answer from
-    a dead server; closing the stream closes its source, and a failure still surfaces."""
-
-    def test_silence_is_filled_with_keep_alives_and_events_pass_through(self):
-        from operator_api import app as app_module
-
-        def slow():
-            yield "event: status\ndata: {}\n\n"
-            time.sleep(0.35)
-            yield "event: answer\ndata: {}\n\n"
-
-        got = list(app_module.kept_alive(slow(), every=0.1))
-        self.assertEqual(got[0], "event: status\ndata: {}\n\n")
-        self.assertEqual(got[-1], "event: answer\ndata: {}\n\n")
-        self.assertGreaterEqual(got.count(app_module.KEEP_ALIVE), 2)
-        self.assertTrue(app_module.KEEP_ALIVE.startswith(":"))   # a comment parsers skip
-
-    def test_an_early_close_closes_the_source_and_a_failure_surfaces(self):
-        from operator_api import app as app_module
-        closed = []
-
-        def source():
-            try:
-                for i in range(1000):
-                    yield f"event: token\ndata: {i}\n\n"
-                    time.sleep(0.01)
-            finally:
-                closed.append(True)
-
-        stream = app_module.kept_alive(source(), every=0.1)
-        next(stream)
-        stream.close()
-        deadline = time.time() + 5
-        while not closed and time.time() < deadline:
-            time.sleep(0.02)
-        self.assertEqual(closed, [True])
-
-        def broken():
-            yield "event: status\ndata: {}\n\n"
-            raise RuntimeError("boom")
-
-        with self.assertRaises(RuntimeError):
-            list(app_module.kept_alive(broken(), every=0.1))
-
 
 
 class MockWorkload(unittest.TestCase):

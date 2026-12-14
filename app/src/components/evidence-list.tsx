@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useMemo, useState } from "react";
 import { useW } from "@/app/(w)/shell";
 import { cn } from "@/lib/cn";
+import { isSavedRowHandle } from "@/lib/saved-row";
 import { formatDate, safeHref } from "@/lib/format";
 import type { EvidenceItem, Source } from "@/lib/types";
 import { EvidenceDrawer } from "./source-chip";
@@ -25,7 +26,12 @@ const SYSTEM_GROUP_LABEL: Record<string, string> = {
   Planner: "Planner",
 };
 
+export function isSavedQueryRow(item: EvidenceItem): boolean {
+  return isSavedRowHandle(item.handle);
+}
+
 export function groupLabelFor(item: EvidenceItem): string {
+  if (isSavedQueryRow(item)) return item.kind;
   if (item.handle.startsWith("sql://")) return "In-app calculation";
   if (item.external_label) {
     if (item.external_label.includes("OneDrive")) return "OneDrive";
@@ -215,6 +221,7 @@ export function deduplicateEvidence(items: EvidenceItem[]): EvidenceItem[] {
       byKey.set(key, {
         ...existing,
         opened: existing.opened || item.opened,
+        can_open: item.can_open === false ? false : existing.can_open,
         external_url: existing.external_url || item.external_url,
         external_label: existing.external_label || item.external_label,
         open_url: existing.open_url || item.open_url,
@@ -364,17 +371,19 @@ export function EvidenceList({
             who: item.who,
           });
           const displayTitle = cleanEvidenceTitle(item);
-          const extHref =
-            safeHref(item.external_url) ?? (item.handle.startsWith("https://") ? safeHref(item.handle) : null);
-          const openHref = safeHref(item.open_url);
+          const canOpen = item.can_open !== false;
+          const extHref = canOpen
+            ? safeHref(item.external_url) ?? (item.handle.startsWith("https://") ? safeHref(item.handle) : null)
+            : null;
+          const openHref = canOpen ? safeHref(item.open_url) : null;
           const internalRouteHref =
             openHref && !openHref.startsWith("/source") && openHref.startsWith("/")
               ? openHref
               : null;
           const canDrawerInspect =
-            !item.handle.startsWith("https://") &&
+            canOpen && !item.handle.startsWith("https://") &&
             (!internalRouteHref || Boolean(openHref?.startsWith("/source")));
-          const exactHref = !item.handle.startsWith("https://") ? exactRecordHref(item.handle, identity) : null;
+          const exactHref = canOpen && !item.handle.startsWith("https://") ? exactRecordHref(item.handle, identity) : null;
           const recordSheetTarget = resolveInternalRecordTarget(item, internalRouteHref, exactHref);
           const showExactRecordLink =
             !extHref &&
@@ -403,13 +412,13 @@ export function EvidenceList({
             !repeatedWhy.has(trimmedWhy.toLowerCase()) &&
             !/^source\s+of\s*:/i.test(trimmedWhy) &&
             !/^(?:opened|read)\s+while\s+answering\.?$/i.test(trimmedWhy);
-          const isSqlCalculation = item.handle.startsWith("sql://");
+          const isSqlCalculation = item.handle.startsWith("sql://") && !isSavedQueryRow(item);
           const isFileMakerDesktop = !extHref && identity.onPremSystem === "FileMaker";
           const isCapturedCopy =
             !extHref &&
             !isSqlCalculation &&
             !isFileMakerDesktop &&
-            (item.opens_copy === true || isCapturedCopyNote(item.no_link));
+            canOpen && (item.opens_copy === true || isCapturedCopyNote(item.no_link));
           const showCustomNoLink =
             !extHref &&
             Boolean(item.no_link) &&

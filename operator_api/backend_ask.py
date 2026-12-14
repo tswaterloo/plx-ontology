@@ -27,7 +27,7 @@ from .serving import (
 )
 from .answers import (
     ACCESS_CAVEAT, aged_to_today, at_risk_gaps, AT_RISK_KINDS, attention_items, claim_refusal,
-    hidden_message, late_answer, late_rule_behind, named_late_pos, understanding_event,
+    hidden_message, late_rule_behind, named_late_pos, understanding_event,
     visible_understanding, without_tests
 )
 
@@ -233,14 +233,15 @@ class AskMixin:
         the record read policy (which knows no such handle: every such turn was withheld,
         12-05). ``budget`` (``ask_reopen.Budget``): the page request's time for re-reads
         and host re-opens; what it leaves undecided withholds (``UNDECIDED``)."""
-        if not handles:
+        # A shared answer can display result tables without any evidence cards.
+        if not handles and shared_owner_key is None:
             return None
         from . import ask_reopen
         budget = budget or ask_reopen.Budget()
         sql_handles = [h for h in handles if h.startswith("sql://")]
         row_handles = [h for h in handles if h.startswith("record://")]
         other_handles = [h for h in handles if not h.startswith(("sql://", "record://"))]
-        if sql_handles or row_handles:
+        if sql_handles or row_handles or shared_owner_key is not None:
             why, again = ask_reopen.check(self, reader, answer or {}, sql_handles,
                                           self._ask_door_mark(reader), budget,
                                           shared_owner_key=shared_owner_key,
@@ -263,6 +264,7 @@ class AskMixin:
             elapsed_grant = max(0.0, time.monotonic() - before_grant)
             budget.until += elapsed_grant
         hosted: list[str] = []
+        unsettled: list[str] = []
         for handle in other_handles:
             marker = decided.get(handle, {"reason": "undecided"})
             if marker is None:
@@ -270,6 +272,13 @@ class AskMixin:
             if (handle.startswith(tuple(HOST_READ_SCHEMES)) and isinstance(marker, Mapping)
                     and marker.get("reason") in (ITEM_REFUSED, "item_refused")):
                 hosted.append(handle)
+                continue
+            if not _door_names(handle) or handle not in decided:
+                # the door said nothing about it: a handle naming no record it keeps (a
+                # tool's own reference such as ``workbench://plx.sql``, no audience unit,
+                # no item permissions) or one it did not decide. Not a refusal, so never
+                # "no longer open to you" (12-09: the owner's late-PO tile); undecided
+                unsettled.append(handle)
                 continue
             # said in the log (scheme and rule only), so a withheld turn is never unexplained
             logging.getLogger("operator_api.ask_reopen").info(
@@ -283,6 +292,11 @@ class AskMixin:
                 return ask_reopen.UNDECIDED
             if not opened:
                 return ask_reopen.SOURCE_CLOSED
+        if unsettled:
+            logging.getLogger("operator_api.ask_reopen").info(
+                "ask reopen: %d cited source(s) the door does not decide (%s)", len(unsettled),
+                ", ".join(sorted({h.partition(":")[0] for h in unsettled})))
+            return ask_reopen.UNDECIDED
         return None
 
     def _host_opens(self, reader: Reader, handle: str) -> bool:
@@ -305,8 +319,9 @@ class AskMixin:
     def _attached(self, request: m.AskRequest, reader: Optional[Reader] = None
                   ) -> Optional["ask_attachments.Batch"]:
         """The request's attachments as read (``operating.ask_attachments``), their text
-        cleaned of excluded people's addresses and ids; None without attachments. With
-        the exclusion list unavailable none is read (fail closed). With the ``reader``,
+        cleaned of secret-looking strings (``feedback.clean``; a person they name, excluded
+        or not); None without attachments. With the
+        ``reader``,
         each Word, Excel or PowerPoint file is kept as their own file to edit, and a PDF, CSV or
         old .xls/.doc file whose text was cut for the question as their own file to read on
         (``_keep_attached``); no other file's bytes outlive this call."""
@@ -316,20 +331,10 @@ class AskMixin:
         from . import ask_files
         batch = ask_attachments.decode(ask_files.items(self, request, reader))
         batch.files = ask_attachments.screened(batch.files)
-        try:
-            guard = self.people_guard()
-        except Exception:  # noqa: BLE001 - undecidable: nothing read
-            guard = None
-        if guard is None or getattr(guard, "unavailable", "absent"):
-            batch.files = [dataclasses.replace(
-                f, text="", image=None, data=None, unread=f.unread or "Attachments can't be read right "
-                "now: the list of people whose data stays out is not loaded.")
-                for f in batch.files]
-            return batch
         from .feedback import clean
-        batch.files = [dataclasses.replace(f, text=clean(f.text, guard, len(f.text) + 1)
+        batch.files = [dataclasses.replace(f, text=clean(f.text, None, len(f.text) + 1)
                                            or "") if f.text else f for f in batch.files]
-        batch.files = [_attached_kept(self, reader, f, guard)
+        batch.files = [_attached_kept(self, reader, f)
                        if f.data else
                        dataclasses.replace(f, data=None, whole=None) for f in batch.files]
         return batch
@@ -344,16 +349,15 @@ class AskMixin:
         return ocr_background.start(uploads(), citation[len("file:"):]) in (
             "started", "running", "done")
 
-    def _keep_attached(self, reader: Reader, f: "ask_attachments.Attached", guard: Any
+    def _keep_attached(self, reader: Reader, f: "ask_attachments.Attached"
                        ) -> Optional[str]:
         """An attached Word, Excel or PowerPoint file kept as the reader's own file (the
         made documents' store, ``instruct_files.UploadDesk``: theirs only, downloaded only
         while nobody it names is excluded, the same as the copies the Ask edits), so the
         Ask can edit it (``plx.edit_document`` with the ``file:`` citation answered) and
         hand the edited copy back. None, and nothing kept: a session not the person's own
-        (viewing as someone, the canary), a file the assistant may not read whole
-        (Freightcom or an excluded person named anywhere in it, or its text not readable
-        whole), or no store."""
+        (viewing as someone, the canary), a file whose text is not readable whole, or no
+        store."""
         from operating import ask_attachments, doc_edit
         from operating.instruct_files import file_name
         from .feedback import _ADDRESS
@@ -366,16 +370,13 @@ class AskMixin:
                 (("xls" if f.kind == "spreadsheet" else "doc") if not f.media_type
                  else None)   # an old binary Excel or Word file: no media type, read by its bytes
         uploads = getattr(self, "_uploads", None)
-        withheld = getattr(self, "_pw_withheld", None)
-        if kind is None or not f.data or not callable(uploads) or not callable(withheld) \
+        if kind is None or not f.data or not callable(uploads) \
                 or getattr(session, "view_as", False) or getattr(session, "canary", False):
             return None
         name = file_name(f.name, kind)
         try:
             text = doc_edit.text_of(name, f.data) if kind in \
                 ask_attachments.EDITABLE.values() else (f.whole or f.text)
-            if withheld(" \n".join([name, text]), guard):
-                return None
             row = uploads().prepare(reader.key, name=name, kind=kind, data=f.data,
                                     target=None,
                                     people=sorted({a.lower() for a in _ADDRESS.findall(text)}))
@@ -424,50 +425,6 @@ class AskMixin:
 
 
 
-    def _late_fallback(self, view: Any) -> tuple[list[m.LatePo], int]:
-        """The late orders the Late page holds for this reader (``_late_held``: its last
-        completed read), each kept only when every source it cites opens for the reader
-        now; and their count. ([], 0) when that read fails."""
-        try:
-            _inbox, ordered, labels, suppliers = self._late_held(view)
-            with view._request():
-                handles = sorted({h for g in ordered for h in g.get("citations") or ()
-                                  if isinstance(h, str)})
-                decided = view.access.decide(handles) if handles else {}
-        except Exception:  # noqa: BLE001 - nothing to fall back to: the live read answers
-            return [], 0
-        # a handle the policy did not decide is withheld, and so is an order that cites
-        # nothing: there is nothing to decide it by (fail closed)
-        def opens(gap: Mapping[str, Any]) -> bool:
-            cited = [h for h in gap.get("citations") or () if isinstance(h, str) and h]
-            return bool(cited) and all(
-                decided.get(h, {"reason": "undecided"}) is None for h in cited)
-        shown = [g for g in ordered if opens(g)]
-        late, _ = attention_items({"gaps": shown}, labels, suppliers=suppliers)
-        return late, len(shown)
-
-    def late_job(self, request: m.AskRequest, conversation: str, ms: Callable[[], int]
-                 ) -> Callable[[Any], m.AnswerPayload]:
-        """The late-list Ask's work on a reader's workspace (``view``): the job ``_late_ask``
-        runs, and the scoreboard runs as the app's route (``scripts.eval_live_ops``)."""
-        def job(view: Any) -> m.AnswerPayload:
-            inbox, labels, suppliers = without_tests(*self._attention_cached(view),
-                                                     named=self.test_named())
-            inbox = aged_to_today(inbox, self.today() if self.today else None)
-            late, _risk = attention_items(inbox, labels, suppliers=suppliers)
-            if not late and late_rule_behind(inbox)[1]:
-                # the check is re-running (or did not run) on the newest data: the last
-                # completed result the Late page holds, decided for this reader now
-                late, total = self._late_fallback(view)
-                if late:
-                    inbox = {**inbox, "late_total": total}
-            chains = at_risk_gaps(view)
-            if chains is not None:
-                inbox = {**inbox, "gaps": [g for g in inbox.get("gaps") or ()
-                                           if g.get("kind") not in AT_RISK_KINDS] + chains}
-            with view._request():
-                return late_answer(self, view, request, inbox, late, conversation, ms)
-        return job
 
 
 
@@ -591,6 +548,13 @@ class AskMixin:
         return out
 
 
+def _door_names(handle: str) -> bool:
+    """Whether ``handle`` is a record the read policy keeps (a source scheme, or one with an
+    audience unit): only the door's refusal of such a record is a lost source."""
+    from operator_api.workspace.object_workspace import SOURCE_SCHEMES, audience_unit
+    return handle.startswith(SOURCE_SCHEMES) or audience_unit(handle) is not None
+
+
 def value_source(source: m.Source, value: Mapping[str, Any]) -> m.Source:
     """A conflict value's source named by the system the value is from
     (``answer_conflicts.Reading.system``: a FileMaker table the Portal's database holds is
@@ -601,14 +565,14 @@ def value_source(source: m.Source, value: Mapping[str, Any]) -> m.Source:
     return source
 
 
-def _attached_kept(backend: Any, reader: Reader, f: "ask_attachments.Attached", guard: Any
+def _attached_kept(backend: Any, reader: Reader, f: "ask_attachments.Attached"
                    ) -> "ask_attachments.Attached":
     """``f`` once kept as the reader's own file (``_keep_attached``), its bytes and whole
     text dropped. A file cut for the question says so first in its text, with the
     ``file:`` citation ``plx.read_document`` reads the rest of it by; an editable one
     also carries that citation as ``kept`` (``plx.edit_document`` edits it)."""
     from operating import ask_attachments
-    kept = backend._keep_attached(reader, f, guard)
+    kept = backend._keep_attached(reader, f)
     text = f.text
     if kept and f.cut:
         total = len(f.whole) if f.whole else None
@@ -618,7 +582,7 @@ def _attached_kept(backend: Any, reader: Reader, f: "ask_attachments.Attached", 
             + " reads all of it: offset pages on, find searches it.]\n" + text)
     elif f.cut and f.whole:
         # the rest of this file could not be kept to read on (a session that is not the
-        # person's own, a file the assistant may not read whole): said, never silent
+        # person's own, a file whose text is not readable whole): said, never silent
         text = (f"[The question holds only the start of this file ({len(f.whole):,} "
                 "characters in all); the rest could not be kept to read on here, so it was "
                 "NOT read: say so in the answer.]\n" + text)

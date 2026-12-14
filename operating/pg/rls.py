@@ -56,12 +56,21 @@ READER_ROLE = "plx_rls_reader"
 FULL_ROLE = "plx_rls_full"
 # roles that may SET ROLE to the reader role (the API's, the evaluation copy's)
 READER_MEMBERS = ("plx_api", "plx_eval")
-# roles that keep full access with RLS on (revocable in one statement, see the docstring)
-FULL_MEMBERS = ("plx_api", "plx_eval", "plx_loader", "plx_owner", "plx_standby")
+# roles that keep full access with RLS on (revocable in one statement, see the docstring).
+# ``plx_ask_full`` (``sql_views.FULL_ROLE``): THE owner's Ask statements naming a business
+# schema run SET ROLE to it (a full reader by this policy, never by a superuser login or
+# BYPASSRLS); without the full policy RLS would show it no row of a covered table (12-10).
+# ``plx_svc_reader`` / ``plx_jobs_writer``: the background services' own logins,
+# which read and write the covered tables for every reader.
+FULL_MEMBERS = ("plx_api", "plx_eval", "plx_loader", "plx_owner", "plx_standby",
+                "plx_ask_full", "plx_svc_reader", "plx_jobs_writer")
 # the role whose SELECT grants the reader role copies
 MIRROR_OF = "plx_api"
 # the database switch: ``ALTER DATABASE <db> SET plx.rls = 'on'`` (unset: off)
 SWITCH = "plx.rls"
+# the class-guarded tables' own switch (``enable(only=CLASSES)``): a build's swap puts a
+# swapped-in class table back under RLS while it is on (``follow``), whatever ``SWITCH`` says
+CLASSES_SWITCH = "plx.rls_classes"
 # an emergency stop for one process: "off" never sets the reader role, whatever the switch
 OFF_ENV = "PLX_PG_RLS"
 READER_POLICY, FULL_POLICY = "plx_rls_reader", "plx_rls_full"
@@ -192,6 +201,7 @@ def _put_ops(write: Any) -> None:
     write.execute(f"CREATE SCHEMA IF NOT EXISTS {DATES_SCHEMA}")
     write.execute(f"REVOKE ALL ON SCHEMA {DATES_SCHEMA} FROM PUBLIC")
     comms_unit_op.ensure_unit_op(write)
+    ensure_array_op(write)
 
 
 _UNITS: "OrderedDict[tuple[str, str, str, int | None], tuple[str, bool]]" = OrderedDict()
@@ -255,10 +265,36 @@ def chunk_words_rule() -> str:
             "chunk_words.chunk_id)")
 
 
+# ``a <@ b`` for text arrays under an operator of its own (``ARRAY_OP``): the builtin
+# ``arraycontained`` with ``neqsel``'s constant estimate (0.995), as ``UNIT_OP`` is for the
+# comms units. The search policy as ``audience_key IN (<the reader's keys>) AND markings <@
+# ARRAY(<held>)`` made the planner size a reader's share of search.chunks at 48 rows of
+# 19,159 (the InitPlans' arrays are unknown at plan time), so the BM25 lexeme read left the
+# word index (tsv GIN bitmap, 1.8 s) for the audience-key index and a filter over every
+# readable row (28.7 s; Spark copy 12-10, EXPLAIN ANALYZE off vs on). With this operator a
+# reader's statement keeps the API's plan; the rows admitted are the same.
+ARRAY_FN = f"{OPS_SCHEMA}.held_all(text[], text[])"
+ARRAY_OP = f"OPERATOR({OPS_SCHEMA}.<@)"
+
+
+def ensure_array_op(write: Any) -> None:
+    """``ARRAY_OP`` and its function, made when missing (a superuser's statement)."""
+    if write.execute("SELECT 1 FROM pg_catalog.pg_operator WHERE oprname = '<@' AND "
+                     "oprnamespace = to_regnamespace(%s) AND oprleft = 'text[]'::regtype AND "
+                     "oprright = 'text[]'::regtype", (OPS_SCHEMA,)).fetchone():
+        return
+    write.execute(f"CREATE SCHEMA IF NOT EXISTS {OPS_SCHEMA}")
+    write.execute(f"CREATE OR REPLACE FUNCTION {ARRAY_FN} RETURNS boolean LANGUAGE internal "
+                  "IMMUTABLE STRICT PARALLEL SAFE AS 'arraycontained'")
+    write.execute(f"CREATE OPERATOR {OPS_SCHEMA}.<@ (LEFTARG = text[], RIGHTARG = text[], "
+                  f"FUNCTION = {ARRAY_FN.split('(')[0]}, RESTRICT = neqsel)")
+
+
 def search_rule(name: str) -> str:
-    """``retrievers.PERM`` over the reader's settings: its audience keys and held markings."""
-    return (f"({name}.audience_key IN ({_listed(AUDIENCE)}) AND {name}.markings <@ "
-            f"ARRAY({_listed(HELD_SETTING)}))")
+    """``retrievers.PERM`` over the reader's settings: its audience keys and held markings
+    (unset or '': no key, nothing admitted), each under ``ARRAY_OP``."""
+    return (f"(ARRAY[{name}.audience_key] {ARRAY_OP} (SELECT ARRAY({_listed(AUDIENCE)})) "
+            f"AND {name}.markings {ARRAY_OP} (SELECT ARRAY({_listed(HELD_SETTING)})))")
 
 
 # --------------------------------------------------------------------------- catalog
@@ -273,6 +309,28 @@ def _has(read: Any, name: str, column: str) -> bool:
     return bool(read.execute(
         "SELECT 1 FROM information_schema.columns WHERE table_schema = %s AND table_name = %s "
         "AND column_name = %s", (schema, table, column)).fetchone())
+
+
+# The covered tables by kind (``enable(..., only=CLASSES)``): the class-guarded business
+# tables alone can be put under RLS without the database switch, since no reader's
+# transaction reads them as the reader role (plx.sql and pages read them through views the
+# build's superuser owns, everyone else holds the full policy): RLS on them then refuses
+# every login that holds neither policy (a second layer for a database login), and changes
+# no row any served path reads. The comms tables, the text index and the search store need
+# the switch (the reader role reads them itself) and their own speed evidence.
+CLASSES = "classes"
+
+
+def kind_of(table: str) -> str:
+    """``comms``, ``text``, ``search`` or ``classes`` for a covered table."""
+    if table in SEARCH:
+        return "search"
+    if table in NOT_ENFORCED:
+        return "text"
+    name = table.split(".", 1)[1]
+    if name in COMMS or name == COMM_TEXT:
+        return "comms"
+    return CLASSES
 
 
 def rule_for(read: Any, biz: str, name: str) -> str | None:
@@ -394,13 +452,13 @@ def _role_exists(read: Any, role: str) -> bool:
     return bool(read.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone())
 
 
-def switch_on(read: Any) -> bool:
-    """Whether the database switch is set on (the database's own setting, not this
+def switch_on(read: Any, name: str = SWITCH) -> bool:
+    """Whether the database switch ``name`` is set on (the database's own setting, not this
     session's: a session reads the switch it started with)."""
     row = read.execute(
         "SELECT 1 FROM pg_db_role_setting s JOIN pg_database d ON d.oid = s.setdatabase "
         "WHERE d.datname = current_database() AND s.setrole = 0 AND %s = ANY(s.setconfig)",
-        (f"{SWITCH}=on",)).fetchone()
+        (f"{name}=on",)).fetchone()
     return bool(row)
 
 
@@ -488,6 +546,28 @@ def full_lacking(read: Any, members: Iterable[str] | None = None) -> list[str]:
         "SELECT rolname FROM pg_roles WHERE rolname = ANY(%s) AND NOT (EXISTS (SELECT 1 FROM "
         "pg_roles f WHERE f.rolname = %s) AND pg_has_role(rolname, %s, 'USAGE')) ORDER BY 1",
         (list(members), FULL_ROLE, FULL_ROLE)).fetchall()]
+
+
+def blind_readers(read: Any, tables: Iterable[str]) -> dict[str, list[str]]:
+    """table -> the roles that may SELECT it (directly or through a role they inherit) but
+    that no policy of it admits: not a superuser, BYPASSRLS, its owner, ``READER_ROLE`` or a
+    holder of ``FULL_ROLE``'s policy. With RLS on, such a role would read NO row of the table
+    and no error: a silent empty answer. ``enable`` refuses while any is listed (12-10: the
+    owner's Ask role was one)."""
+    out: dict[str, list[str]] = {}
+    for t in tables:
+        if not _exists(read, t):
+            continue
+        roles = [r for (r,) in read.execute(
+            "SELECT r.rolname FROM pg_roles r, pg_class c WHERE c.oid = to_regclass(%s) AND "
+            "r.rolname NOT LIKE 'pg\\_%%' AND NOT r.rolsuper AND NOT r.rolbypassrls AND "
+            "r.oid <> c.relowner AND r.rolname <> %s AND has_table_privilege(r.oid, c.oid, "
+            "'SELECT') AND NOT (EXISTS (SELECT 1 FROM pg_roles f WHERE f.rolname = %s) AND "
+            "pg_has_role(r.oid, %s, 'USAGE')) ORDER BY 1",
+            (t, READER_ROLE, FULL_ROLE, FULL_ROLE)).fetchall()]
+        if roles:
+            out[t] = roles
+    return out
 
 
 def _refuse_reader_full(read: Any) -> None:
@@ -611,29 +691,46 @@ def apply(write: Any, schema: str | None = None, **members: Any) -> dict[str, An
     return out
 
 
-def enable(write: Any, schema: str | None = None, **members: Any) -> dict[str, Any]:
+def enable(write: Any, schema: str | None = None, only: str | None = None,
+           **members: Any) -> dict[str, Any]:
     """``apply``, then RLS on for every covered table, then the database switch on (last:
     no session switches to the reader role before every table is under its policy).
-    Each table is its own short transaction (``sql_views.short``)."""
+    Each table is its own short transaction (``sql_views.short``). ``only=CLASSES``: the
+    class-guarded business tables alone, and the switch is left as it is (see ``CLASSES``)."""
+    if only not in (None, CLASSES):
+        raise RlsError(f"only: {only!r} is not {CLASSES!r}")
     out = apply(write, schema, **members)
-    tables = [t for t in covered(write, schema) if enforced(t, write)]
+    tables = [t for t in covered(write, schema) if enforced(t, write)
+              and (only is None or kind_of(t) == only)]
+    blind = blind_readers(write, tables)
+    if blind:
+        raise RlsError("refused before any table: these roles may read a covered table but "
+                       "no policy admits them, so RLS would show them no row: "
+                       + "; ".join(f"{t}: {', '.join(r)}" for t, r in sorted(blind.items())))
     if any(_worded(t) for t in tables):
         for fn in LEAKPROOF:   # only a word index under RLS needs it
             write.execute(f"ALTER FUNCTION {fn} LEAKPROOF")
     for t in tables:
         _short(write, lambda w, t=t: _enable_table(w, t), f"enable {t}")
     db = write.execute("SELECT current_database()").fetchone()[0]
-    write.execute(f"ALTER DATABASE \"{db}\" SET {SWITCH} = 'on'")
+    write.execute(f"ALTER DATABASE \"{db}\" SET {SWITCH if only is None else CLASSES_SWITCH}"
+                  " = 'on'")
     out["enabled"] = sorted(tables)
+    out["switch"] = "on" if only is None else ("on" if switch_on(write) else "off")
     return out
 
 
-def disable(write: Any, schema: str | None = None) -> dict[str, Any]:
+def disable(write: Any, schema: str | None = None, only: str | None = None
+            ) -> dict[str, Any]:
     """The switch off first (new sessions read every table as before), then RLS off on every
-    covered table; the policies, roles and grants stay (``drop`` removes them)."""
+    covered table; the policies, roles and grants stay (``drop`` removes them).
+    ``only=CLASSES``: RLS off on the class-guarded business tables alone, switch untouched."""
+    if only not in (None, CLASSES):
+        raise RlsError(f"only: {only!r} is not {CLASSES!r}")
     db = write.execute("SELECT current_database()").fetchone()[0]
-    write.execute(f"ALTER DATABASE \"{db}\" RESET {SWITCH}")
-    tables = _rls_tables(write)
+    for name in ((SWITCH, CLASSES_SWITCH) if only is None else (CLASSES_SWITCH,)):
+        write.execute(f"ALTER DATABASE \"{db}\" RESET {name}")
+    tables = [t for t in _rls_tables(write) if only is None or kind_of(t) == only]
     for t in tables:
         _short(write, lambda w, t=t: w.execute(
             f"ALTER TABLE {_q(t)} DISABLE ROW LEVEL SECURITY"), f"disable {t}")
@@ -681,10 +778,11 @@ def follow(write: Any, schema: str, name: str) -> bool:
     """After a build swapped ``schema.name`` in (``sql_views.make``, the swap's transaction):
     while the switch is on, the new table gets its policies, RLS and the reader role's grant
     (a new table carries none). Off: nothing (``enable`` covers it). Whether it acted."""
-    if not switch_on(write):
-        return False
     rule = rule_for(write, schema, name)
     if rule is None:
+        return False
+    if not (switch_on(write) or (kind_of(f"{schema}.{name}") == CLASSES
+                                 and switch_on(write, CLASSES_SWITCH))):
         return False
     if not enforced(f"{schema}.{name}", write):
         _put_policies(write, f"{schema}.{name}", rule)
@@ -740,7 +838,8 @@ def status(read: Any, schema: str | None = None) -> dict[str, Any]:
             "SELECT has_table_privilege(%s, to_regclass(%s), 'SELECT')",
             (READER_ROLE, t)).fetchone()[0]
         current = _policies_current(read, t, rule)
-        per[t] = {"rls": bool(rls), "forced": bool(forced), "policies": current,
+        per[t] = {"kind": kind_of(t), "rls": bool(rls), "forced": bool(forced),
+                  "policies": current,
                   "reader_grant": bool(grant), "enforced": enforced(t, read)}
         if not enforced(t, read):
             if rls:
@@ -772,12 +871,21 @@ def status(read: Any, schema: str | None = None) -> dict[str, Any]:
     if on and any(gaps.values()):
         problems.append(f"the reader role lacks {sum(len(v) for v in gaps.values())} grants "
                         f"{MIRROR_OF} holds (run apply)")
+    # only where RLS is on (or about to be: the switch): before ``apply`` no role holds a
+    # policy yet, and nothing is blind while RLS is off
+    blind = blind_readers(read, [t for t in tables if enforced(t, read)
+                                 and (on or per.get(t, {}).get("rls"))])
+    if blind:
+        problems.append("roles no policy admits (they would read no row with RLS on): "
+                        + "; ".join(f"{t}: {', '.join(r)}" for t, r in sorted(blind.items())))
     marked = leakproof(read)
     words = any(v["rls"] for t, v in per.items() if _worded(t))
     if words and not all(marked.values()):
         problems.append("switch on but a reader's word search runs after the policy (not "
                         "LEAKPROOF): " + ", ".join(f for f, ok in marked.items() if not ok))
-    return {"switch": "on" if on else "off", "roles": roles, "tables": per,
+    return {"switch": "on" if on else "off",
+            "classes_switch": "on" if switch_on(read, CLASSES_SWITCH) else "off",
+            "roles": roles, "tables": per,
             "leakproof": marked,
             "mirror_gaps": {k: len(v) for k, v in gaps.items()}, "problems": problems}
 
@@ -788,6 +896,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("command", choices=("status", "sql", "apply", "enable", "disable", "drop"))
     ap.add_argument("--dsn", help="default: the store's (PLX_PG_DSN); a superuser login")
     ap.add_argument("--schema", help="the business schema (default: the served one)")
+    ap.add_argument("--only", choices=(CLASSES,), help="enable/disable: the class-guarded "
+                    "business tables alone, the database switch untouched")
     args = ap.parse_args(argv)
     import psycopg
 
@@ -799,7 +909,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 0
         fn = {"status": status, "apply": apply, "enable": enable, "disable": disable,
               "drop": drop}[args.command]
-        got = fn(pg, args.schema)
+        got = fn(pg, args.schema, only=args.only) if args.command in ("enable", "disable") \
+            else fn(pg, args.schema)
     sys.stdout.write(json.dumps(got, indent=1, default=str) + "\n")
     return 1 if args.command == "status" and got["problems"] else 0
 
@@ -809,7 +920,7 @@ if __name__ == "__main__":
 
 
 __all__ = ["READER_ROLE", "FULL_ROLE", "SWITCH", "OFF_ENV", "RlsError", "active", "apply",
-           "covered", "disable", "drop", "enable", "follow", "full_lacking", "mirror_gaps", "policy_ddl",
-           "rule_for", "status", "switch_on", "unfollow", "enforced",
+           "blind_readers", "covered", "disable", "drop", "enable", "follow", "full_lacking", "mirror_gaps", "policy_ddl",
+           "rule_for", "status", "kind_of", "CLASSES", "switch_on", "unfollow", "enforced",
            "held_units", "units_held_sql", "UNITS_SETTING", "dates_view",
            "dates_views", "DATES_SCHEMA", "comms_enforced", "words_rows", "UNIT_OP"]

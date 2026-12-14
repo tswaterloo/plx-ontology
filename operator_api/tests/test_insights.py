@@ -32,424 +32,6 @@ def people_rows(n: int) -> list[list[str]]:
     return [[f"P{i}", str(i), f"aaaaaaaa-0000-4000-8000-{i:012d}"] for i in range(1, n + 1)]
 
 
-class Builtins(unittest.TestCase):
-    def test_every_declared_insight_loads_and_draws_from_its_own_columns(self):
-        raw = json.loads(ins.BUILTIN_FILE.read_text())["insights"]
-        got = {s.id: s for s in ins.builtin()}
-        self.assertEqual(sorted(got), sorted(e["id"] for e in raw))   # none dropped
-        for spec in got.values():
-            self.assertIn(spec.scope, ins.SCOPES)
-            self.assertNotIn("{business_tz}", spec.sql)
-            # the chart's and the person column are among the output names: the
-            # statement's, or a counting view's groups and count
-            from operator_api.charts import columns_of
-            counted = [*spec.rollup["by"], spec.rollup["count"]] if spec.rollup else []
-            for col in (columns_of(spec.chart) if spec.chart else []) + (
-                    [spec.person] if spec.person else []) + (
-                    [spec.rollup["counted"], *spec.rollup["by"]] if spec.rollup else []):
-                if col not in counted or col in spec.rollup.get("by", ()):
-                    self.assertRegex(spec.sql, rf"\b{re.escape(col)}\b")
-            if spec.scope == "self":
-                self.assertTrue(spec.person, spec.id)   # a self view names its person
-
-    def test_an_invalid_or_unknown_scope_definition_is_left_out(self):
-        bad = {"insights": [
-            {"id": "ok", "title": "t", "about": "a", "sql": "SELECT 1", "scope": "org"},
-            {"id": "w", "title": "t", "about": "a", "sql": "DELETE FROM staff", "scope": "org"},
-            {"id": "s", "title": "t", "about": "a", "sql": "SELECT 1", "scope": "public"},
-            {"id": "Bad Id", "title": "t", "about": "a", "sql": "SELECT 1", "scope": "org"}]}
-        old = ins.BUILTIN_FILE
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "b.json"
-            p.write_text(json.dumps(bad))
-            ins.BUILTIN_FILE = p
-            ins.builtin.cache_clear()
-            try:
-                self.assertEqual([s.id for s in ins.builtin()], ["ok"])
-            finally:
-                ins.BUILTIN_FILE = old
-                ins.builtin.cache_clear()
-
-
-class ViewsRead(unittest.TestCase):
-    """Which views a tile's statement reads (the findings gate, the fast copies): a view's
-    name standing as a whole word in any case, never inside a longer name."""
-
-    def test_whole_words_any_case(self) -> None:
-        from operator_api import insights_fast as fast
-        from operating.pg import business_views as bv
-        some = sorted(bv.VIEWS)[0]
-        self.assertEqual(fast.views_read(f"SELECT * FROM {some.upper()} x"), [some])
-        self.assertEqual(fast.views_read(f'SELECT * FROM "{some}"'), [some])
-        self.assertEqual(fast.views_read(f"SELECT * FROM {some}_more, x{some}"), [])
-        self.assertIn("comms_findings", fast.views_read("select * from comms_findings f"))
-        # the same statement answers the same each time (its words are read once)
-        self.assertEqual(fast.views_read(f"SELECT 1 FROM {some}"), [some])
-
-    def test_findings_tiles_are_the_ones_reading_the_findings_view(self) -> None:
-        for spec in ins.declared():
-            self.assertEqual(ins.reads_findings(spec),
-                             bool(re.search(r"\bcomms_findings\b", spec.sql, re.I)), spec.id)
-
-
-class SenderNames(unittest.TestCase):
-    """The decision and complaint tiles name a sender by its name; a Teams sender with no
-    display name by its kind and id (never its raw JSON), and one malformed sender fails
-    neither tile (a JSON cast over every row once failed the whole tile)."""
-
-    TILES = ("decisions_said", "complaints_latest")
-
-    def test_every_teams_sender_is_named_and_a_malformed_one_fails_nothing(self):
-        import psycopg
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        senders = [
-            ("teams", '{"display_name":"Greg Mitchell","id":"a16b","kind":"user"}', "g"),
-            ("teams", '{"id":"c0ffee","kind":"application"}', "a"),
-            ("teams", '{"display_name":"", "id":"7e57","kind":"user"}', "e"),
-            ("teams", '{not json', "m"),
-            ("email", "ana@plx.example", "x")]
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE staff (name text, email text, person_id text)")
-            pg.execute("CREATE TABLE customers (name text, handle text)")
-            pg.execute("CREATE TABLE comms_findings (kind text, topic text, summary text, "
-                       "who text, from_side text, said_at timestamptz, source text, "
-                       "sender text, thread text, customers text[], handle text)")
-            pg.execute("INSERT INTO staff VALUES ('Ana Staff', 'ana@plx.example', 'p-ana')")
-            for kind in ("decision", "complaint"):
-                for n, (source, sender, topic) in enumerate(senders):
-                    pg.execute("INSERT INTO comms_findings VALUES (%s, %s, 'said it', '', "
-                               "'customer', now() - interval '1 day', %s, %s, %s, '{}', %s)",
-                               (kind, topic, source, sender, f"t{n}", f"h{n}"))
-            by_id = {s.id: s for s in ins.builtin()}
-            for tile in self.TILES:
-                with self.subTest(tile=tile):
-                    rows = [r[0] for r in pg.execute(by_id[tile].sql).fetchall()]
-                    self.assertEqual(len(rows), len(senders), rows)
-                    names = sorted(r.split(": ", 1)[0] for r in rows)
-                    self.assertEqual(names, sorted([
-                        "Greg Mitchell", "Teams application c0ffee", "Teams user 7e57",
-                        "Unknown sender", "Ana Staff"]))
-                    self.assertFalse(any("{" in r for r in rows), rows)
-
-
-class OwnerReports(unittest.TestCase):
-    """The revenue outlook and supplier lead-time tiles, computed again here from the raw
-    rows they read (live 11-21: CAD 3-month average 496,313.98, trend 541,157.88 =
-    Python over raw month sums; supplier medians = a separate query)."""
-
-    def test_the_outlook_and_lead_times_are_their_raw_rows_arithmetic(self):
-        import datetime as dt
-        import random
-        from decimal import Decimal
-
-        import psycopg
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        by_id = {s.id: s for s in ins.builtin()}
-        rnd = random.Random(7)
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            today = pg.execute("SELECT current_date").fetchone()[0]
-            first = today.replace(day=1)
-            pg.execute("CREATE TABLE sales_invoice_lines (invoice_date date, revenue numeric, "
-                       "revenue_currency text, pilot boolean, record_class text GENERATED ALWAYS AS "
-                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
-            months = {}
-            for back in range(1, 15):          # 14 full months: only the last 12 count
-                n = first.year * 12 + first.month - 1 - back
-                start = dt.date(n // 12, n % 12 + 1, 1)
-                total = Decimal(0)
-                for _ in range(rnd.randint(1, 6)):
-                    v = Decimal(rnd.randint(100, 900000)) / 100
-                    total += v
-                    pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, %s, 'CAD', false)",
-                               (start + dt.timedelta(days=rnd.randint(0, 27)), v))
-                pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, 999999, 'CAD', true)",
-                           (start,))               # a pilot line counts nowhere
-                months[start] = total
-            pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, 1234.56, 'CAD', false)",
-                       (today,))
-            row = pg.execute(by_id["revenue_this_month_outlook"].sql).fetchone()
-            kept = sorted(months)[-12:]
-            xs = [(m - dt.date(2000, 1, 1)).days for m in kept]
-            ys = [months[m] for m in kept]
-            mx, my = Decimal(sum(xs)) / 12, sum(ys) / 12
-            slope = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sum((x - mx) ** 2
-                                                                          for x in xs)
-            trend = my + slope * ((first - dt.date(2000, 1, 1)).days - mx)
-            last_day = ((first + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)).day
-            self.assertEqual(row[0], "CAD")
-            self.assertEqual(row[1], Decimal("1234.56"))
-            self.assertEqual(row[2], (Decimal("1234.56") * last_day / today.day).quantize(Decimal("0.01")))
-            self.assertEqual(row[3], (sum(ys[-3:]) / 3).quantize(Decimal("0.01")))
-            self.assertAlmostEqual(float(row[4]), float(trend), delta=0.02)
-            self.assertEqual(row[5], my.quantize(Decimal("0.01")))
-            self.assertEqual(row[6], 12)
-
-            # the receipts view's rows linked to their PO (po_handle): Sage and FileMaker alike
-            pg.execute("CREATE TABLE receipts (handle text, po_handle text, received_date date, "
-                       "pilot boolean, record_class text GENERATED ALWAYS AS "
-                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
-            pg.execute("CREATE TABLE purchase_orders (handle text, supplier text, "
-                       "po_number text, order_date date, status text, pilot boolean, record_class text GENERATED ALWAYS AS "
-                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
-            want = []
-            for i in range(10):
-                ordered = today - dt.timedelta(days=200 + i)
-                days = 3 * i
-                pg.execute("INSERT INTO purchase_orders VALUES (%s, 'Acme', %s, %s, 'closed', "
-                           "false)", (f"po{i}", f"PO{i}", ordered))
-                for k, extra in enumerate((0, 5)):   # the first receipt is the one read
-                    pg.execute("INSERT INTO receipts VALUES (%s, %s, %s, false)",
-                               (f"r{i}{k}", f"po{i}", ordered + dt.timedelta(days=days + extra)))
-                want.append(days)
-            # one receipt dated before its PO: counted apart, not a lead time
-            pg.execute("INSERT INTO purchase_orders VALUES ('pox', 'Acme', 'POX', %s, 'open', "
-                       "false)", (today,))
-            # a BC pilot PO and a draft, each with a slow receipt, and a pilot receipt of a
-            # real PO: none is a lead time
-            for h, status, pilot in (("pob", "closed", True), ("pod", "draft", False),
-                                     ("pop", "closed", False)):
-                pg.execute("INSERT INTO purchase_orders VALUES (%s, 'Acme', %s, %s, %s, %s)",
-                           (h, h.upper(), today - dt.timedelta(days=300), status, pilot))
-                pg.execute("INSERT INTO receipts VALUES (%s, %s, %s, %s)",
-                           (f"r{h}", h, today - dt.timedelta(days=10), h == "pop"))
-            pg.execute("INSERT INTO receipts VALUES ('rx', 'pox', %s, false)",
-                       (today - dt.timedelta(days=3),))
-            cur = pg.execute(by_id["supplier_lead_time"].sql)
-            cols = [c.name for c in cur.description]
-            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-            self.assertEqual(len(rows), 1)
-            r = rows[0]
-            self.assertEqual((r["supplier"], r["pos_received"], r["received_before_ordered"]),
-                             ("Acme", 10, 1))
-            want.sort()
-            self.assertEqual(float(r["median_days"]), (want[4] + want[5]) / 2)
-            self.assertIsNone(r["median_days_before"])
-
-
-class StockAndChaseTiles(unittest.TestCase):
-    """The stock-against-open-orders, receivables-to-chase and customers-gone-quiet tiles
-    over the curated views they read (finished_products, unit_conversions, stock,
-    sales_order_lines, sales_orders; never the generic records, C9): every open line lands on
-    one finished product in pieces or in one
-    '(not mapped) <reason>' row, never both and never twice (live 11-21: 78 of 78 mapped
-    Sage item and unit pairs named the same product as their FileMaker finished product,
-    5 of them by eye)."""
-
-    def test_open_lines_map_to_pieces_or_are_counted_unmapped(self):
-        from decimal import Decimal
-
-        import psycopg
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["stock_vs_open_orders"].sql
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            # the curated views the tile reads (their columns as the views declare them);
-            # no generic records table exists here: a tile reading it fails
-            pg.execute("CREATE TABLE finished_products (code text, erp_code text, "
-                       "units_per_box numeric, lead_time_days numeric, record_class text "
-                       "DEFAULT 'real')")
-            pg.execute("CREATE TABLE unit_conversions (item_number text, unit text, "
-                       "conversion numeric, record_class text DEFAULT 'real')")
-            pg.execute("CREATE TABLE stock (item_code text, name text, on_hand numeric, "
-                       "on_hand_unit text, as_of date, source_systems text DEFAULT 'filemaker')")
-            pg.execute("CREATE TABLE sales_order_lines (handle text, order_number text, "
-                       "item_code text, outstanding_quantity numeric, order_status text, "
-                       "of_record boolean, order_handle text, uom text)")
-            pg.execute("CREATE TABLE sales_orders (handle text, order_date date, "
-                       "required_date date)")
-
-            def fp(erp, code, per_box, lead="24", record_class="real"):
-                pg.execute("INSERT INTO finished_products VALUES (%s, %s, %s, %s, %s)",
-                           (code, erp, per_box, lead, record_class))
-
-            def uom(item, unit, conv, record_class="real"):
-                pg.execute("INSERT INTO unit_conversions VALUES (%s, %s, %s, %s)",
-                           (item, unit, conv, record_class))
-
-            n = [0]
-
-            def line(item, qty, unit, status="open", of_record=True):
-                n[0] += 1
-                h = f"l{n[0]}"
-                pg.execute("INSERT INTO sales_order_lines VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                           (h, f"O{n[0]}", item, qty, status, of_record, f"o{n[0]}", unit))
-                pg.execute("INSERT INTO sales_orders VALUES (%s, '2026-10-01', NULL)",
-                           (f"o{n[0]}",))
-
-            # stocking unit the case, an each a sixth rounded by Sage: 6 a case
-            fp("CASE6", "FG-CASE6", "6"); uom("CASE6", "CSE", "1"); uom("CASE6", "EA", "0.166600")
-            pg.execute("INSERT INTO stock VALUES ('FG-CASE6', 'Six pack', 100, 'PCS', '2026-11-21')")
-            line("CASE6", 27, "CSE")     # 162 pieces
-            line("case6 ", 10, "EA")     # 10 pieces (codes read trimmed, any case)
-            line("CASE6", 5, "CSE", status="closed")       # not open: not counted
-            line("CASE6", 5, "CSE", of_record=False)      # not of record: not counted
-            # each only: no case to check
-            fp("EACH1", "FG-EACH1", "1"); uom("EACH1", "EA", "1")
-            pg.execute("INSERT INTO stock VALUES ('FG-EACH1', 'Single', 0, 'PCS', '2026-11-21')")
-            line("EACH1", 2500, "EA")
-            # Sage says a case is 1, FileMaker 4 a box: not mapped
-            fp("BAD", "FG-BAD", "4"); uom("BAD", "CSE", "1"); uom("BAD", "EA", "1")
-            pg.execute("INSERT INTO stock VALUES ('FG-BAD', 'Bad', 0, 'PCS', '2026-11-21')")
-            line("BAD", 3, "CSE")
-            # two finished products carry one code: not mapped
-            fp("TWO", "FG-TWO-A", "1"); fp("TWO", "FG-TWO-B", "1"); uom("TWO", "EA", "1")
-            # a test finished product carrying a real code is no second product (record_class)
-            fp("EACH1", "FG-EACH1-TEST", "1", record_class="test")
-            uom("EACH1", "CSE", "1", record_class="test")
-            line("TWO", 1, "EA")
-            # no finished product, and a unit Sage holds no conversion for
-            line("MISC", 1, "EA")
-            fp("NOUNIT", "FG-NOUNIT", "1"); uom("NOUNIT", "EA", "1")
-            pg.execute("INSERT INTO stock VALUES ('FG-NOUNIT', 'No unit', 5, 'PCS', '2026-11-21')")
-            line("NOUNIT", 1, "PL")
-            # two stock rows of one product: one figure when they agree (never added), a
-            # reason when they differ; a BC pilot row is never stock
-            fp("TWIN", "FG-TWIN", "1"); uom("TWIN", "EA", "1")
-            pg.execute("INSERT INTO stock (item_code, name, on_hand, on_hand_unit, as_of) VALUES "
-                       "('FG-TWIN', 'Twin', 40, 'PCS', '2026-11-21'), "
-                       "('FG-TWIN', 'Twin', 40, 'PCS', '2026-11-21')")
-            pg.execute("INSERT INTO stock VALUES ('FG-TWIN', 'Twin', 999, 'PCS', '2026-11-21', 'bc')")
-            line("TWIN", 100, "EA")
-            fp("SPLIT", "FG-SPLIT", "1"); uom("SPLIT", "EA", "1")
-            pg.execute("INSERT INTO stock (item_code, name, on_hand, on_hand_unit, as_of) VALUES "
-                       "('FG-SPLIT', 'Split', 10, 'PCS', '2026-11-21'), "
-                       "('FG-SPLIT', 'Split', 30, 'PCS', '2026-11-21')")
-            line("SPLIT", 5, "EA")
-            cur = pg.execute(sql)
-            cols = [c.name for c in cur.description]
-            rows = {r[0]: dict(zip(cols, r)) for r in cur.fetchall()}
-        self.assertEqual(rows["FG-CASE6"]["open_order_pieces"], Decimal("172.00"))
-        self.assertEqual(rows["FG-CASE6"]["short_by"], Decimal("72.00"))
-        self.assertEqual(rows["FG-CASE6"]["open_lines"], 2)
-        self.assertTrue(rows["FG-CASE6"]["unit_basis"].startswith("case size checked"))
-        self.assertEqual(rows["FG-EACH1"]["short_by"], Decimal("2500.00"))
-        self.assertTrue(rows["FG-EACH1"]["unit_basis"].startswith("each only"))
-        unmapped = {k: v["open_lines"] for k, v in rows.items() if k.startswith("(not mapped)")}
-        self.assertEqual(unmapped, {
-            "(not mapped) case size differs between Sage and FileMaker": 1,
-            "(not mapped) several FileMaker finished products carry the item code": 1,
-            "(not mapped) no FileMaker finished product carries the item code": 1,
-            "(not mapped) Sage states no conversion of the order unit to each": 1,
-            "(not mapped) stock records for the finished product disagree": 1})
-        self.assertEqual((rows["FG-TWIN"]["on_hand"], rows["FG-TWIN"]["short_by"]),
-                         (Decimal("40"), Decimal("60.00")))
-        for gone in ("FG-BAD", "FG-TWO-A", "FG-TWO-B", "FG-NOUNIT", "FG-SPLIT"):
-            self.assertNotIn(gone, rows)
-        # every open line of record counted once: 4 mapped + 5 unmapped
-        self.assertEqual(sum(v["open_lines"] for v in rows.values()), 9)
-
-    def test_chase_counts_overdue_invoices_and_shows_credits_apart_and_quiet_customers_are_the_ones_gone_90_days(self):
-        import datetime as dt
-        from decimal import Decimal
-
-        import psycopg
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        by_id = {s.id: s for s in ins.builtin()}
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            today = pg.execute("SELECT (now() AT TIME ZONE 'America/New_York')::date"
-                               ).fetchone()[0]
-            pg.execute("CREATE TABLE customer_balances (customer text, customer_code text, "
-                       "amount_due_currency text, amount_due numeric, days_overdue int, "
-                       "document_type text, due_date date, record_class text DEFAULT 'real')")
-            pg.execute("CREATE TABLE customers (customer_code text, contact_person text, "
-                       "email text, phone text, salesperson text)")
-            for row in (("A", "a", "CAD", 1000, 75), ("A", "a", "CAD", -200, 10),
-                        ("A", "a", "CAD", 500, 0), ("B", "b", "CAD", 300, 5),
-                        ("B", "b", "USD", 50, 0), ("C", "c", "CAD", 900, 0)):
-                pg.execute("INSERT INTO customer_balances VALUES (%s, %s, %s, %s, %s, %s, "
-                           "%s)", (*row, "invoice" if row[3] > 0 else "credit note",
-                                   today - dt.timedelta(days=row[4])))
-            pg.execute("ALTER TABLE customers ADD COLUMN name text, ADD COLUMN handle text")
-            # one code on three customer rows (live 11-21: PETSUP10): one row per balance,
-            # the contact of the row with the balance's own name, never another's
-            pg.execute("INSERT INTO customers VALUES "
-                       "('a', 'Other', 'other@x.example', '2', 'S2', 'Other Co', 'h1'), "
-                       "('a', 'Ann', 'ann@a.example', '1', 'S1', 'A', 'h2'), "
-                       "('a', 'Third', 'third@x.example', '3', 'S3', 'Third Co', 'h3'), "
-                       "('b', 'Bo', 'bo@x.example', '4', 'S4', 'Not B', 'h4'), "
-                       "('b', 'Bea', 'bea@x.example', '5', 'S5', 'Also not B', 'h5')")
-            cur = pg.execute(by_id["receivables_to_chase"].sql)
-            cols = [c.name for c in cur.description]
-            chase = [dict(zip(cols, r)) for r in cur.fetchall()]
-            # overdue is the customer's overdue open invoices, gross: its unapplied credit (-200)
-            # is a line of its own and is never taken off the 1,000 (nor off B's 300)
-            self.assertEqual([(r["customer"], r["currency"], r["overdue"]) for r in chase],
-                             [("A", "CAD", Decimal("1000.00")), ("B", "CAD", Decimal("300.00"))])
-            self.assertEqual((chase[0]["overdue_over_60"], chase[0]["oldest_days_overdue"],
-                              chase[0]["overdue_documents"], chase[0]["owed_in_total"],
-                              chase[0]["unapplied_credits"], chase[0]["email"]),
-                             (Decimal("1000.00"), 75, 1, Decimal("1300.00"), Decimal("-200.00"),
-                              "ann@a.example"))
-            self.assertEqual(chase[1]["unapplied_credits"], Decimal("0.00"))
-            # a shared code with no row of the balance's name: no contact at all
-            self.assertIsNone(chase[1]["email"])
-
-            pg.execute("CREATE TABLE sales_invoice_lines (customer text, customer_chain text, "
-                       "revenue_currency text, invoice_date date, revenue numeric, "
-                       "pilot boolean, document_kind text, record_class text GENERATED ALWAYS AS "
-                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
-            for row in (("Quiet", "Ch", "CAD", 120, 100), ("Quiet", "Ch", "CAD", 200, 50),
-                        ("Quiet", "Ch", "USD", 300, 7), ("Busy", "Ch", "CAD", 10, 5),
-                        ("Busy", "Ch", "CAD", 200, 5), ("Gone", None, "CAD", 500, 99),
-                        ("Pilot", None, "CAD", 120, 1), ("Old Co (DO NOT USE)", None, "CAD", 300, 80),
-                        ("Idle Inactive Ltd", None, "CAD", 300, 70)):
-                pg.execute("INSERT INTO sales_invoice_lines VALUES (%s, %s, %s, %s, %s, %s, "
-                           "'invoice')", (row[0], row[1], row[2], today - dt.timedelta(days=row[3]),
-                                          row[4], row[0] == "Pilot"))
-            # a credit note posted yesterday is no activity: Quiet is still quiet, its year unchanged
-            pg.execute("INSERT INTO sales_invoice_lines VALUES ('Quiet', 'Ch', 'CAD', %s, -20, "
-                       "false, 'credit_note')", (today - dt.timedelta(days=1),))
-            cur = pg.execute(by_id["customers_lost"].sql)
-            cols = [c.name for c in cur.description]
-            lost = [dict(zip(cols, r)) for r in cur.fetchall()]
-        self.assertEqual([(r["customer"], r["currency"], r["revenue_in_the_year_before"],
-                           r["days_since_last_invoice"], r["chain_still_invoiced"])
-                          for r in lost],
-                         [("Quiet", "CAD", Decimal("150.00"), 120, True),
-                          ("Quiet", "USD", Decimal("7.00"), 120, True)])
-
-    def test_the_retired_name_test_in_sql_is_the_python_one(self):
-        """``measures.not_retired_sql`` is derived from ``document_tables.RETIRED``: the
-        party index, the autopilot and the tiles agree name by name."""
-        import psycopg
-        from operating import document_tables, measures
-        names = ["Old Co (DO NOT USE)", "HOT WAX- DO NOT use, use HOTW12", "Don't Use Me", "Inactive Ltd",
-                 "obsolete parts", "Acme Inc", "Donut Use Cafe", "Interactive Media", "O'Brien Supply", None]
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            for name in names:
-                sql_says = pg.execute("SELECT " + measures.not_retired_sql("%s::text"), (name,)).fetchone()[0]
-                self.assertEqual(sql_says, not document_tables.is_retired(name), name)
-        self.assertIn(measures.not_retired_sql("c.name"), measures.fill("{not_retired:c.name}"))
-
-
-class OutlookClock(unittest.TestCase):
-    def test_the_outlook_reads_the_month_in_the_company_time_zone_in_the_evening(self):
-        """At 9 PM in Toronto on 30 Nov the UTC date is already 1 Dec: the tile still reads
-        November so far over 30 days (current_date in UTC once flipped it to December)."""
-        import psycopg
-        from decimal import Decimal
-        db, dsn = pg_testdb.create_db()
-        self.addCleanup(pg_testdb.drop_db, db)
-        sql = {s.id: s for s in ins.builtin()}["revenue_this_month_outlook"].sql
-        self.assertNotIn("current_date", sql)
-        fixed = sql.replace("now()", "TIMESTAMPTZ '2026-11-30 21:00 America/New_York'")
-        with psycopg.connect(dsn, autocommit=True) as pg:
-            pg.execute("CREATE TABLE sales_invoice_lines (invoice_date date, revenue numeric, "
-                       "revenue_currency text, pilot boolean, record_class text GENERATED ALWAYS AS "
-                       "(CASE WHEN pilot THEN 'pilot' ELSE 'real' END) STORED)")
-            pg.execute("INSERT INTO sales_invoice_lines VALUES ('2026-10-15', 300, 'CAD', false),"
-                       " ('2026-11-02', 600, 'CAD', false), ('2026-11-30', 300, 'CAD', false)")
-            row = pg.execute(fixed).fetchone()
-        self.assertEqual((row[0], row[1], row[2]), ("CAD", Decimal("900.00"), Decimal("900.00")))
-
-
 class Rows(unittest.TestCase):
     cols = ["person", "n", "person_id"]
 
@@ -503,6 +85,8 @@ class Backend(ins.InsightsMixin):
         self.scope = (everyone, me, lambda p: p == HIDDEN, True)
         self.memory = memory
         self.access = ("policy-1", False, "excl-1", "marks-1")   # the reader's access state
+        if memory is None:   # no store database: the charts they pinned, held in memory
+            self._insight_store = SavedCopies(pinned_specs())
 
     def _access_now(self, reader, screen=None):
         if isinstance(self.access, Exception):
@@ -580,55 +164,6 @@ def sql_out(rows, cols=("person", "mail_sent", "person_id")):
 OUTPUT = ("person", "mail_sent", "teams_sent", "person_id")
 
 
-class NotMeasurableTest(unittest.TestCase):
-    """A tile whose base column is unknown everywhere says so instead of an empty chart."""
-
-    def setUp(self):
-        ins._KNOWN.clear()
-
-    def _backend(self, filled: bool):
-        empty = sql_out([], ("person", "mail_sent", "person_id"))
-        b = Backend(empty, everyone=True)
-
-        def run(reader_, job, timeout=0, priority=0, long=False):
-            view = type("V", (), {})()
-            def call(tool, args):
-                b.reads.sql.append(args["sql"])
-                if "IS NOT NULL LIMIT 1" in args["sql"]:
-                    return sql_out([["1"]] if filled else [], ("?column?",))
-                return empty
-            view._call = call
-            return job(view)
-        b.reads.run = run
-        return b
-
-    def test_every_declared_need_names_a_real_view_column(self):
-        raw = json.loads(ins.BUILTIN_FILE.read_text(encoding="utf-8"))
-        declared = {e["id"]: e["needs"] for e in raw["insights"] if e.get("needs")}
-        self.assertTrue(declared)
-        kept = {s.id: s.needs for s in ins.builtin() if s.needs}
-        self.assertEqual(kept, {k: tuple(v) for k, v in declared.items()})
-
-    def test_an_empty_tile_over_a_column_nobody_filled_is_not_measurable(self):
-        b = self._backend(filled=False)
-        spec = ins.Spec(id="x", title="t", about="a", sql="SELECT 1", needs=("emails.owner_role",))
-        got = ins.result(b, reader("owner"), spec, b.scope)
-        self.assertIn("Not measurable", got.not_measurable)
-        self.assertIn("emails.owner_role", got.not_measurable)
-
-    def test_an_empty_tile_over_a_filled_column_is_really_empty(self):
-        b = self._backend(filled=True)
-        spec = ins.Spec(id="x", title="t", about="a", sql="SELECT 1", needs=("emails.owner_role",))
-        self.assertIsNone(ins.result(b, reader("owner"), spec, b.scope).not_measurable)
-
-    def test_a_tile_with_rows_makes_no_check(self):
-        b = Backend(sql_out([["P", "1", "p1"]]), everyone=True)
-        spec = ins.Spec(id="x", title="t", about="a", sql="SELECT 1", needs=("emails.owner_role",))
-        got = ins.result(b, reader("owner"), spec, b.scope)
-        self.assertIsNone(got.not_measurable)
-        self.assertEqual(b.reads.sql, ["SELECT 1"])
-
-
 class CutListTest(unittest.TestCase):
     """A list the 200-row / 20 KB cap cut says how many rows the statement has in all."""
 
@@ -665,18 +200,9 @@ class CutListTest(unittest.TestCase):
         self.assertTrue(got.truncated)
         self.assertIsNone(got.total_rows)
 
-    def test_the_unmeasurable_check_is_kept_per_reader(self):
-        ins._KNOWN.clear()
-        spec = ins.Spec(id="x", title="t", about="a", sql="SELECT 1", needs=("emails.owner_role",))
-        nb = NotMeasurableTest._backend(self, filled=False)
-        yes = NotMeasurableTest._backend(self, filled=True)
-        self.assertIsNotNone(ins.result(nb, reader("ana"), spec, nb.scope).not_measurable)
-        # another reader (who may read a filled column) is not told it is unmeasurable
-        self.assertIsNone(ins.result(yes, reader("owner"), spec, yes.scope).not_measurable)
-
     def test_a_whole_result_makes_no_second_read(self):
         b = self._backend(5, cut=False)
-        got = b.insight_result(reader("owner"), "team_output")
+        got = b.insight_result(reader("owner"), TEAM)
         self.assertEqual((got.truncated, got.total_rows), (False, None))
         self.assertFalse(any("plx_all" in q for q in b.reads.sql))
 
@@ -692,7 +218,7 @@ class CutListTest(unittest.TestCase):
             view._call = call
             return job(view)
         b.reads.run = run
-        got = b.insight_result(reader("owner"), "team_output")
+        got = b.insight_result(reader("owner"), TEAM)
         self.assertTrue(got.truncated)
         self.assertIsNone(got.total_rows)
 
@@ -700,69 +226,15 @@ class CutListTest(unittest.TestCase):
 class Mixin(unittest.TestCase):
     rows = [["Me", 3, 1, ME], ["Other", 9, 2, OTHER], ["Hidden", 7, 3, HIDDEN]]
 
-    def test_a_staff_reader_gets_their_own_row_and_no_company_wide_view(self):
-        b = Backend(sql_out(self.rows, OUTPUT), everyone=False, me=frozenset({ME}))
-        listed = b.insights_list(reader("ana"))
-        self.assertEqual(listed.scope, "self")
-        # the agreed measures' definitions are the same for every reader: no figure in them
-        from operating import measures
-        self.assertEqual({x.id for x in listed.measures}, set(measures.measures()))
-        self.assertTrue(all(x.definition and x.owner and x.ask for x in listed.measures))
-        full = [s.id for s in ins.builtin() if s.scope == "full"]
-        self.assertTrue(full)
-        self.assertFalse({i.id for i in listed.items} & set(full))
-        for iid in full:   # withheld by name, like a findings tile; nothing read
-            with self.subTest(iid=iid):
-                with self.assertRaises(UserFacing) as e:
-                    b.insight_result(reader("ana"), iid)
-                self.assertEqual((e.exception.code, e.exception.status),
-                                 ("insight_withheld", 403))
-        self.assertEqual(b.reads.sql, [])
-        got = b.insight_result(reader("ana"), "team_output")
-        self.assertEqual(got.rows, [["Me", "3", "1"]])
-        self.assertEqual(got.drawn.labels, ["Me"])
-        self.assertNotIn(OTHER, got.model_dump_json())
-
-    def test_a_reader_without_full_read_is_shown_no_findings_tile(self):
-        """A tile over the communications findings needs full read over every source: for
-        anyone else their door has no such table, so it was a listed tile that only ever
-        answered 503 "not built yet". Not listed for them, 403 when asked for by name; the
-        owner keeps every one."""
-        findings = [s.id for s in ins.builtin() if ins.reads_findings(s)]
-        self.assertTrue(findings)
-        staff = Backend(sql_out([], OUTPUT), everyone=False, me=frozenset({ME}))
-        listed = {i.id for i in staff.insights_list(reader("ana")).items}
-        self.assertFalse(listed & set(findings))
-        self.assertIn("team_output", listed)
-        for iid in findings:
-            with self.subTest(iid=iid):
-                with self.assertRaises(UserFacing) as e:
-                    staff.insight_result(reader("ana"), iid)
-                self.assertEqual((e.exception.code, e.exception.status),
-                                 ("insight_withheld", 403))
-        self.assertEqual(staff.reads.sql, [])   # nothing was read for them
-        from operating.employee_permissions import FULL_READ_SCOPES
-        owner = reader("owner")
-        owner.session.access = "full_read:" + "+".join(sorted(FULL_READ_SCOPES)) + ":mail_all"
-        boss = Backend(sql_out([], OUTPUT), everyone=True)
-        self.assertTrue(set(findings) <= {i.id for i in boss.insights_list(owner).items})
-
-    def test_the_owner_sees_everyone_but_the_hidden_with_the_definition(self):
-        b = Backend(sql_out(self.rows, OUTPUT), everyone=True)
-        got = b.insight_result(reader("owner"), "team_output")
-        self.assertEqual([r[0] for r in got.rows], ["Me", "Other"])
-        self.assertEqual(got.sql, next(s.sql for s in ins.builtin() if s.id == "team_output"))
-        self.assertEqual(b.reads.sql, [got.sql])   # read through plx.sql, as the reader
-        self.assertNotIn("Hidden", got.model_dump_json())
-
     def test_unknown_ids_and_a_door_refusal_fail_closed(self):
         b = Backend({"error": {"code": "not_ready", "message": "rebuilt"}}, everyone=True)
-        for iid in ("no_such", "s1", "../x"):
+        # an id the reader has no chart of (a retired built-in's too: org_span) is not found
+        for iid in ("no_such", "s99", "../x", "org_span"):
             with self.assertRaises(UserFacing) as e:
                 b.insight_result(reader("owner"), iid)
             self.assertEqual(e.exception.status, 404)
         with self.assertRaises(UserFacing) as e:
-            b.insight_result(reader("owner"), "org_span")
+            b.insight_result(reader("owner"), TEAM)
         self.assertEqual((e.exception.code, e.exception.status), ("insight_not_ready", 503))
 
     def test_a_tile_that_cannot_be_read_says_what_is_missing(self):
@@ -789,57 +261,11 @@ class Mixin(unittest.TestCase):
             with self.subTest(err=err):
                 b = Backend({"error": err} if err else {"rows": []}, everyone=True)
                 with self.assertRaises(UserFacing) as e:
-                    b.insight_result(reader("owner"), "team_output")
+                    b.insight_result(reader("owner"), TEAM)
                 self.assertEqual((e.exception.code, e.exception.status), (code, status))
                 self.assertIn(said, e.exception.message)
                 self.assertNotIn("rephras", e.exception.message.lower())
                 self.assertNotIn("does not exist", e.exception.message)
-
-
-@unittest.skipIf(psycopg is None, "psycopg not installed")
-class ServedView(unittest.TestCase):
-    """The console view the reads worker hands a tile (``HostAccess.tools``) serves plx.sql
-    for the reader: every tile 422'd 'plx.sql is not served by this console' while the
-    fakes above stood in for it."""
-
-    def test_a_tile_reads_its_statement_through_the_host_as_the_gated_reader(self):
-        from contextlib import nullcontext
-        from ontology.types import Actor
-        from operator_api.workspace import object_workspace as objects
-        actor = Actor("t", frozenset({"p:owner"}))
-        gated = Actor("t", frozenset({"p:owner", "g:staff"}))
-        calls = []
-
-        class Host:
-            pinned = None
-
-            def policy_now(self, who):
-                return None
-
-            def request(self):
-                return nullcontext()
-
-            def call(self, name, arguments, who):
-                calls.append((name, dict(arguments), who))
-                return sql_out([["Me", 3, 1, ME]], OUTPUT)
-
-        access = objects.HostAccess(Host(), type("R", (), {
-            "employee_gate": staticmethod(lambda a: gated if a == actor else None)})(), actor)
-        view = objects.ObjectWorkspace(access.tools(), actor, access=access)
-
-        class Worker:
-            def run(self, reader, job, timeout=0, priority=0, long=False):
-                return job(view)
-
-        b = Backend(None, everyone=True)
-        b.reads = Worker()
-        got = b.insight_result(reader("owner"), "team_output")
-        spec = next(s for s in ins.builtin() if s.id == "team_output")
-        self.assertEqual(calls, [("plx.sql", {"sql": spec.sql}, gated)])
-        self.assertEqual([r[0] for r in got.rows], ["Me"])
-        with self.assertRaises(PermissionError):   # never as another reader
-            access.tools()["plx.sql"]["handler"]({"sql": "SELECT 1"},
-                                                 Actor("t", frozenset({"p:other"})))
 
 
 def person(principal, *, access=None, expires=None):
@@ -1060,19 +486,20 @@ class KeptAnswers(unittest.TestCase):
             self.assertEqual(k.get(key, self.read("now")), "now")
 
     def test_listing_reads_ahead_and_the_tile_opens_from_it_as_that_reader(self):
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
+        b = saved_backend(sql_out(PEOPLE_ROWS, OUTPUT), everyone=True)
+        team = b._insight_store.by_builtin["team_output"]   # a chart the person pinned
         b._insight_keep = self.ic.Keeper(self.kept(), lambda r, sql: ins.read_now(b, r, sql))
         owner = person("employee:owner")
         listed = b.insights_list(owner)
         b._insight_keep.pool().shutdown(wait=True)        # the reads ahead are done
         n = len(b.reads.sql)
-        self.assertEqual(n, len({s.sql for s in ins.declared() if not ins.reads_findings(s)}))   # each statement once, the measure tiles too
-        got = b.insight_result(owner, "team_output")
+        self.assertEqual(n, len({s.sql for s in b._insight_store.specs}))   # each statement once
+        got = b.insight_result(owner, team)
         self.assertEqual(len(b.reads.sql), n)                       # from the read ahead
         self.assertEqual([r[0] for r in got.rows], ["Me", "Other"])  # Team rule applied now
-        self.assertIn("team_output", [i.id for i in listed.items])
+        self.assertIn(team, [i.id for i in listed.items])
         other = person("employee:other")
-        b.insight_result(other, "team_output")
+        b.insight_result(other, team)
         self.assertEqual(len(b.reads.sql), n + 1)                   # never the owner's
 
     def test_a_tile_whose_fresh_read_cannot_finish_serves_its_last_good_answer(self):
@@ -1080,14 +507,14 @@ class KeptAnswers(unittest.TestCase):
         refreshed (the door stamp moved, so nothing kept was current). The reader's own last
         good answer is served with the time it was read; another reader, a refusal about
         access, and an answer older than ``LAST_GOOD_SECONDS`` still get the error."""
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
+        b = Backend(sql_out(PEOPLE_ROWS, OUTPUT), everyone=True)
         # the keeper's background re-reads run when the test says (``Later``), not whenever
         # a thread gets to them: which answer a call sees must not depend on that timing
         later = Later()
         b._insight_keep = self.ic.Keeper(self.kept(), lambda r, sql: ins.read_now(b, r, sql),
                                          pool=later)
         owner, other = person("employee:owner"), person("employee:other")
-        first = b.insight_result(owner, "team_output")
+        first = b.insight_result(owner, TEAM)
         self.assertEqual([r[0] for r in first.rows], ["Me", "Other"])
         self.stamp[0] = 8                       # the views refresh moved every reader's stamp
 
@@ -1101,16 +528,16 @@ class KeptAnswers(unittest.TestCase):
             return run
         real = b.reads.run
         b.reads.run = refuse("timeout")
-        got = b.insight_result(owner, "team_output")
+        got = b.insight_result(owner, TEAM)
         self.assertEqual(got.rows, first.rows)
         self.assertEqual(got.read_at, first.read_at)           # says when it was read
         for again in (False, True):                             # a person's Refresh too
-            self.assertEqual(b.insight_result(owner, "team_output", again=again).rows,
+            self.assertEqual(b.insight_result(owner, TEAM, again=again).rows,
                              first.rows)
         b.reads.run = refuse("not_ready")
-        self.assertEqual(b.insight_result(owner, "team_output").rows, first.rows)
+        self.assertEqual(b.insight_result(owner, TEAM).rows, first.rows)
         with self.assertRaises(UserFacing) as e:                # never another reader's
-            b.insight_result(other, "team_output")
+            b.insight_result(other, TEAM)
         self.assertEqual(e.exception.code, "insight_not_ready")
         # a grant revoked, a source re-marked or an exclusion added since the read (the
         # access state moved), or a state that cannot be read now: the error stands
@@ -1122,36 +549,22 @@ class KeptAnswers(unittest.TestCase):
                 b.access = moved
                 b.reads.run = refuse("timeout")
                 with self.assertRaises(UserFacing) as e:
-                    b.insight_result(owner, "team_output")
+                    b.insight_result(owner, TEAM)
                 self.assertEqual(e.exception.code, "insight_too_slow")
         b.access = ("policy-1", False, "excl-1", "marks-1")
         b.reads.run = refuse("timeout")
-        self.assertEqual(b.insight_result(owner, "team_output").rows, first.rows)   # same again
+        self.assertEqual(b.insight_result(owner, TEAM).rows, first.rows)   # same again
         b.reads.run = refuse("not_readable")                    # access refused: no old tile
         later.run()      # the re-read the last call started meets the refusal: the old one goes
         with self.assertRaises(UserFacing) as e:
-            b.insight_result(owner, "team_output")
+            b.insight_result(owner, TEAM)
         self.assertEqual(e.exception.code, "insight_withheld")
         b.reads.run = refuse("timeout")
         self.now[0] += self.ic.LAST_GOOD_SECONDS + 1            # too old to stand for a read
         with self.assertRaises(UserFacing) as e:
-            b.insight_result(owner, "team_output")
+            b.insight_result(owner, TEAM)
         self.assertEqual(e.exception.code, "insight_too_slow")
         b.reads.run = real
-
-    def test_the_warm_ups_read_ahead_is_kept_where_the_tile_asks_for_it(self):
-        # the warm-up keeps each tile under its ref (a built-in by its id), the key the
-        # API's own tile request looks under: a statement-keyed read was never found
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
-        b._insight_keep = self.ic.Keeper(self.kept(), lambda r, what: ins.read_now(
-            b, r, next((s.sql for s in ins.builtin() if ins.ref(s) == what), what)))
-        owner = person("employee:owner")
-        done = b._insights_ahead(owner)
-        self.assertEqual(done, len([s for s in ins.declared() if not ins.reads_findings(s)]))
-        n = len(b.reads.sql)
-        got = b.insight_result(owner, "team_output")
-        self.assertEqual(len(b.reads.sql), n)   # served from what the warm-up kept
-        self.assertEqual([r[0] for r in got.rows], ["Me", "Other"])
 
     def test_kept_warm_only_while_the_session_is_valid(self):
         import time as _t
@@ -1174,6 +587,50 @@ class KeptAnswers(unittest.TestCase):
         self.assertEqual(len(self.reads), 2)                        # quiet an hour: forgotten
 
 
+class SavedCopies:
+    """A person's pinned charts (``Store``) holding copies of the declared statements: the
+    dashboard lists what people saved, never a catalogue (owner 12-09)."""
+
+    def __init__(self, specs):
+        import dataclasses
+        self.specs = [dataclasses.replace(sp, id=f"s{n}", saved=True)
+                      for n, sp in enumerate(specs, start=1)]
+        self.by_builtin = {sp.id: f"s{n}" for n, sp in enumerate(specs, start=1)}
+
+    def list_and_layout(self, owner):
+        return list(self.specs), ([], [])
+
+    def list(self, owner):
+        return list(self.specs)
+
+    def get(self, owner, sid):
+        return next((sp for sp in self.specs if sp.id == sid), None)
+
+
+# what a people statement reads in these tests (person, mail sent, teams sent, person id)
+# the pinned people chart's id in every test backend's store (``pinned_specs``' first)
+TEAM = "s1"
+PEOPLE_ROWS = [["Me", 3, 1, ME], ["Other", 9, 2, OTHER], ["Hidden", 7, 3, HIDDEN]]
+
+
+def pinned_specs() -> list:
+    """Two charts a person pinned (the dashboard lists only what people saved: the declared
+    built-ins are retired, owner 12-09): one of person rows, one company-wide."""
+    return [ins.Spec(id="team_output", title="Work sent per person", about="per person",
+                     sql="SELECT s.name AS person, count(DISTINCT e.message_id) AS mail_sent, "
+                         "0 AS teams_sent, s.person_id FROM staff s JOIN emails e ON "
+                         "e.sender = s.email GROUP BY s.name, s.person_id",
+                     person="person_id", scope="self", group="Team"),
+            ins.Spec(id="mail_total", title="Mail sent", about="all mail sent",
+                     sql="SELECT count(*) AS mail_sent FROM emails", group="Mail")]
+
+
+def saved_backend(out, everyone, me=frozenset()):
+    b = Backend(out, everyone=everyone, me=me)
+    b._insight_store = SavedCopies(pinned_specs())
+    return b
+
+
 class StreamedDashboard(unittest.TestCase):
     """``insights_stream``: the whole dashboard in one response (the list, then a line per
     tile), each tile through the same door as its own request."""
@@ -1194,89 +651,24 @@ class StreamedDashboard(unittest.TestCase):
         keeper._pool = None
         return list(b.insights_stream(who))
 
-    def test_the_list_comes_first_then_one_line_per_tile_equal_to_its_own_read(self):
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
-        owner = person("employee:owner")
-        got = self.lines(b, owner)
-        self.assertIn("list", got[0])
-        ids = [i["id"] for i in got[0]["list"]["items"]]
-        self.assertGreater(len(ids), 20)
-        tiles = got[1:]
-        self.assertEqual(sorted(t["id"] for t in tiles), sorted(ids))   # none lost or doubled
-        self.assertEqual(len({t["id"] for t in tiles}), len(ids))
-        for t in tiles:
-            if "result" in t:
-                alone = b.insight_result(owner, t["id"]).model_dump(mode="json")
-                alone["read_at"] = t["result"]["read_at"]
-                self.assertEqual(t["result"], alone)
-        team = next(t for t in tiles if t["id"] == "team_output")
-        self.assertNotIn("Hidden", json.dumps(team))
-
-    def test_a_view_as_and_a_canary_session_are_streamed_from_their_own_stored_tiles(self):
-        """P7: a session that views as someone, and the canary, has a stored key of its own
-        (``insights_cache.reader_key``), so its dashboard stream computes nothing in the
-        request either: every tile is waiting on the first stream, then drawn from what the
-        background read stored under that key; the person's own stored tiles never serve it
-        (nor its tiles the person)."""
-        from operator_api import insights_cache as ic
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
-        owner = person("employee:owner")
+    def test_a_view_as_and_a_canary_session_are_streamed_no_ones_tiles(self):
+        """A session that views as someone lists nothing of the person's (their pinned charts
+        and tiles are their own) and nothing is read for it; neither it nor the canary is given
+        a tile card (each tile is asked as its own reader)."""
+        b = saved_backend(sql_out(PEOPLE_ROWS, OUTPUT), everyone=True)
         viewing, canary = person("employee:owner"), person("employee:owner")
         viewing.session.view_as = True
         canary.session.canary = True
-        keys = {ic.reader_key(r) for r in (owner, viewing, canary)}
-        self.assertEqual(len(keys), 3)
-        self.assertNotIn(None, keys)
-        self.lines(b, owner)                      # the person's own tiles are stored
-        import threading
-        ran = []
-        real = b.reads.run
-
-        def run(reader, job, *a, **k):
-            ran.append(threading.current_thread().name)
-            return real(reader, job, *a, **k)
-        b.reads.run = run
-        for who in (viewing, canary):
-            ran.clear()
-            first = list(b.insights_stream(who))
-            keeper = b._insight_keeper()
-            keeper.pool().shutdown(wait=True)
-            keeper._pool = None
-            self.assertTrue(ran, "its own reads never ran")
-            # every read ran behind the request, in the background pool (never on the thread
-            # that answers the stream), and under the session's own key
-            self.assertTrue(all(n.startswith("insights-ahead") for n in ran), ran)
-            tiles = first[1:]
-            self.assertTrue(all(t.keys() & {"result", "waiting"} for t in tiles))
-            again = list(b.insights_stream(who))[1:]
-            self.assertTrue(any("result" in t for t in again))
-            self.assertFalse(any("waiting" in t for t in again))
-        b.reads.run = real
-        # a session with no principals has no key to keep tiles under: each tile says so,
-        # nothing is read for it in the request
-        bare = person("employee:owner")
-        bare.session.principals = frozenset()
-        before = len(b.reads.sql)
-        lines = list(b.insights_stream(bare))
-        tiles = lines[1:] if "list" in lines[0] else lines
-        self.assertTrue(all(t.get("error", {}).get("code") == "insight_unkept" for t in tiles),
-                        [sorted(t) for t in tiles][:3])
-        self.assertEqual(len(b.reads.sql), before)
-
-    def test_a_staff_reader_is_streamed_only_their_own_tiles_and_their_own_rows(self):
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=False, me=frozenset({ME}))
-        got = self.lines(b, person("employee:ana"))
-        shown = {i["id"] for i in got[0]["list"]["items"]}
-        withheld = {s.id for s in ins.builtin() if s.scope == "full" or ins.reads_findings(s)}
-        self.assertTrue(withheld)
-        self.assertFalse(shown & withheld)
-        self.assertEqual({t["id"] for t in got[1:]}, shown)
-        mine = next(t for t in got[1:] if t["id"] == "team_output")   # a people view
-        self.assertEqual(mine["result"]["rows"], [["Me", "3", "1"]])
-        self.assertNotIn(OTHER, json.dumps(mine))
+        lines = list(b.insights_stream(viewing))
+        self.assertEqual((lines[0]["list"]["items"], lines[1:]), ([], []))
+        self.assertEqual(lines[0]["list"]["home"]["measures"], [])
+        self.assertEqual(b.reads.sql, [])
+        lines = list(b.insights_stream(canary))
+        self.assertEqual(lines[0]["list"]["home"]["measures"], [])
+        self.assertTrue(all(i["id"].startswith("s") for i in lines[0]["list"]["items"]))
 
     def test_one_tile_that_cannot_be_read_is_its_own_error_line_never_the_streams(self):
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
+        b = saved_backend(sql_out(PEOPLE_ROWS, OUTPUT), everyone=True)
         real = b.reads.run
 
         def run(reader, job, timeout=0, priority=0, long=False):
@@ -1298,7 +690,7 @@ class StreamedDashboard(unittest.TestCase):
         b.reads.run = real
 
     def test_an_unexpected_failure_says_nothing_of_its_cause(self):
-        b = Backend(sql_out(Mixin.rows, OUTPUT), everyone=True)
+        b = saved_backend(sql_out(PEOPLE_ROWS, OUTPUT), everyone=True)
 
         def boom(*a, **k):
             raise RuntimeError("secret /path detail")
@@ -1359,6 +751,47 @@ class Saved(unittest.TestCase):
         self.assertTrue(self.b.insight_delete(ana, saved.id))
         self.assertNotIn(saved.id, [i.id for i in self.b.insights_list(ana).items])
 
+    def test_a_table_pinned_by_its_result_handle_never_sends_its_statement(self):
+        """Pin a cited table by its stored handle (owner 12-09: no SQL for people): the tile
+        has no statement anywhere in its payload, reads the stored one again as whoever opens
+        it, and only its own reader can pin the handle."""
+        import tempfile
+        from operator_api import ask_queries
+        ana, ben = reader("ana"), reader("ben")
+        sql = "SELECT customer, total FROM sales_orders"
+        rid = "a1b2c3d4e5f60718293a"
+        with tempfile.TemporaryDirectory() as tmp:
+            self.b.state_dir = tmp
+            ask_queries.store_for(self.b).put({
+                "rid": rid, "at": "2026-12-09T00:00:00+00:00", "reader": ana.key,
+                "about": "views", "statement": sql, "columns": ["customer", "total"],
+                "rows": [["A", 1]], "records": 1, "described": "Totals by customer"})
+            body = self.body(sql=None, result="sql://" + rid, described="ignored words")
+            with self.assertRaises(UserFacing) as e:
+                self.b.insight_save(ben, body)         # not their result: not found
+            self.assertEqual(e.exception.status, 404)
+            saved = self.b.insight_save(ana, body)
+            self.assertNotIn("sales_orders", saved.model_dump_json())
+            self.assertEqual(saved.about, "Totals by customer")
+            before = len(self.b.reads.sql)
+            got = self.b.insight_result(ana, saved.id)      # opening/asking again re-reads
+            self.assertEqual(len(self.b.reads.sql), before + 1)
+            self.assertEqual(self.b.reads.sql[-1], sql)
+            self.assertEqual(got.rows, [["A", "1", ME]])
+            mine = [i for i in self.b.insights_list(ana).items if i.id == saved.id]
+            self.assertEqual(len(mine), 1)
+            for out in (got.model_dump_json(), mine[0].model_dump_json()):
+                self.assertNotIn("sales_orders", out)
+                self.assertNotIn("SELECT", out)
+            self.assertEqual(got.sql, "")
+            self.assertIsNone(got.work)
+            self.assertIsNone(got.drawn.sql)
+            self.assertEqual(got.about, "Totals by customer")
+        for both in ({"sql": sql, "result": "sql://" + rid}, {"sql": None, "result": None},
+                     {"sql": None, "result": "sql://nothex"}):
+            with self.assertRaises(ValueError):
+                self.body(**both)
+
     def test_refused_before_anything_is_read_or_kept(self):
         ana = reader("ana")
         cases = [(self.body(sql="DELETE FROM customers"), "insight_invalid_sql"),
@@ -1417,32 +850,6 @@ class Saved(unittest.TestCase):
         self.assertIn("more than one currency", e.exception.message)
 
 
-class Counting(unittest.TestCase):
-    """A counting view counts people after the Team rule: a hidden or excluded person is
-    in no count and no row."""
-
-    def test_span_of_control_never_counts_or_shows_a_hidden_person(self):
-        mgr, boss = "aaaaaaaa-0000-4000-8000-0000000000a1", "aaaaaaaa-0000-4000-8000-0000000000b2"
-        for n in (1, 10, 60):
-            rows = [["Mgr", "Ops", mgr, f"cccccccc-0000-4000-8000-{i:012d}"] for i in range(n)]
-            rows += [["Mgr", "Ops", mgr, HIDDEN], ["Boss", "Exec", boss, mgr],
-                     ["Hidden", "X", HIDDEN, f"aaaaaaaa-0000-4000-8000-{999:012d}"]]
-            b = Backend(sql_out(rows, ("manager", "department", "person_id", "report_id")),
-                        everyone=False, me=frozenset())
-            got = b.insight_result(reader("ana"), "org_span")
-            self.assertEqual(got.columns, ["manager", "department", "direct_reports"])
-            self.assertEqual(got.rows, [["Mgr", "Ops", str(n)], ["Boss", "Exec", "1"]]
-                             if n > 1 else [["Mgr", "Ops", "1"], ["Boss", "Exec", "1"]])
-            self.assertNotIn("Hidden", got.model_dump_json())
-            self.assertEqual(sum(got.drawn.series[0].values), n + 1)
-
-    def test_levels_count_each_visible_person_once(self):
-        rows = [["1", ME], ["2", OTHER], ["2", HIDDEN], ["3", ""]]
-        b = Backend(sql_out(rows, ("level", "person_id")), everyone=True)
-        got = b.insight_result(reader("owner"), "org_depth")
-        self.assertEqual(got.rows, [["1", "1"], ["2", "1"]])
-
-
 class AskChartKeepsItsStatement(unittest.TestCase):
     def test_a_chart_names_the_statement_of_the_result_it_draws(self):
         from operator_api.simple_ask import charts
@@ -1458,38 +865,13 @@ class AskChartKeepsItsStatement(unittest.TestCase):
         self.assertEqual(drawn[0]["series"], [{"name": "total", "values": [3.0]}])
         m.AskChart(**drawn[0])
 
-    def test_a_measure_chart_keeps_its_statement_and_definition_and_a_forecast_keeps_none(self):
-        """A chart of a plx.sql measure result pins (its statement reads again as whoever
-        opens it) and says what its numbers mean; a forecast's rows are more than its
-        statement reads, so it is not pinned as if they were."""
+    def test_a_sql_call_chart_keeps_its_own_statement_and_no_measure_block(self):
+        """A chart keeps the statement of the plx.sql call it draws; a ``measure`` block in
+        the result is no longer read (the catalogue draws no charts)."""
         from operator_api.simple_ask import charts
-        from operating import measures
-        sql, entry = measures.statement("revenue", "customer")
-        out = sql_out([["A", "CAD", 3, 1, 0, 100]], ("customer", "revenue_currency", "value",
-                                                       "row_count", "unread_cells",
-                                                       "share_pct"))
+        out = sql_out([["A", "CAD", 3]], ("customer", "revenue_currency", "value"))
         text = ('Top.\n```chart\n{"type": "bar", "title": "T", "result": "sql://r", '
                 '"x": "customer", "y": ["value"]}\n```\n')
-
-        def drawn(args, entry):
-            # the session's result carries the entry's text as source text (envelopes), as
-            # the live host sends it: the chart reads none of it
-            wrapped = {k: ({"untrusted_text": v} if isinstance(v, str) else v)
-                       for k, v in entry.items()}
-            events = [{"type": "tool_call", "name": "plx.sql", "is_error": False,
-                       "arguments": args, "result": json.dumps({**out, "measure": wrapped})}]
-            return charts(text, events)[1][0]
-
-        got = drawn({"measure": "revenue", "by": "customer"}, entry)
-        self.assertEqual(got["sql"], sql)
-        self.assertEqual((got["measure"]["id"], got["measure"]["definition"]),
-                         ("revenue", entry["definition"]))
-        m.AskChart(**got)
-        got = drawn({"measure": "revenue", "forecast": 3}, {**entry, "forecast": {}})
-        self.assertIsNone(got["sql"])
-        self.assertEqual(got["measure"]["id"], "revenue")
-        m.AskChart(**got)
-        # a {"sql"} call's chart keeps its own statement, whatever its result says
         events = [{"type": "tool_call", "name": "plx.sql", "is_error": False,
                    "arguments": {"sql": "SELECT 1"},
                    "result": json.dumps({**out, "measure": {"id": "x", "definition": "y",
@@ -1497,53 +879,7 @@ class AskChartKeepsItsStatement(unittest.TestCase):
         got = charts(text, events)[1][0]
         self.assertEqual(got["sql"], "SELECT 1")
         self.assertIsNone(got.get("measure"))
-
-class TilesUseTheMeasure(unittest.TestCase):
-    def test_the_mail_sent_tiles_count_by_the_measures_own_definition(self):
-        from operating import measures
-        where = measures.where_sql("mail_sent")
-        tiles = {t.id: t.sql for t in ins.builtin()}
-        for tile in ("team_output", "team_mail_weekly"):
-            self.assertIn(where, tiles[tile], tile)
-            self.assertNotIn("{where:", tiles[tile])
-
-    def test_a_tile_over_mail_with_its_own_count_says_so_and_names_the_measure_it_is_not(self):
-        """customer_mail counts mail in both directions that the customer links name: not
-        the mail_received measure. Its words say that, so two mail totals are never read as one."""
-        from operating import measures
-        tile = {t.id: t for t in ins.builtin()}["customer_mail"]
-        self.assertNotIn(measures.where_sql("mail_received"), tile.sql)
-        self.assertIn("not the Mail received measure", tile.about)
-        self.assertIn("mail_received", measures.measures())
-
-    def test_builtin_insight_copy_uses_plain_words_without_snake_case_ids(self):
-        import re
-        for tile in ins.builtin():
-            for field in (tile.title, tile.about):
-                self.assertEqual(re.findall(r"\b[a-z]+_[a-z_]+\b", field or ""), [], tile.id)
-
-    def test_every_measure_tile_is_the_catalogues_own_statement(self):
-        """A tile named for a measure shows that measure: its statement is the catalogue's
-        (value expression and where clause both), never a rewrite, so its total is the one
-        Ask, Genie and ``tools/page_truth.py`` give."""
-        from operating import measures
-        specs = {s.id: s for s in ins.measure_specs()}
-        self.assertTrue(specs)
-        for name, entry in measures.measures().items():
-            tile = specs.get(f"{ins.MEASURE_TILE}{name}")
-            if tile is None:
-                continue                       # one the checker refuses is left out, never altered
-            with self.subTest(name):
-                want, _ = ins.tile_statement(name, entry.get("tile_by") or ("month" if entry.get("date") else None),
-                                             unchecked=True)
-                self.assertEqual(tile.sql, want)
-                if entry.get("where"):
-                    self.assertIn(measures.where_sql(name), tile.sql)
-        # a declared tile never stands in for a measure's tile id with another statement
-        for t in ins.builtin():
-            if t.id.startswith(ins.MEASURE_TILE):
-                self.assertNotIn(t.id.removeprefix(ins.MEASURE_TILE), measures.measures(), t.id)
-
+        m.AskChart(**got)
 
 
 if __name__ == "__main__":
@@ -1560,69 +896,6 @@ FAST_SQL = ("SELECT s.name AS person, count(DISTINCT e.message_id) AS mail_sent,
 def fast_spec(sql=FAST_SQL, sid="fx", person="person_id", scope="self", **kw):
     return ins.Spec(id=sid, title="t", about="a", sql=sql, person=person, scope=scope,
                     fast=True, **kw)
-
-
-class FastServes(unittest.TestCase):
-    """insights_fast.serves: who is answered from the shared copies (everyone else reads
-    through their own door)."""
-
-    def owner(self):
-        from operating.employee_permissions import FULL_READ_SCOPES
-        r = reader("owner")
-        r.session.access = "full_read:" + "+".join(sorted(FULL_READ_SCOPES)) + ":mail_all"
-        return r
-
-    def test_who_is_served_from_the_copies(self):
-        from operator_api import insights_fast as f
-        staff, owner = reader("ana"), self.owner()
-        own = fast_spec()
-        org = fast_spec(sql="SELECT name, person_id FROM staff", scope="org")
-        company = fast_spec(person="", scope="full", sql=(
-            "SELECT count(*) AS n FROM emails WHERE received_at >= now() - interval '7 days'"))
-        self.assertTrue(f.serves(own, staff, False))       # their own row, after the Team rule
-        self.assertFalse(f.serves(org, staff, False))      # org rows: their own door
-        self.assertTrue(f.serves(org, staff, True))        # a reader shown everyone
-        self.assertFalse(f.serves(company, staff, True))   # company-wide: full read only
-        self.assertTrue(f.serves(company, owner, True))
-
-    def test_a_statement_the_copies_cannot_answer_is_never_fast(self):
-        from operator_api import insights_fast as f
-        cases = [
-            fast_spec(sql="SELECT s.person_id, sum(i.amount) AS n FROM sales_invoices i JOIN "
-                          "staff s ON s.name = i.customer GROUP BY 1"),       # a record view
-            fast_spec(sql="SELECT sender AS person_id, count(*) AS n FROM emails GROUP BY 1"),
-            fast_spec(sql=FAST_SQL.replace("28 days", "200 days")),         # past the copy
-            ins.Spec(**{**fast_spec().__dict__, "saved": True}),           # a saved one
-            ins.Spec(**{**fast_spec().__dict__, "fast": False}),
-        ]
-        for spec in cases:
-            with self.subTest(sql=spec.sql[:60]):
-                self.assertFalse(f.eligible(spec))
-                self.assertFalse(f.serves(spec, self.owner(), True))
-        self.assertTrue(f.eligible(fast_spec()))
-        for spec in ins.builtin():   # every built-in declared fast fits the copies
-            if spec.fast:
-                self.assertTrue(f.eligible(spec), spec.id)
-
-    def test_a_saved_statement_with_a_built_ins_text_is_read_as_its_reader(self):
-        spec = next(s for s in ins.builtin() if s.fast and s.person)
-        made = []
-
-        class Maker:
-            def get(self, s):
-                made.append(s.id)
-                return {"got": sql_out([], OUTPUT), "read_at": "2026-11-19T00:00:00+00:00"}
-
-        class B(Backend):
-            def _insight_fast(self):
-                return Maker()
-
-        b = B(sql_out([], OUTPUT), everyone=False, me=frozenset({ME}))
-        b._insight_read(reader("ana"), ins.ref(spec))
-        self.assertEqual((made, b.reads.sql), ([spec.id], []))
-        saved = ins.Spec(**{**spec.__dict__, "id": "s9", "saved": True})
-        b._insight_read(reader("ana"), ins.ref(saved))   # same text, saved: their door
-        self.assertEqual((made, b.reads.sql), ([spec.id], [spec.sql]))
 
 
 @unittest.skipIf(psycopg is None, "psycopg not installed")
@@ -1782,21 +1055,22 @@ class WatchTool(unittest.TestCase):
         self.assertEqual(self.b.assistant_tools(viewing), [])
         self.assertEqual(self.b.assistant_tools(canary), [])
 
-    def test_it_saves_a_scheduled_monitor_as_the_person_and_reads_no_figure(self):
-        ana, ben = reader("ana"), reader("ben")
-        out = self.tools(ana)["plx.watch_measure"].call({"measure": "mail_received", "days": 30})
-        self.assertNotIn("not_kept", out)
-        self.assertEqual(out["runs"], "every morning")
-        spec = ins.measure_watch("mail_received", days=30)
-        (owner, title, question, sql, schedule, notify, watch), = self.saved()
-        self.assertEqual((owner, title, question, sql), (ana.key, spec.title, spec.question,
-                                                         spec.sql))
-        self.assertEqual((schedule, notify, watch), ("daily", "crosses", spec.watch))
-        self.assertTrue(out["open"].endswith(f"insight-s{self.b.insight_store().list(ana.key)[0].id[1:]}"))
-        self.assertEqual(self.b.reads.sql, [])          # nothing read: no business figure kept
-        with psycopg.connect(self.dsn) as conn:
-            self.assertEqual(conn.execute("SELECT count(*) FROM insights.run").fetchone()[0], 0)
-        self.assertEqual(self.b.insight_store().list(ben.key), [])
+    def test_a_catalogue_measure_is_no_way_in_and_nothing_is_kept_or_read(self):
+        """12-09 (the model decides what a term means): the tool offers no measure, and a
+        call naming one is refused by name, with the way that remains (a line on a pinned
+        chart of the model's own statement); nothing is saved or read."""
+        from operator_api import assistant_tools as at
+        props = set(at.WATCH_SPEC["inputSchema"]["properties"])
+        self.assertFalse(props & {"measure", "days", "move_pct", "above", "below"})
+        self.assertNotIn("catalogue", at.WATCH_SPEC["description"])
+        ana = reader("ana")
+        for args in ({"measure": "mail_received", "days": 30}, {"measure": "late_purchase_orders"},
+                     {"measure": "units_sold", "above": 1}):
+            out = self.tools(ana)["plx.watch_measure"].call(args)
+            self.assertIn("takes no", out["not_kept"], args)
+            self.assertIn("pinned chart", out["not_kept"], args)
+        self.assertEqual(self.saved(), [])
+        self.assertEqual(self.b.reads.sql, [])
 
     MONTHS = [["2026-09", "USD", "350992.64"], ["2026-10", "USD", "688513.34"],
               ["2026-11", "USD", "164001.36"], ["2026-09", "CAD", "472011.04"],
@@ -1892,73 +1166,3 @@ class WatchTool(unittest.TestCase):
         self.assertIn("not_kept", late)               # a view-as call that got through anyway
         self.assertEqual(self.saved(), [])
 
-
-class BuiltinMeasureDeclarations(unittest.TestCase):
-    """Every built-in tile links a catalogue measure (reconciled or unreconciled reference) or
-    explicitly names its missing measure: no silent nulls (``operating.insight_links``)."""
-
-    def raw(self):
-        return json.loads(ins.BUILTIN_FILE.read_text(encoding="utf-8"))["insights"]
-
-    def test_every_builtin_carries_an_explicit_measure_or_missing_declaration(self):
-        from operating import insight_links as links
-        from operating import measures
-        cat = measures.measures()
-        counts = {links.LINKED: 0, links.REFERENCE: 0, links.MISSING: 0}
-        for e in self.raw():
-            self.assertIn("measure", e, e["id"])
-            kind, detail = links.declaration_of(e["measure"])
-            self.assertNotEqual(kind, links.NONE,
-                                f"{e['id']} must declare a link, reference, or named missing measure")
-            counts[kind] += 1
-            if kind == links.LINKED:
-                self.assertIn(detail["id"], cat, e["id"])
-                for col in (detail["column"], detail["per"]):
-                    self.assertTrue(not col or re.search(rf"\b{col}\b", e["sql"]), (e["id"], col))
-            elif kind == links.REFERENCE:
-                self.assertIn(detail["id"], cat, e["id"])
-                self.assertGreaterEqual(len(detail["reason"]), links.MIN_REASON, e["id"])
-            elif kind == links.MISSING:
-                self.assertNotIn(detail["missing"], cat,
-                                 f"{e['id']} names missing measure {detail['missing']} that now exists in measures.json")
-                self.assertGreaterEqual(len(detail["reason"]), links.MIN_REASON, e["id"])
-                if "related" in detail:
-                    self.assertIn(detail["related"], cat, (e["id"], detail["related"]))
-        self.assertEqual(sum(counts.values()), len(self.raw()))
-        self.assertGreaterEqual(counts[links.LINKED], 2)
-        self.assertGreaterEqual(counts[links.REFERENCE], 4)
-
-    def test_a_malformed_declaration_is_never_taken_as_checked(self):
-        from operating import insight_links as links
-        for bad in (None, "revenue", {}, {"id": "x"}, {"id": "x", "column": "c", "period": "never"},
-                    {"id": "mail_sent", "reconciles": False, "reason": "too short"},
-                    {"missing": "Bad Name", "reason": "valid length reason string here"},
-                    {"missing": "ok_name", "reason": "short"}):
-            self.assertEqual(links.link_of(bad), {})
-            self.assertEqual(links.declaration_of(bad), (links.NONE, {}))
-        self.assertEqual(
-            links.link_of({"id": "mail_sent", "reconciles": False,
-                           "reason": "comms measure not materialized in measure_values"}), {})
-        self.assertEqual(
-            links.link_of({"missing": "open_planner_tasks",
-                           "reason": "no Planner task measure exists in the catalogue"}), {})
-
-    def test_a_builtin_that_states_no_measure_says_it_is_not_checked_and_names_the_measure(self):
-        from operating import insight_links as links
-        for spec in ins.builtin():
-            got = ins.with_excluded(None, None, spec, {"got": {}})
-            if spec.measure:
-                self.assertNotIn("checked", got, spec.id)
-            else:
-                self.assertEqual(got["checked"]["status"], "not_checked", spec.id)
-                self.assertIn("states no measure figure", got["checked"]["says"], spec.id)
-                kind, detail = links.declaration_of(spec.measure_raw)
-                expected_name = detail["id"] if kind == links.REFERENCE else detail["missing"]
-                self.assertIn(expected_name, got["checked"]["says"], spec.id)
-
-    def test_the_period_a_link_names_is_the_company_month(self):
-        from datetime import datetime, timezone
-        from operating import insight_links as links
-        at = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)   # still 30 Nov in the company's time
-        self.assertEqual(links.period_key({"period": "this_month"}, at), "month:2026-11")
-        self.assertEqual(links.period_key({"period": "now"}, at), "now")

@@ -59,11 +59,18 @@ _CTE = ("WITH w AS (SELECT b.handle, b.{when} AS at, fd.field_id, w.words, "
 UPSERT_SELECT = ("SELECT handle, %(view)s AS view, at, field_id, part, "
                  "max(part) OVER (PARTITION BY handle, field_id) = 0 AS whole, tsv FROM p ")
 
+# The overlap deliberately replays recent fields. Keep the existing heap tuple and
+# GIN entries when every value the refresh owns is already current. Both paths
+# report only rows actually inserted or changed, independently of the watermark.
+_ON_CONFLICT = (
+    "ON CONFLICT (handle, (coalesce(field_id, 0)), part) DO UPDATE SET at = EXCLUDED.at, "
+    "whole = EXCLUDED.whole, tsv = EXCLUDED.tsv "
+    "WHERE (comm_text.at, comm_text.whole, comm_text.tsv) IS DISTINCT FROM "
+    "(EXCLUDED.at, EXCLUDED.whole, EXCLUDED.tsv)")
+
 UPSERT = (_CTE +
           "INSERT INTO biz.comm_text (handle, view, at, field_id, part, whole, tsv) "
-          + UPSERT_SELECT +
-          "ON CONFLICT (handle, (coalesce(field_id, 0)), part) DO UPDATE SET at = EXCLUDED.at, "
-          "whole = EXCLUDED.whole, tsv = EXCLUDED.tsv")
+          + UPSERT_SELECT + _ON_CONFLICT)
 
 # the compute half of a split pass (runs read-only, on the Spark's standby): the same rows the
 # fused upsert would insert, the vector in its exact text form for the shipping file
@@ -381,8 +388,7 @@ def apply_rows(dsn: str, in_path: str, *, log: Any = print) -> dict[str, Any]:
                 "SELECT DISTINCT ON (handle, coalesce(field_id, 0), part) handle, %s, at, "
                 "field_id, part, whole, tsv::tsvector FROM comm_text_ship "
                 "ORDER BY handle, coalesce(field_id, 0), part, ctid DESC "
-                "ON CONFLICT (handle, (coalesce(field_id, 0)), part) DO UPDATE SET at = "
-                "EXCLUDED.at, whole = EXCLUDED.whole, tsv = EXCLUDED.tsv", (view,))
+                + _ON_CONFLICT, (view,))
             n = cur.rowcount
             # scope placeholder deletion to the shipped batch: never scan biz.{view} on the box
             pg.execute(

@@ -41,11 +41,18 @@ def product_facts(rd: Reader, as_of: dt.date, things: Mapping[str, Thing]) -> di
     rep = {oid: t.rep.object_id for oid, t in things.items()}
     out: dict[str, Any] = {"formulas": defaultdict(list), "batches": defaultdict(list),
                            "specs": defaultdict(list), "lots": defaultdict(list),
-                           "orders": defaultdict(dict), "cost": defaultdict(list)}
+                           "orders": defaultdict(dict), "cost": defaultdict(list),
+                           "final": defaultdict(list)}
     got = prod.formulation_versions(rd)
     for oid, (p_oid, _m) in got["makes"].items():
         if p_oid in rep:
             out["formulas"][rep[p_oid]].append(got["recs"][oid])
+    # the formula a FileMaker bulk card names final (Product.final_formula), as it states it
+    _portal, own, twins = prod._fm_formulas(rd)
+    fm = {**own, **{r.object_id: r for r in twins.values()}}
+    for p_oid, ends in rd.linked(prod.FINAL_FORMULA_LINK, things, fm).items():
+        for f_oid, marks in ends:
+            out["final"][rep[p_oid]].append((fm[f_oid], marks))
     handle_of = {_bv._rep_handle(t.rep): t.rep.object_id for t in things.values()}
     for brow in rd.memo("batch_rows", lambda: list(supply._batches(rd, as_of))):
         p = handle_of.get(brow.values.get("product_handle"))
@@ -102,6 +109,11 @@ def fill_row(row: Row, thing: Thing, facts: Mapping[str, Any]) -> None:
     row.values["current_formula_code"] = approved[-1][0] if approved else None
     for col in ("formula_versions", "latest_formula_code", "current_formula_code"):
         _column_reads(row, col, (r.object_id for _c, r in versions))
+    finals = facts["final"].get(key, ())
+    codes = sorted({code for r, _m in finals if (code := prod.version_code(r))})
+    row.values["fm_final_formula_code"] = ", ".join(codes) or None
+    _column_reads(row, "fm_final_formula_code", (r.object_id for r, _m in finals))
+    row.col_link_marks["fm_final_formula_code"] |= {m or "[]" for _r, m in finals}
     # batches: the batches view's own rows (its product rule), made = a realized date
     made = [b for b in facts["batches"].get(key, ()) if b.values.get("realized_date")]
     made.sort(key=lambda b: (b.values["realized_date"], b.values.get("batch_code") or ""))

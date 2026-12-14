@@ -1286,6 +1286,337 @@ class Refresh(Fixture, unittest.TestCase):
             self.assertEqual([c.execute(q).fetchall() for q in dump], refreshed)
 
 
+def _subplan_reads(plan: list[str], tables: tuple[str, ...]) -> list[str]:
+    """The plan lines that scan one of ``tables`` inside a SubPlan (read again per outer
+    row unless hashed: 12-09 live, 3+ hours inside one refresh delete)."""
+    out, sub = [], None
+    for line in plan:
+        depth = len(line) - len(line.lstrip())
+        if sub is not None and depth <= sub:
+            sub = None
+        if line.strip().startswith("SubPlan"):
+            sub = depth if sub is None else sub
+        elif sub is not None and any(f" {t} " in line + " " for t in tables):
+            out.append(line.strip())
+    return out
+
+
+class RefreshAtScale(Fixture, unittest.TestCase):
+    def test_catalog_counts_restored_objects_once_and_preserves_exclusions(self):
+        import psycopg
+        with psycopg.connect(self.dsn) as c:
+            c.execute("CREATE TEMP TABLE objects (object_id text PRIMARY KEY, object_type text, "
+                      "missing_from_source_since text, first_recorded_at text, binding_id text)")
+            c.execute("CREATE TEMP TABLE object_removals (object_id text, since text NOT NULL, "
+                      "until text)")
+            c.execute("CREATE TEMP TABLE people_excluded_objects (object_id text)")
+            c.execute("INSERT INTO pg_temp.objects SELECT n::text, 'case' || n, "
+                      "CASE WHEN n IN (2,3) THEN '2025-01-01' WHEN n=8 THEN 'bad' END, "
+                      "'2025-01-01', 'source' FROM generate_series(1,9) n")
+            c.execute("INSERT INTO pg_temp.object_removals VALUES "
+                      "('1','2024-01-01','2024-12-01'), ('1','2025-01-01','2025-03-01'), "
+                      "('2','2025-01-01','2025-03-01'), "
+                      "('4','2024-01-01','2024-02-01'), ('4','2025-01-01',NULL), "
+                      "('5','2025-01-01','bad'), ('6','bad',NULL), "
+                      "('7','2025-01-01','2025-03-01')")
+            c.execute("INSERT INTO pg_temp.people_excluded_objects VALUES ('7'), ('7')")
+            rows = c.execute(gv.counts_sql("pg_temp")).fetchall()
+            self.assertEqual({t: n for t, n, _, _ in rows},
+                             {f"case{i}": int(i in (1, 2, 9)) for i in range(1, 10)})
+            self.assertTrue(all(newest == "2025-01-01" and sources == ["source"]
+                                for _, _, newest, sources in rows))
+            # Cross-check each object against the reader predicate in this snapshot.
+            with mock.patch.object(gr, "ONT", "pg_temp"):
+                rule = gr.removed_sql("o", gr._now()).replace(
+                    "pg_temp.sq_julianday", "ontology.sq_julianday")
+            expected = c.execute(
+                f"SELECT o.object_type FROM pg_temp.objects o WHERE NOT {rule} AND NOT EXISTS "
+                "(SELECT 1 FROM pg_temp.people_excluded_objects p WHERE p.object_id=o.object_id)"
+            ).fetchall()
+            self.assertEqual({t for t, n, _, _ in rows if n}, {t for t, in expected})
+
+            # Distinct bindings across repeated rows, even when no row of one
+            # binding is held. That binding still supplies the newest timestamp.
+            c.execute("INSERT INTO pg_temp.objects VALUES "
+                      "('10','mixed',NULL,'2025-01-01','a'), "
+                      "('11','mixed',NULL,'2025-01-02','a'), "
+                      "('12','mixed',NULL,'2025-01-03','z'), "
+                      "('13','mixed','2025-01-01','2025-01-04','z')")
+            c.execute("INSERT INTO pg_temp.people_excluded_objects VALUES ('12'), ('12')")
+            mixed = [row for row in c.execute(gv.counts_sql("pg_temp")) if row[0] == "mixed"]
+            self.assertEqual(mixed, [("mixed", 2, "2025-01-04", ["a", "z"])])
+
+    def test_drop_candidates_match_point_rule_and_keep_every_other_reason(self):
+        """Independent removal sets must implement the same instant and row identity."""
+        import psycopg
+        now = "'2026-12-11'"
+        with psycopg.connect(self.dsn) as c, mock.patch.object(gr, "_now", return_value=now):
+            c.execute("CREATE TEMP TABLE records (rid bigint PRIMARY KEY, record_id text UNIQUE)")
+            c.execute("CREATE TEMP TABLE gr_changed (rid bigint)")
+            c.execute("INSERT INTO ontology.objects (row_no, object_id, object_type, binding_id, "
+                      "native_key, audience_key, first_recorded_at, missing_from_source_since) "
+                      "SELECT -n, 'drop-case-' || n, 'SupplierInvoice', 'fixture', n::text, '', "
+                      "'2026-01-01', CASE WHEN n IN (1,2,12) THEN '2026-01-01' "
+                      "WHEN n=3 THEN 'unreadable' WHEN n=4 THEN '2027-01-01' END "
+                      "FROM generate_series(1,12) n")
+            # 10 moved, 12 is unserved, 13 no longer exists.
+            c.execute("INSERT INTO pg_temp.records SELECT CASE WHEN n=10 THEN -100 ELSE -n END, "
+                      "'drop-case-' || n FROM generate_series(1,13) n WHERE n<>12")
+            with c.cursor() as cur:
+                cur.executemany("INSERT INTO ontology.object_removals "
+                                "(object_id,basis,since,until) VALUES (%s,'fixture',%s,%s)", [
+                    ("drop-case-2", "2026-01-01", "2026-12-11"),  # closed beats mark
+                    ("drop-case-5", "2026-12-11", None),
+                    ("drop-case-5", "2026-11-10", None),  # same rid once
+                    ("drop-case-6", "2027-01-01", None),
+                    ("drop-case-7", "unreadable", None),
+                    ("drop-case-8", "2026-01-01", "unreadable")])
+            expected = [(-8,), (-7,), (-5,), (-3,), (-1,)]
+            self.assertEqual(c.execute(
+                "SELECT r.rid FROM pg_temp.records r JOIN ontology.objects o ON o.row_no=r.rid "
+                f"WHERE {gr.removed_sql('o', now)} ORDER BY 1").fetchall(), expected)
+            for sql in gr._drop_sql("pg_temp", False):
+                c.execute(sql)
+            self.assertEqual(c.execute("SELECT rid FROM gr_drop ORDER BY 1").fetchall(), expected)
+            c.execute("INSERT INTO gr_changed VALUES (-1), (-9), (-10)")
+            c.execute("INSERT INTO ontology.own_issued_documents VALUES "
+                      "('drop-case-11','SupplierInvoice',repeat('a',64),'fixture','2026-01-01')")
+            for sweep in (False, True):
+                for sql in gr._drop_sql("pg_temp", sweep):
+                    c.execute(sql)
+                target = expected + [(-100,), (-9,), (-11,)] + ([(-13,)] if sweep else [])
+                self.assertEqual(c.execute("SELECT rid FROM gr_drop ORDER BY 1").fetchall(),
+                                 sorted(target))
+                self.assertEqual(c.execute("SELECT rid FROM gr_drop WHERE own_doc").fetchall(),
+                                 [(-11,)])
+            c.rollback()
+
+    def test_drop_statements_join_and_never_rescan_the_changed_set(self):
+        """The refresh's drops are joins whatever ``work_mem`` holds: the old one DELETE
+        with ``IN (subquery) OR ...`` re-scanned the changed set once per served row as soon
+        as its hash passed work_mem."""
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            with c.transaction():
+                c.execute("SET LOCAL work_mem = '64kB'")
+                c.execute("SET LOCAL search_path = ontology, public")
+                c.execute("CREATE TEMP TABLE gr_changed AS SELECT row_no AS rid FROM "
+                          "ontology.objects")
+                c.execute("CREATE TEMP TABLE gr_gone AS SELECT rid FROM gr_changed")
+                c.execute("CREATE TEMP TABLE gr_lt (from_object text, link_type text, "
+                          "to_object text)")
+                c.execute("CREATE TEMP TABLE gr_ldel (handle text, access_class integer, "
+                          "col_class integer)")
+                for t in ("gr_changed", "gr_gone", "gr_lt"):
+                    c.execute(f"ANALYZE {t}")
+                drop = gr._drop_sql("biz", True)[1].replace("CREATE TEMP TABLE gr_drop AS ",
+                                                            "EXPLAIN ")
+                # The in-force intervals are a join arm. OR EXISTS over all served
+                # records forces millions of probes even for an empty delta.
+                self.assertIn("FROM ontology.object_removals rm JOIN ontology.objects o", drop)
+                self.assertNotIn(gr.removed_sql("o", gr._now()), drop)
+                stmts = [drop] + ["EXPLAIN " + q for q in gr._link_drop_sql("biz")]
+                for q in stmts:
+                    plan = [r[0] for r in c.execute(q).fetchall()]
+                    self.assertEqual(_subplan_reads(plan, ("gr_changed", "gr_gone", "gr_lt",
+                                                           "records", "record_links")),
+                                     [], "\n".join(plan))
+                raise psycopg.Rollback()
+
+    def test_a_refresh_dropping_most_records_builds_beside_and_swaps(self):
+        """Past ``REBUILD_SHARE`` the refresh writes nothing in place: the served type
+        choice is built beside and swapped in, equal to a fresh build, and the output says
+        so with the share and the number."""
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            before = gr.served_notes(c, "biz")
+            # every task's store row deleted: their records go (the deleted share)
+            c.execute("UPDATE ontology.objects SET missing_from_source_since = '2026-11-01' "
+                      "WHERE object_type = 'MCTask'")
+            served = c.execute("SELECT count(*) FROM biz.records").fetchone()[0]
+            gone = c.execute("SELECT count(*) FROM biz.records WHERE type = 'MCTask'"
+                             ).fetchone()[0]
+            c.execute("ANALYZE biz.records")
+        self.addCleanup(self._undelete_tasks)
+        self.assertGreater(gone / served, gr.REBUILD_SHARE)
+        out = gr.refresh(self.dsn)
+        self.assertEqual(out["rebuilt"], {"drop": gone, "served": served,
+                                          "share": round(gone / served, 4),
+                                          "at": gr.REBUILD_SHARE}, out)
+        dump = ("SELECT rid, record_id, type, label, access_class, col_class, fields::text, "
+                "ver FROM biz.records ORDER BY rid",
+                "SELECT from_rid, link_type, to_rid, tier, access_class, handle FROM "
+                "biz.record_links ORDER BY 1, 2, 3, 4",
+                "SELECT view, handle, object_ids FROM biz.lineage WHERE view IN "
+                "('records', 'record_links') ORDER BY 1, 2")
+        with psycopg.connect(self.dsn) as c:
+            rebuilt = [c.execute(q).fetchall() for q in dump]
+            after = gr.served_notes(c, "biz")
+            self.assertEqual(c.execute("SELECT count(*) FROM biz.records WHERE type = "
+                                       "'MCTask'").fetchone()[0], 0)
+        for k in gr.CHOICE_KEYS:
+            self.assertEqual(after.get(k), before.get(k), k)
+        gr.build(self.dsn, workers=1)
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual([c.execute(q).fetchall() for q in dump], rebuilt)
+        # below the share: in place again (nothing more to drop)
+        self.assertNotIn("rebuilt", gr.refresh(self.dsn))
+
+    def test_a_refresh_reads_its_changes_in_parallel_batches_and_equals_a_build(self):
+        """12-09 live: 4.68M new Rel* rows since 12-06 were staged on one backend inside the
+        refresh's transaction (4+ h, killed at the unit's 3 h every run). The changed records
+        and their links are read in ``BATCH``-row batches on several connections before the
+        one apply transaction; with every record changed (marks reset) and below the rebuild
+        share, the tables equal a fresh build, per reader class and lineage, and no staging
+        table is left."""
+        import psycopg
+        dump = ("SELECT rid, record_id, type, label, record_date, access_class, col_class, "
+                "ai_ok, link_ok, fields::text, fields_open::text, ver, biz FROM biz.records "
+                "ORDER BY rid",
+                "SELECT from_rid, link_type, to_rid, tier, access_class, handle, ver, biz, "
+                "ev_ids FROM biz.record_links ORDER BY 1, 2, 3, 4",
+                "SELECT view, handle, object_ids, read_ids FROM biz.lineage WHERE view IN "
+                "('records', 'record_links') ORDER BY 1, 2",
+                "SELECT view, access_class, col_class, rows FROM biz.class_counts WHERE "
+                "view IN ('records', 'record_links') ORDER BY 1, 2, 3")
+        gr.build(self.dsn, workers=1)
+        with psycopg.connect(self.dsn) as c:
+            built = [c.execute(q).fetchall() for q in dump]
+            served = c.execute("SELECT count(*) FROM biz.records").fetchone()[0]
+            nlinks = c.execute("SELECT count(*) FROM biz.record_links").fetchone()[0]
+        self.assertGreater(served, 60)
+        self.assertGreater(nlinks, 0)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("UPDATE biz.state SET notes = jsonb_set(notes, '{marks}', "
+                      "'{\"ver\": 0, \"row\": 0, \"link\": 0}') WHERE view = 'records'")
+        # the staging tables go where the database's temporary tables go (/data2 live)
+        import tempfile
+        where = tempfile.mkdtemp(prefix="gr-stage-")
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("DROP TABLESPACE IF EXISTS gr_stage_ts")
+            c.execute(f"CREATE TABLESPACE gr_stage_ts LOCATION '{where}'")
+        self.addCleanup(self._drop_tablespace)
+        sessions, spaces = set(), set()
+        real = gr._stage
+
+        def stage(pg, where, ready):
+            sessions.add(pg.info.backend_pid)
+            spaces.add(pg.execute("SELECT tablespace FROM pg_tables WHERE schemaname = 'biz' "
+                                  "AND tablename = %s", (gr.STAGE_ROWS,)).fetchone()[0])
+            return real(pg, where, ready)
+        with mock.patch.object(gr, "BATCH", 7), mock.patch.object(gr, "REBUILD_SHARE", 2.0), \
+                mock.patch.object(gr, "_stage", side_effect=stage), \
+                mock.patch.dict(os.environ, {"PGOPTIONS": "-c temp_tablespaces=gr_stage_ts"}):
+            out = gr.refresh(self.dsn, workers=3)
+        self.assertEqual(spaces, {"gr_stage_ts"})
+        self.assertNotIn("rebuilt", out)
+        self.assertEqual((out["dropped"], out["read"]), (served, served), out)
+        self.assertGreaterEqual(out["batches"]["records"], served // 7)
+        self.assertGreater(out["batches"]["links"], 1)
+        self.assertEqual(len(sessions), 3, sessions)   # every batch on a worker connection
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual([c.execute(q).fetchall() for q in dump], built)
+            self.assertEqual(c.execute(
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = 'biz' AND c.relname = ANY(%s)",
+                (list(gr.STAGES),)).fetchone()[0], 0)
+
+    def _drop_tablespace(self):
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("DROP TABLESPACE IF EXISTS gr_stage_ts")
+
+    def test_a_failed_batch_changes_nothing_served_and_leaves_no_staging(self):
+        import psycopg
+        dump = ("SELECT rid, record_id, access_class, ver FROM biz.records ORDER BY rid",
+                "SELECT handle, access_class FROM biz.record_links ORDER BY 1",
+                "SELECT notes FROM biz.state WHERE view = 'records'")
+        gr.build(self.dsn, workers=1)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("UPDATE biz.state SET notes = jsonb_set(notes, '{marks}', "
+                      "'{\"ver\": 0, \"row\": 0, \"link\": 0}') WHERE view = 'records'")
+            before = [c.execute(q).fetchall() for q in dump]
+        calls = []
+        real = gr._link_insert
+
+        def failing(*a, **k):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("batch failed")
+            return real(*a, **k)
+        with mock.patch.object(gr, "BATCH", 7), mock.patch.object(gr, "REBUILD_SHARE", 2.0), \
+                mock.patch.object(gr, "_link_insert", side_effect=failing), \
+                self.assertRaisesRegex(RuntimeError, "batch failed"):
+            gr.refresh(self.dsn, workers=2)
+        with psycopg.connect(self.dsn) as c:
+            self.assertEqual([c.execute(q).fetchall() for q in dump], before)
+            self.assertEqual(c.execute(
+                "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = "
+                "c.relnamespace WHERE n.nspname = 'biz' AND c.relname = ANY(%s)",
+                (list(gr.STAGES),)).fetchone()[0], 0)
+        gr.build(self.dsn, workers=1)
+
+    def test_a_kept_choice_with_a_bad_prefix_fails_closed(self):
+        with self.assertRaises(ValueError):
+            gr.build(self.dsn, choice={"skip_prefixes": ["Rel%"]})
+
+    def _undelete_tasks(self):
+        import psycopg
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute("UPDATE ontology.objects SET missing_from_source_since = NULL "
+                      "WHERE object_type = 'MCTask'")
+        gr.build(self.dsn, workers=1)
+
+
+class DeadLinkWorkers(Fixture, unittest.TestCase):
+    def test_refresh_honors_worker_budget_and_dead_link_ceiling(self):
+        import psycopg
+        with psycopg.connect(self.dsn) as pg:
+            n = pg.execute("SELECT count(DISTINCT link_type) FROM biz.record_links").fetchone()[0]
+        self.assertGreater(n, 0)
+        floor = gr.min_free_bytes()
+        batch = int(gr.BATCH_GB * 1024 ** 3)
+        for budget, override, spare, expected in (
+                (2, None, 4 * batch, 2), (4, None, 4 * batch, 4),
+                (16, None, 16 * batch, 16), (4, 1, 4 * batch, 1),
+                (4, None, 2 * batch - 1, 1), (4, None, 2 * batch, 2)):
+            with self.subTest(budget=budget, override=override, spare=spare), \
+                    mock.patch("operating.pg.business_comms.free_bytes", return_value=floor + spare), \
+                    mock.patch.object(gr, "_batches", wraps=gr._batches) as batches, \
+                    mock.patch.dict(os.environ, {"PLX_BIZ_READ_WORKERS": str(budget)}), \
+                    mock.patch.object(gr, "_dead_links", wraps=gr._dead_links) as check:
+                result = gr.refresh(self.dsn, workers=override, sweep=True, rebuild=False)
+                check.assert_called_once()
+                self.assertEqual(check.call_args.kwargs["workers"], min(expected, 8))
+                self.assertEqual(result["workers"], expected)
+                self.assertEqual([c.args[2] for c in batches.call_args_list], [expected, expected])
+                self.assertEqual(result["dead_links_checked"], n)
+                self.assertEqual(result["dead_links_skipped"], 0)
+
+    def test_follower_requires_one_batch_before_probing_links(self):
+        have = gr.min_free_bytes() + int(gr.BATCH_GB * 1024 ** 3) - 1
+        room = gr.room
+        with mock.patch.object(gr, "_dead_links") as check, \
+                mock.patch.object(gr, "room", side_effect=lambda *a, **kw: room(
+                    *a, **kw, wait=0, free=lambda _: have)), \
+                self.assertRaisesRegex(RuntimeError, "below the"):
+            gr.refresh(self.dsn, workers=4, rebuild=False)
+        check.assert_not_called()
+
+    def test_fewer_workers_check_every_type_once(self):
+        # More types than workers, with an uneven last batch and a dead link in each.
+        types = [f"Type{i}" for i in range(11)]
+
+        def execute(sql, params=None):
+            rows = [(t,) for t in types] if params is None else [("a", params["t"], "b")]
+            return mock.Mock(fetchall=lambda: rows)
+
+        with mock.patch("psycopg.connect") as connect:
+            connect.return_value.__enter__.return_value.execute.side_effect = execute
+            dead = gr._dead_links("unused", "biz", workers=2, sweep=True)
+        self.assertCountEqual(dead, [("a", t, "b") for t in types])
+
+
 class DeadLinksSkip(Fixture, unittest.TestCase):
     def test_dead_links_skips_unchanged_partitions_and_fails_safe(self):
         """Incremental refresh skips _dead_links when ontology.link_rows partition
@@ -1921,6 +2252,34 @@ class NarrowBuild(Fixture, unittest.TestCase):
             notes = gr.served_notes(c, "biz")
         self.assertIn("Customer", notes["skip_types"])
         gr.build(self.dsn, workers=1, uncovered=True, mirrors=True, business=True)  # wider
+
+
+class SwapOverReadingViews(Fixture, unittest.TestCase):
+    def test_a_generic_view_joining_records_is_made_again_and_a_foreign_one_stops_the_swap(self):
+        """12-14: a build swapped nothing after 22 minutes: the person pages'
+        plan_section_items view joins biz.records and blocked DROP TABLE."""
+        import psycopg
+        from operating.pg import sql_views
+        page = sql_views.page_schema("biz")
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            c.execute(f"CREATE SCHEMA IF NOT EXISTS {page}")
+            c.execute(f"CREATE OR REPLACE VIEW {page}.plan_section_items AS SELECT record_id "
+                      "FROM biz.records")
+        gr.build(self.dsn, workers=1)
+        with psycopg.connect(self.dsn, autocommit=True) as c:
+            self.assertGreater(c.execute("SELECT count(*) FROM biz.records").fetchone()[0], 0)
+            c.execute("CREATE VIEW public.foreign_reader AS SELECT rid FROM biz.records")
+            q = "SELECT max(built_at) FROM biz.state WHERE view = 'records'"
+            before = c.execute(q).fetchone()
+        try:
+            with self.assertRaisesRegex(RuntimeError, "public.foreign_reader"):
+                gr.build(self.dsn, workers=1)
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                self.assertEqual(c.execute(q).fetchone(), before)   # the served build kept
+        finally:
+            with psycopg.connect(self.dsn, autocommit=True) as c:
+                c.execute("DROP VIEW IF EXISTS public.foreign_reader")
+                c.execute("DROP TABLE IF EXISTS biz.records_new, biz.record_links_new")
 
 
 class Coverage(Fixture, unittest.TestCase):

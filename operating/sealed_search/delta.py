@@ -43,7 +43,7 @@ from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
 
-from operating.pg import write_stamp
+from operating.pg import chunk_vectors, write_stamp
 from operating.sealed_search import build as build_mod
 from operating.sealed_search import candidates as cand_mod
 from operating.sealed_search import cell_words as cw
@@ -53,8 +53,6 @@ INTERVAL_S = 60.0
 
 _PAST = ("{col} >= pg_snapshot_xmin(%(snap)s::pg_snapshot) AND NOT "
          "pg_visible_in_snapshot({col}, %(snap)s::pg_snapshot)")
-CHUNK_ROWS_SQL = build_mod.ROWS_SQL.split("WHERE c.ctid")[0] + "WHERE " + _PAST.format(
-    col="c.written_xid")
 GONE_SQL = (f"SELECT DISTINCT g.chunk_id FROM {write_stamp.GONE} g WHERE "
             + _PAST.format(col="g.written_xid"))
 CELLS_CHANGED_SQL = (f"SELECT DISTINCT g.src, g.field FROM {write_stamp.CELLS_LOG} g WHERE "
@@ -78,7 +76,11 @@ def chunk_delta(conn: Any, index: Any, snap_new: str) -> dict[str, Any]:
     segment (``SealedIndex.extend``); the cut-off moves to ``snap_new``."""
     old = _snapshot_of(index.cutoff)
     gone = [r[0] for r in conn.execute(GONE_SQL, {"snap": old}).fetchall()]
-    rows = conn.cursor(binary=True).execute(CHUNK_ROWS_SQL, {
+    # A full build can also be loaded as a words-only process. Use the loaded
+    # index's mode, not the manifest, to avoid reading vectors and headers there.
+    sql = build_mod.rows_sql(words_only=index.words_only,
+                             narrow=not index.words_only and chunk_vectors.read_mode(conn) == "narrow")
+    rows = conn.cursor(binary=True).execute(sql + " WHERE " + _PAST.format(col="c.written_xid"), {
         "model": index.embed_model, "snap": old}).fetchall()
     cutoff = cand_mod.cutoff(snap_new)
     if not gone and not rows:

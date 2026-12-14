@@ -1153,9 +1153,6 @@ def build(inbox: Mapping[str, Any], *, routing: Routing, hidden: Mapping[str, in
                 "involvement": None, "carried": 0, "data_notes": [],
                 "today": today_line({"status": "unavailable"})}
     run_at = inbox.get("run_at") if isinstance(inbox.get("run_at"), str) else None
-    from operating.pg.alerts import is_filtered_reply_alert
-    det_runs = [v for v in (inbox.get("detector_run_at") or {}).values() if isinstance(v, str) and v]
-    as_of_ref = inbox.get("as_of") or run_at or (max(det_runs) if det_runs else None)
     visible: list[Item] = []
     for n, gap in enumerate(inbox.get("gaps") or ()):
         if gap.get("state", "open") not in ("open", "acknowledged"):
@@ -1166,19 +1163,6 @@ def build(inbox: Mapping[str, Any], *, routing: Routing, hidden: Mapping[str, in
             continue
         item = _item(gap, n, last_visit, run_at)
         if item is not None:
-            if item.event_type in OWN_MAIL:
-                ev = gap.get("event") if isinstance(gap.get("event"), Mapping) else {}
-                if is_filtered_reply_alert(
-                    rule=item.event_type,
-                    kind=gap.get("kind"),
-                    since=gap.get("first_seen") or gap.get("detected_at"),
-                    days=item.days,
-                    text=gap.get("summary") or "",
-                    sender=ev.get("sender") or "",
-                    subject=ev.get("subject") or gap.get("subject") or "",
-                    now=as_of_ref if as_of_ref else None,
-                ):
-                    continue
             visible.append(item)
     involvement = None
     if involved is not None and visible:
@@ -1334,6 +1318,12 @@ def _out(item: Item, n: int, kinds: Mapping[str, Any],
     found = _first_found(item.event_type, kinds) is not None
     if isinstance(gap.get("event"), Mapping) and gap["event"].get("late_status_not_checked"):
         facts["late_status"] = "late status not checked"
+    # the due date a purchase-order finding was judged on, with its record (a group of the
+    # gap, so every reader who sees the gap may open it): proactive_suggestions' need date
+    ev = gap.get("event") if isinstance(gap.get("event"), Mapping) else {}
+    if isinstance(ev.get("due_date"), str) and isinstance(ev.get("due_cite"), str):
+        facts["due_date"] = {"value": ev["due_date"], "basis": ev.get("due_basis"),
+                             "citation": ev["due_cite"]}
     # the records a finding joins (a late PO and the customer orders it holds up): the
     # gap's own event, so they are among what this reader may see whenever the gap is
     event = gap.get("event") if isinstance(gap.get("event"), Mapping) else {}

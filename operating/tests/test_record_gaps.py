@@ -214,5 +214,173 @@ class RecordGapsTests(unittest.TestCase):
                 self.assertEqual(rg.main(["audit", "--dsn", "x"]), code)
 
 
+# ------------------------------------------------------------- the other capture families
+
+def _record(key, row, *, capture=10, superseded=None, missing=None, scheme="mc",
+            path=None):
+    path = path or f"live/approvals/{key}"
+    return SimpleNamespace(record_key=key, row=row, superseded_at=superseded,
+                           missing_from_source_since=missing, recorded_at="2026-12-01T00:00:00Z",
+                           l1_handle=f"{scheme}://{path}@5a1c29f59e06162d-{capture}")
+
+
+class _Source:
+    def __init__(self, records, fail=False):
+        self.by, self.fail = records, fail
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def records(self, relations):
+        if self.fail:
+            raise OSError("store unreadable")
+        return {r: list(self.by.get(r, ())) for r in relations}
+
+
+def _delta_state(root, marks, open_keys=(), built="2026-12-09T01:45:00Z"):
+    delta = root / "projection" / "delta"
+    delta.mkdir(parents=True)
+    db = sqlite3.connect(delta / "state.sqlite")
+    db.execute("CREATE TABLE meta (name TEXT PRIMARY KEY, value TEXT)")
+    db.execute("CREATE TABLE changed (source TEXT, key TEXT, seen_at TEXT, closed INTEGER, "
+               "mark TEXT)")
+    db.executemany("INSERT INTO meta VALUES (?, ?)", [(k, json.dumps(v)) for k, v in marks.items()])
+    db.executemany("INSERT INTO changed VALUES (?, ?, 'x', ?, NULL)",
+                   [(s, json.dumps(list(k)), c) for s, k, c in open_keys])
+    db.commit()
+    db.close()
+    (delta / "CURRENT.json").write_text(json.dumps({"built_at": built,
+                                                    "seconds": {"total": 60}}))
+
+
+class FamilyGapsTests(unittest.TestCase):
+    """12-09: record_gaps judged only the Portal mirror; BC, mail, meetings, Mission Control,
+    SharePoint and Teams are judged by the same rule through the projector's readers."""
+
+    def setUp(self):
+        import tempfile
+        from pathlib import Path
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.state = Path(self.tmp.name)
+
+    def schema(self):
+        def b(bid, rel, key, **kw):
+            return {"id": bid, "source": "mission_control", "relation": rel, "key": key, **kw}
+        return SimpleNamespace(object_types={
+            "MCApproval": {"bindings": [b("mc.approvals", "approvals", ["scope", "id"])]},
+            "MCField": {"bindings": [b("mc.fields", "documentFields", ["source_key"])]},
+            "Stand": {"bindings": [b("mc.stand", "approvals", ["id"],
+                                     stands_for={"binding": "mc.approvals"})]},
+            "Line": _schema().object_types["Line"]}, link_types={})
+
+    def run_audit(self, records, served, fail=False, families=("mission_control",)):
+        oid = lambda n: object_id_of("MCApproval", "mc.approvals", {"scope": "live", "id": n})
+        pg = _Pg({"mc.approvals": [oid(n) for n in served]}, {})
+        pg.close = lambda: None
+        with mock.patch("operating.host.capture_held", return_value=True), \
+                mock.patch("operating.host.open_state_capture",
+                           return_value=_Source({"approvals": records}, fail)):
+            return rg.audit_families(lambda: pg, self.state, self.schema(), families), oid
+
+    def test_each_current_record_is_served_in_flight_or_a_gap(self):
+        _delta_state(self.state, {"mission_control_capture": 50},
+                     [("mission_control", ("mission_control", "live/approvals/q"), 0)])
+        row = lambda n: {"scope": "live", "id": n}
+        records = [_record("a", row("a")),                           # served
+                   _record("b", row("b")),                           # the gap
+                   _record("c", row("c"), capture=60),               # past the delta's mark
+                   _record("q", row("q")),                           # open in its queue
+                   _record("d", row("d"), superseded="2026-12-02"),  # an old version only
+                   _record("e", row("e"), missing="2026-12-03"),     # gone from the source
+                   _record("f", {"scope": "live"})]                  # no key
+        out, oid = self.run_audit(records, ["a"])
+        got = out["bindings"]["mc.approvals"]
+        self.assertEqual({k: got[k] for k in ("captured", "served", "in_flight", "gap",
+                                                 "no_key", "source_missing")},
+                         {"captured": 5, "served": 1, "in_flight": 2, "gap": 1, "no_key": 1,
+                          "source_missing": 1})
+        self.assertEqual((got["gaps"], out["gap"], out["failed"]), ([oid("b")], 1, 0))
+        self.assertEqual(out["bindings"]["mc.fields"]["not_checked"], "derived_relation")
+        self.assertEqual(out["bindings"]["mc.stand"]["not_checked"], "stands_for")
+        self.assertNotIn("p.item", out["bindings"])   # the mirror's: not this audit's
+
+    def test_no_record_lost_or_doubled_at_1_10_60(self):
+        _delta_state(self.state, {"mission_control_capture": 50})
+        for n in (1, 10, 60):
+            with self.subTest(n=n):
+                records = [_record(str(i), {"scope": "live", "id": str(i)}) for i in range(n)]
+                out, _oid = self.run_audit(records, [str(i) for i in range(0, n, 2)])
+                got = out["bindings"]["mc.approvals"]
+                self.assertEqual((got["captured"], got["served"] + got["gap"]), (n, n))
+                self.assertEqual(got["gap"], n // 2)
+
+    def test_an_unreadable_store_or_delta_state_is_said_never_no_gap(self):
+        _delta_state(self.state, {"mission_control_capture": 50})
+        out, _oid = self.run_audit([], [], fail=True)
+        self.assertEqual(out["bindings"]["mc.approvals"]["not_checked"], "read_failed: OSError")
+        self.assertEqual(out["failed"], 1)
+        (self.state / "projection" / "delta" / "CURRENT.json").unlink()
+        out, _oid = self.run_audit([], [])
+        self.assertTrue(out["bindings"]["mc.approvals"]["not_checked"].startswith("read_failed"))
+        self.assertEqual((out["gap"], out["failed"]), (0, 3))
+        with self.assertRaises(ValueError):
+            rg.audit_families(lambda: None, self.state, self.schema(), ["portal_api"])
+
+    def test_mail_is_read_a_mailbox_at_a_time_and_an_excluded_mailbox_is_never_a_gap(self):
+        _delta_state(self.state, {"mail_version": 5})
+        store = self.state / "mail-capture"
+        store.mkdir()
+        db = sqlite3.connect(store / "capture.db")
+        db.execute("CREATE TABLE folders (mailbox_id TEXT)")
+        db.execute("CREATE TABLE messages (version_id INTEGER, mailbox_id TEXT, message_id "
+                   "TEXT, l1_handle TEXT, record TEXT, recorded_at TEXT, removed_reason TEXT)")
+        db.execute("CREATE TABLE attachments (message_handle TEXT, attachment_id TEXT, "
+                   "l1_handle TEXT, metadata TEXT, content_sha256 TEXT, content_status TEXT)")
+        db.executemany("INSERT INTO folders VALUES (?)", [("mb1",), ("mbx",)])
+        msgs = [(1, "mb1", "m1", "x"), (2, "mb1", "m2", None), (3, "mb1", "m2", None),
+                (4, "mb1", "m3", None), (9, "mb1", "m4", None), (6, "mbx", "m9", None)]
+        for version, mailbox, message, removed in msgs:
+            handle = f"graph-mail://{mailbox}/{message}@ck{version}"
+            db.execute("INSERT INTO messages VALUES (?, ?, ?, ?, ?, 't', ?)",
+                       (version, mailbox, message, handle,
+                        json.dumps({"mailbox": mailbox, "id": message, "citation": "c"}),
+                        removed))
+        db.execute("INSERT INTO attachments VALUES ('graph-mail://mb1/m2@ck3', 'a1', 'h', "
+                   "'{\"name\": \"po.pdf\"}', 'sha', 'captured')")
+        db.commit()
+        db.close()
+        schema = SimpleNamespace(object_types={
+            "Email": {"bindings": [{"id": "g.messages", "source": "graph_mail",
+                                    "relation": "messages", "key": ["mailbox", "id"]}]},
+            "Attachment": {"bindings": [{"id": "g.attachments", "source": "graph_mail",
+                                         "relation": "attachments",
+                                         "key": ["mailbox", "message_id", "attachment_id"]}]}},
+            link_types={})
+        email = lambda m: object_id_of("Email", "g.messages", {"mailbox": "mb1", "id": m})
+        pg = _Pg({"g.messages": [email("m2")], "g.attachments": []}, {})
+        pg.close = lambda: None
+        exclusion = SimpleNamespace(is_excluded=lambda mailbox: mailbox == "mbx",
+                                    unavailable=None, count=1)
+        with mock.patch("operating.host.capture_held", return_value=True), \
+                mock.patch.object(rg, "_mail_exclusion", return_value=exclusion):
+            out = rg.audit_families(lambda: pg, self.state, schema, ["graph_mail"])
+        messages = out["bindings"]["g.messages"]
+        # m1 removed, m2's newest version served, m3 the gap, m4 past the delta's version
+        self.assertEqual({k: messages.get(k) for k in ("captured", "served", "gap", "in_flight",
+                                                        "source_missing", "mailbox_excluded")},
+                         {"captured": 3, "served": 1, "gap": 1, "in_flight": 1,
+                          "source_missing": 1, "mailbox_excluded": 1})
+        self.assertEqual(messages["gaps"], [email("m3")])
+        self.assertEqual(out["bindings"]["g.attachments"]["gap"], 1)
+        with mock.patch("operating.host.capture_held", return_value=True), \
+                mock.patch.object(rg, "_mail_exclusion", return_value=None):
+            out = rg.audit_families(lambda: pg, self.state, schema, ["graph_mail"])
+        self.assertEqual(out["bindings"]["g.messages"]["not_checked"], "exclusion_unavailable")
+
+
 if __name__ == "__main__":
     unittest.main()

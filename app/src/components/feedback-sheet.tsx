@@ -8,7 +8,7 @@ import { sendNoteFeedback } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import type { NoteFeedbackRequest } from "@/lib/types";
-import { recordOfPage } from "./feedback-dialog";
+import { answerOnScreen, recordOfPage } from "./feedback-dialog";
 import { Sheet } from "./ui/sheet";
 import { FEEDBACK_MAX } from "./feedback";
 
@@ -33,6 +33,9 @@ export default function FeedbackSheet({ onClose }: { onClose: () => void }) {
   const path = usePathname() || "/";
   const params = useSearchParams();
   const record = recordOfPage(path, params);
+  // the answer on screen when the sheet opened (kept as it was: a new answer arriving while
+  // the note is written is not what the note is about)
+  const [answer] = useState(answerOnScreen);
   const [kind, setKind] = useState<NoteKind>(record ? "record" : isList(path) ? "list" : "page");
   const [note, setNote] = useState("");
   const [state, setState] = useState<"idle" | "sending" | "sent">("idle");
@@ -48,6 +51,7 @@ export default function FeedbackSheet({ onClose }: { onClose: () => void }) {
     try {
       const body: NoteFeedbackRequest = { kind, note: note.trim().slice(0, FEEDBACK_MAX), page };
       if (record && kind === "record") Object.assign(body, { object_type: record.object_type, object_id: record.object_id, label: record.label });
+      if (answer) body.answer_id = answer.answer_id;
       await sendNoteFeedback(body);
       setState("sent");
       if (typeof window !== "undefined") {
@@ -57,7 +61,7 @@ export default function FeedbackSheet({ onClose }: { onClose: () => void }) {
       setError(plainError(e));
       setState("idle");
     }
-  }, [kind, note, page, record, state]);
+  }, [answer, kind, note, page, record, state]);
 
   return (
     <Sheet

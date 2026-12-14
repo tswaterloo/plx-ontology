@@ -50,21 +50,6 @@ EDIT_KEYS = (
 )
 
 
-def _flatten_change_text(value: Any) -> list[str]:
-    """Extract every string key/value from nested change payloads for people-exclusion checks."""
-    out: list[str] = []
-    if isinstance(value, Mapping):
-        for k, v in value.items():
-            out.append(str(k))
-            out.extend(_flatten_change_text(v))
-    elif isinstance(value, (list, tuple)):
-        for item in value:
-            out.extend(_flatten_change_text(item))
-    elif value is not None:
-        out.append(str(value))
-    return out
-
-
 EDIT_MADE_NOTE = file_measure.note("edited_copy.made")
 
 
@@ -386,21 +371,6 @@ class DocumentEditMixin:
             if close is not None:
                 close()
 
-    @staticmethod
-    def _pw_withheld(text: str, guard: Any) -> Optional[str]:
-        """Why a document's text may not reach the model (None: it may): an excluded (or undecidable) person's address or id in it, or the
-        exclusion list not loaded. The same detection every read uses; the reason never
-        names what was found."""
-        from .feedback import _ADDRESS, _UUID, _excluded_address, _excluded_id
-        if guard is None or getattr(guard, "unavailable", "absent"):
-            return ("Documents can't be edited right now; nothing was changed. Try again in "
-                    "a few minutes.")
-        if any(_excluded_id(guard, oid.lower()) for oid in _UUID.findall(text)) or any(
-                _excluded_address(guard, a.lower()) for a in _ADDRESS.findall(text)):
-            return ("That document names a person whose data the assistant may not read, "
-                    "so it is not edited here: edit it in SharePoint.")
-        return None
-
     def _pw_doc_tool(self, reader: Reader, desk: pw.Desk, person: pw.Person) -> Any:
         import base64
         from operating import doc_edit
@@ -428,20 +398,9 @@ class DocumentEditMixin:
             change = {k: arguments[k] for k in EDIT_KEYS if k in arguments}
             try:
                 _ext, kind = doc_edit.kind_of(name)
-                # the whole text first, filtered as every read is, before any of it (the
-                # diff, a refusal quoting the find) can reach the model
-                text = doc_edit.text_of(name, data)
+                doc_edit.text_of(name, data)   # a file that does not read as its kind: refused
             except doc_edit.Refused as refused:
                 return {"refused": [str(refused)]}
-            try:   # the people exclusion the writes are cleared by
-                guard = desk.executor().guard
-            except Exception:  # noqa: BLE001 - undecidable: refused
-                guard = None
-            withheld = self._pw_withheld(" \n".join(
-                [name, text, *_flatten_change_text(change),
-                 str(arguments.get("reason") or "")]), guard)
-            if withheld:
-                return {"refused": [withheld]}
             try:
                 new, diff = doc_edit.edit(name, data, change)
             except doc_edit.Refused as refused:
@@ -515,9 +474,7 @@ class DocumentEditMixin:
         """One edit of a file that is the reader's own (``file:<id>``: a file they attached,
         ``backend_ask._keep_attached``, or one the Ask made or edited for them): the edited
         copy kept for them only, nothing written anywhere and nothing to confirm. The file
-        is read only as theirs (``_pw_file``: another reader's id, or a file naming a person
-        excluded since, is none) and its whole text filtered before any of it can reach the
-        model, as every document edit is."""
+        is read only as theirs (``_pw_file``: another reader's id is none)."""
         from operating import doc_edit
         import base64
         own = self._pw_file(reader, citation[len("file:"):])
@@ -528,18 +485,9 @@ class DocumentEditMixin:
         change = {k: arguments[k] for k in EDIT_KEYS if k in arguments}
         try:
             _ext, kind = doc_edit.kind_of(name)
-            text = doc_edit.text_of(name, data)
+            doc_edit.text_of(name, data)   # a file that does not read as its kind: refused
         except doc_edit.Refused as refused:
             return {"refused": [str(refused)]}
-        try:
-            guard = desk.executor().guard
-        except Exception:  # noqa: BLE001 - undecidable: refused
-            guard = None
-        withheld = self._pw_withheld(" \n".join(
-            [name, text, *_flatten_change_text(change),
-             str(arguments.get("reason") or "")]), guard)
-        if withheld:
-            return {"refused": [withheld.replace(": edit it in SharePoint.", ".")]}
         try:
             new, diff = doc_edit.edit(name, data, change)
         except doc_edit.Refused as refused:
@@ -561,16 +509,11 @@ class DocumentEditMixin:
         """A redline of two versions of a Word document the reader may read (each a file
         of theirs or a SharePoint version they open): the newer one with every difference
         as Word tracked changes, kept as their own copy; nothing written anywhere and
-        nothing to confirm. Both documents' whole text is filtered as every document edit
-        is before any of it can reach the model."""
+        nothing to confirm."""
         from operating import doc_edit
         if set(arguments) - {"citation", "compare_with", "reason"}:
             return {"refused": ["A redline names the older version (citation) and the newer "
                                 "one (compare_with) only."]}
-        try:   # the people exclusion the writes are cleared by
-            guard = desk.executor().guard
-        except Exception:  # noqa: BLE001 - undecidable: refused
-            guard = None
         read = []
         for cited in (citation, str(arguments.get("compare_with") or "")):
             got = self._pw_read_doc(reader, cited)
@@ -579,12 +522,9 @@ class DocumentEditMixin:
                                     "here: use the citation you were given."]}
             name, data = got
             try:
-                text = doc_edit.text_of(name, data)
+                doc_edit.text_of(name, data)   # a file that does not read as a document: refused
             except doc_edit.Refused as refused:
                 return {"refused": [str(refused)]}
-            withheld = self._pw_withheld(f"{name} \n{text}", guard)
-            if withheld:
-                return {"refused": [withheld.replace(": edit it in SharePoint.", ".")]}
             read.append(got)
         try:
             new, diff = doc_edit.redline(read[0][0], read[0][1], read[1][0], read[1][1])
@@ -866,13 +806,9 @@ class PreparedWritesMixin(DocumentEditMixin, TeamsConnectMixin):
                 and r.get("reader") in allowed and r.get("file_id") == file_id]
         if data is None or not rows:
             return None
-        # a person the file names, excluded since it was made (or no list to decide
-        # with): never sent anywhere, as it is never downloaded (``instruct_file``)
-        from .feedback import _excluded_address
+        # the people the file names go with it (a write clears them as it runs); a file is
+        # never withheld from its own reader for naming someone
         named = next((r["people"] for r in rows if r.get("people")), ())
-        guard = self._instruct_guard() if named else None  # type: ignore[attr-defined]
-        if named and (guard is None or any(_excluded_address(guard, str(a)) for a in named)):
-            return None
         digest = hashlib.sha256(data).hexdigest()
         return {"file_id": file_id, "name": rows[-1]["name"],
                 "content_type": files.MEDIA.get(rows[-1]["kind"]) or {

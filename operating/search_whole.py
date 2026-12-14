@@ -99,8 +99,7 @@ GAPS_MOST: int = _CONTRACTS["tools"][search.TOOL_NAME]["output"]["oneOf"][0]["pr
 GAP_DETAIL: int = _CONTRACTS["$defs"]["gap"]["properties"]["detail"]["maxLength"]
 NO_SENDER = "(no sender)"
 # what the rollup says of its read: all of it, or what came before a page failed
-READ_ALL, READ_FAILED = _CONTRACTS["tools"][search.TOOL_NAME]["output"]["oneOf"][0][
-    "properties"]["rollup"]["properties"]["read"]["enum"]
+READ_ALL, READ_FAILED = search.READ_ALL, search.READ_FAILED
 
 
 def whole(arguments: Any) -> bool:
@@ -217,6 +216,8 @@ def gather(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any]
                     held.add(cite)
                 hits.append(dict(hit))
         keep(first)
+        partial = search.unread_source(first)
+        timed_out = dict.fromkeys(first.get("timed_out_sources") or ())
         others: list[dict[str, str]] = []
 
         def widened(comp: Any) -> None:
@@ -284,6 +285,8 @@ def gather(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any]
                 or str(page_comp.get("reason") or "") == "timeout"
             )
             keep(page)
+            partial = partial or search.unread_source(page)
+            timed_out.update(dict.fromkeys(page.get("timed_out_sources") or ()))
             for key in withheld:
                 withheld[key] += int(page.get(key) or 0)
             gaps += [g for g in page.get("gaps") or () if g not in gaps]
@@ -294,6 +297,7 @@ def gather(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any]
             widened(page_comp)
         return {"first": first, "hits": hits, "gaps": folded(gaps), "failed": failed,
                 "widened": others, "source_notes": source_notes,
+                "timed_out_sources": list(timed_out), "partial": partial,
                 "pages": pages, "rest": list(todo), **{k: v for k, v in withheld.items() if v}}
     finally:
         search._PAGED_DEADLINE.reset(token)
@@ -311,6 +315,8 @@ def folded(gaps: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
         else:
             groups[key] = dict(gap)
     every = list(groups.values())
+    if len(every) > GAPS_MOST:
+        every.sort(key=lambda g: not search.unread_gap(g))
     kept = limits.cut_list(every, GAPS_MOST - 1 if len(every) > GAPS_MOST else GAPS_MOST,
                            say="one response's gaps", noun="gaps")
     if not kept.cut:
@@ -560,7 +566,8 @@ def page(entry: Mapping[str, Any], ident: str, *, hits_at: int, lines_at: Option
             roll["more_hits"] = {"shown": f"{hits_at + 1 if docs else hits_at}-"
                                  f"{hits_at + len(docs)} of {len(hits)}",
                                  "cursor": _cursor(ident, "h", hits_at + len(docs))}
-        roll["read"] = READ_ALL if not failed else READ_FAILED
+        missed = failed or entry.get("partial")
+        roll["read"] = READ_FAILED if missed else READ_ALL
         roll["pages_read"] = entry.get("pages", 1)
         if entry.get("source_notes"):
             roll["source_notes"] = [dict(n) for n in entry["source_notes"]]
@@ -579,6 +586,8 @@ def page(entry: Mapping[str, Any], ident: str, *, hits_at: int, lines_at: Option
         done: dict[str, Any] = {"complete": not more and not entry.get("partial"),
                                 "truncated": bool(more), "returned": len(docs),
                                 "total": len(hits)}
+        if missed:
+            done.pop("total")
         if more:
             done["next_cursor"] = roll.get("next") or failed
             done["reason"] = "rollup_continues" if roll.get("next") else "page_failed"
@@ -591,7 +600,7 @@ def page(entry: Mapping[str, Any], ident: str, *, hits_at: int, lines_at: Option
         out = {"documents": [dict(d) for d in docs],
                "searched": dict(first.get("searched") or {"sources": ["graph_mail"]}),
                "gaps": list(entry.get("gaps") or []), "completeness": done, "rollup": roll}
-        for key in ("egress_withheld", "unchecked"):
+        for key in ("egress_withheld", "unchecked", "timed_out_sources"):
             if entry.get(key):
                 out[key] = entry[key]
         return out
@@ -620,9 +629,9 @@ def answer(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any],
     first = got["first"]
     raw_hits = got["hits"]
     ordered_hits, primary_count, collapsed_automated = _collapse_automated_hits(raw_hits)
-    partial = None
-    if not got["failed"] and not (first.get("completeness") or {}).get("complete", True) \
-            and not got["rest"]:
+    partial = got.get("partial") or search.unread_source(got)
+    if (not partial and not got["failed"] and not got["rest"]
+            and not (first.get("completeness") or {}).get("complete", True)):
         # every list read to its end; what the first page said it could not read (a leg
         # not searched) is said again
         reason = str((first.get("completeness") or {}).get("reason") or "")
@@ -633,7 +642,7 @@ def answer(run: Callable[[dict[str, Any]], Any], arguments: Mapping[str, Any],
              "source_notes": list(got.get("source_notes") or ()),
              "lines": tables(raw_hits), "counts": counts(raw_hits),
              "gaps": got["gaps"], "failed": got["failed"], "rest": got["rest"],
-             "widened": got["widened"],
+             "widened": got["widened"], "timed_out_sources": got["timed_out_sources"],
              "partial": partial, "pages": got["pages"],
              **{k: got[k] for k in ("egress_withheld", "unchecked") if got.get(k)}}
     ident = held.keep(entry)

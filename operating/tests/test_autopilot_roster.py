@@ -92,5 +92,47 @@ class OperationalRoleRouting(unittest.TestCase):
             )
 
 
+class RosterNeverWrittenWithoutItsLabels(unittest.TestCase):
+    """12-14: the work graph ran as plx_eval, which could not read assist.work_types; every
+    message was looked up as unread, four roles came out empty and the run replaced the good
+    roster (3,030 -> 1,001 bytes) that Assist reads. A roster derived while the labels could not
+    be read is never written: the old file stays, the run exits 1 and says why."""
+
+    def run_roster(self, error):
+        import json
+        import tempfile
+        from pathlib import Path
+        from operating import proactive_engine as pe
+        from operating import work_types as wt
+        out = Path(tempfile.mkdtemp()) / "roles-derived.json"
+        out.write_text(json.dumps({"roles": {"purchasing": ["u-old"]}}))
+
+        def derive(st, people, role, since, until, staff_rows=None):
+            wt.of_handle("graph-mail://box/1")   # a lookup the derivation makes
+            return {"status": "complete", "members": ["u-new"], "evidence": {}}
+
+        class Store:
+            def close(self):
+                pass
+
+        state = {"labels": {}, "error": error, "hits": 0, "misses": 0, "loaded_at": None,
+                 "pinned": True}
+        with mock.patch.dict(wt._state, state), \
+                mock.patch.object(roster.ap, "_store", return_value=Store()), \
+                mock.patch.object(pe, "_people", return_value=None), \
+                mock.patch.object(roster, "_load_staff_rows", return_value=[]), \
+                mock.patch.object(roster, "derive", side_effect=derive), \
+                mock.patch("sys.stdout"):
+            code = roster.main(["--store", "/nonexistent", "--role", "purchasing",
+                                "--out", str(out)])
+        return code, json.loads(out.read_text())["roles"]["purchasing"]
+
+    def test_unreadable_labels_keep_the_old_roster_and_fail(self):
+        self.assertEqual(self.run_roster("InsufficientPrivilege: permission denied"), (1, ["u-old"]))
+
+    def test_readable_labels_write_the_roster(self):
+        self.assertEqual(self.run_roster(None), (0, ["u-new"]))
+
+
 if __name__ == "__main__":
     unittest.main()

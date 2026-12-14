@@ -1,12 +1,17 @@
 "use client";
 
 import { MessageSquareText } from "@/lib/icons";
-import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 import { useShortcut } from "@/lib/platform";
 import { useReturnFocus } from "@/lib/return-focus";
 
-/** The sheet itself loads when it is first opened, so it stays out of every page's first load. */
-const FeedbackSheet = lazy(() => import("./feedback-sheet"));
+/** The sheet itself loads when it is first opened or hovered, staying out of initial load with 0ms Suspense throttle. */
+const FeedbackSheet = fastLazy(() => import("./feedback-sheet").then((m) => m.default));
+
+export function preloadFeedbackSheet(): void {
+  void FeedbackSheet.preload();
+}
 
 /** The record a page shows, read from its path (the same on every OS: app paths only). */
 export function recordOfPage(path: string, params?: URLSearchParams | null): { object_type: string; object_id: string; label: string } | null {
@@ -25,7 +30,35 @@ export function recordOfPage(path: string, params?: URLSearchParams | null): { o
   return null;
 }
 
-const Ctx = createContext<{ open: () => void }>({ open: () => undefined });
+/** The Ask answer a page has on screen: what feedback given there is about. */
+export type AnswerOnScreen = { answer_id: string; question: string };
+
+let onScreen: AnswerOnScreen | null = null;
+
+/** The answer on screen now (the page that shows it says so with `useAnswerOnScreen`). */
+export function answerOnScreen(): AnswerOnScreen | null {
+  return onScreen;
+}
+
+/** A page showing an Ask answer says which one while it is shown; feedback given meanwhile
+ *  carries its id (the server keeps it only when it is the writer's own answer). */
+export function useAnswerOnScreen(answer: AnswerOnScreen | null) {
+  const id = answer?.answer_id ?? null;
+  const question = answer?.question ?? "";
+  useEffect(() => {
+    if (!id || !/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+      onScreen = null;
+      return;
+    }
+    const mine = { answer_id: id, question };
+    onScreen = mine;
+    return () => {
+      if (onScreen === mine) onScreen = null;
+    };
+  }, [id, question]);
+}
+
+const Ctx = createContext<{ open: () => void; preload?: () => void }>({ open: () => undefined });
 
 export function useFeedbackDialog() {
   return useContext(Ctx);
@@ -57,15 +90,13 @@ export function FeedbackProvider({ children }: { children: React.ReactNode }) {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
-  const value = useMemo(() => ({ open: () => setOpen(true) }), []);
+  const value = useMemo(() => ({ open: () => setOpen(true), preload: preloadFeedbackSheet }), []);
   useReturnFocus(open);
   return (
     <Ctx.Provider value={value}>
       {children}
       {open && (
-        <Suspense>
-          <FeedbackSheet onClose={() => setOpen(false)} />
-        </Suspense>
+        <FeedbackSheet onClose={() => setOpen(false)} />
       )}
     </Ctx.Provider>
   );

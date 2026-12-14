@@ -66,8 +66,16 @@
 	# site-wide deferred DENY would overwrite this route's own (both deferred: the outer
 	# block writes last).
 	@report_page path_regexp report_page ^/api/instruct/files/f_[0-9a-f]{24}/report\.html$
-	@not_report_page not path_regexp ^/api/instruct/files/f_[0-9a-f]{24}/report\.html$
+	@artifact_page path_regexp artifact_page ^/api/instruct/files/f_[0-9a-f]{24}/artifact\.html$
+	@not_report_page not path_regexp ^/api/instruct/files/f_[0-9a-f]{24}/(report|artifact)\.html$
 	header @not_report_page >X-Frame-Options "DENY"
+	# An interactive page the Ask built (plx.build_file): its own inline scripts run in an
+	# opaque-origin sandbox (no cookies, no parent), nothing is fetched, only this site frames it.
+	handle @artifact_page {
+		header >Content-Security-Policy "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'; sandbox allow-scripts"
+		header >X-Frame-Options "SAMEORIGIN"
+		import plx_api_proxy
+	}
 	handle @report_page {
 		header >Content-Security-Policy "default-src 'none'; style-src 'unsafe-inline'; font-src data:; img-src data:; frame-ancestors 'self'; base-uri 'none'; form-action 'none'"
 		header >X-Frame-Options "SAMEORIGIN"
@@ -138,7 +146,7 @@
 			minimum_length 256
 		}
 		file_server {
-			precompressed zstd br gzip
+			precompressed br zstd gzip
 		}
 	}
 

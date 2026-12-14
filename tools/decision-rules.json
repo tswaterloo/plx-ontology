@@ -1,0 +1,1163 @@
+{
+ "note": "Who decides (owner 12-08). baseline: the fixed decision rules of the answer path the 12-08 census found that the MODEL or the PERSON should decide, or that are dead; it only shrinks (remove an entry when its rule is taken out or converted). keep: class (3) rules, each with its class (permission, safety, plumbing) and why; a new one is added here, in review, never by an inline pragma. Census: /data/scratch/gate-census-1208.md. Tool: tools/decision_rules.py.",
+ "baseline": [
+  "label|operator_api/answers.py|profit_answer|outcome = 'answered' if totals.get('margin') is not None and (not not_found) else 'partial' if facts else 'not_found'",
+  "label|operator_api/answers.py|profit_answer|verdict = 'profitable' if totals['margin'] > 0 else 'not profitable'",
+  "label|operator_api/answers.py|profitability_model|verdict=None if totals.get('margin') is None else 'profitable' if totals['margin'] > 0 else 'not_profitable'",
+  "threshold|operator_api/answers.py|_blocking_words|len(numbers) > 6",
+  "threshold|operator_api/answers.py|_decimal_money|amount.as_tuple().exponent < -2",
+  "threshold|operator_api/answers.py|claim_words|1 <= int(date.group(2)) <= 12",
+  "threshold|operator_api/answers.py|claim_words|1 <= int(date.group(2)) <= 12",
+  "threshold|operator_api/answers.py|claim_words|len(item.strip()) < 3",
+  "threshold|operator_api/answers.py|session_roots|len(ids) <= 4",
+  "threshold|operator_api/ask_backs.py|_facts|0 < len(str(u).strip()) <= 4",
+  "threshold|operator_api/ask_backs.py|_facts|0 < len(str(u).strip()) <= 4",
+  "threshold|operator_api/ask_backs.py|_facts|len(value) <= 40",
+  "threshold|operator_api/ask_backs.py|_facts|len(value) >= 3",
+  "threshold|operator_api/ask_backs.py|_facts|len(w) >= 3",
+  "threshold|operator_api/ask_evidence.py|Answered.names|len(key) < 4",
+  "threshold|operator_api/ask_evidence.py|Answered.names|len(key) < 6",
+  "threshold|operator_api/ask_evidence.py|_cited_in_answer|len(clean_title) >= 14",
+  "threshold|operator_api/ask_evidence.py|_cited_in_answer|len(num) >= 4",
+  "threshold|operator_api/ask_evidence.py|_identity|len(key) < 4",
+  "threshold|operator_api/ask_evidence.py|evidence_items|len(passage) >= 24",
+  "threshold|operator_api/ask_evidence.py|evidence_items|len(passage) >= 24",
+  "threshold|operator_api/ask_evidence.py|shared_numbers|len(first) >= 3",
+  "threshold|operator_api/ask_inspect.py|numeric_grounding_issues|len(rendered.bad) > 4",
+  "threshold|operator_api/presentation.py|_free_text|len(name.split()) > 5",
+  "threshold|operator_api/presentation.py|follow_ups|len(what) > 80",
+  "threshold|operator_api/presentation.py|subject_name|len(text) > 80",
+  "word-regex|operator_api/answers.py|<module>|\"(?:n't|\\\\bnot) (?:find|see) any (?:\\\\w+ ){0,2}purchase[- ]orders?\\\\b|\\\\bno (?:links?|records?) (?:to|of) any purchase[- ]orders?\\\\b|\\\\b(?:found )?no purchase[- ]orders? (?:is |are |was |were )?(?:linked|found|recorded)\\\\b|\\\\bfound no purch",
+  "word-regex|operator_api/answers.py|<module>|\"\\\\b(?:couldn't|could not|can't|cannot|unable to)\\\\s+(?:be\\\\s+)?(?:confirm|decide|determine|establish|tell|say)\\\\w*\\\\b[^.]*\\\\b(?:late|lateness|overdue)\\\\b|\\\\blateness\\\\b[^.]*\\\\b(?:can't|cannot|couldn't|could not)\\\\b|\\\\bnot\\\\s+(?:calling|cal",
+  "word-regex|operator_api/answers.py|<module>|\"\\\\b(?:couldn't|could not|can't|cannot|unable to|not|no|never|isn't|wasn't|hasn't|haven't|aren't|weren't)\\\\b\"",
+  "word-regex|operator_api/answers.py|<module>|\"not (?:permitted|allowed) to read|(?:I'm|I am) (?:not )?allowed to read|restricted from (?:your|my) view|hidden from (?:my|your) access|(?:my|your) access (?:doesn't|does not) cover|restrict(?:s)? access by item|(?:can't|cannot) open could",
+  "word-regex|operator_api/answers.py|<module>|'\\\\b(?:fully received|(?:was|were|been|is|are) (?:fully )?received|closed|marked complete|is complete|completed|delivered in full)\\\\b'",
+  "word-regex|operator_api/answers.py|<module>|'\\\\b(?:need date|needed by|confirmed date|lead-time due date|lead time on|due by) (\\\\d{4}-\\\\d{2}-\\\\d{2})\\\\b'",
+  "word-regex|operator_api/answers.py|<module>|'\\\\b(?:status|late|lateness|overdue|behind|delay\\\\w*|where|when|update|arriv\\\\w*|deliver\\\\w*|receiv\\\\w*|eta|due|stuck|standing|progress)\\\\b'",
+  "word-regex|operator_api/answers.py|<module>|'\\\\b(?:un)?pro+f+i?t+\\\\w*|\\\\bmarg[ai]?n\\\\w*|\\\\bmoney\\\\b|\\\\bloss(?:es)?\\\\b|\\\\blos(?:e|es|ing|t)\\\\b|\\\\bearn\\\\w*|\\\\bmark-?ups?\\\\b|\\\\bgross\\\\b|\\\\bbottom\\\\s+line\\\\b|\\\\bin\\\\s+the\\\\s+(?:red|black)\\\\b|\\\\b(?:make|made|making)\\\\s+(?:on|from|off)\\\\b|\\",
+  "word-regex|operator_api/answers.py|internal_type|'(?:Mapping|EntityMap|Map|Binding|Mirror|Lineage)$'",
+  "word-regex|operator_api/ask_inspect.py|<module>|'\\\\b(?:at\\\\s+least|sampled|sample\\\\s+of|truncated|capped|partial\\\\s+slice|first\\\\s+\\\\d+\\\\s+rows?|shown\\\\s+slice|in\\\\s+the\\\\s+shown)\\\\b'",
+  "word-regex|operator_api/ask_inspect.py|<module>|'\\\\b(?:largest|highest|biggest|maximum|most\\\\s+expensive|highest[- ]value|top\\\\s+overall)\\\\b'",
+  "word-regex|operator_api/ask_inspect.py|<module>|'\\\\b(?:only\\\\s+\\\\d+|all\\\\s+\\\\d+|\\\\d+\\\\s+more|total\\\\s+of\\\\s+\\\\d+|there\\\\s+(?:are|were)\\\\s+\\\\d+)\\\\b'",
+  "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'(?:#|\\\\b(?:row|line|page|step|option|tier|top|first|last|next|past)\\\\s+)$'",
+  "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'(?:\\\\b\\\\d+\\\\s*[-–]\\\\s*|\\\\b(?:last|past|over|within|under)\\\\s+)$'",
+  "word-regex|operator_api/ask_inspect.py|_is_non_substantive_int_context|'^\\\\s*(?:\\\\+|[-–]\\\\s*(?:day|days|month|months|week|weeks|\\\\d+)|\\\\s+(?:days?|months?|weeks?)\\\\b)'",
+  "word-regex|operator_api/ask_progress.py|<module>|'delay|late|push'",
+  "word-regex|operator_api/ask_progress.py|<module>|'ship|track|deliver|eta\\\\b'",
+  "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:%|(?:^|[^A-Za-z])(?:pct|percent|percentage)(?:$|[^A-Za-z]))'",
+  "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[^A-Za-z0-9])(?:count|cnt|qty|quantity|days|hours|hrs|weeks|months|years|kg|g|mg|lb|lbs|oz|ml|litres?|liters?|units|pcs?|pieces?|unread|num|number|rank|index|idx|age|lead[_ ]time|score|ratio|share|pct|percent|weight|volume|total[_ ]+(",
+  "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[^A-Za-z0-9])(?:revenue|sales|total|subtotal|amount|value|price|cost|margin|profit|loss|balance|owed|due|overdue|payable|payables|receivable|receivables|spend|net|gross|freight|tax|discount|credit|debit|paid|unpaid|payment|fee|charge|",
+  "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|_)(?:qty|quantity)(?:_|$)'",
+  "word-regex|operator_api/presentation.py|<module>|'(?:Mapping|EntityMap|Map|Binding|Mirror|Lineage|Line)$'",
+  "word-regex|operator_api/presentation.py|<module>|'(?:^|[._])(?:id|uuid|guid|etag|sha256|content_sha256|digest|change_key|row_version|system_id|odata_etag|external_id|binding|lineage|native_key)$|^(?:external|internal|system|record)_?id$'",
+  "word-regex|operator_api/presentation.py|<module>|'(?:^|_)(?:cost|costs|amount|total|price|subtotal|balance|value|revenue|margin)(?:_|$)'",
+  "word-regex|operator_api/presentation.py|<module>|'(?:^|_)(?:date|due|datedue|date_due|shipped|invoiced|ordered|paid|promised|requested|expected|scheduled|realized|released)(?:_|$)'",
+  "word-regex|operator_api/presentation.py|<module>|'\\\\b(?:chang\\\\w*|latest|update\\\\w*|new|recent\\\\w*|timeline|history|going on)\\\\b'",
+  "word-regex|operator_api/presentation.py|<module>|'\\\\b(?:late|overdue|delay\\\\w*|eta|on time|behind)\\\\b'",
+  "word-regex|operator_api/presentation.py|<module>|'\\\\b(?:open|outstanding|pending|orders|pos)\\\\b'",
+  "word-regex|operator_api/presentation.py|<module>|'\\\\b(?:suppl\\\\w*|vendor|source[sd]?)\\\\b'",
+  "word-regex|operator_api/presentation.py|<module>|'\\\\b(?:who|whom|contact|chase|owner|buyer|ask \\\\w+)\\\\b'",
+  "word-regex|operator_api/presentation.py|<module>|'^(?:a value the question asks for|part of what you asked|some records|projection|store|index|mirror|readings?|records?)$'",
+  "word-regex|operator_api/presentation.py|<module>|'conflicting sources|schema drift|source stale|stale|not ingested|unavailable'",
+  "word-regex|operator_api/presentation.py|<module>|'qty|quantit|count|boxes|units|weight|percent|pct|rate|days|lines'",
+  "word-regex|operator_api/presentation.py|<module>|'receipt|invoice|posting|credit|payment|journal'",
+  "word-regex|operator_api/presentation.py|<module>|'shipment|delivery'",
+  "word-regex|operator_api/presentation.py|_family|'Vendor|Supplier|Customer|Company|Account|Party'",
+  "word-regex|operator_api/presentation.py|_family|'^(?:Item|Product|Material|Sku)'",
+  "word-regex|operator_api/presentation.py|follow_ups|'(?:a|an|the|its|their|our|any|no|which|who|what|when|where|how|whether)\\\\b|[A-Z]{2,}'",
+  "word-regex|operator_api/presentation.py|status_words|'^(?:Missing|Not established|Held, its status not reached yet|Found but unverified|Needs a check): '",
+  "word-regex|operator_api/simple_ask.py|<module>|\"\\\\b(status|currency|value_currency|total_currency|order_type|of_record|payee_class)\\\\s*=\\\\s*'([^']{1,32})'\"",
+  "word-regex|operator_api/simple_ask.py|<module>|'(?:\\\\n\\\\s*\\\\n|\\\\b(?:note|caveat|separately|aside|however)\\\\s*:)'",
+  "word-regex|operator_api/simple_ask.py|<module>|'\\\\b(?:20\\\\d{2}-\\\\d{2}-\\\\d{2}\\\\s*(?:to|\\\\.\\\\.|and|-)\\\\s*20\\\\d{2}-\\\\d{2}-\\\\d{2}|Q[1-4]\\\\s*20\\\\d{2}|20\\\\d{2}-Q[1-4]|YTD|FY\\\\s*20\\\\d{2}|(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\\\s+20\\\\d{2}|last\\\\s+\\\\d+\\\\s+(?:days?|weeks?|",
+  "word-regex|operator_api/simple_ask.py|<module>|'\\\\b(CAD|USD|EUR|GBP)\\\\b'",
+  "word-set|operator_api/ask_evidence.py|Answered.names|words[-1] in _EXTENSIONS",
+  "word-set|operator_api/ask_refs_cells.py|_is_non_money_col|clean in _NON_MONEY_COL_NAMES",
+  "word-set|operator_api/ask_refs_cells.py|_profile_single_currency|cname in ('currency', 'ccy')",
+  "word-set|operator_api/ask_refs_cells.py|row_currency|c.lower() in ('currency', 'ccy', 'revenue_currency', 'value_currency', 'total_currency', 'amount_currency')",
+  "word-set|operator_api/presentation.py|follow_ups.covered|intent in ('who', 'late')",
+  "word-set|operator_api/simple_ask.py|_extract_headline_entity|cand.lower() in _TS_GENERIC_HEADINGS",
+  "word-set|operator_api/simple_ask.py|extract_thread_state|_cell_plain_str(col).lower() in _TS_ENTITY_COLS"
+ ],
+ "keep": [
+  {
+   "key": "label|operator_api/ask_inspect.py|with_trace|status = 'partial'",
+   "class": "safety",
+   "why": "the figure check's own state (inspect panel): agrees/disagrees/partial of the trace, not the answer"
+  },
+  {
+   "key": "label|operator_api/ask_inspect.py|with_trace|status = 'partial'",
+   "class": "safety",
+   "why": "the figure check's own state (inspect panel): agrees/disagrees/partial of the trace, not the answer"
+  },
+  {
+   "key": "label|operator_api/simple_ask.py|answer_payload|outcome = 'abstained'",
+   "class": "plumbing",
+   "why": "carries out the model's own declared act: the model asked back (its clarify block / plx.ask_person): its own word"
+  },
+  {
+   "key": "label|operator_api/simple_ask.py|answer_payload|outcome = 'not_found'",
+   "class": "plumbing",
+   "why": "no answer exists (the session failed, timed out before speaking or filled its window): what happened, said in words with assistant_unavailable; never a judgement of words the model wrote"
+  },
+  {
+   "key": "label|operator_api/simple_ask.py|answer_payload|outcome = 'not_found'",
+   "class": "plumbing",
+   "why": "no answer exists (the session failed, timed out before speaking or filled its window): what happened, said in words with assistant_unavailable; never a judgement of words the model wrote"
+  },
+  {
+   "key": "label|operator_api/simple_ask.py|answer_payload|outcome = 'partial' if ran.stopped else 'answered'",
+   "class": "plumbing",
+   "why": "FIXED 12-08: was 'partial if untraced or stopped'; no classifier now: answered when the model spoke, partial only when the run was cut off (a fact of the run)"
+  },
+  {
+   "key": "label|operator_api/simple_ask.py|answer_payload|status='route'",
+   "class": "plumbing",
+   "why": "carries out the model's own declared act: the model handed the line to the drafting desk (plx.hand_off): its own act"
+  },
+  {
+   "key": "threshold|operator_api/ask_answer_cache.py|_format_as_of|local.hour < 12",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_answer_cache.py|_hidden_docs_digest|len(_HIDDEN_DIGESTS) >= 64",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_blocks.py|_clarify|2 <= len(options) <= 4",
+   "class": "safety",
+   "why": "fenced block grammar; 2-4 options in a question back (a readable choice, from the prompt contract)"
+  },
+  {
+   "key": "threshold|operator_api/ask_blocks.py|_clarify|2 <= len(options) <= 4",
+   "class": "safety",
+   "why": "fenced block grammar; 2-4 options in a question back (a readable choice, from the prompt contract)"
+  },
+  {
+   "key": "threshold|operator_api/ask_custody.py|_when|len(s) <= 10",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_custody.py|_when|local.hour < 12",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_drafts.py|cited_handles.walk|depth > 40",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_evidence.py|_unwrap|_depth > 6",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "threshold|operator_api/ask_ledger.py|_word|len(token) > 3",
+   "class": "plumbing",
+   "why": "compares ledger tokens with the answer text (token length): plumbing"
+  },
+  {
+   "key": "threshold|operator_api/ask_plan.py|_short_query|len(words) > 50",
+   "class": "plumbing",
+   "why": "progress-step text from the statement (FROM/JOIN names)"
+  },
+  {
+   "key": "threshold|operator_api/ask_plan.py|_view_phrase|len(words) > 3",
+   "class": "plumbing",
+   "why": "progress-step text from the statement (FROM/JOIN names)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_enum_condition|len(toks) < 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_enum_condition|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_enum_condition|len(toks) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_flag|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_flag|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_flag|len(toks) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_flag|len(toks) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_matching|len(low) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_plain|len(low) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_plain|len(low) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_plain|len(tail) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_tail_ident|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|_tail_ident|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|condition_words|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|condition_words|len(toks) >= 3",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|condition_words|len(toks) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_queries.py|condition_words|len(toks) >= 4",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs.py|stored|exp < -4",
+   "class": "plumbing",
+   "why": "a stored number prints at most 4 decimals (no digit the record lacks is claimed); the writer chooses fewer with | money / | N (12-08)"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs.py|stored|exp > -2",
+   "class": "plumbing",
+   "why": "a declared money column keeps its cents when stored shorter (80 -> 80.00)"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= a <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= a <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= b <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= b <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= b <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|1 <= b <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|18 <= a <= 39",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|18 <= a <= 39",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|a > 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|a > 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|a >= 1900",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|c < 100",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|c >= 1900",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_dates_in_evidence|yr < 100",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1 <= d <= 31",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1 <= d <= 31",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1 <= mo <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1 <= mo <= 12",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1900 <= y <= 2099",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_refs_figures.py|_valid_ymd|1900 <= y <= 2099",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "threshold|operator_api/ask_reopen.py|Budget.take|left <= 0.05",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_runs.py|RunMarks._name|len(cid) > 80",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/ask_runs.py|_started_ticks|len(fields) > 19",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_parse_iso_month|1 <= mo <= 12",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_parse_iso_month|1 <= mo <= 12",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_short|abs(v) >= 100",
+   "class": "plumbing",
+   "why": "axis label scale (k/M) and a trend needs 3 points (arithmetic)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_short|abs(v) >= 10000.0",
+   "class": "plumbing",
+   "why": "axis label scale (k/M) and a trend needs 3 points (arithmetic)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_short|abs(v) >= 1000000.0",
+   "class": "plumbing",
+   "why": "axis label scale (k/M) and a trend needs 3 points (arithmetic)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|_text|len(text) <= 200",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "threshold|operator_api/charts.py|trend|n < 3",
+   "class": "plumbing",
+   "why": "axis label scale (k/M) and a trend needs 3 points (arithmetic)"
+  },
+  {
+   "key": "threshold|operator_api/presentation.py|_day_month|1 <= int(day) <= 31",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "threshold|operator_api/presentation.py|_day_month|1 <= int(day) <= 31",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "threshold|operator_api/presentation.py|_when_words|local.hour < 12",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "threshold|operator_api/presentation.py|date_words.said|1 <= int(found.group(2)) <= 12",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "threshold|operator_api/presentation.py|date_words.said|1 <= int(found.group(2)) <= 12",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "threshold|operator_api/serving.py|Worker._run_one|built >= 0.5",
+   "class": "plumbing",
+   "why": "plumbing (time of day words, record words length, worker timing)"
+  },
+  {
+   "key": "threshold|operator_api/serving.py|Worker._run_one|entered >= 0.5",
+   "class": "plumbing",
+   "why": "plumbing (time of day words, record words length, worker timing)"
+  },
+  {
+   "key": "threshold|operator_api/serving.py|eastern_words|local.hour < 12",
+   "class": "plumbing",
+   "why": "plumbing (time of day words, record words length, worker timing)"
+  },
+  {
+   "key": "threshold|operator_api/serving.py|record_words|len(part) <= 40",
+   "class": "plumbing",
+   "why": "plumbing (time of day words, record words length, worker timing)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|WarmSessions.prepare.start|len(self._failed) > 10000",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|WarmSessions.prepare|len(self._wanted) > 10000",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|_ran_for|seconds >= 3600",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|_view_summary|18 <= idx <= limit",
+   "class": "plumbing",
+   "why": "prompt text: a view's 'about' shortened for the system prompt (stopwords trimmed); the whole doc comes with describe"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|_view_summary|18 <= idx <= limit",
+   "class": "plumbing",
+   "why": "prompt text: a view's 'about' shortened for the system prompt (stopwords trimmed); the whole doc comes with describe"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|_view_words|len(words) > 3",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|call_step|len(words) > 60",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "threshold|operator_api/simple_ask.py|slow_calls|v[1] >= 1000",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_backs.py|_phrase|'^(?:and|but|or)\\\\s+'",
+   "class": "plumbing",
+   "why": "joins phrases of a back-reference (and/but/or lead words): text plumbing"
+  },
+  {
+   "key": "word-regex|operator_api/ask_blocks.py|<module>|'```[ \\\\t]*(clarify|gap)[ \\\\t]*\\\\n(.*?)\\\\n[ \\\\t]*```[ \\\\t]*\\\\n?'",
+   "class": "safety",
+   "why": "fenced block grammar; 2-4 options in a question back (a readable choice, from the prompt contract)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_evidence.py|<module>|'((?:sql|doc)://[0-9a-f]{20})(#row=([0-9]{1,5}))?'",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_evidence.py|<module>|'\\\\.(?:pdf|xlsx?|xlsm|csv|docx?|pptx?|msg|eml|txt|png|jpe?g|webp|gif|zip)$'",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_evidence.py|<module>|'^((?:sql|doc)://[0-9a-f]{20})#row=([0-9]{1,5})$'",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_evidence.py|<module>|'^(PurchaseOrder|SalesOrder|SalesInvoice|SalesQuote|Quote|PurchaseInvoice|Customer|Supplier|Product|Batch|Lot|Receipt|Shipment|CalendarEvent|MCTask|MCApproval):([^:\\\\s]+):(.+)$'",
+   "class": "plumbing",
+   "why": "record type names of the ontology (schema), not meaning from words"
+  },
+  {
+   "key": "word-regex|operator_api/ask_inspect.py|<module>|'\\\\b(?:COUNT|SUM)\\\\s*\\\\('",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_inspect.py|<module>|'\\\\b(?:MAX|MIN)\\\\s*\\\\('",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_inspect.py|<module>|'^(?:[a-z_][a-z0-9_]*\\\\.)?(?:[a-z0-9_]*(?:_date|_time|_at|_day|_month|_year|_ts)|date|day|month|year|timestamp|created|updated|modified|received|sent|id|handle|record_id|object_id|row_num|rn)$'",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_inspect.py|_is_metric_ranking_sql|'\\\\s+(?:ASC|DESC)(?:\\\\s+NULLS\\\\s+(?:FIRST|LAST))?\\\\s*$'",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_inspect.py|_is_metric_ranking_sql|'\\\\s+NULLS\\\\s+(?:FIRST|LAST)\\\\s*$'",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_plan.py|<module>|'\\\\b(?:from|join)\\\\s+(?:\"?[A-Za-z_]\\\\w*\"?\\\\s*\\\\.\\\\s*)?\"?([A-Za-z_]\\\\w*)\"?(?!\\\\s*\\\\()'",
+   "class": "plumbing",
+   "why": "progress-step text from the statement (FROM/JOIN names)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_queries.py|<module>|'\\\\b(?:group\\\\s+by|distinct|limit|union)\\\\b'",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_queries.py|_col_doc|'\\\\s+(record|row)s?$'",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_queries.py|_recent|'^\\\\s*(\\\\d+)\\\\s+(day|week|month|year)s?\\\\s*$'",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs.py|<module>|'^\\\\s*(?:table|record)\\\\s*\\\\('",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs.py|print_refs|'(?:sql|doc)://'",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[;,(:]\\\\s*|\\\\.\\\\s+)(?:empty|null)\\\\b\\\\s*(?P<lead>:\\\\s*|(?=(?:when|for|if)\\\\s))'",
+   "class": "plumbing",
+   "why": "parses the declared 'Empty when' clause of our own view column documentation; decides nothing about data"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_cells.py|_clause|',\\\\s+and\\\\s+(?:when|for|if)\\\\b'",
+   "class": "plumbing",
+   "why": "parses the declared 'Empty when' clause of our own view column documentation; decides nothing about data"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_cells.py|<module>|'(?:^|[^A-Za-z])(CAD|USD|EUR|GBP|AUD|CHF)(?:$|[^A-Za-z])'",
+   "class": "plumbing",
+   "why": "ISO 4217 code in a column name"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![A-Za-z0-9])(?:((?i:PO|INV|WO|MO|LOT|RFQ))(?:[#-]|\\\\s+#?)?|(SO|OR)(?:[#-]|\\\\s+#?)?|((?i:so|or))(?:#|-|(?=[0-9])))([0-9]{3,})(?![A-Za-z0-9])'",
+   "class": "plumbing",
+   "why": "record-number prefixes / ISO currency glued to a figure: tokenizing what backs a figure"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![A-Za-z0-9_./#-])(-?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\\\\.[0-9]+)?)\\\\s*/\\\\s*(?:kg|g|mg|lb|lbs|oz|l|ml|litre|liter|gal|ea|each|pc|pcs|unit|units|case|cases|carton|cartons|bag|bags|box|boxes|drum|drums|pail|pails|bottle|bottles|bar|ba",
+   "class": "plumbing",
+   "why": "where a per-unit figure ends (unit symbols): tokenizing, not meaning"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![A-Za-z])(?:CAD|USD|EUR|GBP|AUD|CHF)([0-9]{1,3}(?:,[0-9]{3})*(?:\\\\.[0-9]+)?|[0-9]+(?:\\\\.[0-9]+)?)(?![A-Za-z0-9])'",
+   "class": "plumbing",
+   "why": "record-number prefixes / ISO currency glued to a figure: tokenizing what backs a figure"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![\\\\w-])(3[01]|[12][0-9]|0?[1-9])-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*-((?:19|20)?[0-9]{2})(?![\\\\w-])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![\\\\w-])(3[01]|[12][0-9]|0?[1-9])\\\\s*[–—-]\\\\s*(3[01]|[12][0-9]|0?[1-9])\\\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\\\.?(?:,?\\\\s+((?:19|20)[0-9]{2}))?(?![\\\\w-])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![\\\\w-])(3[01]|[12][0-9]|0?[1-9])\\\\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\\\.?(?:,?\\\\s+((?:19|20)[0-9]{2}))?(?![\\\\w-])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![\\\\w-])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\\\.?\\\\s+(3[01]|[12][0-9]|0?[1-9])(?:st|nd|rd|th)?(?:,?\\\\s+((?:19|20)[0-9]{2}))?(?![\\\\w:%])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'(?<![\\\\w-])(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\\\\.?\\\\s+(3[01]|[12][0-9]|0?[1-9])\\\\s*[–—-]\\\\s*(3[01]|[12][0-9]|0?[1-9])(?:,?\\\\s+((?:19|20)[0-9]{2}))?(?![\\\\w:%])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'\\\\b(?:Sage\\\\s+300|(?:Microsoft|Office|Dynamics)\\\\s+365|M365|ISO\\\\s+\\\\d{4,5})\\\\b'",
+   "class": "safety",
+   "why": "product names (Sage 300, M365, ISO 9001) never read as untraced figures: a named-brand exemption list; candidate (1)"
+  },
+  {
+   "key": "word-regex|operator_api/ask_refs_figures.py|<module>|'\\\\b(?:on|by|due|deliver(?:y|ed)?|ship(?:s|ped|ping)?|etd|eta|sent|dated|expected(?:\\\\s+to\\\\s+deliver)?(?:\\\\s+on)?|before|after|since|until|from)\\\\s*[:=]?\\\\s*(1[0-2]|0?[1-9])/(3[01]|[12][0-9]|0?[1-9])(?![0-9/])'",
+   "class": "plumbing",
+   "why": "date tokenizer: calendar facts (month 1-12, day 1-31, two-digit years), never what a date means"
+  },
+  {
+   "key": "word-regex|operator_api/charts.py|<module>|\"(?:>=?)\\\\s*(?:now\\\\(\\\\)|current_date|current_timestamp)\\\\s*-\\\\s*(?:interval\\\\s*'(\\\\d+)\\\\s*(days?|weeks?|months?|years?)'|(\\\\d+)\\\\b(?!\\\\s*\\\\*))\"",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-regex|operator_api/charts.py|<module>|'(^|_)(currency|currency_code|ccy)$'",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-regex|operator_api/charts.py|_additive|'^(sum|count)\\\\('",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-regex|operator_api/presentation.py|<module>|'\\\\.(?:csv|pdf|xlsx?|docx?|pptx?|txt|json|xml|zip|png|jpe?g|mjs|js|ts|py|md|html?)\\\\b'",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-regex|operator_api/presentation.py|<module>|'\\\\b(Sage|BC|Portal|FileMaker)\\\\s+\\\\1\\\\b'",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-regex|operator_api/presentation.py|<module>|'\\\\banswer gate\\\\b|\\\\bvalue claims?\\\\b|\\\\bclaim_\\\\w+|\\\\bnull values?\\\\b|\\\\bfield[ _]paths?\\\\b|\\\\bcitation handles?\\\\b|\\\\bl1_handle\\\\b|\\\\bmy answer values?\\\\b|\\\\banswer block\\\\b|\\\\bthe gate (?:\\\\w+ ){0,2}(?:refused|passed|rejected|accepted|p",
+   "class": "plumbing",
+   "why": "drops sentences about the checking machinery (the app's own words): copy hygiene"
+  },
+  {
+   "key": "word-regex|operator_api/presentation.py|<module>|'`?\\\\b(?:row|fields|record|custom_fields)\\\\.[A-Za-z_][\\\\w.]*`?|`(?:text|row)`'",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-regex|operator_api/serving.py|<module>|'^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\\\d+|live|production|staging|sandbox|dev)$'",
+   "class": "permission",
+   "why": "which tenant/environment ids are real (session/permission plumbing)"
+  },
+  {
+   "key": "word-regex|operator_api/serving.py|<module>|'^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\\\\d+|production|sandbox)$'",
+   "class": "permission",
+   "why": "which tenant/environment ids are real (session/permission plumbing)"
+  },
+  {
+   "key": "word-regex|operator_api/simple_ask.py|<module>|\"(?:\\\\bnot|n't|\\\\bnever)\\\\b[^.]{0,40}\\\\b(?:sav(?:e|ed)|keep|kept|remember|written)\"",
+   "class": "safety",
+   "why": "never claim a memory note that was not saved (a false write claim) - but implemented by deleting the model's sentences matching words (noted|done|understood): convert to the fact line only (stated_lines already tells the model)"
+  },
+  {
+   "key": "word-regex|operator_api/simple_ask.py|<module>|\"^\\\\W*(?:noted|got it|done|saved|understood)\\\\b|\\\\bi(?:'ll| will|'ve| have)\\\\s+(?:now\\\\s+)?(?:remember(?:ed)?|note(?:d)?|save(?:d)?|kept|keep|record(?:ed)?|add(?:ed)?)\\\\b|\\\\b(?:saved|kept|added|stored)\\\\s+(?:that\\\\s+|this\\\\s+|it\\\\s+)?(?:to|",
+   "class": "safety",
+   "why": "never claim a memory note that was not saved (a false write claim) - but implemented by deleting the model's sentences matching words (noted|done|understood): convert to the fact line only (stated_lines already tells the model)"
+  },
+  {
+   "key": "word-regex|operator_api/simple_ask.py|<module>|'\\\\b(?:from|join)\\\\s+(?:\"?[A-Za-z_]\\\\w*\"?\\\\s*\\\\.\\\\s*)?\"?([A-Za-z_]\\\\w*)\"?(?!\\\\s*\\\\()'",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/ask_answer_cache.py|_opened_sources|k in ('citation', 'handle', 'source_citation')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_answer_cache.py|extract_sources|check.get('status') not in (None, 'checked', 'repaired')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_answer_cache.py|extract_sources|checked.get('state') not in ('checked', 'corrected')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_answer_cache.py|extract_sources|result.get('status') in ('failed', 'error', 'not_ready')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_answer_cache.py|needs_comms_scope|src[len(VIEW_PREFIX):] in COMMS_VIEWS",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_dates.py|_us|first_word in _PLURAL_COUNT_VERB",
+   "class": "plumbing",
+   "why": "verb agreement (is/are) for a dated phrase: grammar plumbing"
+  },
+  {
+   "key": "word-set|operator_api/ask_evidence.py|_systems_of|w in _SYSTEM_NAMES",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-set|operator_api/ask_evidence.py|_unwrap|text.lower() in ('null', 'none', 'undefined', '[]', '{}')",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-set|operator_api/ask_evidence.py|_view_meta|bare in _VIEW_TO_TYPE",
+   "class": "plumbing",
+   "why": "evidence plumbing (file extensions, sql:// ids, null literals, system names, view->type map)"
+  },
+  {
+   "key": "word-set|operator_api/ask_inspect.py|kept|status not in ('agrees', 'disagrees', 'partial')",
+   "class": "plumbing",
+   "why": "Inspect panel parsing (SQL keywords, date column names, ORDER BY)"
+  },
+  {
+   "key": "word-set|operator_api/ask_legs.py|_opened_sources|k in ('citation', 'handle', 'source_citation')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_person.py|PersonLine.pending|e['state'] in ('pending', 'ended')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_bare_column|item[0].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_compare|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_enum_condition|toks[0].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_enum_condition|toks[0].kind not in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_enum_condition|toks[2].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_flag|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_flag|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_ident|t.kind not in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_literal|tok.text.lower() in ('true', 'false')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_matching|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_named_columns|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_plain|w in ('like', 'ilike')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_plain|w in ('like', 'ilike')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_plain|w not in ('between', 'in', 'like', 'ilike')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_records|c.kind in ('date', 'timestamp')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_records|kinds.get(c) in ('date', 'timestamp')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_records|kinds[c] not in ('text', 'date')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_scope|toks[j].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_scope|toks[k].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_scope|w not in ('from', 'join')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_tail_ident|toks[-1].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_tail_ident|toks[-3].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_tail_ident|toks[0].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_tail_ident|toks[2].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|_untyped|t.text.lower() in _TYPE_WORDS",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|condition_words|t.kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|toks[end].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|toks[j + 2].kind in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|toks[k].kind not in ('word', 'qident')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|toks[q].text.lower() in _CLAUSE_END",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|toks[r].text.lower() in _CLAUSE_END",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_queries.py|traced|w in _UNTRACEABLE",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_Parser._figure|name in ('min', 'max')",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_Parser._profiled|name in ('distinct', 'nulls')",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_Parser._profiled|name in ('sum', 'avg')",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_Parser.atom|m.group('name') in FUNCS",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_Parser.call|name in ('distinct', 'nulls')",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_arith|a.unit in ('count', 'days', 'pct')",
+   "class": "safety",
+   "why": "| money refused on a count/day/share figure: a unit check (units and currency agree)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_arith|b.unit in ('count', 'days', 'pct')",
+   "class": "safety",
+   "why": "| money refused on a count/day/share figure: a unit check (units and currency agree)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|_printed_args|k in PROSE_ARGS",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|money_unsaid|v.unit in ('count', 'days', 'pct')",
+   "class": "safety",
+   "why": "| money refused on a count/day/share figure: a unit check (units and currency agree)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|one_aggregate_row|item[0].text.lower() in _AGGREGATES",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|read_ref|value.unit in ('count', 'days', 'pct')",
+   "class": "safety",
+   "why": "| money refused on a count/day/share figure: a unit check (units and currency agree)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs.py|source_of|k in ('citation', 'member', 'sheet', 'header_row', 'where')",
+   "class": "plumbing",
+   "why": "reference grammar (function names, block forms, result ids, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_refs_figures.py|_strings|k not in ('cite', 'result', 'ref', 'handle', 'citation', 'origin')",
+   "class": "plumbing",
+   "why": "which result keys are provenance, not values"
+  },
+  {
+   "key": "word-set|operator_api/ask_runs.py|AskRun.publish|event in ('answer', 'error')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/ask_show.py|Blocks._cells|n in ('currency', 'ccy')",
+   "class": "plumbing",
+   "why": "plumbing (cache keys, SQL tokenizer for the statement-in-words page, run events, provenance keys)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_adds_up|y not in ('current', 'previous')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_check_shape|chart.get('kind') not in KINDS",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_currency|spec['kind'] in ('waterfall', 'kpi', 'pie', 'donut')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_currency|spec['kind'] not in ('pie', 'donut', 'waterfall', 'kpi')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_panels|spec['kind'] in ('waterfall', 'pie', 'donut')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind in ('bar', 'line')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind in ('pie', 'donut', 'waterfall', 'funnel', 'histogram')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind not in ('bar', 'line', 'area', 'heatmap', 'table')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind not in ('kpi', 'histogram')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind not in FACETED",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_parse|kind not in KINDS",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_repeat_split|spec['kind'] in ('bar', 'line', 'area', 'heatmap')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|_repeat_split|spec['kind'] in ('scatter', 'histogram', 'table')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|as_file|fmt not in FILE_FORMATS",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|build|kind in ('pie', 'donut')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|build|kind in PERIODIC",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|build|kind in TIME_SERIES_KINDS",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|build|kind in WHOLE",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|build|spec.get('kind') in KINDS",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/charts.py|first_period|unit in ('month', 'year')",
+   "class": "plumbing",
+   "why": "chart spec grammar (kinds, formats, currency columns, ISO months, period SQL)"
+  },
+  {
+   "key": "word-set|operator_api/presentation.py|_relabel_prefix|code in DROPPED_LABELS",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-set|operator_api/presentation.py|fact_text|label.strip().lower() in DROPPED_LABELS",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-set|operator_api/presentation.py|polished.walk|key in KEEP_KEYS",
+   "class": "plumbing",
+   "why": "display plumbing (ISO dates, file extensions, code words, ids, morning/afternoon)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|Streamed.line|kind in ('user', 'assistant')",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|WarmSessions.turn|start in ('ready', 'kept')",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|_cited|dao.get('read_from') in ('standby', 'primary')",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|_view_summary|s.rsplit(' ', 1)[-1].lower() in _TRAILING_STOPWORDS",
+   "class": "plumbing",
+   "why": "prompt text: a view's 'about' shortened for the system prompt (stopwords trimmed); the whole doc comes with describe"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|about|getattr(ctx, 'kind', None) in ('email', 'source')",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|about|getattr(ctx, 'kind', None) in ('meeting', 'autopilot', 'page')",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|agent_for|effort_override in EFFORTS",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  },
+  {
+   "key": "word-set|operator_api/simple_ask.py|effort|asked in EFFORTS",
+   "class": "plumbing",
+   "why": "session plumbing (warm pool sizes, step text, effort names, event kinds)"
+  }
+ ]
+}

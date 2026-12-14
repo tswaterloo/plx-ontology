@@ -22,9 +22,13 @@ type comes from:
 * a structured sheet with ``columns``: the type its writer declared;
 * text alone (a Markdown table, or a structured sheet with bare ``headers``): the cell's
   own typed form as the tool states it (``doc_render.cell_value``: plain and $-signed
-  amounts, ISO dates) and, for totals, the older header rules of ``doc_render``
-  (``_is_summable_money_header``). That path is kept for drafts written before columns
-  could be typed; a typed column never goes through it.
+  amounts, ISO dates); never a header word.
+
+Who decides a total (owner 12-08, rule 11): the WRITER. A column is totalled only when its
+writer declared ``total: true`` on a typed column; nothing here picks columns to add up (a
+unit price is a money column too). The one fixed rule is safety: a declared total over
+rows in more than one currency is never one number (``figure_sums.refusal``): the file says
+the sum per currency instead.
 
 A cell is ``None`` (blank), a string (text, an id, an ISO date, or a number as its exact
 decimal text: money is never a float) or ``{"text", "url"}`` for a link to an original
@@ -214,8 +218,7 @@ def section_from_declared(sheet: Mapping[str, Any], clean: Callable[[str], str]
         cells = [typed_cell(_clean_cell(v, clean), columns[i]["type"] if i < len(columns)
                             else "text") for i, v in enumerate(list(r)[:len(columns) or None])]
         rows.append(cells + [None] * (len(columns) - len(cells)))
-    wanted = [i for i, c in enumerate(columns)
-              if c.get("total") is True or (c.get("total") is None and c["type"] == "money")]
+    wanted = [i for i, c in enumerate(columns) if c.get("total") is True]
     sums, why = _money_totals(columns, rows, wanted, currency_col)
     return {"name": clean(text_of(sheet.get("name"))), "title": clean(text_of(sheet.get("title"))),
             "note": clean(text_of(sheet.get("subtitle") or sheet.get("note"))),
@@ -232,10 +235,11 @@ def _clean_cell(value: Any, clean: Callable[[str], str]) -> Any:
 
 
 def section_from_text(name: str, title: str, note: str, header: Sequence[Any],
-                      body: Sequence[Sequence[Any]], *, totals: bool) -> dict[str, Any]:
+                      body: Sequence[Sequence[Any]]) -> dict[str, Any]:
     """A table known only as cells (a Markdown table, or a sheet with bare ``headers``):
     each column typed from the cells' own typed forms (``doc_render.cell_value``: the
-    tool's stated forms for amounts and dates) and totalled by the older header rules."""
+    tool's stated forms for amounts and dates), never from a header word; no total (a
+    writer who wants one types the column, ``section_from_declared``, or writes its row)."""
     from operating import doc_render as dr
     width = max([len(header)] + [len(r) for r in body]) if (header or body) else 0
     names = [text_of(h).strip() for h in header] + [""] * (width - len(header))
@@ -257,7 +261,7 @@ def section_from_text(name: str, title: str, note: str, header: Sequence[Any],
                 if fmt == "money":
                     money_sign.add(c)
         if kinds and kinds <= {"n", "money"}:
-            ctype = "money" if (c in money_sign or dr._is_money_header(names[c])) else "number"
+            ctype = "money" if c in money_sign else "number"
         elif kinds == {"pct"}:
             ctype = "percent"
         elif kinds == {"d"}:
@@ -285,42 +289,14 @@ def section_from_text(name: str, title: str, note: str, header: Sequence[Any],
             else:
                 cells.append(typed_cell(v, ctype))
         rows.append(cells)
-    sums: dict[int, str] = {}
-    why: list[str] = []
-    if totals and len(rows) >= 2 and not _has_total_row(rows):
-        currency_cols = [c for c, n in enumerate(names) if dr._is_currency_header(n)]
-        mixed = False
-        for cc in currency_cols:
-            seen = {str(r[cc] or "").strip().upper() for r in rows if any(x is not None for x in r)}
-            if "" in seen or len(seen) > 1:
-                mixed = True
-                why.append("Not totalled: the rows are in more than one currency, or one "
-                           "states none.")
-                break
-            if len(seen) == 1:
-                for col in columns:
-                    if col["type"] == "money" and "symbol" not in col:
-                        col["currency"] = next(iter(seen))
-        if not mixed:
-            wanted = [c for c, col in enumerate(columns) if col["type"] in ("money", "number")
-                      and dr._is_summable_money_header(names[c])]
-            sums, more = _money_totals(columns, rows, wanted, {})
-            why += more
     return {"name": name, "title": title, "note": note, "columns": columns, "rows": rows,
-            "totals": {str(k): v for k, v in sums.items()}, "totals_note": " ".join(why)}
-
-
-def _has_total_row(rows: Sequence[Sequence[Any]]) -> bool:
-    from operating.doc_render import _TOTAL_ROW_LABELS
-    last = rows[-1] if rows else []
-    first = next((text_of(c).strip().lower() for c in last if c is not None and
-                  not is_number_cell(c)), "")
-    return any(lbl in first for lbl in _TOTAL_ROW_LABELS)
+            "totals": {}, "totals_note": ""}
 
 
 def section_from_statement(table: Mapping[str, Any]) -> dict[str, Any]:
     """A table read from a statement: its columns typed by the database (the result's
-    profile and the cells' JSON types), money totalled per single currency."""
+    profile and the cells' JSON types). No total: what a column's rows add up to is the
+    writer's to state (a figure with ``of``, or a typed sheet with ``total: true``)."""
     names = [text_of(c) for c in table.get("columns") or ()]
     rows_in = [list(r) for r in table.get("rows") or ()]
     profile = {str(e.get("column")): e for e in (table.get("profile") or {}).get("columns") or ()
@@ -345,22 +321,8 @@ def section_from_statement(table: Mapping[str, Any]) -> dict[str, Any]:
         columns.append(column(name, ctype))
     rows = [[typed_cell(r[c] if c < len(r) else None, columns[c]["type"])
              for c in range(len(names))] for r in rows_in]
-    currency_col: dict[int, int] = {}
-    for c, col in enumerate(columns):
-        if col["type"] == "money":
-            mate = next((j for j, n in enumerate(names) if n.lower() in (
-                f"{col['name'].lower()}_currency", f"{col['name'].lower()} currency")), None)
-            if mate is None:
-                cur_cols = [j for j, n in enumerate(names) if n.lower() in ("currency",
-                                                                            "currency_code")]
-                mate = cur_cols[0] if len(cur_cols) == 1 else None
-            if mate is not None:
-                currency_col[c] = mate
-    wanted = [c for c, col in enumerate(columns) if col["type"] == "money"]
-    sums, why = _money_totals(columns, rows, wanted, currency_col)
     return {"name": "", "title": text_of(table.get("title")), "note": "", "columns": columns,
-            "rows": rows, "totals": {str(k): v for k, v in sums.items()},
-            "totals_note": " ".join(why)}
+            "rows": rows, "totals": {}, "totals_note": ""}
 
 
 # ------------------------------------------------------------------------------ the model
@@ -410,8 +372,7 @@ def build(*, title: str = "", content_sections: Sequence[Mapping[str, Any]] = ()
                     if isinstance(r, (list, tuple))]
             sections.append(section_from_text(
                 clean(text_of(sh.get("name"))), clean(text_of(sh.get("title"))),
-                clean(text_of(sh.get("subtitle"))), header, body,
-                totals=bool(sh.get("totals", True))))
+                clean(text_of(sh.get("subtitle"))), header, body))
     sections = [_masked_section(reading_order(sec)) for sec in sections]
     as_of = max((str(s.get("as_of"))[:10] for s in sources if s.get("as_of")),  # guard-ok: ISO date prefix YYYY-MM-DD
                 default=None)

@@ -357,8 +357,8 @@ class MeetingsThroughTheDoor(unittest.TestCase):
         cls.tag = people_excluded.current_exclusion(tcm.ENV)
         assert cls.tag
         # the set's build needs a mail capture this fixture has not: its state row says the
-        # list decided every served version and names no object (the meetings capture never
-        # stores an excluded person's event or transcript, ``test_capture_meetings``)
+        # list decided every served version and names no object (no excluded person's own
+        # calendar holds an event here; events naming them are no one's own)
         with psycopg.connect(cls.dsn, autocommit=True) as pg:
             pg.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, "
                        "objects, handles, covered_ver) SELECT %s, '2026-11-18T00:00:00Z', 0, "
@@ -452,35 +452,41 @@ class MeetingsThroughTheDoor(unittest.TestCase):
                                            "FROM meeting_copies) d")
                 self.assertEqual(len(ident), int(want))
 
-    def test_the_excluded_person_stays_out_of_the_meeting_and_copy_views(self):
-        """No row of ``meetings`` or ``meeting_copies`` names the excluded person, nor is
-        their calendar in any row's ``mailboxes``, for any reader."""
+    def test_meetings_naming_the_excluded_person_are_read_by_the_calendars_readers(self):
+        """Owner 2026-12-13 (until 2026-12-14 no row named them): a meeting the excluded
+        person organised or attended is read by whoever may read the calendar it is on
+        (Ann's: Ann and the owner), never by another calendar's reader (Bob, the delegate);
+        their own calendar is in no row's ``mailboxes`` for anyone it is not granted to."""
         x, x_id = self.tcm.X, self.tcm.X_ID.lower()
-        for actor in (self.owner, self.ann, self.bob, self.delegate):
+        for actor, sees in ((self.owner, True), (self.ann, True), (self.bob, False),
+                            (self.delegate, False)):
             with self.subTest(actor=sorted(actor.principals)):
                 for view in ("meetings", "meeting_copies"):
                     rows = self.sql(actor, f"SELECT subject, organizer, attendees FROM {view}")
-                    self.assertNotIn(x, json.dumps(rows), view)
+                    self.assertEqual(x in json.dumps(rows), sees, view)
                 self.assertFalse(any(x_id in self._boxes(r[0]) for r in self.sql(
                     actor, "SELECT mailboxes FROM meetings")))
                 self.assertEqual(self.sql(actor, "SELECT handle FROM meeting_copies WHERE "
                                                  "mailbox = '%s'" % x_id), [])
 
-    def test_the_excluded_never_reach_the_ai_and_freightcom_is_read_like_any(self):
+    def test_the_excluded_and_freightcom_are_read_like_any(self):
+        # owner 2026-12-13: meetings naming the excluded person are read like any
         rows = self.sql(self.owner, "SELECT subject, organizer, attendees FROM meetings")
         flat = json.dumps(rows)
         self.assertIn("Freightcom", flat)
-        self.assertNotIn(self.tcm.X, flat)
+        self.assertIn(self.tcm.X, flat)
         self.assertIn("Carrier sync", flat)
         subjects = [r[0] for r in self.sql(self.owner, "SELECT subject FROM "
                                                        "meeting_transcripts")]
-        self.assertEqual(sorted(subjects), ["Carrier sync", "Weekly PO review"])   # Five names Freightcom: read like any
+        self.assertEqual(sorted(subjects), ["Carrier sync", "Weekly PO review",
+                                            "excluded attendee"])   # Five names Freightcom
 
     def test_transcripts_by_participant_or_full_reader_never_the_unit_alone(self):
         q = "SELECT subject FROM meeting_transcripts"
-        # ann organised both (Five names Freightcom: read like any other since 11-23)
+        # ann organised all three (Five names Freightcom: read like any other since 11-23;
+        # Three had the excluded person attend: read like any since 12-14)
         self.assertEqual(sorted(r[0] for r in self.sql(self.ann, q)),
-                         ["Carrier sync", "Weekly PO review"])
+                         ["Carrier sync", "Weekly PO review", "excluded attendee"])
         self.assertEqual(self.sql(self.delegate, q), [])     # the unit, no participant
         self.assertEqual(self.sql(self.bob, q), [])          # a participant, not the unit
         for me in ({"full": False, "ids": []}, {"ids": "x"}, {}):

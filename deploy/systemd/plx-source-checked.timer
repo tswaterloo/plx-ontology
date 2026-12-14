@@ -1,0 +1,11 @@
+[Unit]
+Description=PLX source checks, every 10 minutes (when each source last confirmed its records)
+
+[Timer]
+OnBootSec=14min
+OnCalendar=*:4/10
+Persistent=true
+RandomizedDelaySec=30
+
+[Install]
+WantedBy=timers.target

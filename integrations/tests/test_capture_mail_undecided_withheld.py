@@ -1,12 +1,11 @@
-"""Mail naming an address the exclusion cannot decide is withheld from every reader.
+"""Mail naming an address the exclusion cannot decide is read like any other.
 
 2026-11-12: a stored message addressed to a distribution list whose members cannot be
 read (hidden membership) can neither be purged (the purge decides nothing on it) nor
-cleared: an excluded person may be on the list. The purge records the address
-(``undecided_addresses``, with the time it was first found so), the run reports how many
-(``purge_undecided``), and every read of captured mail, for a reader or for anything
-derived from the store, withholds a message from, to, cc or bcc one until a purge decides
-it again. Injected transport only (the fake Graph of ``test_capture_mail_all_mailboxes``);
+cleared. Until 2026-12-14 the purge recorded the address (``undecided_addresses``) and the
+run reported how many (``purge_undecided``); since then no address is decided or held and
+both stay empty (owner 2026-12-13, "don't keep any mail out"). Until 2026-12-08 every read
+withheld such a message. Injected transport only (the fake Graph of ``test_capture_mail_all_mailboxes``);
 synthetic ids and ``example-plx.com`` addresses. Evidence label: ``injected-transport``.
 """
 
@@ -98,7 +97,7 @@ class UndecidedListTests(AllMailboxesCase):
             identities={"staff:owner": [oid(3)]}, source_acl_required=["mail:*"])
         return Actor("plx", frozenset({"staff:owner"}), "restricted"), audience
 
-    def test_mail_to_an_undecided_list_is_withheld_from_every_reader_then_released(self):
+    def test_mail_to_an_undecided_list_is_served_to_every_reader_as_before(self):
         from integrations.tests.test_capture_mail import file_attachment
         graph = DirectoryGraph(members=8)   # the live check's spec holds on the report
         graph.put(oid(3), "M-list", "CK-1", attachments=[file_attachment("AL")])
@@ -106,76 +105,40 @@ class UndecidedListTests(AllMailboxesCase):
             {"emailAddress": {"address": LISTED}}]
         cc(graph, oid(3), "M-kept", to=["box1@example-plx.com"])
         self.captured(graph)
-        listed, kept = self.handles("M-list"), self.handles("M-kept")
+        listed = self.handles("M-list")
         self.assertEqual(len(listed), 2)   # the message and its attachment
         owner, owner_audience = self.owner()
-        nothing = {"messages": [], "index": [], "received_at": [], "resolved": [],
-                   "item_gate": [], "history": [], "attachments": [],
-                   "attachment_content": []}
         store = MailCaptureStore(self.state)
-        try:   # the control: before any purge found it undecided, it is served
-            before = self.served(store, self.actor, self.audience, listed)
-            self.assertTrue(all(before[k] for k in nothing), before)
-            # the mailbox's own reader: no other mailbox's purge moves its counts
+        try:
+            before = {reader[0]: self.served(store, *reader, listed)
+                      for reader in ((self.actor, self.audience), (owner, owner_audience))}
             counts = store.counts(owner, owner_audience)
-            marking = store.owner_marking(owner, owner_audience)
         finally:
             store.close()
+        self.assertTrue(all(before[self.actor].values()), before)
 
         self.hide(graph)
         code, report = self.main(graph)   # ENV: the guard bound again; two runs
         self.assertEqual(code, 0, report)
-        self.assertEqual(report["summary"]["purge_undecided"], 1)
-        self.assertEqual([r["purge_undecided"] for r in report["runs"]], [1, 1])
+        self.assertEqual(report["summary"]["purge_undecided"], 0)   # none held (12-14)
         self.assertEqual(lv.check_expectations(SPEC, code, report), [])
         self.assertNotIn(LISTED, json.dumps(report).lower())   # counts only
-        [(address, since, checked)] = self.raw("SELECT * FROM undecided_addresses")
-        self.assertEqual(address, LISTED)
-        self.assertTrue(len(self.raw("SELECT 1 FROM messages WHERE message_id='M-list'")))
-
+        held = MailCaptureStore(self.state)
+        try:
+            self.assertEqual(held.undecided_since(), {"addresses": 0, "oldest_since": None})
+        finally:
+            held.close()
         store = MailCaptureStore(self.state)
         try:
             for reader in ((self.actor, self.audience), (owner, owner_audience)):
-                self.assertEqual(self.served(store, *reader, listed), nothing)
-                # the rest of the mailbox is served as before
-                self.assertEqual(self.served(store, *reader, kept)["resolved"], kept)
-            after = store.counts(owner, owner_audience)
-            self.assertEqual(after["messages_current"], counts["messages_current"] - 1)
-            self.assertEqual(after["versions"], counts["versions"] - 1)
-            self.assertEqual(after["attachments_captured"],
-                             counts["attachments_captured"] - 1)
-            self.assertEqual(sum(store.owner_marking(owner, owner_audience).values()),
-                             sum(marking.values()) - 1)
-            box = next(m for m in store.completeness(self.actor, self.audience)["mailboxes"]
-                       if m["mailbox"] == oid(3))
-            self.assertEqual(box["current_messages"], 2)   # its own and M-kept
+                self.assertEqual(self.served(store, *reader, listed), before[reader[0]])
+            self.assertEqual(store.counts(owner, owner_audience), counts)
         finally:
             store.close()
 
-        # Still undecided a run later: ``since`` is when it was first found so.
-        code, report = self.main(graph, "--runs", "1")
-        self.assertEqual(report["summary"]["purge_undecided"], 1)
-        [(_a, since_again, _c)] = self.raw("SELECT * FROM undecided_addresses")
-        self.assertEqual(since_again, since)
-
-        # The list's members can be read and nobody on it is excluded: released.
-        graph.groups[0]["hiddenMembership"] = False
-        graph.group_members[GROUP] = [{"@odata.type": "#microsoft.graph.user",
-                                            "id": oid(1)}]
-        code, report = self.main(graph, "--runs", "1")
-        self.assertEqual(code, 0, report)
-        self.assertEqual(report["summary"]["purge_undecided"], 0)
-        self.assertEqual(self.raw("SELECT * FROM undecided_addresses"), [])
-        store = MailCaptureStore(self.state)
-        try:
-            self.assertEqual(self.served(store, self.actor, self.audience, listed)["resolved"],
-                             listed)
-        finally:
-            store.close()
-
-    def test_derived_readers_of_the_store_withhold_it_too(self):
+    def test_derived_readers_of_the_store_read_it_too(self):
         """The consumers that read the capture's tables directly (who corresponds with
-        whom, activity, the search gate's facts, the top-up scan) see none of it."""
+        whom, activity, the search gate's facts, the top-up scan) read it as before."""
         from ontology import people_directory as pd
         from operating import mail_topup, team_activity
         from operating.case_tools_host import CaptureCaseHostTools
@@ -205,47 +168,28 @@ class UndecidedListTests(AllMailboxesCase):
                                  if a == "outside.party@vendor-x.example"),
                 "search_facts": memo[("mail_facts", str(store.path), handle)] is not None,
                 "topup": [f["handle"] for f in found],
-                "activity": [r for r in slice_rows
-                             if "outside.party@vendor-x.example" in r[6]],
+                "activity": len([r for r in slice_rows
+                                 if "outside.party@vendor-x.example" in r[6]]),
             }
         before = derived()
-        self.assertEqual((before["census"], before["search_facts"], before["topup"],
-                          len(before["activity"])),
-                         (["outside.party@vendor-x.example"], True, [handle], 1))
+        self.assertEqual(before, {"census": ["outside.party@vendor-x.example"],
+                                  "search_facts": True, "topup": [handle], "activity": 1})
         self.hide(graph)
         code, report = self.main(graph, "--runs", "1")
-        self.assertEqual(report["summary"]["purge_undecided"], 1)
-        self.assertEqual(derived(), {"census": [], "search_facts": False, "topup": [],
-                                     "activity": []})
+        self.assertEqual(report["summary"]["purge_undecided"], 0)   # none held (12-14)
+        self.assertEqual(derived(), before)
 
-    def test_the_predicate_matches_every_field_and_form_and_fails_closed(self):
+    def test_the_predicate_decides_nothing_and_still_refuses_a_bad_alias(self):
         db = sqlite3.connect(":memory:")
-        db.execute("CREATE TABLE messages (version_id INTEGER PRIMARY KEY, record TEXT)")
-        self.assertEqual(undecided_free_sql(db), "1")   # no purge has decided yet
         db.execute("CREATE TABLE undecided_addresses (address TEXT PRIMARY KEY, since TEXT, "
                    "checked_at TEXT)")
-        self.assertEqual(undecided_free_sql(db), "1")   # none undecided
         db.execute("INSERT INTO undecided_addresses VALUES (?, 't', 't')", (LISTED,))
-        records = {
-            "from": {"from": " Hidden-List@EXAMPLE-plx.com"}, "to": {"to": [LISTED]},
-            "cc": {"cc": ["a@example-plx.com", LISTED.upper()]}, "bcc": {"bcc": [LISTED]},
-            "to_scalar": {"to": LISTED},
-            "clear": {"from": "a@example-plx.com", "to": ["b@example-plx.com"], "cc": None},
-            "empty": {}}
-        for name, record in records.items():
-            db.execute("INSERT INTO messages (record) VALUES (?)", (json.dumps(record),))
-        free = undecided_free_sql(db)
-        names = list(records)
-        kept = [names[v - 1] for (v,) in db.execute(
-            f"SELECT version_id FROM messages WHERE {free}")]
-        self.assertEqual(kept, ["clear", "empty"])
+        self.assertEqual(undecided_free_sql(db), "1")
+        self.assertEqual(undecided_free_sql(db, "m"), "1")
         with self.assertRaises(ValueError):
             undecided_free_sql(db, "m); DROP TABLE messages; --")
-        db.execute("INSERT INTO messages (record) VALUES ('not json')")
-        with self.assertRaises(sqlite3.OperationalError):   # an unreadable row: no read
-            db.execute(f"SELECT version_id FROM messages WHERE {free}").fetchall()
 
-    def test_withholding_scales_without_losing_or_doubling_a_row(self):
+    def test_mail_to_a_list_of_1_10_60_messages_loses_and_doubles_no_row(self):
         for n in (1, 10, 60):
             with self.subTest(n=n):
                 self.state = Path(self.tmp.name) / f"state-{n}"
@@ -255,10 +199,8 @@ class UndecidedListTests(AllMailboxesCase):
                     cc(graph, oid(1), f"M-other-{k}", to=["box2@example-plx.com"])
                 self.captured(graph)
                 self.hide(graph)
-                started = time.monotonic()
                 code, report = self.main(graph, "--runs", "1")
-                self.assertLess(time.monotonic() - started, 30)
-                self.assertEqual(report["summary"]["purge_undecided"], 1)
+                self.assertEqual(report["summary"]["purge_undecided"], 0)   # none held (12-14)
                 store = MailCaptureStore(self.state)
                 try:
                     started = time.monotonic()
@@ -271,7 +213,7 @@ class UndecidedListTests(AllMailboxesCase):
                     store.close()
                 self.assertEqual(seen["total"], len(ids))
                 self.assertEqual(len(ids), len(set(ids)))
-                self.assertFalse([i for i in ids if i.startswith("M-list-")])
+                self.assertEqual(len([i for i in ids if i.startswith("M-list-")]), n)
                 self.assertEqual(len([i for i in ids if i.startswith("M-other-")]), n)
 
 

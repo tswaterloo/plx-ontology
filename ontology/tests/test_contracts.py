@@ -644,6 +644,9 @@ class ToolContractsReject(unittest.TestCase):
             "says",  # plx.sql measure excluded: the registry's own phrase for a parameter (S2)
             # plx.sql column meanings (view docs) and scope line (from the caller's own SQL)
             "meanings", "scope",
+            # plx.sql empty_cells: the host's count line, naming the result's columns (the
+            # caller's own SQL) with counts, never a cell's text (ontology_tools_sql_rows)
+            "empty_cells",
             # plx.search widened hits: the Workbench's own words for how a hit matched
             # ('1 of 2 words', 'close in meaning') and why the list was widened
             "match", "widened",

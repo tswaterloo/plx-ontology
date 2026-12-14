@@ -280,24 +280,6 @@ class GraphDirectoryReader:
 
 # ------------------------------------------------------------------ approver identities
 
-def count_job_titles(api: SourceApi, keywords: Sequence[str], exclusion: Any
-                     ) -> dict[str, int]:
-    """Counts only: enabled users, those whose Entra job title matches ``keywords``
-    (``employee_permissions.job_title_matches``) and those of them the people exclusion
-    names, from one complete ``GET /users`` listing (every page). An incomplete listing
-    raises ``SourceUnavailable``; an unusable exclusion raises its ``ExclusionUnavailable``."""
-    from operating.employee_permissions import job_title_matches
-    exclusion.require()
-    url = grammar.url("graph.users", {"$select": "id,accountEnabled,jobTitle", "$top": "999"})
-    users, _completeness = api.get_all_pages(url)
-    enabled = [u for u in users if isinstance(u, Mapping) and u.get("accountEnabled") is True
-               and _guid(u.get("id"))]
-    matched = [u for u in enabled if job_title_matches(u.get("jobTitle"), keywords)]
-    excluded = sum(1 for u in matched if exclusion.is_excluded(_guid(u.get("id"))))
-    return {"enabled_users": len(enabled), "job_title_matches": len(matched),
-            "job_title_excluded": excluded, "job_title_members": len(matched) - excluded}
-
-
 def roster_upns(roster: str | Path | None = None) -> list[str]:
     """The UPN keys of the approver roster (default: the committed one)."""
     document = json.loads(Path(roster or DEFAULT_APPROVER_ROSTER).read_text("utf-8"))

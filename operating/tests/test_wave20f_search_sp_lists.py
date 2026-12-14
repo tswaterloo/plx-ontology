@@ -14,6 +14,18 @@ from operating import ontology_tools_sql as sqlt
 from operating.pg import comms_search as cs
 
 
+
+def _describe_lists_view(tool):
+    """``plx.sql describe sharepoint_list_items`` with its one Postgres read (sample rows,
+    commonest values, count) answered empty: the SharePoint lists block is what is tested
+    (since the door cutover c9965fef9e the lists hang off this view, not raw ``records``)."""
+    from operating import ontology_tools_sql as sqlt_
+    with mock.patch.object(tool, "_reader", return_value=(None, None)), \
+            mock.patch.object(tool, "_full", return_value=True), \
+            mock.patch.object(sqlt_, "reader_grant", return_value=None), \
+            mock.patch.object(tool, "_scoped", return_value=([], {}, 0, {"columns": []})):
+        return tool._describe("sharepoint_list_items", actor=None)
+
 class _FakeTx:
     def __enter__(self):
         return self
@@ -114,10 +126,10 @@ class SharePointListDiscoveryTests(unittest.TestCase):
             "filter_hint": "WHERE type = 'SharePointListItem' AND fields->>'sharepoint_ids_list_id' = 'id-1'",
         }]
         with mock.patch.object(tool, "_sharepoint_lists_for_actor", return_value=fake_lists):
-            got = tool._describe("records", actor=None)
-        self.assertIn("records", got["views"])
+            got = _describe_lists_view(tool)
+        self.assertIn("sharepoint_list_items", got["views"])
         self.assertEqual(got["sharepoint_lists"], fake_lists)
-        self.assertIn("SharePointListItem", got["sharepoint_lists_note"])
+        self.assertIn("query sharepoint_list_items WHERE list_id", got["sharepoint_lists_note"])
 
     def test_sharepoint_lists_caps_strings_escapes_list_id_and_fits_response_budget(self):
         long_title = "T" * 300
@@ -152,14 +164,14 @@ class SharePointListDiscoveryTests(unittest.TestCase):
         tool = sqlt.SqlTool(None)
         # 12-04: the Ask's result window holds all 40 lists (none dropped to fit it)...
         with mock.patch.object(tool, "_sharepoint_lists_for_actor", return_value=huge_lists):
-            whole = tool._describe("records", actor=None)
+            whole = _describe_lists_view(tool)
         self.assertTrue(sqlt._fits_response(whole))
         self.assertEqual(len(whole["sharepoint_lists"]), len(huge_lists))
         # ...and past the window (a small one) the list is trimmed to fit
         from operating.tests import result_window
         result_window.small(self)
         with mock.patch.object(tool, "_sharepoint_lists_for_actor", return_value=huge_lists):
-            described = tool._describe("records", actor=None)
+            described = _describe_lists_view(tool)
         self.assertTrue(sqlt._fits_response(described))
         self.assertIn("sharepoint_lists", described)
         self.assertLess(len(described["sharepoint_lists"]), len(huge_lists))

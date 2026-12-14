@@ -37,6 +37,11 @@ class People:
     def identity_clear(self, who: str) -> bool:
         return who not in self.barred
 
+    participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+    def participant_clear(self, who):
+        return self.identity_clear(who)
+
 
 class Model:
     """The ``claude -p`` stand-in: answers ``reply`` and keeps every prompt it was given."""
@@ -199,6 +204,11 @@ class WriterBoundary(unittest.TestCase):
                 if who == "ops@plx.example":
                     raise RuntimeError("no directory")
                 return True
+
+            participants_decide = True   # a tuning-style screen: a participant the exclusion bars is skipped
+
+            def participant_clear(self, who):
+                return self.identity_clear(who)
         quoted = "Hi Vince, see below.\n\n> From: Sam Sample <{}>\n> Ship it Friday.".format(sam)
         cases = [(material(text=quoted), People({sam})),
                  (material(text="Thanks.\n\nFrom: Sam Sample\nSent: Monday\nShip it."),
@@ -797,6 +807,12 @@ class LiveCycle(ta.Fixture):
         self.assertEqual(self.cycle([msg])["prepared"], {"customer_request": 1})
 
 
+# downstream of the decision: cycles here are decided by the old rules, scripted
+# (``autopilot_rules_model``); who decides is tested in ``test_autopilot_propose``
+from operating.tests.autopilot_rules_model import rules_decide  # noqa: E402
+setUpModule, tearDownModule = rules_decide()
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -825,25 +841,24 @@ class ReaderAndSenderTests(unittest.TestCase):
         self.assertEqual(ad.relation_of({"side": "weird"}), "an outside contact")
         self.assertEqual(ad.relation_of({}), "an outside contact")
 
-    def test_cc_prepares_only_when_the_message_asks_the_person_by_name(self):
+    def test_a_copied_person_is_offered_the_message_whatever_its_words(self):
+        """Owner 12-09: mail a person is only copied on is offered to the model for them
+        (the model decides whether it needs them); naming them is a fact the model reads
+        (``named_in``), no longer a gate."""
         from operating.autopilot_events import named_in
         mine = {"vince@plx.example", "vince2614@plx.onmicrosoft.example"}
         maps = dict(directory={a: "oid-v" for a in mine}, addresses_of={"oid-v": mine},
                     roles={})
         cc = {"event_type": "message.received", "mailbox": "oid-v", "to_me": False,
-              "asks": True, "channel": "mail"}
-        named = named_in("Vince, can you confirm the price?", mine)
-        self.assertTrue(named)
-        self.assertEqual(ap.owners_of("recipient", {**cc, "named_me": named}, **maps),
-                         (["oid-v"], None))
-        for text in ("Hi V! can you confirm?", "Please write to vince@plx.example",
-                     "Vincent, can you confirm?"):
-            self.assertFalse(named_in(text, mine), text)
+              "asks": False, "channel": "mail"}
+        for text in ("Vince, can you confirm the price?", "Hi V! can you confirm?",
+                     "FYI, shipped today."):
             self.assertEqual(ap.owners_of("recipient", {**cc, "named_me": named_in(text, mine)},
-                                          **maps), ([], "owner_not_addressed"))
-        # named but asking nothing: still the To person's
-        self.assertEqual(ap.owners_of("recipient", {**cc, "named_me": True, "asks": False},
-                                      **maps), ([], "owner_not_addressed"))
+                                          **maps), (["oid-v"], None), text)
+        self.assertTrue(named_in("Vince, can you confirm the price?", mine))
+        for text in ("Hi V! can you confirm?", "Please write to vince@plx.example",
+                     "Vincent, can you confirm?", ):
+            self.assertFalse(named_in(text, mine), text)
         self.assertFalse(named_in("Sales, can you confirm?", {"sales@plx.example"}))
 
     def test_a_colleague_has_no_account(self):

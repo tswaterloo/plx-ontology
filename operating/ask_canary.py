@@ -70,6 +70,17 @@ OWNER_LINK = Path.home() / ".config" / "plx" / "workbench-access-link"
 TTL_MINUTES = 480
 KEEP = 12
 DEFAULT_MAX_SECONDS = 90
+# plx-ask-canary.service has TimeoutStartSec=5min: a run still waiting then is killed by
+# systemd before it records a verdict, and the status file keeps showing the run before it
+# (12-09: a stalled Ask left "ok" as the last answer). The canary gives up first, at this
+# deadline, and records the failure itself (``error:timeout`` or ``timeout``).
+HARD_DEADLINE_SECONDS = 270.0
+
+
+def wait_limit(max_seconds: float) -> float:
+    """How long one run waits for the answer: twice the slow-answer line, never past the
+    deadline the unit's own timeout leaves."""
+    return min(float(max_seconds) * 2, HARD_DEADLINE_SECONDS)
 REFUSED = ("refused", "not_found", "abstained")   # outcomes that are no answer
 
 
@@ -276,7 +287,7 @@ class Canary:
                      "Accept": "text/event-stream"},
                     # a fresh conversation each run: no history, no conversation id
                     json.dumps({"question": cfg["question"]}).encode(),
-                    cfg["max_seconds"] * 2)
+                    wait_limit(cfg["max_seconds"]))
                 if status == 401:
                     self._keep(None)   # next run signs in again
                 if status != 200:
@@ -291,7 +302,7 @@ class Canary:
                         elif event == "error":
                             error = str((data or {}).get("code") or "error")[:60]
                             break
-                        if self.clock() - started > cfg["max_seconds"] * 2:
+                        if self.clock() - started > wait_limit(cfg["max_seconds"]):
                             error = "timeout"
                             break
         except Exception as exc:  # noqa: BLE001 - an unreachable API is the finding

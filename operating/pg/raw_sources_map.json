@@ -1,0 +1,356 @@
+{
+ "about": "A map of each source system's main business tables: what each holds and how they join. Every join was measured on the copies and capture stores (2026-12-11): the share of child rows that find their parent is given where it is under 99%. A map, not a rule: every other table is there too (describe lists them).",
+ "systems": {
+  "sage": [
+   [
+    "sage.po_header",
+    "Sage purchase orders (ponumber, vdcode supplier, date, currency, iscomplete, rcpcount). extended is the outstanding amount before tax. doctotal includes tax on that balance. extreceive is the value already received, even on a partially open PO.",
+    "sage.po_porl.porhseq = po_header.porhseq; po_header.vdcode = sage.ap_vendor.vendorid"
+   ],
+   [
+    "sage.po_porl",
+    "Sage purchase order lines (itemno). oqordered is the quantity ordered at unitcost per orderunit. oqreceived, oqcanceled and oqoutstand track receipts, cancellations and the balance. extended is the outstanding line amount.",
+    "po_porl.itemno = sage.ic_item.itemno"
+   ],
+   [
+    "sage.po_receipt_header",
+    "purchase receipts, one row per receipt (rcpnumber, ponumber, date)",
+    "sage.po_receipt_detail.rcphseq = po_receipt_header.rcphseq"
+   ],
+   [
+    "sage.po_receipt_detail",
+    "purchase receipt lines",
+    ""
+   ],
+   [
+    "sage.ap_vendor",
+    "suppliers (vendorid, vendname, curncode)",
+    ""
+   ],
+   [
+    "sage.ap_ibh",
+    "payables invoice batch entries (headers)",
+    "sage.ap_ibd (cntbtch, cntitem) = ap_ibh (cntbtch, cntitem)"
+   ],
+   [
+    "sage.ap_ibd",
+    "payables invoice entry details",
+    ""
+   ],
+   [
+    "sage.ap_open_document",
+    "payables documents with their amounts still due",
+    "ap_open_document.idvend = sage.ap_vendor.vendorid"
+   ],
+   [
+    "sage.ap_tcr",
+    "payments to suppliers (idvend, datermit, amtrmittc)",
+    "ap_tcr.idvend = sage.ap_vendor.vendorid"
+   ],
+   [
+    "sage.ar_customer",
+    "customers (idcust, namecust)",
+    ""
+   ],
+   [
+    "sage.ar_ibh",
+    "receivables invoice batch entries (headers)",
+    "sage.ar_ibd (cntbtch, cntitem) = ar_ibh (cntbtch, cntitem)"
+   ],
+   [
+    "sage.ar_ibd",
+    "receivables invoice entry details",
+    ""
+   ],
+   [
+    "sage.ar_open_document",
+    "receivables documents with their amounts still due (idcust, idinvc, datedue, amtduetc, codecurn)",
+    "ar_open_document.idcust = sage.ar_customer.idcust"
+   ],
+   [
+    "sage.ar_tcr",
+    "receipts from customers",
+    "ar_tcr.idcust = sage.ar_customer.idcust"
+   ],
+   [
+    "sage.oe_order_header",
+    "sales orders, one row per order",
+    "sage.oe_order_detail.orduniq = oe_order_header.orduniq; oe_order_header.customer = sage.ar_customer.idcust"
+   ],
+   [
+    "sage.oe_order_detail",
+    "sales order lines",
+    ""
+   ],
+   [
+    "sage.oe_shipment_header",
+    "shipments",
+    "sage.oe_shipment_detail.shiuniq = oe_shipment_header.shiuniq"
+   ],
+   [
+    "sage.oe_invoice_header",
+    "sales invoices, one row per invoice",
+    "sage.oe_invoice_detail.invuniq = oe_invoice_header.invuniq"
+   ],
+   [
+    "sage.oe_invoice_detail",
+    "sales invoice lines",
+    ""
+   ],
+   [
+    "sage.gl_account",
+    "general ledger accounts (acctid)",
+    ""
+   ],
+   [
+    "sage.gl_je_header",
+    "journal entry headers",
+    "sage.gl_je_detail (batchnbr, journalid) = gl_je_header (batchid, btchentry); gl_je_detail.acctid = sage.gl_account.acctid"
+   ],
+   [
+    "sage.gl_je_detail",
+    "journal entry lines, one per account posting",
+    ""
+   ],
+   [
+    "sage.ic_item",
+    "inventory items (itemno, desc, category)",
+    ""
+   ],
+   [
+    "sage.ic_hist",
+    "inventory transaction history (itemno, transdate, transtype, quantity, homeextcst)",
+    "ic_hist.itemno = sage.ic_item.itemno"
+   ]
+  ],
+  "portal": [
+   [
+    "portal.app_purchase_order",
+    "Portal purchase orders (po_number, supplier_id, status, currency). On imports, custom_fields.fmGeneratedPoId is generated_purchase_order.id and fmPoNumber is its ponumber. Imported expected_date and received_date fields are empty in the capture. date_generated records Portal row creation, which can be later than the original order.",
+    "app_purchase_order.supplier_id = portal.app_supplier.id; portal.app_purchase_order_line.purchase_order_id = app_purchase_order.id"
+   ],
+   [
+    "portal.app_purchase_order_line",
+    "Portal order lines (product_id, quantity, quantity_received, unit_price). Imported copies can differ from the FileMaker source lines in both quantity and unit price.",
+    ""
+   ],
+   [
+    "portal.app_supplier",
+    "suppliers",
+    ""
+   ],
+   [
+    "portal.generated_purchase_order",
+    "FileMaker purchase orders (ponumber, status, idsupplier, currency), the source for filemaker.purchase_orders and the Portal imports. audittimestampcreated is the FileMaker creation timestamp in UTC. auditlog contains pipe-delimited history including dateRequested (M/D/YYYY or blank). datearrive is empty in the capture. costsurcharge_c is an order field, distinct from invoicing. A bulk edit touched historical headers in July 2025. Many headers marked Cancel have Complete lines and positive receipts.",
+    "portal.generated_purchase_order_item.idpogen = generated_purchase_order.id; generated_purchase_order.idsupplier = portal.supplier.id"
+   ],
+   [
+    "portal.generated_purchase_order_item",
+    "FileMaker source order lines (description, idproductsupp). Line status and header status can differ. qty is the ordered quantity and itemcost is its unit price, which can carry fractions of a cent. These same lines appear in filemaker.purchase_order_items.",
+    ""
+   ],
+   [
+    "portal.raw_material",
+    "raw materials",
+    "portal.inventory_raw.idraw = raw_material.id"
+   ],
+   [
+    "portal.inventory_raw",
+    "raw material stock by month (on hand, allocated, ordered, reorder flag)",
+    ""
+   ],
+   [
+    "portal.packaging",
+    "packaging items (packcode, inventory, rop reorder point, usage)",
+    "portal.packaging_inventory_item.idpack = packaging.id (99.5%)"
+   ],
+   [
+    "portal.packaging_inventory_item",
+    "packaging stock movements (received, allocated, committed, actual)",
+    ""
+   ],
+   [
+    "portal.app_manufacturing_order",
+    "manufacturing (assembly) orders: product, quantity, dates allocated/committed/manufactured/realized",
+    "portal.app_manufacturing_order_line.assembly_order_id = app_manufacturing_order.id; portal.app_assembly_order_status.assembly_order_id = app_manufacturing_order.id; portal.app_production_task.mo_id = app_manufacturing_order.id (86%)"
+   ],
+   [
+    "portal.app_manufacturing_order_line",
+    "the materials and packaging of each manufacturing order",
+    ""
+   ],
+   [
+    "portal.app_assembly_order_status",
+    "production status entries of manufacturing orders (qty manufactured, qty left)",
+    ""
+   ],
+   [
+    "portal.app_production_task",
+    "production tasks and hours",
+    ""
+   ],
+   [
+    "portal.app_batch_schedule",
+    "the line schedule of batches (line, date and time start/end, status)",
+    ""
+   ],
+   [
+    "portal.batch",
+    "batches of bulk product",
+    ""
+   ],
+   [
+    "portal.app_sales_order",
+    "sales orders",
+    "portal.app_sales_order_line.sales_order_id = app_sales_order.id; app_sales_order.customer_id = portal.app_customer.id"
+   ],
+   [
+    "portal.app_sales_order_line",
+    "sales order lines",
+    ""
+   ],
+   [
+    "portal.app_customer",
+    "customers",
+    ""
+   ]
+  ],
+  "filemaker": [
+   [
+    "filemaker.purchase_orders",
+    "FileMaker order headers from portal.generated_purchase_order with the same id. po_number is ponumber and created_at is audittimestampcreated in UTC.",
+    "filemaker.purchase_order_items.purchase_order_id = purchase_orders.id; purchase_orders.supplier_id = filemaker.suppliers.id"
+   ],
+   [
+    "filemaker.purchase_order_items",
+    "FileMaker order lines from portal.generated_purchase_order_item with the same id. quantity is qty and unit_cost is itemcost at source precision.",
+    "filemaker.inventory_items.po_item_id = purchase_order_items.id"
+   ],
+   [
+    "filemaker.suppliers",
+    "suppliers",
+    ""
+   ],
+   [
+    "filemaker.raw_materials",
+    "raw materials",
+    "filemaker.inventory_items.raw_material_id = raw_materials.id"
+   ],
+   [
+    "filemaker.inventory_items",
+    "raw material inventory lots and quantities (po_id, po_item_id, qty_received). FileMaker also records quantities received in receipt_raw_items and receipt_pack_items, both with po_item_id and qty_received.",
+    ""
+   ],
+   [
+    "filemaker.packaging",
+    "packaging items (code, inventory_count, reorder_point)",
+    ""
+   ],
+   [
+    "filemaker.batches",
+    "batches",
+    "filemaker.batch_items.batch_id = batches.id"
+   ],
+   [
+    "filemaker.batch_items",
+    "batch ingredients",
+    ""
+   ]
+  ],
+  "bc": [
+   [
+    "bc.purchaseOrders",
+    "purchase orders (number, vendorNumber, orderDate, status, totals)",
+    "bc.purchaseOrderLines.documentId = purchaseOrders.id; purchaseOrders.vendorId = bc.vendors.id"
+   ],
+   [
+    "bc.purchaseOrderLines",
+    "purchase order lines (description, quantity, receivedQuantity, directUnitCost, amounts)",
+    ""
+   ],
+   [
+    "bc.purchaseReceipts",
+    "posted purchase receipts",
+    "bc.purchaseReceiptLines.documentId = purchaseReceipts.id"
+   ],
+   [
+    "bc.purchaseInvoices",
+    "purchase invoices",
+    "bc.purchaseInvoiceLines.documentId = purchaseInvoices.id"
+   ],
+   [
+    "bc.vendors",
+    "vendors",
+    ""
+   ],
+   [
+    "bc.vendorPayments",
+    "payments to vendors",
+    ""
+   ],
+   [
+    "bc.salesOrders",
+    "sales orders",
+    "bc.salesOrderLines.documentId = salesOrders.id"
+   ],
+   [
+    "bc.salesInvoices",
+    "sales invoices",
+    "bc.salesInvoiceLines.documentId = salesInvoices.id; salesInvoices.customerId = bc.customers.id (99%)"
+   ],
+   [
+    "bc.customers",
+    "customers",
+    ""
+   ],
+   [
+    "bc.items",
+    "items",
+    ""
+   ],
+   [
+    "bc.itemLedgerEntries",
+    "item ledger entries (itemNumber, postingDate, entryType, quantity, cost and sales amounts)",
+    ""
+   ],
+   [
+    "bc.generalLedgerEntries",
+    "general ledger entries",
+    ""
+   ]
+  ],
+  "mission_control": [
+   [
+    "mission_control.projects",
+    "projects",
+    ""
+   ],
+   [
+    "mission_control.tasks",
+    "tasks (TASK-n), their status and owners",
+    ""
+   ],
+   [
+    "mission_control.approvals",
+    "approval gates on tasks (status, decidedBy, decidedAt)",
+    ""
+   ],
+   [
+    "mission_control.task_events",
+    "every event of every task (taskId, kind, actor)",
+    ""
+   ]
+  ]
+ },
+ "linked_documents": [
+  "bc.purchaseOrders",
+  "bc.salesInvoices",
+  "bc.salesOrders",
+  "portal.app_purchase_order",
+  "portal.app_sales_order",
+  "portal.generated_purchase_order",
+  "sage.oe_invoice_header",
+  "sage.oe_order_header",
+  "sage.po_header"
+ ]
+}

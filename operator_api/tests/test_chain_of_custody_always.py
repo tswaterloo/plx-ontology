@@ -361,7 +361,10 @@ class ChainOfCustodyExtractionAndRankingTest(unittest.TestCase):
         # a search page is not the record (12-02 quality watch: 37 such links, none opened): no
         # link until the record's own handle is found; the row as read is shown meanwhile
         self.assertIsNone(by_h[north]["open_url"])
-        self.assertIn("NORTH01", by_h[north]["excerpt"])
+        # the row's number and party are the card's title, its other cells the excerpt in
+        # words (c596146529, 12-09: never repeated in both)
+        self.assertIn("NORTH01", by_h[north]["title"])
+        self.assertIn("Overdue net 54000.00", by_h[north]["excerpt"])
         # Aggregate-only SQL (no handle, no object_id, no record number) still produces Chain of Custody
         events_agg = [
             {

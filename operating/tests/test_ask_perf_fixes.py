@@ -110,9 +110,13 @@ class DescribeAndCountTimeoutTest(unittest.TestCase):
         self.assertIn("sample", out)
         self.assertEqual(out["sample"]["rows"], [{"status": "open"}])
         self.assertNotIn("rows_you_can_read", out["sample"])
+        # one ceiling for runaway reads only (no per-read deadline, owner 11-23): describe
+        # sets the runaway cap and resets it
+        from operating import runaway
         timeouts = [sql for sql, _ in executed if "statement_timeout" in sql]
-        self.assertTrue(any("2500" in s for s in timeouts))
-        self.assertTrue(any("'0'" in s for s in timeouts))
+        cap = runaway.cap_ms(ots.RUNAWAY_MS)
+        self.assertTrue(any(f"'{cap}'" in s for s in timeouts), timeouts)
+        self.assertTrue(any(f"'{runaway.cap_ms(0)}'" in s for s in timeouts), timeouts)
 
     def test_comms_count_sets_statement_timeout_and_returns_none_on_timeout(self):
         executed: list[str] = []
@@ -188,10 +192,11 @@ class InvoiceLineHeaderCurrencyFallbackTest(unittest.TestCase):
         self.assertIsNotNone(got["revenue"])
         self.assertEqual(got["revenue"][0], Decimal("1875"))
         self.assertEqual(got["revenue"][1], "CAD")
-        self.assertEqual(got["cost"][0], Decimal("0"))
-        self.assertEqual(got["cost"][1], "CAD")
-        self.assertEqual(got["margin"][0], Decimal("1875.00"))
-        self.assertEqual(got["basis"], "same_currency")
+        # a stated unit cost of 0 is an unknown cost, never a free line (988c024dc9, 12-05):
+        # no cost and no margin are stated, and the basis says why
+        self.assertIsNone(got["cost"])
+        self.assertIsNone(got["margin"])
+        self.assertEqual(got["basis"], "cost_unknown")
         # money() fallback also populates unit_price + unit_price_currency
         row = bv.Row(bv.Thing([line_rec]))
         bv.money(row, "unit_price", line_rec.cell("unit_price"), line_rec, currency=hcur[1])

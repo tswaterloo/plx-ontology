@@ -10,9 +10,8 @@ import unittest
 from pathlib import Path
 
 from operating import page_reads as pr
-from operating.pg import alerts
-from operating.measures import left_out_sql, record_class_sql, where_sql
-from operating.measures import bc_pilot_sql, pilot_or_test_sql
+from operating.measures import flagged_sql, left_out_sql, record_class_sql, where_sql
+from operating.measures import bc_pilot_sql, test_record_sql
 from operating.po_pilot import bc_pilot_po_sql
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,17 +29,17 @@ class PilotPurchaseOrder(unittest.TestCase):
 
     def test_one_pilot_definition_for_every_record_kind(self):
         """The invoice, line, receipt and shipment readers ask the same class as the purchase
-        orders: ``bc_pilot_sql`` (the class is pilot) and ``pilot_or_test_sql`` (a read that
+        orders: ``bc_pilot_sql`` (the class is pilot) and ``test_record_sql`` (a read that
         leaves out what every measure leaves out by default), through the ``{pilot:}`` and
-        ``{pilot_or_test:}`` fills, and the measures' bc_pilot exclusions say the same text."""
+        ``{test_record:}`` fills, and the measures' bc_pilot exclusions say the same text."""
         from operating import measures as ms
         for view in ("sales_invoices", "sales_invoice_lines", "receipts", "shipments",
                      "supplier_invoices", "purchase_orders"):
             self.assertEqual(bc_pilot_sql(view), f"({record_class_sql(view)} = 'pilot')")
             self.assertEqual(bc_pilot_po_sql(view), bc_pilot_sql(view))
-            self.assertEqual(pilot_or_test_sql(view), f"({record_class_sql(view)} IN ('pilot', 'test'))")
-            self.assertEqual(ms.fill("{pilot:x} {pilot_or_test:x}"),
-                             bc_pilot_sql("x") + " " + pilot_or_test_sql("x"))
+            self.assertEqual(test_record_sql(view), f"({record_class_sql(view)} = 'test')")
+            self.assertEqual(ms.fill("{pilot:x} {test_record:x}"),
+                             bc_pilot_sql("x") + " " + test_record_sql("x"))
         # every measure's bc_pilot exclusion is that class over its own view
         for mid, m in ms.measures().items():
             if m.get("source") or m.get("sql") or not m.get("view"):
@@ -57,16 +56,15 @@ class PilotPurchaseOrder(unittest.TestCase):
         read leaves it out either way."""
         self.assertEqual(record_class_sql("t"), "coalesce(t.record_class, '')")
         self.assertEqual(bc_pilot_sql("t"), "(coalesce(t.record_class, '') = 'pilot')")
-        self.assertEqual(pilot_or_test_sql("t"),
-                         "(coalesce(t.record_class, '') IN ('pilot', 'test'))")
-        for sql in (bc_pilot_sql("t"), pilot_or_test_sql("t")):
+        self.assertEqual(test_record_sql("t"), "(coalesce(t.record_class, '') = 'test')")
+        for sql in (bc_pilot_sql("t"), test_record_sql("t")):
             self.assertNotIn("to_jsonb", sql)
             self.assertNotIn("is_test", sql)
 
     def test_the_one_definition_sorts_rows_the_same_in_postgres(self):
         """On real rows of a table with the class: pilot is the class pilot; the left-out
-        read adds test, so a BC record a test rule marks (flagged pilot, classed test) stays
-        out of both counts of a pilot-or-test read."""
+        read is the test class alone, so a BC record a test rule marks (flagged pilot, classed
+        test) is out of it and a pilot record stays in."""
         try:
             import psycopg
             from operating.tests import pg_testdb
@@ -84,8 +82,9 @@ class PilotPurchaseOrder(unittest.TestCase):
         def ids(table, cond):
             return [r[0] for r in c.execute(f"SELECT id FROM {table} WHERE {cond} ORDER BY id")]
         self.assertEqual(ids("inv", bc_pilot_sql("inv")), [2])
-        self.assertEqual(ids("inv", pilot_or_test_sql("inv")), [2, 3, 4])
-        self.assertEqual(ids("inv", "NOT " + pilot_or_test_sql("inv")), [1, 5, 6])
+        # the default left-out read is the test class alone: a BC pilot record stays in
+        self.assertEqual(ids("inv", test_record_sql("inv")), [3, 4])
+        self.assertEqual(ids("inv", "NOT " + test_record_sql("inv")), [1, 2, 5, 6])
         # through an alias, as the readers write it
         got = [r[0] for r in c.execute(
             f"SELECT i.id FROM inv i WHERE {bc_pilot_sql('i')} ORDER BY i.id")]
@@ -99,17 +98,23 @@ class PilotPurchaseOrder(unittest.TestCase):
         review's late lists, the supplier page) counts with the measure, so it flows through."""
         measures = json.loads((ROOT / "operating/measures.json").read_text())["measures"]
         by = {m["id"]: m for m in measures}
-        # a BC pilot purchase order is left out by every purchase-order measure (open, late,
-        # placed and spend alike), by the one record class, and said with its count
+        # a BC pilot purchase order is counted by every purchase-order measure (open, late,
+        # placed and spend alike) and flagged by the one record class; bc_pilot=false leaves
+        # it out (a named parameter, default included)
         po_class = record_class_sql("purchase_orders")
         for mid in ("late_purchase_orders", "open_purchase_orders", "purchases_ordered",
                     "purchase_orders_placed"):
             params = {p["id"]: p for p in by[mid].get("parameters") or ()}
             self.assertEqual((params["bc_pilot"]["excludes_where"], params["bc_pilot"]["default"]),
-                             (f"{po_class} = 'pilot'", False), mid)
-        # the per-supplier count and value leave pilot orders out, their number said beside
-        self.assertIn(f"FILTER (WHERE {po_class} <> 'pilot') AS po_count",
-                      by["po_count_and_value_by_supplier"]["sql"])
+                             (f"{po_class} = 'pilot'", True), mid)
+        # the per-supplier count and value count pilot orders, their number said beside
+        self.assertNotIn("<> 'pilot'", by["po_count_and_value_by_supplier"]["sql"])
+        self.assertIn("count(DISTINCT handle) AS po_count", by["po_count_and_value_by_supplier"]["sql"])
+        # a lines sum that includes unverified lines is reported apart, never inside po_value
+        sql = by["po_count_and_value_by_supplier"]["sql"]
+        for col in ("po_value_unverified", "po_unverified_count"):
+            self.assertIn(f"AS {col}", sql)
+        self.assertIn("lines_basis IS DISTINCT FROM 'unverified') AS po_value", sql)
         self.assertIn(f"FILTER (WHERE {po_class} = 'pilot') AS pilot_po_count",
                       by["po_count_and_value_by_supplier"]["sql"])
         # a test PO is no order: left out of the count and value (the record class)
@@ -122,76 +127,25 @@ class PilotPurchaseOrder(unittest.TestCase):
         late = where_sql("late_purchase_orders")
         from operating import measures as ms
         self.assertIn(late, ms.measures()["open_alerts_by_person"]["sql"])
-        self.assertIn(f"({po_class} = 'pilot') IS NOT TRUE", late)
-        # (the rule's FROM names the view ``r``: the same where, read for that alias)
-        self.assertIn(where_sql("late_purchase_orders", alias="r"), alerts.RULES["po_late"].select)
-        # the open-PO alerts read open_purchase_orders' rows, with no pilot guard of their own
+        self.assertNotIn("'pilot'", late)   # a pilot order is counted: no default exclusion
         from operating.governed_truth import governed_where
-        for rule in ("po_due", "po_undated"):
-            self.assertIn(governed_where("open_purchase_orders", "r"), alerts.RULES[rule].select, rule)
-            self.assertNotIn("NOT " + bc_pilot_po_sql("r"), alerts.RULES[rule].select, rule)
-        for name in ("late_po_count", "late_po_list", "late_po_suppliers",
-                     "alerts_late_po_count", "alerts_late_po_list", "alerts_late_po_suppliers"):
+        for name in ("late_po_count", "late_po_list", "late_po_suppliers"):
             # (the page reads name the view ``p``: the same where, read for that alias)
             self.assertIn(where_sql("late_purchase_orders", alias="p"), pr.QUERIES[name].sql, name)
         # the supplier page's open orders and totals are open_purchase_orders' rows: the
-        # measure leaves pilot out, the page counts the ones left out beside (``pilot``) from
-        # the measure's own bucket, never by a guard of the page's own
+        # measure counts pilot orders, the page says how many of them (``pilot``) from the
+        # measure's own flagged bucket, never by a guard of the page's own
         for name in ("supplier_open_pos", "supplier_open_totals"):
             self.assertIn(where_sql("open_purchase_orders"), pr.QUERIES[name].sql, name)
             self.assertNotIn("NOT " + bc_pilot_po_sql(), pr.QUERIES[name].sql, name)
         self.assertIn(bc_pilot_po_sql() + " AS pilot", pr.QUERIES["supplier_open_pos"].sql)
-        left_out = dict((p["id"], w) for p, w in left_out_sql("open_purchase_orders"))["bc_pilot"]
-        self.assertIn(f"FILTER (WHERE {left_out}) AS pilot", pr.QUERIES["supplier_open_totals"].sql)
+        self.assertNotIn("bc_pilot", [p["id"] for p, _w in left_out_sql("open_purchase_orders")])
+        flagged = dict((p["id"], w) for p, w in flagged_sql("open_purchase_orders"))["bc_pilot"]
+        self.assertIn(f"FILTER (WHERE {flagged}) AS pilot", pr.QUERIES["supplier_open_totals"].sql)
         self.assertNotIn("NOT " + bc_pilot_po_sql("p"), pr.QUERIES["supplier_same_name"].sql)
         self.assertIn(governed_where("open_purchase_orders", "p"), pr.QUERIES["supplier_same_name"].sql)
         self.assertIn(governed_where("open_purchase_orders", "p"), pr.QUERIES["po_dating"].sql)
         self.assertIn(where_sql("purchases_ordered"), pr.QUERIES["supplier_buys_years"].sql)
-
-    def test_the_lead_time_tile_reads_every_linked_receipt(self):
-        """The tile read Receipt.receives links, which FileMaker receipts' POs never matched
-        (its note: "FileMaker receipts carry no PO link yet"): it reads the receipts view's
-        po_handle, pilot POs and receipts left out."""
-        tiles = json.loads((ROOT / "operator_api/insights_builtin.json").read_text())["insights"]
-        from operating import measures as ms
-        lead = next(t for t in tiles if t["id"] == "supplier_lead_time")
-        self.assertIn("FROM receipts r JOIN purchase_orders p ON p.handle = r.po_handle",
-                      lead["sql"])
-        self.assertIn("NOT {pilot:p}", lead["sql"])
-        self.assertIn("NOT " + bc_pilot_po_sql("p"), ms.fill(lead["sql"]))
-        # one definition on both sides of the join: the receipt's class, never its raw flag
-        self.assertIn("NOT {pilot:r}", lead["sql"])
-        self.assertIn("NOT " + bc_pilot_sql("r"), ms.fill(lead["sql"]))
-        self.assertNotIn("r.pilot", lead["sql"])
-        self.assertNotIn("record_links", lead["sql"])
-        self.assertNotIn("no PO link", lead["about"])
-
-
-class CostSanity(unittest.TestCase):
-    def test_the_price_alerts_leave_out_the_lines_the_margin_measures_do(self):
-        measures = json.loads((ROOT / "operating/measures.json").read_text())
-        wrong = next(m for m in measures["measures"] if m["id"] == "cost_looks_wrong")
-        times = int(re.search(r"margin < -(\d+) \* revenue", wrong["where"]).group(1))
-        self.assertEqual(times, alerts.COST_WRONG_TIMES - 1)
-        self.assertIn(f"l.margin < -{times} * l.revenue", alerts.COST_LOOKS_WRONG_SQL)
-        # the rule's floor takes only lines passing it; the money read uses the same one
-        self.assertIn("AND NOT " + alerts.COST_LOOKS_WRONG_SQL + " THEN l.revenue - l.margin",
-                      alerts._LINES)
-        self.assertIn(alerts.COST_LOOKS_WRONG_SQL, pr.QUERIES["alerts_impact_top"].sql)
-
-    def test_the_price_drop_does_not_judge_an_item_booked_at_no_cost(self):
-        sql = " ".join(alerts.RULES["customer_price_drop"].select.split())
-        self.assertIn("HAVING count(*) FILTER (WHERE floor > 0) * 2 >= count(*)", sql)
-
-    def test_the_tiles_state_the_rules_thresholds(self):
-        tiles = {t["id"]: t["sql"] for t in json.loads(
-            (ROOT / "operator_api/insights_builtin.json").read_text())["insights"]}
-        self.assertIn(f"paid < cost * {alerts.COST_TOLERANCE}", tiles["customers_below_cost"])
-        self.assertIn(f"- {alerts.OWN_DROP})", tiles["customers_price_dropped"])
-        self.assertIn(f"margin < -{alerts.COST_WRONG_TIMES - 1} * revenue", tiles["customers_below_cost"])
-        for sql in (tiles["customers_below_cost"], tiles["customers_price_dropped"]):
-            self.assertIn(f"{alerts.PRICE_DAYS}", sql)
-
 
 if __name__ == "__main__":
     unittest.main()

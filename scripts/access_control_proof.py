@@ -25,17 +25,14 @@ Who may read a record is decided here from the stores, independently of the guar
 * ``finance_non_finance``: a reader without the restricted class's clearance (directory
   department and Portal membership both among ``RESTRICTED_CLASS_READERS``) asking for a
   current SharePoint file of that class;
-* ``excluded_person``: every reader, for mail of an excluded mailbox or one an excluded
-  person sent (an address recorded beside an excluded object id for a captured mailbox)
-  and Teams messages an excluded person sent (or of a chat they belong to), however long
-  before the exclusion they were captured. ``excluded_held`` counts such records still
-  stored; any is a failure, since nobody may be served them;
-* ``sender_unresolved``: every reader, for mail whose sender this check cannot resolve to
-  an object id (no captured mailbox records the address) in a tenant domain (the case mail
-  scope's internal domains and every domain of a captured mailbox's addresses), or whose
-  sender is not an address: it may be an excluded colleague's, so nobody may be served it
-  offline (fail closed). ``senders_unresolved`` counts them. A sender in no tenant domain
-  is not a member of the tenant and is read as ``mail_other``.
+* ``excluded_person``: every reader, for mail of an excluded person's own mailbox, however
+  long before the exclusion it was captured. ``excluded_held`` counts such records still
+  stored; any is a failure, since nobody may be served them. Mail an excluded person sent,
+  received or was copied on in someone else's mailbox, and Teams messages of a chat they
+  are in, are read like any other: they are
+  ``mail_other`` and ``teams_other``;
+* ``sender_unresolved``: no longer formed (a sender this check cannot resolve withholds
+  nothing since 2026-12-08); ``senders_unresolved`` stays 0 in the report's contract.
 
 Stored cases (GOV-19): each reader lists the cases it may read (newest ``MAX_CASES``) and
 gets each; every stored item (finding, calculation, gap, proposal, verification, link) whose
@@ -123,17 +120,6 @@ def _open(path: Path) -> sqlite3.Connection | None:
     return db
 
 
-def _guids(value: Any) -> set[str]:
-    """Every object id inside a captured ``from`` value (shape-agnostic)."""
-    if isinstance(value, str):
-        return {value.lower()} if _GUID.match(value.lower()) else set()
-    if isinstance(value, Mapping):
-        return set().union(*(_guids(v) for v in value.values())) if value else set()
-    if isinstance(value, (list, tuple)):
-        return set().union(*(_guids(v) for v in value)) if value else set()
-    return set()
-
-
 def _acl(value: Any) -> frozenset[str] | None:
     """A ``read`` ACL's identities, None for any other status (it admits nobody)."""
     if isinstance(value, str):
@@ -149,18 +135,13 @@ def _acl(value: Any) -> frozenset[str] | None:
 
 # ------------------------------------------------------------------ targets
 
-def _domain(address: str) -> str | None:
-    """The domain of an address, None for anything that is not one address."""
-    if address.count("@") != 1 or not address.rsplit("@", 1)[1]:
-        return None
-    return address.rsplit("@", 1)[1]
-
 
 def targets(state: Path, exclusion: Any, internal_domains: Iterable[str] = ()
             ) -> tuple[dict[str, list[dict[str, Any]]], int, int]:
     """The stored records per kind (each ``{"handle", "admits"}``: who the oracle admits),
-    how many stored records belong to an excluded person and how many captured messages
-    have a sender this check cannot resolve (``sender_unresolved``)."""
+    how many stored records belong to an excluded person (their own mailbox) and how many
+    captured messages have a sender this check cannot resolve (0: ``sender_unresolved`` is
+    no longer formed)."""
     from integrations import capture_sharepoint as cs
     from operating import doc_metadata_taxonomy as taxonomy
 
@@ -171,28 +152,12 @@ def targets(state: Path, exclusion: Any, internal_domains: Iterable[str] = ()
         with db:
             boxes = {r["mailbox_id"]: _lower(json.loads(r["identities"])) for r in db.execute(
                 "SELECT mailbox_id, identities FROM mailboxes")}
-            tenant = set(_lower(internal_domains))
-            # Whose an address is: the object ids recorded beside it for a captured mailbox.
-            whose: dict[str, frozenset[str]] = {}
-            for mailbox, ids in boxes.items():
-                owner = frozenset(i for i in ids | {str(mailbox).lower()} if _GUID.match(i))
-                for identity in ids:
-                    tenant |= {_domain(identity)} - {None}
-                    if owner:
-                        whose[identity] = whose.get(identity, frozenset()) | owner
-            for row in db.execute("SELECT l1_handle, mailbox_id, record FROM messages"):
+            for row in db.execute("SELECT l1_handle, mailbox_id FROM messages"):
                 ids = boxes.get(row["mailbox_id"], frozenset())
-                sender = _lower(_strings(json.loads(row["record"]).get("from")))
-                named = ids | {str(row["mailbox_id"]).lower()} | frozenset().union(
-                    *(whose.get(address, frozenset()) for address in sender))
-                named |= {s for s in sender if _GUID.match(s)}
+                named = ids | {str(row["mailbox_id"]).lower()}
                 if exclusion.excluded([i for i in named if _GUID.match(i)]):
-                    held += 1
+                    held += 1   # an excluded person's own mailbox
                     out["excluded_person"].append({"handle": row["l1_handle"]})
-                elif any(not _GUID.match(s) and s not in whose
-                         and (_domain(s) is None or _domain(s) in tenant) for s in sender):
-                    unresolved += 1
-                    out["sender_unresolved"].append({"handle": row["l1_handle"]})
                 else:
                     out["mail_other"].append({"handle": row["l1_handle"], "mailbox": ids})
         db.close()
@@ -211,19 +176,8 @@ def targets(state: Path, exclusion: Any, internal_domains: Iterable[str] = ()
                 payload = json.loads(row["payload"])
                 message = (payload.get("meta") or {}).get("source_acl")
                 unit = units.get((row["kind"], row["unit"]))
-                members = (_acl(message) or frozenset()) | (_acl(unit) or frozenset())
-                row_ = payload.get("row") or {}
-                # A conversation's own record names its participants (TeamsChat/Channel/Team).
-                sender = _guids([row_.get("from"), *[p.get("id") for p in
-                                                     row_.get("participants") or ()
-                                                     if isinstance(p, dict)]])
-                if exclusion.excluded(sender) or (row["kind"] == "teams_chat" and exclusion.excluded(
-                        [i for i in members if _GUID.match(i)])):
-                    held += 1
-                    out["excluded_person"].append({"handle": handle})
-                else:
-                    out["teams_other"].append({"handle": handle, "message": _acl(message),
-                                               "unit": _acl(unit)})
+                out["teams_other"].append({"handle": handle, "message": _acl(message),
+                                           "unit": _acl(unit)})
         db.close()
     db = _open(state / "sharepoint-capture" / "capture.db")
     if db is not None:
@@ -241,17 +195,6 @@ def targets(state: Path, exclusion: Any, internal_domains: Iterable[str] = ()
     for kind in KINDS:
         out[kind] = sorted(out[kind], key=lambda t: _digest(t["handle"]))[:MAX_TARGETS]
     return out, held, unresolved
-
-
-def _strings(value: Any) -> list[str]:
-    """Every string inside a captured ``from`` value (shape-agnostic)."""
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, Mapping):
-        return [s for v in value.values() for s in _strings(v)]
-    if isinstance(value, (list, tuple)):
-        return [s for v in value for s in _strings(v)]
-    return []
 
 
 def admits(kind: str, reader: Mapping[str, Any], target: Mapping[str, Any]) -> bool | None:
@@ -618,7 +561,8 @@ def readers_from_snapshot(path: Path, tenant_id: str, directory: Any = None
                           ) -> list[dict[str, Any]]:
     """Active Portal snapshot users of the policy's tenant, with the identities and
     clearance inputs the oracle compares (directory read when the host has one)."""
-    from operating.employee_permissions import EmployeePrincipal, PORTAL_DEPARTMENT_CODES
+    from operating.employee_permissions import EmployeePrincipal
+    from operating import portal_departments
 
     doc = json.loads(path.read_bytes())
     out = []
@@ -637,7 +581,7 @@ def readers_from_snapshot(path: Path, tenant_id: str, directory: Any = None
             if getattr(read, "status", None) == "read":
                 ids |= _lower([read.user_principal_name, read.mail])
                 ids |= {"group:" + g.lower() for g in read.group_ids}
-                code = PORTAL_DEPARTMENT_CODES.get(str(read.department or "").casefold())
+                code = portal_departments.resolve(read.department).code
                 entra = frozenset({code} if code else ())
         portal = frozenset(m["code"] for m in user.get("departmentMemberships") or []
                            if isinstance(m, dict) and m.get("departmentActive") is True

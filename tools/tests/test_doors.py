@@ -423,6 +423,33 @@ class PostgresDoorsTest(HostTree):
         self.assertEqual(self.settings(names), before)
         self.assertFalse((self.pg.data / "conf.d" / doors.PG_PRIVACY_CONF.name).exists())
 
+    def test_pglog_an_alter_system_value_is_reset_and_undo_puts_it_back(self):
+        # postgresql.auto.conf is read after conf.d: on the box ALTER SYSTEM had set
+        # log_min_duration_statement = 2s, which would have kept statement text in the log
+        def reset():
+            self.pg.sql("ALTER SYSTEM RESET log_min_duration_statement")
+            self.pg.sql("SELECT pg_reload_conf()")
+        self.addCleanup(reset)
+        self.pg.sql("ALTER SYSTEM SET log_min_duration_statement = '2s'")
+        self.pg.sql("SELECT pg_reload_conf()")
+        self.link_cluster()
+        host = self.pg_host()
+        code, out = run_cli(["pglog", "apply", "--yes", "--conf-d", "/pg/conf.d"], host)
+        self.assertEqual(code, 0, out)
+        time.sleep(0.5)
+        code, out = run_cli(["pglog", "verify", "--conf-d", "/pg/conf.d"], host)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.settings(["log_min_duration_statement"]),
+                         {"log_min_duration_statement": "-1"})
+        code, out = run_cli(["pglog", "undo", "--yes", "--conf-d", "/pg/conf.d"], host)
+        self.assertEqual(code, 0, out)
+        time.sleep(0.5)
+        self.assertEqual(self.pg.sql("SELECT setting FROM pg_file_settings WHERE name = "
+                                     "'log_min_duration_statement' AND sourcefile LIKE "
+                                     "'%postgresql.auto.conf'"), "2s")
+        self.assertEqual(self.settings(["log_min_duration_statement"]),
+                         {"log_min_duration_statement": "2000"})
+
     def test_pglog_a_file_the_server_cannot_read_stops_before_the_reload(self):
         bad = self.tmp / "zzz-plx-log-privacy.conf"
         bad.write_text("log_min_duration_statement = -1\nlog_min_error_statement = sometimes\n")
@@ -621,7 +648,11 @@ class AwsTemplateTest(unittest.TestCase):
         from operating.crypto.classes import DataClass
         params = {"NetworkGuard": "vpce", "OperatorDoorOpen": "true", "BackupOpenedBy": "restore-role"}
         keys = self.keys(params)
-        self.assertEqual(sorted(keys), sorted(f"{c.value.capitalize()}Key" for c in DataClass))
+        # every class has its key here except Restricted (K2), whose policy is v3's (named)
+        self.assertEqual(sorted(keys), sorted(f"{c.value.capitalize()}Key" for c in DataClass
+                                              if c is not DataClass.RESTRICTED))
+        self.assertEqual([c for c in DataClass if c not in self.gen.TEMPLATE_CLASSES],
+                         [DataClass.RESTRICTED])
         for name, statements in keys.items():
             admin = [s for s in statements if s["Sid"] == "KeyAdministrationNeverUse"][0]
             self.assertFalse(any(a in ("kms:Decrypt", "kms:Encrypt", "kms:*") or a.startswith(

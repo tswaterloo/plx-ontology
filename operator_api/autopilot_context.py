@@ -374,15 +374,46 @@ def factory(environ: Optional[Mapping[str, str]] = None) -> Optional[Callable[[]
     def make() -> Any:
         from .templates import TemplateStore
         memory = mem.Memory.for_dsn(dsn, sync=True)
-        memory.names.refresh()      # one read now: a cycle never waits on it later
         return DraftContext(memory, TemplateStore(memory.pool.connection, memory))
     return make
 
 
 def register(environ: Optional[Mapping[str, str]] = None) -> None:
-    from operating import autopilot, autopilot_drafter
+    from operating import autopilot, autopilot_drafter, autopilot_propose
     autopilot.DRAFT_CONTEXT_FACTORY = factory(environ)
     autopilot_drafter.LOOKUP_FACTORY = lookup_factory(environ)
+    autopilot_propose.NOTES_FACTORY = propose_notes
+
+
+def propose_notes(state_dir: Any) -> Callable[[str], tuple[Optional[list[str]], str]]:
+    """The people map's live notes about a person for the Autopilot model pass
+    (``operating.autopilot_propose``): the notebook beside the API's state, faded, retired,
+    outranked or disputed notes left out, the person's own corrections first. A notebook
+    that cannot be opened: (None, why) for everyone, said to the model."""
+    from . import notebook as nb
+    store: Any = None
+    said = "no state directory"
+    if state_dir is not None:
+        try:
+            store = nb.NotebookStore(Path(state_dir) / "notebook")
+            said = ""
+        except Exception as exc:  # noqa: BLE001 - said per person, counted in the pass
+            said = f"the notebook is unavailable ({type(exc).__name__})"
+
+    def notes(owner: str) -> tuple[Optional[list[str]], str]:
+        about = getattr(store, "about", None)
+        if store is None or not callable(about):
+            return None, said or "the notebook keeps no notes about people"
+        if owner.startswith("pool:"):
+            return [], ""
+        out = []
+        for n in about(owner):
+            if n.get("faded_at") or n.get("retired_at") or n.get("outranked_by") \
+                    or n.get("status") == "disputed":
+                continue
+            out.append((n.get("source") != "person", str(n.get("text") or "")))
+        return [t for _, t in sorted(out, key=lambda x: x[0]) if t], ""
+    return notes
 
 
 # ----------------------------------------------------------------------------- lookups
@@ -631,11 +662,6 @@ class _SessionDocBackend:
     def _pw_mail_attachment(self, reader: Any, citation: str) -> Any:
         from .prepared_area import DocumentEditMixin
         return DocumentEditMixin._pw_mail_attachment(self, reader, citation)  # type: ignore[arg-type]
-
-    @staticmethod
-    def _pw_withheld(text: str, guard: Any) -> Optional[str]:
-        from .prepared_area import DocumentEditMixin
-        return DocumentEditMixin._pw_withheld(text, guard)
 
     def _instruct_guard(self) -> Any:
         try:

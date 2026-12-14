@@ -163,6 +163,7 @@ from operating.crypto.comms import body_col as _body
 from ontology.types import Actor
 from operating import ontology_tools as ot
 from operating import ontology_tools_identity
+from operating.call_phases import document_phase
 from operating import ontology_tools_policy
 from operating import ontology_tools_results
 from operating import ontology_tools_traverse as tt
@@ -181,17 +182,6 @@ TOOL_NAMES = ("plx.identity", "plx.documents", "plx.read")
 
 
 
-class MailWithheld(LookupError):
-    """A message (or an attachment of one) the mail capture holds that the people exclusion
-    withholds from every reader now (an excluded or uncleared participant): refused, never
-    read live in its place, and said so with a gap that names nobody."""
-
-
-PARTICIPANTS_GAP = ("a person on this message is excluded or not cleared by the people "
-                    "exclusion, so the message and its attachments are withheld from every "
-                    "reader")
-# A captured message's recipient fields (``graph_read``: Bcc on the sender's copy only).
-MAIL_RECIPIENT_FIELDS = ("to", "cc", "bcc")
 # plx.read arguments only the case host serves (operating/case_tools_host.PagedRead).
 PAGING_ARGUMENTS = ("text_offset", "column_offset", "line", "find")
 TIER_ORDER = tt.TIER_ORDER
@@ -684,11 +674,7 @@ class RuntimeCitations(CitationReader):
                     "inaccessible", refusal, "graph_mail",
                     "the people exclusion cannot decide on this host, so no captured "
                     "message is served")])
-        try:
-            captured = self._read_mail_capture(handle, gated, audience, content=content)
-        except MailWithheld:
-            return self._out("withheld", "participants_not_cleared", gaps=[_gap(
-                "inaccessible", "participants_not_cleared", "graph_mail", PARTICIPANTS_GAP)])
+        captured = self._read_mail_capture(handle, gated, audience, content=content)
         if captured is not None:
             return captured
         from ontology.people_directory import parse_person_handle
@@ -803,38 +789,6 @@ class RuntimeCitations(CitationReader):
             memo[key] = directory
         return directory
 
-    def participants_withheld(self, store: Any, senders: Sequence[Any],
-                              recipients: Sequence[Any], memo: dict | None = None,
-                              mailbox: Any = None, gated: Any = None) -> bool:
-        """Whether a captured message is withheld from every reader now by the people
-        exclusion: unless its sender and every To/Cc/Bcc recipient is cleared
-        (``operating.excluded_people.participants_withheld``: the rule of the people graph
-        and vendor terms engines; an excluded person, a tenant address nothing can decide,
-        a malformed address or no sender at all withholds it; an external address does
-        not). The one check of the mail item gate (``mail_capture``) and the search gate
-        (``CaptureCaseHostTools._mail_search_gate``), so every tool, plan and engine that
-        reaches a message through a gate inherits it. ``memo``: one call's (else
-        ``capture_mail.call_memo``); each participant set is decided once per call."""
-        from integrations.capture_mail import call_memo
-        from .excluded_people import participants_withheld
-        if memo is None:
-            memo = call_memo()
-        if self._exclusion_refusal():
-            return True
-        if gated is not None and self._owner(gated):
-            return False   # the owner reads what the set holds for no one else
-        sent = tuple(strings(list(senders)))
-        named = tuple(strings(list(recipients)))
-        decided = ("participants_withheld", str(getattr(store, "path", id(store))),
-                   frozenset(sent), frozenset(named), mailbox)
-        if memo is not None and decided in memo:
-            return memo[decided]
-        result = participants_withheld(self.people_directory(store, memo), named,
-                                       sender=sent, sender_required=True, mailbox=mailbox)
-        if memo is not None:
-            memo[decided] = result
-        return result
-
     def _mailbox_identities(self, store: Any, is_object_id: Callable[[str], bool],
                             memo: dict | None) -> list[tuple[set[str], set[str]]]:
         """(identities, owner object ids) of every captured mailbox, read once per call
@@ -915,9 +869,8 @@ class RuntimeCitations(CitationReader):
         attachment's row carries its text (``content_text``; a cited page's only, and
         None when the attachment has no such page: ``MailCaptureStore.resolve``). A
         version of an excluded person's mailbox is None for every reader, whenever it was
-        captured (``people_excluded``); one whose sender or any recipient is not cleared
-        (``participants_withheld``) raises ``MailWithheld`` for every reader, so no caller
-        reads it live in its place.
+        captured (``people_excluded``); who sent, received or was copied on a message
+        decides nothing.
         ``page_exists``: a cited page is told present by its reading's kept page count,
         its text not decoded (``MailCaptureStore.resolve``)."""
         if self.mail_capture_dir is None:
@@ -954,11 +907,6 @@ class RuntimeCitations(CitationReader):
             # The mailbox identities recorded at capture, as the reader may see them.
             if self._visible_mailbox(store, mailbox, gated, audience) is None:
                 return None
-            if self.participants_withheld(store, [record.get("from"), record.get("sender")],
-                                          [record.get(k) for k in MAIL_RECIPIENT_FIELDS],
-                                          mailbox=mailbox, gated=gated):
-                # held, and withheld: never None, which would send the read live
-                raise MailWithheld("participants_not_cleared")
             current = None
             if resolved.get("superseded_at") and resolved["relation"] == "graph-mail.message":
                 latest = store.current_version(mailbox, message_id)
@@ -1829,8 +1777,9 @@ class EvidenceTools:
             )
             mode = cursor_mode or "index"
         else:
-            state = self._with_gate(actor, lambda gate: self._documents_in(
-                arguments, actor, gate, sources, since, until, pinned, tenant))
+            with document_phase("store"):
+                state = self._with_gate(actor, lambda gate: self._documents_in(
+                    arguments, actor, gate, sources, since, until, pinned, tenant))
             documents, gaps, scope_info = state
             mode = search_state["mode"]
             # A page continues only the ranking it was cut from: a change of search mode or
@@ -1841,8 +1790,9 @@ class EvidenceTools:
             if fallback is not None:
                 gaps.insert(0, fallback)
             if "original" in sources:
-                originals, original_gaps = self._original_documents(
-                    arguments, actor, scope_info, since, until)
+                with document_phase("originals"):
+                    originals, original_gaps = self._original_documents(
+                        arguments, actor, scope_info, since, until)
                 seen = {d["citation"] for d in documents}
                 documents.extend(d for d in originals if d["citation"] not in seen)
                 gaps.extend(original_gaps)
@@ -1850,7 +1800,8 @@ class EvidenceTools:
                     # an originals scan stopped at its cap: the list is cut on its last page
                     # too, as a stored-document scan cut is (``completeness`` below)
                     scope_info["scan_cut"] = True
-            documents = self._search_marked(documents, actor)
+            with document_phase("markings"):
+                documents = self._search_marked(documents, actor)
             if scope_info["bare"] is not None and scope_info["bare"]["readings"]:
                 gaps.insert(0, _reading_gap(arguments["query"], scope_info["bare"]["readings"],
                                              sources))
@@ -1879,9 +1830,10 @@ class EvidenceTools:
         if stored and not ontology_tools_policy.page_mentions_skipped():
             # Bounded: mention spans (some re-read through the citation reader) are
             # resolved for the returned page only, at the same time as the listing.
-            gaps.extend(self._with_gate(actor, lambda gate: self._page_mentions(
-                arguments, actor, gate, stored,
-                (scope_info["at"], scope_info["explicit_at"]))))
+            with document_phase("mentions"):
+                gaps.extend(self._with_gate(actor, lambda gate: self._page_mentions(
+                    arguments, actor, gate, stored,
+                    (scope_info["at"], scope_info["explicit_at"]))))
         for doc in page:
             for key in ("_order", "_rank", "_object", "_signals", "_prior", "_words",
                         "_ranked_only"):
@@ -2039,9 +1991,10 @@ class EvidenceTools:
         worded: dict[str, float] = {}
         ranked_only: set[str] = set()
         if arguments.get("query"):
-            by_query, query_keys, bare, cut, relaxed = self._query_documents(
-                scope, arguments["query"], store_families, snippets, ranks, named, worded,
-                ranked_only)
+            with document_phase("query"):
+                by_query, query_keys, bare, cut, relaxed = self._query_documents(
+                    scope, arguments["query"], store_families, snippets, ranks, named, worded,
+                    ranked_only)
             scan_cut |= cut
             if relaxed:
                 gaps.append(_gap(
@@ -2069,10 +2022,11 @@ class EvidenceTools:
             candidate = (by_participant if candidate is None
                          else candidate & by_participant)
         ids = sorted(candidate or ())
-        visible = self.traverse._visible_ids(scope, ids)
-        versions = self.traverse._versions_at(scope, sorted(visible))
-        displays = self.traverse._displays(scope, sorted(versions))
-        dates = self._document_dates(scope, sorted(versions))
+        with document_phase("hydrate"):
+            visible = self.traverse._visible_ids(scope, ids)
+            versions = self.traverse._versions_at(scope, sorted(visible))
+            displays = self.traverse._displays(scope, sorted(versions))
+            dates = self._document_dates(scope, sorted(versions))
         documents: list[dict[str, Any]] = []
         undated = 0
         for oid in sorted(versions):
@@ -2723,12 +2677,15 @@ class EvidenceTools:
                     if hits:
                         out |= hits
                         relaxed.append(word)
-        if pairs and not out:
-            # An identifier no visible record holds (a PO not projected yet, a number a
-            # chat names): the documents whose text holds it as written, word by word
+        if pairs:
+            # The documents whose text holds the identifier as written, word by word
             # ("PO#5040" holds PO and 5040), so a document naming it is never missed for
-            # want of a record to link it to. Bounded so hyphenated/multi-token codes
-            # never trigger unbounded multi-minute scans.
+            # want of a record to link it to: an identifier no visible record holds (a PO
+            # not projected yet, a number a chat names), and one a record does hold whose
+            # number a document carries only in its text (a forwarded mail attached to the
+            # message the identifier found, a zip member: 12-11, these were never listed
+            # once the identifier matched anything). Bounded so hyphenated/multi-token
+            # codes never trigger unbounded multi-minute scans.
             literal = self._literal_words(query)
             if literal:
                 lit_deadline = time.monotonic() + TEXT_SCAN_SECONDS
@@ -3385,7 +3342,8 @@ class EvidenceTools:
                                ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         # every readable operator original; their
         # texts are read below until ORIGINAL_SCAN_SECONDS, a gap when that ends the scan
-        listed = self.reader.originals(actor, None)
+        with document_phase("original_list"):
+            listed = self.reader.originals(actor, None)
         query = arguments.get("query")
         root = arguments.get("object_id")
         capped: list[dict[str, Any]] = []
@@ -3398,7 +3356,8 @@ class EvidenceTools:
         # holding the query's words in their name or stored extracted text first.
         # bounded only by the store's per-item source-gate bound (MAX_LISTING_CHECKS: each
         # a permission decision), never by a count of its own
-        captured = self.reader.captured_originals(actor, words, MAX_LISTING_CHECKS)
+        with document_phase("captured_list"):
+            captured = self.reader.captured_originals(actor, words, MAX_LISTING_CHECKS)
         if captured.get("cut"):
             gaps.append(_gap("unknown", "scan_cap", "source:original",
                              "only the first captured case originals (file names matching "

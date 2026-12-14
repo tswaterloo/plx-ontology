@@ -41,10 +41,10 @@ class TestScheduleOverviewContractAndMock(unittest.TestCase):
 
         self.assertEqual(body["as_of"], "2026-12-02")
         self.assertEqual(body["mc_goals_url"], "https://mc.plxcustomer.io/goals")
-        # Pilot PO-88499 must NEVER appear in blockers
+        # a BC pilot PO (PO-88499) is read like any other: its class is a column, no exclusion
         blocker_ids = {b["blocker_id"] for b in body["blockers"]}
         self.assertIn("po:PO-88412", blocker_ids)
-        self.assertNotIn("po:PO-88499", blocker_ids)
+        self.assertIn("po:PO-88499", blocker_ids)
         # Vince's currency order fields & missing required_date count
         ob = body["open_backlog"]
         self.assertEqual(ob["usd_amount"], "48500.00")

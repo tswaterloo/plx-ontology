@@ -42,7 +42,6 @@ class Blocks(unittest.TestCase):
                block("clarify", {**ASK, "options": ["a", "a"]}),
                block("clarify", {**ASK, "options": ["a", 3]}),
                block("clarify", {**ASK, "extra": 1}),
-               block("clarify", {**ASK, "question": "x" * (ab.MAX_QUESTION + 1)}),
                block("clarify", ["a"]), block("gap", {"would_live": "x"}),
                block("gap", {**GAP, "missing": ""}), block("gap", {**GAP, "why": "x"}),
                block("gap", {**GAP, "would_live": 5})]
@@ -50,10 +49,17 @@ class Blocks(unittest.TestCase):
             with self.subTest(raw=raw):
                 shown, asked, gaps = ab.take("Answer.\n" + raw)
                 self.assertEqual((shown, asked, gaps), ("Answer.", None, []))
+        # over the abuse guard: nothing is taken from it, and it is said, never dropped
+        # silently (6fcf981521)
+        with self.assertLogs(level="WARNING"):
+            over = ab.take("Answer.\n" + block(
+                "clarify", {**ASK, "question": "x" * (ab.MAX_QUESTION + 1)}))
+        self.assertEqual(over, ("Answer.", None,
+                                [{"what": ab.TOO_LONG_NOTE, "where_it_would_live": ""}]))
         many = "".join(block("gap", {"missing": f"m{i}"}) for i in range(10))
         self.assertEqual(len(ab.take(many)[2]), 10)   # every distinct gap (owner 12-08)
-        self.assertEqual(ab.take(many)[2][0]["where_it_would_live"],
-                         "a source the Workbench does not read")
+        # no would_live given: none is invented (3d7396ee12), the model's words only
+        self.assertEqual(ab.take(many)[2][0]["where_it_would_live"], "")
 
     def test_every_session_is_told_the_two_blocks(self):
         self.assertIn(ab.PROMPT_LINE, sa.system_prompt())
@@ -65,14 +71,18 @@ def run(text: str, **kw) -> sa.SimpleRun:
 
 
 class Answers(unittest.TestCase):
-    def test_a_question_back_answers_nothing_yet_and_a_gap_is_not_on_record(self):
+    def test_a_question_back_answers_nothing_yet_and_a_gap_labels_nothing(self):
         asked = sa.answer_payload(run("Two accounts match.", clarify=ASK), "q", "c", 1, "a" * 24)
         self.assertEqual(asked.outcome, "abstained")
         self.assertEqual((asked.clarify.question, [o.label for o in asked.clarify.options]),
                          (ASK["question"], ASK["options"]))
         gap = {"what": "freight cost", "where_it_would_live": "carrier invoices"}
+        # live 12-08 (work log seq 1372): an answer that answered ("IPA costs about 4.118
+        # CAD/kg") and named one missing piece was stamped "Not on record". No classifier
+        # (owner 12-08): the gap is listed under the answer in the model's words, and the
+        # answer is the answer
         declined = sa.answer_payload(run("Not kept.", gaps=[gap]), "q", "c", 1, "b" * 24)
-        self.assertEqual(declined.outcome, "not_found")
+        self.assertEqual(declined.outcome, "answered")
         self.assertEqual([n.model_dump() for n in declined.not_found], [gap])
         plain = sa.answer_payload(run("It was 5."), "q", "c", 1, "c" * 24)
         self.assertEqual((plain.outcome, plain.clarify, plain.not_found), ("answered", None, []))
@@ -170,3 +180,40 @@ class ItemsBlock(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+EMAIL = {"to": ["Dana Reyes <dana@supplier.example>"], "cc": ["ross@plx.example"],
+         "subject": "PO 4500 ship date", "body": "Hi Dana,\n\nCould you confirm the date?"}
+
+
+class DraftedEmail(unittest.TestCase):
+    """The email an answer drafts is the model's own structured block (owner 12-09): the
+    answer carries it whole, once, in its email_drafts; the text does not print it again."""
+
+    def test_the_email_is_carried_whole_and_never_printed_in_the_text(self):
+        text = "Here is a chaser.\n" + block("email", EMAIL) + "Send it today."
+        shown, got = ab.take_emails(text)
+        self.assertEqual(got, [{"to": ["dana@supplier.example"], "cc": ["ross@plx.example"],
+                                "subject": "PO 4500 ship date",
+                                "body": "Hi Dana,\n\nCould you confirm the date?"}])
+        self.assertEqual(shown, "Here is a chaser.\n\nSend it today.")
+        answer = sa.answer_payload(run(text, emails=got), "q", "c", 1, "a" * 24)
+        self.assertEqual(answer.email_drafts[0].to, ["dana@supplier.example"])
+        self.assertEqual(answer.email_drafts[0].cc, ["ross@plx.example"])
+
+    def test_a_block_not_read_whole_stays_as_written(self):
+        for bad in ({**EMAIL, "to": ["Dana Reyes"]}, {**EMAIL, "cc": "ross@plx.example"},
+                    {**EMAIL, "bcc": []}, {**EMAIL, "body": " "}, {**EMAIL, "subject": 5},
+                    "not json", [EMAIL]):
+            text = "Draft:\n" + block("email", bad)
+            shown, got = ab.take_emails(text)
+            self.assertEqual(got, [], bad)
+            self.assertEqual(shown, text.strip(), bad)
+        # no address on record is allowed and said
+        shown, got = ab.take_emails(block("email", {**EMAIL, "to": [], "cc": []}))
+        self.assertEqual((got[0]["to"], shown), ([], ""))
+
+    def test_the_run_prints_its_email_once_through_compose(self):
+        made = sa.compose("Chaser:\n" + block("email", EMAIL), [], [])
+        self.assertEqual(len(made.emails), 1)
+        self.assertNotIn("```email", made.text)

@@ -21,7 +21,7 @@ User=@PLX_USER@
 Group=@PLX_GROUP@
 WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/ingest.env
-EnvironmentFile=@PLX_HOME@/.config/plx/plx.env
+EnvironmentFile=@PLX_SECRETS@/plx.env
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 # SEC-S-05: only the Azure app (token + /subscriptions) is used; the other business
 # credentials of the shared env file are dropped

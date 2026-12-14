@@ -29,14 +29,14 @@ import re
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from operating import record_lists as _record_lists
+from operating.pg import copies_sql as _copies
 from operating.measures import (bc_pilot_sql, exclusions_sql, flagged_sql, left_out_sql,
-                                on_alias, pilot_or_test_sql, where_sql)
+                                on_alias, test_record_sql, where_sql)
 from operating.pg import stock_reads as _stock_reads
 from operating.po_pilot import bc_pilot_po_sql, bc_pilot_record_sql
-from operating.pg.order_state import legacy_late_sql
 
 TOOL_NAME = "plx.page"
 FILES_STATE = "plx.reader_files_state"   # "" | gate_error | index_error: the files kind failed, said
@@ -77,6 +77,12 @@ class Query:
 
     def text(self) -> str:
         return (_DAY + self.sql) if self.with_day else self.sql
+
+    def view(self) -> str | None:
+        """The view the statement reads first (its FROM): whose sealed columns a selected
+        column of that name is (``operating.crypto_service.reads.open_page_reads``)."""
+        m = re.search(r"\bFROM\s+([a-z_][a-z0-9_]*)\b", self.sql, re.I)
+        return m.group(1).lower() if m else None
 
     @property
     def raw(self) -> bool:
@@ -125,109 +131,10 @@ def _years_sql(day: str, amount: str, unpriced: str = "false") -> str:
 _NAME_KEY = ("regexp_replace(lower(regexp_replace(regexp_replace({col}, '\\(.*$', ''), "
              "'\\s*-\\s*eft\\y.*$', '', 'i')), '[^a-z0-9]+', '', 'g')")
 
-# an alert rule read only while its last finished run is recent (``alerts.STALE_MINUTES``)
-def _fresh() -> str:
-    from operating.pg.alerts import STALE_MINUTES
-    return (f"rule IN (SELECT r.rule FROM alert_runs r WHERE r.ok_at > now() - "
-            f"interval '{int(STALE_MINUTES)} minutes')")
-
-
-_FRESH = _fresh()
-
-
-def _impact_top() -> "Query":
-    """The open alerts of the rules that state a money impact (``Rule.impact``), the biggest
-    first: per alert the sums over its own invoice lines (the topic is
-    ``item|unit|currency`` of one customer) in the last window and the one before, the
-    rule's own impact expression over them. A rule's window and cost-sanity rule are the
-    rule's own (``alerts.PRICE_DAYS``, ``alerts.COST_LOOKS_WRONG_SQL``)."""
-    from operating.pg.alerts import COST_LOOKS_WRONG_SQL, PRICE_DAYS, RULES
-    cases = " ".join(f"WHEN '{name}' THEN {rule.impact}" for name, rule in RULES.items()
-                     if rule.impact)
-    days = int(PRICE_DAYS)
-    return Query(
-        "WITH a AS MATERIALIZED (SELECT rule, kind, record_table, handle, topic, why, since, first_seen "
-        "FROM alerts WHERE state = 'open' AND rule = ANY(string_to_array(%(rules)s, ',')) "
-        "AND " + _FRESH + "), "
-        "pairs AS MATERIALIZED (SELECT DISTINCT handle, topic, split_part(topic, '|', 1) AS item_code "
-        "FROM a), "
-        "recent_lines AS MATERIALIZED (SELECT l.customer_handle, l.item_code, l.quantity_unit, "
-        "l.revenue_currency, l.quantity, l.revenue, l.margin, l.margin_basis, "
-        f"l.invoice_date > current_date - {days} AS recent, {COST_LOOKS_WRONG_SQL} AS wrong "
-        "FROM sales_invoice_lines l "
-        "WHERE NOT " + pilot_or_test_sql("l") + " AND l.quantity > 0 AND l.revenue > 0 AND "
-        f"l.invoice_date > current_date - {2 * days} AND l.invoice_date <= current_date "
-        "AND l.customer_handle IN (SELECT handle FROM pairs) "
-        "AND l.item_code IN (SELECT item_code FROM pairs)), "
-        "l AS (SELECT p.handle, p.topic, r.quantity, r.revenue, r.margin, "
-        "r.margin_basis, r.revenue_currency AS cur, r.recent, r.wrong "
-        "FROM pairs p JOIN recent_lines r ON r.customer_handle = p.handle "
-        "AND r.item_code = p.item_code "
-        "AND r.item_code || '|' || r.quantity_unit || '|' || r.revenue_currency = p.topic), "
-        "s AS MATERIALIZED (SELECT handle, topic, max(cur) AS cur, "
-        "sum(-margin) FILTER (WHERE recent AND NOT wrong AND margin_basis IN "
-        "('same_currency', 'cost_converted_at_invoice_rate')) AS below, "
-        "sum(quantity) FILTER (WHERE recent) AS q, sum(revenue) FILTER (WHERE recent) AS rev, "
-        "sum(revenue) FILTER (WHERE NOT recent) / nullif(sum(quantity) FILTER "
-        "(WHERE NOT recent), 0) AS prior_price FROM l GROUP BY handle, topic), "
-        "t AS (SELECT a.*, s.cur, CASE WHEN s.handle IS NOT NULL THEN CASE a.rule "
-        + cases + " END END AS impact FROM a "
-        "LEFT JOIN s ON s.handle = a.handle AND s.topic = a.topic), "
-        "n AS (SELECT t.*, row_number() OVER (PARTITION BY rule ORDER BY impact DESC NULLS "
-        "LAST, since, handle, topic) AS place FROM t) "
-        "SELECT rule, kind, record_table, handle, topic, why, since, first_seen, "
-        "(SELECT r.label FROM records r WHERE r.handle = n.handle ORDER BY r.record_id "
-        "LIMIT 1) AS subject, cur, impact FROM n WHERE place <= %(limit)s "
-        "ORDER BY rule, place", ("rules", "limit"), MAX_ROWS)
-
-
-# Home's "Pricing to review" (owner 12-02: ranked by money at risk and recency, recent sales
-# only, per customer, each with what to do): every open alert of the price rules with the
-# customer's LAST sale of that item (its day, unit price and unit cost as booked) and the
-# rule's own money impact (``Rule.impact``, as ``alerts_impact_top``); only items the customer
-# bought within %(days)s days. Grouping and wording are the API's (``home_needs.pricing``).
-PRICING_RECENT_DAYS = 30
-
-
-def _pricing_review() -> "Query":
-    from operating.pg.alerts import COST_LOOKS_WRONG_SQL, PRICE_DAYS, RULES
-    cases = " ".join(f"WHEN '{name}' THEN {rule.impact}" for name, rule in RULES.items()
-                     if rule.impact)
-    days = int(PRICE_DAYS)
-    return Query(
-        "WITH a AS MATERIALIZED (SELECT rule, handle, topic FROM alerts WHERE state = 'open' "
-        "AND rule = ANY(string_to_array(%(rules)s, ',')) AND " + _FRESH + "), "
-        "pairs AS MATERIALIZED (SELECT DISTINCT handle, topic, split_part(topic, '|', 1) AS "
-        "item_code FROM a), "
-        "l AS MATERIALIZED (SELECT p.handle, p.topic, r.invoice_date, r.handle AS line, "
-        "r.item_name, r.quantity_unit AS unit, r.revenue_currency AS cur, r.quantity, r.revenue, "
-        "r.margin, r.margin_basis, r.invoice_date > current_date - " + str(days) + " AS recent, "
-        + COST_LOOKS_WRONG_SQL.replace("l.", "r.") + " AS wrong "
-        "FROM pairs p JOIN sales_invoice_lines r ON r.customer_handle = p.handle "
-        "AND r.item_code = p.item_code AND r.item_code || '|' || r.quantity_unit || '|' || "
-        "r.revenue_currency = p.topic WHERE NOT " + pilot_or_test_sql("r") + " AND r.quantity > 0 AND "
-        "r.revenue > 0 AND r.invoice_date > current_date - " + str(2 * days) + " AND "
-        "r.invoice_date <= current_date), "
-        "s AS (SELECT handle, topic, max(cur) AS cur, "
-        "sum(-margin) FILTER (WHERE recent AND NOT wrong AND margin_basis IN "
-        "('same_currency', 'cost_converted_at_invoice_rate')) AS below, "
-        "sum(quantity) FILTER (WHERE recent) AS q, sum(revenue) FILTER (WHERE recent) AS rev, "
-        "sum(revenue) FILTER (WHERE NOT recent) / nullif(sum(quantity) FILTER "
-        "(WHERE NOT recent), 0) AS prior_price FROM l GROUP BY handle, topic), "
-        "last AS (SELECT DISTINCT ON (handle, topic) handle, topic, invoice_date AS last_day, "
-        "item_name, unit, round(revenue / quantity, 4) AS last_price, CASE WHEN margin_basis IN "
-        "('same_currency', 'cost_converted_at_invoice_rate') AND NOT wrong THEN "
-        "round((revenue - margin) / quantity, 4) END AS last_cost FROM l "
-        "ORDER BY handle, topic, invoice_date DESC, line DESC) "
-        "SELECT a.rule, a.handle, a.topic, "
-        "(SELECT c.name FROM customers c WHERE c.handle = a.handle LIMIT 1) AS customer, "
-        "last.item_name, last.unit, s.cur, last.last_day, last.last_price, last.last_cost, "
-        "round(s.prior_price, 4) AS prior_price, CASE a.rule " + cases + " END AS at_risk "
-        "FROM a JOIN last USING (handle, topic) JOIN s USING (handle, topic) "
-        "WHERE last.last_day > current_date - %(days)s::int "
-        "ORDER BY at_risk DESC NULLS LAST, last.last_day DESC, a.handle, a.topic",
-        ("rules", "days"), 2000)
-
+# a row's names: each copy's own statement (``value_copies``) when the copies differ, else its name
+_COPY_NAMES = ("SELECT x ->> 'value' FROM jsonb_array_elements(CASE WHEN jsonb_typeof("
+               "{a}.value_copies -> 'name') = 'array' THEN {a}.value_copies -> 'name' ELSE "
+               "'[]'::jsonb END) x UNION SELECT {a}.name")
 
 # The typed text, lower-cased, as an expression of the statement's own parameter (never a
 # column of a one-row CTE joined to every branch: a CTE read by every branch is materialized,
@@ -445,7 +352,8 @@ def _find_sql() -> str:
     is_inv_kw = f"({Q} IN ('invoice', 'invoices'))"
     is_ao_kw = f"({Q} IN ('assembly', 'assembly order', 'assembly orders'))"
     parts = [
-        ("customer", "c.handle", "c.name", "c.customer_code", "c.chain", "c.currency", "NULL::bigint",
+        ("customer", "c.handle", "c.name", "c.customer_code", "c.chain",
+         f"COALESCE(c.currency, {_copies.disagreement('c', 'currency', 'currency')})", "NULL::bigint",
          _rank(cx, cp, "c.name"), no, f"customers c WHERE {_may(cp, 'c.name')}"),
         ("chain", "NULL::text", "g.chain", "g.chain_code", "NULL::text", "NULL::text", "g.n",
          _rank(f"lower(g.chain_code) = {Q}", f"strpos(lower(g.chain_code), {Q}) = 1", "g.chain"),
@@ -483,12 +391,17 @@ def _find_sql() -> str:
          f"UNION ALL "
          f"(SELECT b.* FROM batches b WHERE {is_batch_kw} AND b.batch_code IS NOT NULL "
          f"ORDER BY b.scheduled_date DESC NULLS LAST, b.batch_code DESC LIMIT 20)) b"),
-        ("assembly_order", "ao.handle", "ao.order_number", "ao.batch_code", "ao.product", "ao.status", "NULL::bigint",
+        # an order whose copies state two codes or statuses: said as they state them, kept
+        ("assembly_order", "ao.handle",
+         f"COALESCE({_copies.disagreement('ao', 'order_number', 'code')}, ao.order_number)",
+         "ao.batch_code", "ao.product",
+         f"COALESCE({_copies.disagreement('ao', 'status', 'status')}, ao.status)", "NULL::bigint",
          f"CASE WHEN {is_ao_kw} THEN 3 ELSE LEAST({_rank(ax, ap)}, CASE WHEN {abx} THEN 2 WHEN {abp} THEN 4 ELSE 9 END) END", no,
          f"((SELECT ao.* FROM assembly_orders ao, {_HEADS} "
          f"WHERE {_narrow(*_cols('ao', 'assembly_orders'))}) "
          f"UNION ALL "
-         f"(SELECT ao.* FROM assembly_orders ao WHERE {is_ao_kw} AND ao.order_number IS NOT NULL "
+         f"(SELECT ao.* FROM assembly_orders ao WHERE {is_ao_kw} AND (ao.order_number IS NOT NULL "
+         f"OR {_copies.disputed('ao', 'order_number', 'code')}) "
          f"ORDER BY ao.scheduled_date DESC NULLS LAST, ao.order_number DESC LIMIT 20)) ao"),
         ("sales_invoice", "v.handle", "v.invoice_number", "v.customer_po", "v.customer",
          "v.status", "NULL::bigint",
@@ -499,7 +412,7 @@ def _find_sql() -> str:
          f"WHERE {_narrow(*_cols('v', 'sales_invoices'))}) "
          f"UNION ALL "
          f"(SELECT v.* FROM sales_invoices v WHERE {is_inv_kw} "
-         f"AND NOT {pilot_or_test_sql('v')} "
+         f"AND NOT {test_record_sql('v')} "
          f"ORDER BY v.invoice_date DESC NULLS LAST, v.invoice_number DESC LIMIT 20)) v"),
         ("supplier_invoice", "d.handle", "d.document_number", "d.po_number", "d.supplier",
          "d.document_type", "NULL::bigint", _rank(dx, dp), bc_pilot_sql("d"),
@@ -559,36 +472,24 @@ FIND_NEAR_SQL = (
     "ORDER BY greatest(whole, word) DESC, length(title), title, handle LIMIT %(limit)s")
 
 
-# ---- late purchase orders: closed by a person, and "probably closed or missed in the data" ----
+# ---- purchase orders past their date: closed by a person, and "nothing recorded since" ----
 # A person's close (``assist.po_closures``, newest row per order) arrives as the ``closed`` read
 # parameter (order handles, one per line): a closed order is in no late list and no late count.
-# A late order is STALE (its own group, counted, never hidden) when it is later than the longest
-# time any closed order was ever given to arrive (requested date minus order date over the closed
-# orders of this same view: measured 11-24, 60 closed orders with both dates, longest 45 days),
-# AND nothing shows it alive since its needed-by date: no receipt linked to it, no mail or Teams post
-# naming it dated on or after that date, and no change to its own record after it was first seen.
-# The two lists are exact complements, so every order is in exactly one.
+# Every open order past its date is listed and counted, however old (12-08 owner: the views
+# state facts and hide nothing; the model or the person judges what is really late). QUIET is a
+# FACT about an order, a filter and a sub-count, never a group that leaves the count: nothing
+# shows it moved since its due date, i.e. no receipt linked to it, no change to its own record
+# after its due date and after it was first seen, and no mail or Teams post naming it dated on
+# or after that date. (Before 12-08 such orders, and every order over 365 days past its date,
+# were taken out of the late count as "probably closed".)
 CLOSED = "NOT (p.handle = ANY(string_to_array(%(closed)s, E'\\n')))"
-# Multi-year unclosed legacy ERP purchase orders (e.g. 2016-2022 artifacts over 365 days past
-# their requested/order date) are folded into stale rather than polluting active operational
-# queues, while remaining searchable in Records and Ask. Sales orders: the late_orders measure
-# counts only orders whose open_state is live (order_state.open_state); a table built before
-# that rule keeps the same 365-day cut (order_state.legacy_late_sql).
-LEGACY_ZOMBIE_DAYS = 365
-LEGACY_PO = (
-    f"(p.days_late > {LEGACY_ZOMBIE_DAYS} "
-    f"AND COALESCE(p.requested_date, p.order_date) < CURRENT_DATE - {LEGACY_ZOMBIE_DAYS})"
-)
-LEGACY_ORDER = legacy_late_sql("sales_orders", "CURRENT_DATE", LEGACY_ZOMBIE_DAYS)
-# the part of "no sign of life" the door can read: later than the longest lead, no receipt linked,
-# no change to the order's own record after it was first seen and after its needed-by date.
-# Mail and Teams are not in the door (no person-page view of them): the API reads their content-free
-# index (``record_comms``) for these candidates and passes back the ones a message names after
-# the needed-by date as ``alive`` (``operator_api.po_closing``).
-STALE_CORE = (
-    "p.days_late > (SELECT max(c.requested_date - c.order_date) FROM purchase_orders c WHERE "
-    "c.status = 'closed' AND c.requested_date >= c.order_date) "
-    "AND NOT EXISTS (SELECT 1 FROM record_links l WHERE l.link_type = 'Receipt.receives' "
+# the part of QUIET the door can read: no receipt linked, no change to the order's own record
+# after it was first seen and after its due date. Mail and Teams are not in the door (no
+# person-page view of them): the API reads their content-free index (``record_comms``) for these
+# candidates and passes back the ones a message names after the due date as ``alive``
+# (``operator_api.po_closing``).
+QUIET_CORE = (
+    "NOT EXISTS (SELECT 1 FROM record_links l WHERE l.link_type = 'Receipt.receives' "
     "AND l.to_handle = p.handle) "
     # the order's own records are fenced (OFFSET 0) to the handle first: over the guarded
     # ``records`` view (security_barrier) the date cast is not leakproof, so unfenced Postgres
@@ -597,26 +498,33 @@ STALE_CORE = (
     "AND NOT EXISTS (SELECT 1 FROM (SELECT r.changed_at, r.first_seen FROM records r "
     "WHERE r.handle = p.handle OFFSET 0) r WHERE r.changed_at IS DISTINCT FROM r.first_seen "
     "AND r.changed_at::timestamptz::date > p.requested_date)")
-STALE = ("(" + LEGACY_PO + " OR (" + STALE_CORE + " AND NOT (p.handle = ANY(string_to_array(%(alive)s, E'\\n')))))")
+QUIET = "(" + QUIET_CORE + " AND NOT (p.handle = ANY(string_to_array(%(alive)s, E'\\n'))))"
 _NOT_CLOSED = CLOSED.replace("p.handle", "handle")   # an alert on a closed order is no open item
-_PO_FALLBACK_AMOUNT = (
-    "CASE WHEN (p.total IS NULL OR p.total = 0 OR p.total_currency IS NULL) "
-    "AND NOT ('total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) "
-    "AND NOT ('lines_total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) THEN "
-    "COALESCE((to_jsonb(p) ->> 'lines_total')::numeric, "
-    "(SELECT CASE WHEN count(*) > 0 AND count(DISTINCT l.line_total_currency) = 1 "
-    "AND bool_and(l.line_total IS NOT NULL) THEN sum(l.line_total) END "
-    "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
-    "ELSE (to_jsonb(p) ->> 'lines_total')::numeric END AS lines_total, "
-    "CASE WHEN (p.total IS NULL OR p.total = 0 OR p.total_currency IS NULL) "
-    "AND NOT ('total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) "
-    "AND NOT ('lines_total' = ANY(COALESCE(p.withheld, ARRAY[]::text[]))) THEN "
-    "COALESCE(to_jsonb(p) ->> 'lines_total_currency', "
-    "(SELECT CASE WHEN count(*) > 0 AND count(DISTINCT l.line_total_currency) = 1 "
-    "AND bool_and(l.line_total IS NOT NULL) THEN min(l.line_total_currency) END "
-    "FROM purchase_order_lines l WHERE l.po_handle = p.handle)) "
-    "ELSE to_jsonb(p) ->> 'lines_total_currency' END AS lines_total_currency"
-)
+def _new_cols(alias: str, cols: tuple[tuple[str, str], ...]) -> str:
+    """Columns a table built before them reads as NULL, never failing (read through the row's
+    JSON, cast to their SQL type): ``(name, type)``."""
+    return ", ".join(f"(to_jsonb({alias}) ->> '{c}')::{t} AS {c}" for c, t in cols)
+
+
+# the order's money as each system states it and as its copies agree on it (``purchase_orders``)
+PO_SYSTEMS = ("portal", "filemaker", "sage", "bc")
+PO_FIGURES = ("subtotal", "tax", "total")
+_PO_MONEY_COLS = tuple(
+    (f"{prefix}{fig}{tail}", "text" if tail else "numeric")
+    for prefix in ("", *(f"{s}_" for s in PO_SYSTEMS)) for fig in PO_FIGURES
+    for tail in ("", "_currency") if (prefix, fig) != ("", "total"))
+
+BATCH_SYSTEM_COLS = tuple((f"{s}_{c}", t) for s in ("filemaker", "portal") for c, t in (
+    ("status", "text"), ("scheduled_date", "date"), ("realized_date", "date")))
+
+# each system's own status word on the order (FileMaker's own word, Sage's iscomplete flag),
+# shown beside the rule's open/closed/draft status, never mapped onto it
+PO_STATUS_COLS = tuple((f"{s}_status", "text") for s in PO_SYSTEMS)
+
+# an order's lines' sum as the view states it and whether every line is checked (a late row
+# says an unverified sum as such: ``late_po_rows``)
+_PO_LINES_SUM = _new_cols("p", (("lines_total", "numeric"), ("lines_total_currency", "text"),
+                                ("lines_basis", "text")))
 # What is still to receive, from the lines the guarded ``purchase_order_lines`` view shows (one
 # definition for the late list, Home and the Ask): a line is open when its ordered quantity
 # exceeds what is received (none received is 0). Its open value is its own stated ``line_total``
@@ -630,12 +538,14 @@ _PO_FALLBACK_AMOUNT = (
 # silently choosing. ``line_dates`` are the open lines' own expected dates (a BC line), so a
 # header that differs from them is said.
 _OPEN = "l.ordered_quantity > COALESCE(l.received_quantity, 0)"
-_STATED = "l.line_total > 0 AND l.line_total_currency IS NOT NULL AND l.ordered_quantity > 0"
+_TRUSTED = "l.amount_basis IS DISTINCT FROM 'migrated_unverified'"
+_STATED = f"{_TRUSTED} AND l.line_total > 0 AND l.line_total_currency IS NOT NULL AND l.ordered_quantity > 0"
 _TO_RECEIVE = "(l.ordered_quantity - COALESCE(l.received_quantity, 0))"
-# a line the view does not trust (``amount_basis`` migrated_unverified) carries no unit price and
-# no line total there: it is unvalued here like any unpriced line, counted in ``open_unpriced``
+# a line the view does not verify (``amount_basis`` migrated_unverified: the view serves the
+# source's figure, which may be an extended amount) is unvalued here like any unpriced line,
+# counted in ``open_unpriced``; the figure and its basis stay on the line
 _LINE_VALUE = (f"CASE WHEN {_STATED} THEN l.line_total * {_TO_RECEIVE} / l.ordered_quantity "
-               f"WHEN l.unit_price > 0 THEN {_TO_RECEIVE} * l.unit_price END")
+               f"WHEN {_TRUSTED} AND l.unit_price > 0 THEN {_TO_RECEIVE} * l.unit_price END")
 _LINE_CURRENCY = f"CASE WHEN {_STATED} THEN l.line_total_currency ELSE l.unit_price_currency END"
 OPEN_LINES = (
     f"(SELECT count(*) FILTER (WHERE {_OPEN}) AS open_lines, "
@@ -650,24 +560,28 @@ OPEN_LINES = (
     f"(SELECT {_LINE_VALUE} AS value, {_LINE_CURRENCY} AS currency) v "
     "WHERE l.po_handle = p.handle) ol")
 LIST_COLS = ("p.po_number, p.supplier_po_number, p.supplier, p.days_late, p.promised_date, p.requested_date, "
+
              "p.date_basis, p.header_requested_date, p.open_lines, p.open_unpriced, p.open_currencies, "
              "p.open_currency, p.open_value, p.open_basis_differs, "
-             "p.total, p.total_currency, p.lines_total, p.lines_total_currency, "
-             "p.purchaser, p.line_count, p.handle, p.withheld")
+             "p.subtotal, p.subtotal_currency, p.total, p.total_currency, p.lines_total, "
+             "p.lines_total_currency, p.lines_basis, p.purchaser, p.line_count, p.handle, p.withheld")
 
 
 def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
-    """The count, the list and the suppliers of the live late orders, and the count and list of
-    the stale ones, over ``frm`` (aliased ``p``) restricted by ``base``; all drop the closed.
-    Materializes the base join first so Postgres never pushes ``STALE``'s correlated
-    ``record_links`` / ``records`` subplans across every row of ``purchase_orders`` before
-    joining against ``alerts`` (1,455 ms -> ~5 ms on ``alerts_late_po_stale_count``)."""
+    """The count, the list and the suppliers of the orders past their date, their groups (the
+    date each is past and whether it is QUIET), and the count and list of the quiet ones (a
+    filter: they stay in the count and the list), over ``frm`` (aliased ``p``) restricted by
+    ``base``; all drop the closed. Materializes the base join first so Postgres never pushes
+    ``QUIET``'s correlated ``record_links`` / ``records`` subplans across every row of
+    ``purchase_orders`` (1,455 ms -> ~5 ms)."""
     base_cols = (
         # the number staff and suppliers use, read through the row's JSON as the pilot
         # column is (a table built before the column reads none rather than failing)
         "p.po_number, (to_jsonb(p) ->> 'supplier_po_number') AS supplier_po_number, "
         "p.supplier, p.days_late, p.promised_date, "
-        f"p.requested_date, p.order_date, p.total, p.total_currency, {_PO_FALLBACK_AMOUNT}, "
+        "p.requested_date, p.order_date, p.total, p.total_currency, "
+        + _new_cols("p", (("subtotal", "numeric"), ("subtotal_currency", "text"))) + ", "
+        f"{_PO_LINES_SUM}, "
         # the columns a table built before them reads as none, never failing
         "to_jsonb(p) ->> 'date_basis' AS date_basis, "
         "(to_jsonb(p) ->> 'header_requested_date')::date AS header_requested_date, "
@@ -680,29 +594,29 @@ def _late_family(prefix: str, frm: str, base: str) -> dict[str, "Query"]:
     page = "LIMIT %(limit)s OFFSET %(offset)s"
     return {
         f"{prefix}_count": Query(
-            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS NOT TRUE",
-            ("closed", "alive")),
+            # (``alive`` is taken by every read of the family, so one parameter set serves all)
+            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p", ("closed", "alive")),
         f"{prefix}_list": Query(
-            f"{cte}SELECT {LIST_COLS} FROM base p WHERE {STALE} IS NOT TRUE{order}{page}",
+            f"{cte}SELECT {LIST_COLS} FROM base p{order}{page}",
             ("closed", "alive", "limit", "offset"), MAX_ROWS),
         f"{prefix}_suppliers": Query(
             f"{cte}SELECT supplier, late, count(*) OVER () AS suppliers FROM (SELECT p.supplier, "
-            f"count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS NOT TRUE "
-            "AND p.supplier IS NOT NULL GROUP BY p.supplier) s "
+            "count(DISTINCT p.handle) AS late FROM base p "
+            "WHERE p.supplier IS NOT NULL GROUP BY p.supplier) s "
             "ORDER BY late DESC, supplier LIMIT %(limit)s",
             ("closed", "alive", "limit"), MAX_ROWS),
-        # every late order by the date it is late against and whether it shows no sign of life:
-        # the same base, closed and stale tests as the count and the lists, so the groups add up
-        # to exactly the two lists' totals (one definition; nothing dropped)
+        # every order by the date it is past and whether it is quiet: the same base and closed
+        # test as the count and the list, so the date groups add up to the count (one
+        # definition; nothing dropped) and the quiet ones are a sub-count of it
         f"{prefix}_buckets": Query(
             f"{cte}SELECT s.date_basis, s.stale, count(DISTINCT s.handle) AS late FROM "
-            f"(SELECT p.date_basis, p.handle, {STALE} IS TRUE AS stale FROM base p) s "
+            f"(SELECT p.date_basis, p.handle, {QUIET} IS TRUE AS stale FROM base p) s "
             "GROUP BY 1, 2 ORDER BY 1, 2", ("closed", "alive"), 20),
         f"{prefix}_stale_count": Query(
-            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {STALE} IS TRUE",
+            f"{cte}SELECT count(DISTINCT p.handle) AS late FROM base p WHERE {QUIET} IS TRUE",
             ("closed", "alive")),
         f"{prefix}_stale_list": Query(
-            f"{cte}SELECT {LIST_COLS} FROM base p WHERE {STALE} IS TRUE{order}{page}",
+            f"{cte}SELECT {LIST_COLS} FROM base p WHERE {QUIET} IS TRUE{order}{page}",
             ("closed", "alive", "limit", "offset"), MAX_ROWS),
     }
 
@@ -717,54 +631,17 @@ QUERIES: dict[str, Query] = {
         + where_sql("open_purchase_orders") + " ORDER BY " + where_sql("late_purchase_orders")
         + " DESC NULLS LAST, order_date DESC NULLS LAST, po_number, "
         "handle LIMIT %(limit)s", ("limit",), MAX_ROWS),
-    # customer orders past their required date and still worked (the late_orders measure)
+    # customer orders past their required date and still owed (the late_orders measure), however
+    # old: how long each has been quiet is its own fact (last_activity), never a cut here
     "late_order_count": Query(
         "SELECT count(DISTINCT handle) AS late FROM sales_orders WHERE "
-        + where_sql("late_orders") + " AND NOT " + LEGACY_ORDER),
+        + where_sql("late_orders")),
     "late_order_list": Query(
         "SELECT order_number, customer, customer_po, days_late, required_date, order_date, "
         "value, value_currency, salesperson, handle, withheld FROM sales_orders "
-        "WHERE " + where_sql("late_orders") + " AND NOT " + LEGACY_ORDER +
+        "WHERE " + where_sql("late_orders") +
         " ORDER BY days_late DESC, order_number, handle LIMIT %(limit)s OFFSET %(offset)s",
         ("limit", "offset"), MAX_ROWS),
-    # the SQL alert rules' open alerts (``operating.pg.alerts``; the guarded ``alerts`` view
-    # shows one only when the reader holds every row it was computed from, as the door is
-    # now). ``rules``: the alert types asked for, comma-separated (the page sends the ones on
-    # and routed for the reader). Only a rule whose last finished run is within
-    # ``alerts.STALE_MINUTES`` (``_FRESH``) is read: an older one's items are never shown
-    # (the page says "unavailable since", from ``alert_runs``), in the same snapshot.
-    "alerts_count": Query(
-        "SELECT rule, count(*) AS open, min(since) AS oldest FROM alerts WHERE state = 'open' "
-        "AND rule = ANY(string_to_array(%(rules)s, ',')) AND " + _FRESH + " AND " + _NOT_CLOSED
-        + " GROUP BY rule ORDER BY rule", ("rules", "closed"), 64),
-    # ``subject``: the alerted record's own name (its ``records`` row as this reader may see
-    # it; none when they may not), so a row is titled "BE FIT NOW", never "Portal customer"
-    "alerts_open": Query(
-        "SELECT rule, kind, record_table, handle, topic, why, since, first_seen, "
-        "(SELECT r.label FROM records r WHERE r.handle = alerts.handle ORDER BY r.record_id "
-        "LIMIT 1) AS subject, "
-        "COALESCE("
-        "(SELECT p.days_late FROM purchase_orders p WHERE alerts.record_table = 'purchase_orders' "
-        "AND p.handle = alerts.handle LIMIT 1), "
-        "(SELECT s.days_late FROM sales_orders s WHERE alerts.record_table = 'sales_orders' "
-        "AND s.handle = alerts.handle LIMIT 1)"
-        ") AS days_late, "
-        "(SELECT p.supplier FROM purchase_orders p WHERE alerts.record_table = 'purchase_orders' "
-        "AND p.handle = alerts.handle LIMIT 1) AS supplier "
-        "FROM alerts "
-        "WHERE state = 'open' AND rule = ANY(string_to_array(%(rules)s, ',')) AND " + _FRESH +
-        " AND " + _NOT_CLOSED + " ORDER BY since, rule, handle, topic LIMIT %(limit)s "
-        "OFFSET %(offset)s", ("rules", "closed", "limit", "offset"), MAX_ROWS),
-    # the alerts that state a money impact, biggest first (Home's Financials)
-    "alerts_impact_top": _impact_top(),
-    # Home's Pricing to review: the price alerts on recent sales, money at risk first
-    "pricing_review": _pricing_review(),
-    # per rule its last finished run and last run (no reason text)
-    "alert_runs": Query("SELECT rule, ok_at, run_at, status FROM alert_runs ORDER BY rule",
-                        (), 64),
-    # Home's and the late list's late POs as the po_late alert rule found them: the alert
-    # joined to the order's own row (both guarded views: a row only when the reader may see
-    # the alert AND the order; its cells as the order view masks them)
     "views_as_of": Query("SELECT view, built_at FROM view_state ORDER BY view", (), 64),
     # ---- the one search box: every kind of business record by name or number --------
     # two parallel workers at most: measured on the live box at load ~42 (owner's door,
@@ -777,7 +654,7 @@ QUERIES: dict[str, Query] = {
     "customer_accounts": Query(
         "SELECT name, customer_code, codes, currency, salesperson, credit_limit, "
         "credit_limit_currency, blocked, chain, chain_code, chain_basis, email, phone, "
-        "contact_person, handle, withheld FROM customers WHERE handle = NULLIF(%(handle)s, '') "
+        "contact_person, handle, withheld, " + _copies.disputes_select("customers") + " FROM customers WHERE handle = NULLIF(%(handle)s, '') "
         "OR chain = NULLIF(%(chain)s, '') ORDER BY name, handle LIMIT 500",
         ("handle", "chain"), 500),
     "customer_chain_size": Query(
@@ -786,7 +663,7 @@ QUERIES: dict[str, Query] = {
     "customer_open_orders": Query(
         "SELECT order_number, customer, customer_po, order_date, required_date, "
         "days_late, value, value_currency, salesperson, line_count, of_record, "
-        "source_systems, handle, withheld FROM sales_orders "
+        "source_systems, handle, withheld, " + _copies.disputes_select("sales_orders") + " FROM sales_orders "
         f"WHERE {where_sql('open_orders')} AND {_CUSTOMER} "
         "AND NOT (order_number IS NULL AND order_date IS NULL AND value IS NULL "
         "         AND customer_po IS NOT NULL AND EXISTS ("
@@ -830,9 +707,9 @@ QUERIES: dict[str, Query] = {
         "WHERE so.order_number = sales_invoices.order_number "
         "AND so.customer_handle = sales_invoices.customer_handle "
         "ORDER BY COALESCE(so.of_record, false) DESC, so.handle LIMIT 1)) AS order_handle, "
-        "total, total_currency, remaining, remaining_currency, handle, withheld "
+        "total, total_currency, remaining, remaining_currency, handle, withheld, " + _copies.disputes_select("sales_invoices") + " "
         "FROM sales_invoices "
-        f"WHERE NOT {pilot_or_test_sql('sales_invoices')} AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
+        f"WHERE NOT {test_record_sql('sales_invoices')} AND {_CUSTOMER} ORDER BY invoice_date DESC NULLS LAST, invoice_number DESC, handle "
         "LIMIT %(limit)s",
         ("handle", "chain", "limit"), MAX_ROWS),
     "customer_sales_years": Query(
@@ -845,29 +722,33 @@ QUERIES: dict[str, Query] = {
     # ---- the supplier's account page (``handle``)
     "supplier_account": Query(
         "SELECT name, supplier_code, codes, currency, status, blocked, supplier_type, "
-        "incoterms, lead_time_days, email, phone, website, source_systems, handle, withheld "
+        "incoterms, lead_time_days, email, phone, website, source_systems, handle, withheld, " + _copies.disputes_select("suppliers") + " "
         "FROM suppliers WHERE handle = %(handle)s", ("handle",)),
     # the open purchase orders as ``open_purchase_orders`` counts them: a BC pilot order is
     # left out of the list and the totals unless asked for (the measure's stated exclusion)
     "supplier_open_pos": Query(
         "SELECT po_number, supplier, order_date, requested_date, promised_date, verdict, "
         "days_late, total, total_currency, purchaser, line_count, "
-        + bc_pilot_po_sql() + " AS pilot, handle, withheld "
+        + bc_pilot_po_sql() + " AS pilot, handle, withheld, " + _copies.disputes_select("purchase_orders") + " "
         "FROM purchase_orders WHERE " + where_sql("open_purchase_orders")
         + " AND supplier_handle = %(handle)s "
         "ORDER BY requested_date NULLS LAST, po_number, handle LIMIT %(limit)s",
         ("handle", "limit"), MAX_ROWS),
     # other supplier accounts by the same name (a BC payment vendor "X (EFT)" beside the
     # purchasing vendor "X" the POs name): listed beside the account, never merged into it
+    # (names match on each copy's own name: ``value_copies`` holds every copy's statement when
+    # the copies differ, while ``name`` then shows them joined; ea3df4d5eb)
     "supplier_same_name": Query(
-        "WITH me AS (SELECT " + _NAME_KEY.format(col="name") + " AS k FROM suppliers "
-        "WHERE handle = %(handle)s) SELECT s.name, s.supplier_code, s.blocked, s.currency, "
+        "WITH me AS (SELECT DISTINCT " + _NAME_KEY.format(col="n.v") + " AS k FROM suppliers m, "
+        "LATERAL (" + _COPY_NAMES.format(a="m") + ") n(v) WHERE m.handle = %(handle)s) "
+        "SELECT s.name, s.supplier_code, s.blocked, s.currency, "
         "s.source_systems, s.handle, s.withheld, "
         "(SELECT count(*) FROM purchase_orders p WHERE " + _open_po_where("p")
         + " AND p.supplier_handle = s.handle) AS open_pos "
-        "FROM suppliers s, me "
-        "WHERE s.handle <> %(handle)s AND me.k <> '' AND "
-        + _NAME_KEY.format(col="s.name") + " = me.k ORDER BY s.name, s.handle LIMIT 10",
+        "FROM suppliers s WHERE s.handle <> %(handle)s AND EXISTS (SELECT 1 FROM "
+        "(" + _COPY_NAMES.format(a="s") + ") sn(v) WHERE " + _NAME_KEY.format(col="sn.v")
+        + " <> '' AND " + _NAME_KEY.format(col="sn.v") + " IN (SELECT k FROM me)) "
+        "ORDER BY s.name, s.handle LIMIT 10",
         ("handle",), 10),
     # the open orders' totals and late count over the measures' own rows; the BC pilot
     # orders the measure leaves out are counted beside (``pilot``), never inside them
@@ -898,35 +779,36 @@ QUERIES: dict[str, Query] = {
     "supplier_invoices": Query(
         "SELECT document_number, document_type, document_date, due_date, po_number, "
         "original_amount, original_amount_currency, amount_due, amount_due_currency, paid, "
-        "handle, withheld FROM supplier_invoices WHERE NOT " + pilot_or_test_sql("supplier_invoices") + " AND "
+        "handle, withheld, " + _copies.disputes_select("supplier_invoices") + " FROM supplier_invoices WHERE NOT " + test_record_sql("supplier_invoices") + " AND "
         "supplier_handle = %(handle)s ORDER BY document_date DESC NULLS LAST, "
         "document_number DESC, handle LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     "supplier_buys_years": Query(
-        "SELECT total_currency AS currency, " + _years_sql(
-            "order_date", "total", "total IS NULL AND NOT "
-            "('total' = ANY(COALESCE(withheld, ARRAY[]::text[])))")
+        # the orders' lines as they state them (before tax): the figure purchases_ordered
+        # sums (an order whose lines state no price is unpriced, never 0)
+        "SELECT lines_total_currency AS currency, " + _years_sql(
+            "order_date", "lines_total", "lines_total IS NULL AND NOT "
+            "('lines_total' = ANY(COALESCE(withheld, ARRAY[]::text[])))")
         + " FROM purchase_orders, d WHERE " + where_sql("purchases_ordered") + " AND "
         "supplier_handle = %(handle)s AND order_date >= d.last_start GROUP BY 1 "
         "ORDER BY 1 NULLS LAST", ("handle", "as_of"), 64, with_day=True),
     # ---- the order pages: header, then its lines
-    # total_basis / lines_total read by name from the row (NULL from a table built before
-    # them, until the views' next rebuild: the page then shows the stated total only)
+    # the order's money as its copies state it (before tax, tax, total), its lines' sum and
+    # Sage's received value: each its own figure, none chosen over another
     "purchase_order": Query(
         "SELECT po_number, to_jsonb(p) ->> 'supplier_po_number' AS supplier_po_number, "
         "supplier, vendor_number, order_date, requested_date, "
-        "promised_date, status, status_reason, verdict, verdict_reason, days_late, total, "
-        "total_currency, to_jsonb(p) ->> 'total_basis' AS total_basis, "
-        "(to_jsonb(p) ->> 'lines_total')::numeric AS lines_total, "
-        "to_jsonb(p) ->> 'lines_total_currency' AS lines_total_currency, "
-        "(to_jsonb(p) ->> 'header_lines_differ')::boolean AS header_lines_differ, purchaser, "
+        "promised_date, status, status_reason, verdict, verdict_reason, days_late, "
+        "total, total_currency, " + _new_cols("p", _PO_MONEY_COLS + PO_STATUS_COLS) + ", "
+        "received_value, received_value_currency, lines_total, lines_total_currency, "
+        "lines_basis, purchaser, "
         "line_count, supplier_handle, source_systems, copy_statuses, "
-        + bc_pilot_po_sql("p") + " AS pilot, handle, withheld "
+        + bc_pilot_po_sql("p") + " AS pilot, handle, withheld, " + _copies.disputes_select("p") + " "
         "FROM purchase_orders p WHERE handle = %(handle)s", ("handle",)),
     "purchase_order_lines": Query(
         "SELECT item_code, description, ordered_quantity, received_quantity, "
         "invoiced_quantity, uom, unit_price, unit_price_currency, line_total, "
         "line_total_currency, to_jsonb(purchase_order_lines) ->> 'amount_basis' AS amount_basis, "
-        "expected_date, handle, withheld FROM purchase_order_lines "
+        "expected_date, handle, withheld, " + _copies.disputes_select("purchase_order_lines") + " FROM purchase_order_lines "
         "WHERE po_handle = %(handle)s ORDER BY item_code NULLS LAST, description, handle "
         "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     # ---- the precomputed page of a record (``operating.pg.record_pages``, the served store's
@@ -949,11 +831,11 @@ QUERIES: dict[str, Query] = {
         "required_date, status, status_reason, order_type, days_late, value, value_currency, "
         "salesperson, line_count, customer_chain, customer_handle, source_systems, "
         "to_jsonb(s) ->> 'open_state' AS open_state, handle, "
-        "withheld FROM sales_orders s WHERE handle = %(handle)s", ("handle",)),
+        "withheld, " + _copies.disputes_select("s") + " FROM sales_orders s WHERE handle = %(handle)s", ("handle",)),
     "sales_order_lines": Query(
         "SELECT item_code, item_name, description, ordered_quantity, shipped_quantity, "
         "outstanding_quantity, uom, unit_price, unit_price_currency, line_amount, "
-        "line_amount_currency, handle, withheld FROM sales_order_lines "
+        "line_amount_currency, handle, withheld, " + _copies.disputes_select("sales_order_lines") + " FROM sales_order_lines "
         "WHERE order_handle = %(handle)s "
         "AND NOT ("
         "  NULLIF(trim(coalesce(item_code, '')), '') IS NULL "
@@ -970,7 +852,7 @@ QUERIES: dict[str, Query] = {
         "latest_formula_code, formula_versions, batches_made, last_made_date, last_batch_code, "
         "last_quality_status, ph_24h_min, ph_24h_max, viscosity_24h_min, viscosity_24h_max, "
         "spec_suppliers, received_lots, lots_on_hold, customers, orders, open_orders, "
-        "last_order_date, supply_cost_per_kg, supply_cost_per_kg_currency, handle, withheld "
+        "last_order_date, supply_cost_per_kg, supply_cost_per_kg_currency, handle, withheld, " + _copies.disputes_select("products") + " "
         "FROM products WHERE handle = %(handle)s", ("handle",)),
     # the item's formula: the lines of its approved version (else its latest), each with
     # the previous version's percentage (``formulation_ingredients``)
@@ -988,19 +870,19 @@ QUERIES: dict[str, Query] = {
     # its made batches' 24 h QC readings, newest first (the batches view's product rule)
     "product_qc": Query(
         "SELECT batch_code, realized_date, quality_status, qc_ph_24h, qc_viscosity_24h, "
-        "qc_specific_gravity_24h, qc_appearance_24h, handle, withheld FROM batches "
+        "qc_specific_gravity_24h, qc_appearance_24h, handle, withheld, " + _copies.disputes_select("batches") + " FROM batches "
         "WHERE product_handle = %(handle)s AND realized_date IS NOT NULL "
         "ORDER BY realized_date DESC, batch_code, handle LIMIT %(limit)s",
         ("handle", "limit"), MAX_ROWS),
     # a raw material's specifications, per supplier (``raw_material_specs``)
     "product_specs": Query(
         "SELECT supplier, supplier_handle, appearance_spec, ph_spec, specific_gravity_spec, "
-        "viscosity_spec, solids_spec, status, handle, withheld FROM raw_material_specs "
+        "viscosity_spec, solids_spec, status, handle, withheld, " + _copies.disputes_select("raw_material_specs") + " FROM raw_material_specs "
         "WHERE material_handle = %(handle)s ORDER BY supplier NULLS LAST, handle "
         "LIMIT %(limit)s", ("handle", "limit"), MAX_ROWS),
     "product_stock": Query(
         "SELECT s.on_hand, s.on_hand_unit, s.as_of, s.status, s.status_reason, s.stock_source, "
-        "s.handle, s.withheld FROM stock s WHERE s.product_handle = %(handle)s", ("handle",)),
+        "s.handle, s.withheld, " + _copies.disputes_select("s") + " FROM stock s WHERE s.product_handle = %(handle)s", ("handle",)),
     "product_expired_lots": Query(_stock_reads.expired_in_lots_sql(), ("handle",), 8),
     # the same for the items of one list page (``handles``: their handles, one per line)
     "stock_expired_lots": Query(_stock_reads.expired_in_lots_by_handle_sql(), ("handles",), MAX_ROWS),
@@ -1016,7 +898,7 @@ QUERIES: dict[str, Query] = {
         "WHERE r.link_type = 'BatchSchedule.for_batch_record' AND f.to_handle IN "
         "(SELECT handle FROM k)) "
         "SELECT b.batch_code, b.lot_number, b.status, b.quality_status, b.scheduled_date, "
-        "b.planned_quantity, b.produced_quantity, b.handle, b.withheld, "
+        "b.planned_quantity, b.produced_quantity, b.handle, b.withheld, " + _copies.disputes_select("b") + ", "
         "count(*) OVER () AS batches FROM batches b WHERE "
         "(b.item_code = (SELECT item_code FROM p) AND b.item_code IS NOT NULL) OR "
         "(b.item_code IS NULL AND b.handle IN (SELECT to_handle FROM s)) "
@@ -1028,7 +910,7 @@ QUERIES: dict[str, Query] = {
         "document_date, due_date, original_amount, original_amount_currency, amount_due, "
         "amount_due_currency, paid, po_number, description, vendor_group, payee_class, "
         + bc_pilot_sql("supplier_invoices") + " AS pilot, "
-        "handle, withheld FROM supplier_invoices WHERE handle = %(handle)s", ("handle",)),
+        "handle, withheld, " + _copies.disputes_select("supplier_invoices") + " FROM supplier_invoices WHERE handle = %(handle)s", ("handle",)),
     # ---- the batch's page (``handle``)
     "batch": Query(
         "SELECT b.batch_code, b.lot_number, b.product, b.item_code, b.status, b.quality_status, "
@@ -1041,22 +923,23 @@ QUERIES: dict[str, Query] = {
         " FROM record_links l JOIN sales_orders s ON s.handle = l.to_handle "
         " WHERE l.from_handle = b.handle AND l.link_type = 'Batch.for_sales_order' "
         " AND s.order_number IS NOT NULL) AS linked_orders, "
-        "(SELECT a.why FROM alerts a WHERE a.handle = b.handle "
-        " AND a.rule IN ('lot_on_hold', 'batch_hold', 'quality_hold', 'qc_hold') "
-        " ORDER BY (a.state = 'open') DESC, a.since DESC NULLS LAST LIMIT 1) AS hold_reason, "
         "b.production_line, b.po_number, b.qc_ph_24h, b.qc_viscosity_24h, b.qc_tpc_yeast, "
-        "b.tested_by, b.checked_by, b.handle, b.withheld FROM batches b WHERE b.handle = %(handle)s",
+        "b.tested_by, b.checked_by, b.source_systems, "
+        # each system's own statements beside the joined ones (a Portal-only planning batch
+        # states no FileMaker value: source_systems says it has no FileMaker counterpart)
+        + _new_cols("b", BATCH_SYSTEM_COLS) + ", "
+        "b.handle, b.withheld, " + _copies.disputes_select("b") + " FROM batches b WHERE b.handle = %(handle)s",
         ("handle",)),
     # ---- fast door-scoped record-page enrichments (single transaction, ACL-enforced)
     "sales_invoice_by_number": Query(
         "SELECT invoice_number, customer, customer_code, invoice_date, due_date, order_number, "
         "customer_po, status, subtotal, subtotal_currency, tax, tax_currency, total, total_currency, "
-        "remaining, remaining_currency, source_systems, handle, withheld FROM sales_invoices "
+        "remaining, remaining_currency, source_systems, handle, withheld, " + _copies.disputes_select("sales_invoices") + " FROM sales_invoices "
         "WHERE invoice_number = %(number)s ORDER BY " + bc_pilot_sql("sales_invoices") + ", handle LIMIT 2",
         ("number",), 2),
     "sales_invoice_lines_by_number": Query(
         "SELECT item_code, item_name, description, line_type, quantity, quantity_unit, "
-        "unit_price, unit_price_currency, revenue, revenue_currency, handle, withheld "
+        "unit_price, unit_price_currency, revenue, revenue_currency, handle, withheld, " + _copies.disputes_select("sales_invoice_lines") + " "
         "FROM sales_invoice_lines WHERE invoice_number = %(number)s "
         "ORDER BY handle LIMIT %(limit)s",
         ("number", "limit"), MAX_ROWS),
@@ -1070,7 +953,7 @@ QUERIES: dict[str, Query] = {
         "SELECT po_number, item_code, description, ordered_quantity, received_quantity, "
         "invoiced_quantity, uom, unit_price, unit_price_currency, line_total, "
         "line_total_currency, to_jsonb(purchase_order_lines) ->> 'amount_basis' AS amount_basis, "
-        "expected_date, po_handle, source_systems, handle, withheld "
+        "expected_date, po_handle, source_systems, handle, withheld, " + _copies.disputes_select("purchase_order_lines") + " "
         "FROM purchase_order_lines WHERE po_number = %(number)s "
         "AND (%(po_handle)s = '' OR po_handle = %(po_handle)s) "
         "ORDER BY expected_date NULLS LAST, item_code NULLS LAST, handle LIMIT %(limit)s",
@@ -1078,8 +961,13 @@ QUERIES: dict[str, Query] = {
     "assembly_order_by_code": Query(
         "SELECT order_number, status, product, item_code, scheduled_date, realized_date, "
         "expected_quantity, ordered_pieces, ordered_boxes, sample_quantity, batch_code, "
-        "created_by, product_handle, batch_handle, handle, withheld FROM assembly_orders "
-        "WHERE order_number = %(code)s LIMIT 2",
+        "created_by, product_handle, batch_handle, handle, withheld, "
+        # copies stating two codes or statuses: found by any copy's code, said as they are
+        f"{_copies.disagreement('a', 'order_number', 'code')} AS order_number_disagree, "
+        f"{_copies.disagreement('a', 'status', 'status')} AS status_disagree "
+        "FROM assembly_orders a WHERE a.order_number = %(code)s "
+        f"OR {_copies.some_copy('a', 'code', 'lower(btrim(v)) = lower(btrim(%(code)s))')} "
+        "LIMIT 2",
         ("code",), 2),
     "batch_by_code": Query(
         "SELECT batch_code, lot_number, product, item_code, status, quality_status, on_hold, "
@@ -1092,15 +980,16 @@ QUERIES: dict[str, Query] = {
         + _record_lists.LOT_STATE_SQL + " AS status, status_reason, "
         "remaining_quantity, remaining_unit, expiry_date, "
         "received_date, receipt_number, lab_id, product_handle, receipt_handle, "
-        "source_systems, handle, withheld FROM lots "
+        "source_systems, handle, withheld, " + _copies.disputes_select("lots") + " FROM lots "
         "WHERE handle = NULLIF(%(handle)s, '') OR lot_number = NULLIF(%(lot_number)s, '') "
         "ORDER BY (handle = NULLIF(%(handle)s, '')) DESC, received_date DESC NULLS LAST, "
         "handle LIMIT 5",
         ("handle", "lot_number"), 5),
     "sales_orders_by_numbers": Query(
         "SELECT order_number, customer, customer_po, status, value, value_currency, "
-        "order_date, required_date, of_record, source_systems, handle, withheld "
-        "FROM sales_orders WHERE order_number = ANY(string_to_array(%(numbers)s, ',')) "
+        "order_date, required_date, of_record, source_systems, handle, withheld, " + _copies.disputes_select("sales_orders") + " "
+        "FROM sales_orders WHERE "
+        + _copies.one_of_any("order_number", "string_to_array(%(numbers)s, ',')") + " "
         "OR customer_po = ANY(string_to_array(%(numbers)s, ',')) "
         "ORDER BY COALESCE(of_record, false) DESC, (value IS NOT NULL) DESC, "
         "(status = 'open') DESC, order_number, handle LIMIT 20",
@@ -1108,7 +997,7 @@ QUERIES: dict[str, Query] = {
     "purchase_orders_by_numbers": Query(
         "SELECT po_number, supplier_po_number, supplier, status, total, total_currency, "
         "order_date, requested_date, promised_date, " + bc_pilot_po_sql() + " AS pilot, "
-        "source_systems, handle, withheld "
+        "source_systems, handle, withheld, " + _copies.disputes_select("purchase_orders") + " "
         "FROM purchase_orders "
         "WHERE upper(po_number) = ANY(string_to_array(%(numbers)s, ',')) "
         "OR upper(supplier_po_number) = ANY(string_to_array(%(numbers)s, ',')) "
@@ -1124,13 +1013,12 @@ QUERIES["po_signs"] = Query(
     "AND l.to_handle = p.handle) AS receipts, (SELECT array_agg(r.record_id) FROM records r "
     "WHERE r.handle = p.handle) AS record_ids FROM purchase_orders p WHERE p.handle = %(handle)s",
     ("handle",), 1)
-# the late orders that could be stale before mail and Teams are asked: their needed-by day and the
+# the orders past their date that could be QUIET before mail and Teams are asked: their due day and the
 # records a message may name them by (``po_closing.alive``)
 QUERIES["late_po_candidates"] = Query(
     "SELECT p.handle, p.requested_date, (SELECT array_agg(r.record_id) FROM records r WHERE "
-    "r.handle = p.handle) AS record_ids FROM purchase_orders p WHERE ((" + where_sql("late_purchase_orders", alias="p")
-    + ") OR EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
-    "AND a.handle = p.handle)) AND " + CLOSED + " AND " + STALE_CORE
+    "r.handle = p.handle) AS record_ids FROM purchase_orders p WHERE (" + where_sql("late_purchase_orders", alias="p")
+    + ") AND " + CLOSED + " AND " + QUIET_CORE
     + " AND p.handle > %(after)s ORDER BY p.handle LIMIT " + str(MAX_ROWS), ("closed", "after"), MAX_ROWS)
 # (a page of MAX_ROWS handles after ``after``: ``po_closing.params`` reads on until a short page)
 # what the late count can judge, beside it: the open purchase orders as open_purchase_orders
@@ -1159,36 +1047,6 @@ QUERIES["late_po_left_out"] = Query(
         f"count(DISTINCT p.handle) FILTER (WHERE {on_alias(cond, 'purchase_orders', 'p')}) "
         f"AS {param['id']}" for param, cond in left_out_sql("late_purchase_orders"))
     + " FROM purchase_orders p WHERE " + CLOSED, ("closed",))
-
-
-def _po_late_view_newer() -> str:
-    """When ``purchase_orders`` was rebuilt strictly after ``po_late`` last ran (e.g. a
-    midnight ET rollover before the 15-min alerts timer runs), include newly-late orders
-    directly from the reader's guarded ``purchase_orders`` view while ``po_late`` itself
-    is still fresh, matching ``LATE_PO``'s grace and legacy-stale bounds."""
-    from operating.pg.alerts import LATE_GRACE_DAYS, LEGACY_STALE_DAYS, STALE_MINUTES
-    return (
-        "(EXISTS (SELECT 1 FROM alert_runs r JOIN view_state v ON v.view = 'purchase_orders' "
-        f"WHERE r.rule = 'po_late' AND r.ok_at > now() - interval '{int(STALE_MINUTES)} minutes' "
-        "AND NULLIF(v.built_at, '')::timestamptz > r.ok_at) "
-        f"AND p.days_late > {int(LATE_GRACE_DAYS)} "
-        f"AND NOT (p.days_late > {int(LEGACY_STALE_DAYS)} "
-        f"AND COALESCE(p.requested_date, p.order_date) < COALESCE(p.as_of, CURRENT_DATE) - {int(LEGACY_STALE_DAYS)}))"
-    )
-
-
-# ... and as the po_late alert rule found them: open po_late alerts joined to the order's
-# guarded row, still late by the measure (a BC pilot order the rule found before the pilot
-# column is left out at once), both guarded views: a row only when the reader may see the
-# order and the po_late rule is fresh. When ``purchase_orders`` has already rebuilt past
-# ``po_late``'s last run, include newly-late rows from ``purchase_orders`` right away so
-# Home, Sidebar, and /late never lag behind ``biz.purchase_orders`` / measure tiles.
-QUERIES.update(_late_family(
-    "alerts_late_po", "purchase_orders p",
-    "((EXISTS (SELECT 1 FROM alerts a WHERE a.rule = 'po_late' AND a.state = 'open' "
-    "AND a.handle = p.handle AND " + _FRESH.replace("rule", "a.rule", 1) + ") "
-    "OR " + _po_late_view_newer() + ") "
-    "AND " + where_sql("late_purchase_orders", alias="p") + ")"))
 
 
 class PageReadError(Exception):
@@ -1322,8 +1180,9 @@ class PageReads:
     """The reads over ``base`` (the host's ``OntologyTools``) through ``plx.sql``'s door,
     on the page pool's own connections."""
 
-    def __init__(self, base: Any) -> None:
+    def __init__(self, base: Any, sql: Any = None) -> None:
         self.base = base
+        self.sql = sql   # the host's ``plx.sql`` tool (``SqlTool``): the raw door's one definition
         self.decided = threading.local()   # the door ``decide_door`` made on this thread
 
     def _dsn(self) -> str:
@@ -1368,6 +1227,15 @@ class PageReads:
         if failed:
             log.warning("item gate failed on %d of %d linked files", failed, len(handles))
         return sorted(allowed), "gate_error" if failed else ""
+
+    def _raw_door(self, relations: Any, actor: Any) -> dict[str, Any]:
+        """``{"raw_door": {relation: {"settings", "masked"} or {"refused"}}}``: the reader's door
+        over the source systems' copies ``relations`` names, decided as ``plx.sql`` decides it
+        (``SqlTool.raw_door``) for a fixed statement that sets the settings itself."""
+        if self.sql is None or not isinstance(relations, (list, tuple)) or not all(
+                isinstance(r, str) for r in relations):
+            raise PageReadError("not_served", "this host decides no raw door")
+        return {"raw_door": self.sql.raw_door(list(relations), actor)}
 
     def _decide_door(self, actor: Any, *, records_only: bool = False) -> dict[str, Any]:
         """The reader's door as a page read decides it (``actor``: the gated actor the host
@@ -1436,6 +1304,8 @@ class PageReads:
                 return self._resolve(arguments, dsn)
             if isinstance(arguments, Mapping) and "items_gate" in arguments:
                 return self._items_gate(arguments, actor)
+            if isinstance(arguments, Mapping) and "raw_door" in arguments:
+                return self._raw_door(arguments["raw_door"], actor)
             if isinstance(arguments, Mapping) and arguments.get("decide_door"):
                 if door is not None:
                     raise PageReadError("invalid_request", "a door ahead is not decided again")
@@ -1479,6 +1349,17 @@ class PageReads:
                                         person=True, raw=any(q.raw for _n, q, _p in wanted),
                                         **({"lock_ms": LOCK_MS} if has_live_path else {}))
                     out: dict[str, Any] = {"reads": reads}
+                    # sealed identity cells (operating.crypto_service.reads, switch off by
+                    # default): one round trip to the crypto service for the whole page
+                    from operating.crypto_service import reads as sealed_reads
+                    if sealed_reads.classes_on():
+                        try:
+                            held = sealed_reads.open_page_reads(
+                                reads, {n: q.view() for n, q, _p in wanted}, actor)
+                        except sealed_reads.SealedReadUnavailable as exc:
+                            raise PageReadError("sealed_unavailable", exc.reason) from None
+                        if held:
+                            out["sealed_withheld"] = held
                     if arguments.get("ids"):
                         handles = sorted({row[r["columns"].index("handle")]
                                           for r in reads.values() if "handle" in r["columns"]
@@ -1618,8 +1499,21 @@ RESOLVABLE = frozenset({"purchase_orders", "sales_orders", "customers", "supplie
                         "batches", "supplier_invoices"})
 
 
-def register(table: dict[str, dict[str, Any]], base: Any) -> PageReads:
-    reads = PageReads(base)
+def raw_door_ahead(view: Any, relations: Sequence[str]) -> dict[str, dict[str, Any]]:
+    """A worker job (``operator_api.quote_api``): the reader's raw door over ``relations``
+    (``PageReads._raw_door``), by the host's gated actor and pinned policy as ``grant_ahead``."""
+    table = getattr(getattr(getattr(view, "access", None), "host", None), "table", None) or {}
+    reads = (table.get(TOOL_NAME) or {}).get("reads")
+    if not isinstance(reads, PageReads):
+        raise PageReadError("not_served", "this reader's host serves no page reads")
+    out = view._call(TOOL_NAME, {"raw_door": list(relations)})
+    if isinstance(out, Mapping) and "error" in out:
+        raise PageReadError(str(out["error"].get("code")), str(out["error"].get("message")))
+    return dict((out or {}).get("raw_door") or {})
+
+
+def register(table: dict[str, dict[str, Any]], base: Any, sql: Any = None) -> PageReads:
+    reads = PageReads(base, sql)
     if TOOL_NAME in table:
         raise ValueError(f"tool already registered: {TOOL_NAME}")
     table[TOOL_NAME] = {"name": TOOL_NAME, "handler": lambda arguments, actor: reads.call(

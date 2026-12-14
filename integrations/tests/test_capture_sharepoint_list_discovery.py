@@ -57,7 +57,8 @@ class EstateGraph(tl.FakeListGraph):
             "id": "1", "eTag": '"x1,1"', "createdDateTime": "2026-09-01T10:00:00Z",
             "contentType": {"id": "0x0100BB"}, "parentReference": {"siteId": SITE_A},
             "fields": {"Title": f"{name} row", "LotNumber": "L-7", "ContentType": "Item",
-                       "Secret": "hidden column", "Modified": "2026-09-02T10:00:00Z"}}}
+                       "Secret": "hidden column", "Modified": "2026-09-02T10:00:00Z",
+                       "_ModerationComments": "Rejected: wrong lot on the label"}}}
 
     def __call__(self, method, url, headers, body, timeout, max_bytes):
         parts = urlsplit(url)
@@ -79,7 +80,8 @@ class EstateGraph(tl.FakeListGraph):
                 if found[3] == "/columns":
                     return tl.j(200, {"value": [
                         {"name": "Title"}, {"name": "LotNumber"}, {"name": "ContentType"},
-                        {"name": "Modified"}, {"name": "Secret", "hidden": True}]})
+                        {"name": "Modified"}, {"name": "Secret", "hidden": True},
+                        {"name": "_ModerationComments", "hidden": True}]})
                 if found[4]:
                     return tl.j(200, {"value": tl.owner_grant()})
                 if found[3] == "/items":
@@ -137,8 +139,10 @@ class DiscoveryTests(DiscoveryCase):
                 self.assertEqual(run["bound_total"], expected + 1)   # and the named list
                 first = gid(2) if n > 1 else gid(1)
                 (row,) = [r["row"] for r in self.rows(tl.READER, first)]
-                # The list's own columns; never a hidden or bookkeeping one.
-                self.assertEqual(set(row["fields"]), {"Title", "LotNumber"})
+                # The list's own columns, a hidden one too (a view setting, not a
+                # permission: the item permissions trim readers); never bookkeeping.
+                self.assertEqual(set(row["fields"]),
+                                 {"Title", "LotNumber", "Secret", "_ModerationComments"})
                 captured = sum(len(self.rows(tl.READER, gid(i))) for i in range(1, n + 1))
                 self.assertEqual(captured, expected)   # none lost or twice
                 # No OneDrive's lists, no library's or hidden list's items, are read.
@@ -185,17 +189,23 @@ class DiscoveryTests(DiscoveryCase):
         self.assertFalse(run["complete"])
         self.assertTrue(run["blocked_upstream"])
 
-    def test_a_cut_or_truncated_column_listing_keeps_discovery_incomplete(self):
-        """INT-017: a column listing cut at its page bound, or more columns than are
-        kept, is a named reason, never a silently short column set."""
+    def test_a_cut_column_listing_keeps_discovery_incomplete_and_no_column_is_cut(self):
+        """INT-017 / queue 1209 #4: a column listing cut at its page bound is a named
+        reason, never a silently short column set; and a list with more columns than a
+        $select can carry is read with every field, none cut to fit."""
         from unittest import mock
-        with mock.patch.object(csl, "MAX_DISCOVERED_COLUMNS", 1):
-            run = self.capture(EstateGraph(2)).run(discovering())
-        found = run["discovery"]
-        self.assertEqual(found["status"], "incomplete")
-        self.assertIn("columns_truncated", found["reasons"])
-        self.assertEqual(found["lists_columns_truncated"], 2)
-        self.assertFalse(run["complete"])
+        graph = EstateGraph(2)
+        with mock.patch.object(csl, "SELECT_URL_CHARS", 5):
+            run = self.capture(graph).run(discovering())
+        self.assertEqual(run["discovery"]["status"], "complete")
+        self.assertTrue(run["complete"], run)
+        (row,) = [r["row"] for r in self.rows(tl.READER, gid(1))]
+        self.assertEqual(set(row["fields"]),
+                         {"Title", "LotNumber", "Secret", "_ModerationComments"})
+        listed = [parse_qs(urlsplit(u).query).get("$expand") for m, u in graph.calls
+                  if m == "GET" and f"/lists/{gid(1)}/items" in unquote(urlsplit(u).path)
+                  and "/permissions" not in u]
+        self.assertTrue(listed and all(e == ["fields"] for e in listed), listed)
         capture = self.capture(EstateGraph(2))
         real = capture.api.get_pages
 
@@ -222,8 +232,9 @@ class DiscoveryTests(DiscoveryCase):
                                   "--live-audience", str(audience_file), "--discover-only"])
         report = csl.run_cli(args, environ=tl.ENV, sender=graph)
         self.assertTrue(report["discover_only"])
+        # each discovered list: its two columns, a hidden one and the approver comment
         self.assertEqual(report["would_capture"], {"lists_named": 1, "lists_discovered": 4,
-                                                   "columns": 17 + 4 * 2})
+                                                   "columns": 17 + 4 * 4})
         self.assertFalse(any("/items" in u for _m, u in graph.calls))
         self.assertNotIn("Tracker", json.dumps(report))   # counts only, never a name
 

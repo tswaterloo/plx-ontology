@@ -26,8 +26,23 @@ TREE = "a" * 40
 FAKE_SSH = """#!/bin/bash
 while [ $# -gt 0 ]; do case "$1" in -F|-o|-p) shift 2 ;; -*) shift ;; *) break ;; esac; done
 h=$1; shift; export HOME="$FAKE_SPARKS/$h"; echo "$h $*" >> "$FAKE_SPARKS/ssh.log"
-# FAKE_PROBE stands in for the host's "cores load1 free-GB user-scope" answer
-case "$*" in *loadavg*) if [ -n "${FAKE_PROBE+x}" ]; then echo "$FAKE_PROBE"; exit 0; fi ;; esac
+# FAKE_PROBE stands in for the host's "cores load1 free-GB user-scope [jobs-headroom-GB]" answer
+case "$*" in *"spark_capacity.sh probe"*) if [ -n "${FAKE_PROBE+x}" ]; then echo "$FAKE_PROBE"; exit 0; fi ;; esac
+case "$*" in *"bash ~/plx-tests/r-"*"/spark_test_remote.sh "*)
+  case "$h/${FAKE_SHARD:-}" in
+    s7d3d/stall) exit 95 ;;
+    sb4ec/stall) echo "1 modules: 0 pass, 0 known red, 1 FAIL"; exit 1 ;;
+    s7d3d/missing) exit 0 ;;
+    s7d3d/broken) echo "2 modules: truncated"; exit 0 ;;
+    s7d3d/partial) echo "2 modules: 1 pass, 0 known red, 0 FAIL"; exit 0 ;;
+    sb4ec/missing|sb4ec/broken|sb4ec/partial) echo "1 modules: 1 pass, 0 known red, 0 FAIL"; exit 0 ;;
+  esac ;;
+esac
+# FAKE_END_ONCE="<reason>": the first test run on a host ends early with that reason in its end file (as the
+# Spark's watchdog or the lander's preempt writes it), exit 143
+case "$*" in *"bash ~/plx-tests/r-"*"/spark_test_remote.sh "*) if [ -n "${FAKE_END_ONCE:-}" ] && [ ! -e "$HOME/ended-once" ]; then
+  u=$(echo "$*" | grep -oE -- '--unit=[^ ]+' | cut -d= -f2); mkdir -p "$HOME/plx-tests/out"
+  echo "$FAKE_END_ONCE" > "$HOME/plx-tests/out/$u.scope.end"; touch "$HOME/ended-once"; exit 143; fi ;; esac
 cd "$HOME" && exec bash -c "$*"
 """
 # systemd-run --user --scope [-q] [-p X]... [--] <command>: runs the command as is
@@ -36,7 +51,7 @@ while [ $# -gt 0 ]; do case "$1" in --) shift; break ;; -p) shift 2 ;; -*) shift
 exec "$@"
 """
 FAKE_SCP = """#!/bin/bash
-args=(); while [ $# -gt 0 ]; do case "$1" in -F) shift 2 ;; -*) shift ;; *) args+=("$1"); shift ;; esac; done
+args=(); while [ $# -gt 0 ]; do case "$1" in -F|-o) shift 2 ;; -*) shift ;; *) args+=("$1"); shift ;; esac; done
 dst=${args[-1]}; cp "${args[0]}" "$FAKE_SPARKS/${dst%%:*}/${dst#*:}"
 """
 STUB_OK = "#!/bin/sh\nexit 0\n"
@@ -99,7 +114,11 @@ class SparkRunCacheTests(unittest.TestCase):
         self.env.update({"PATH": f"{bin_dir}:{os.environ['PATH']}", "FAKE_SPARKS": str(self.tmp / "sparks"),
                          "LAND_REPO": str(self.repo), "SPARK_LOGS": str(self.tmp / "logs"),
                          "SPARK_SLOT_DIR": str(self.tmp / "slots"), "PLX_RUN_CACHE": str(self.cache),
-                         "PLX_SPARK_SSH_CONFIG": str(self.tmp / "ssh_config"), "SPARK_JOBS": "2"})
+                         "PLX_SPARK_SSH_CONFIG": str(self.tmp / "ssh_config"), "SPARK_JOBS": "2",
+                         "SPARK_SYSTEMCTL": str(bin_dir / "systemctl"), "SPARK_CGROUP_USER": str(self.tmp / "cg")})
+        (bin_dir / "systemctl").write_text(f'#!/bin/bash\necho "$*" >> {self.tmp}/systemctl.log\n')
+        (bin_dir / "systemctl").chmod(0o755)
+        (self.tmp / "cg").mkdir()
         (self.tmp / "slots").mkdir()
 
     def spark(self, sha: str, *modules: str) -> tuple[int, str, str]:
@@ -163,6 +182,66 @@ class SparkRunCacheTests(unittest.TestCase):
         self.assertEqual(len(got), 1, got)
         return got[0]
 
+    def test_the_reserve_is_the_floor_plus_what_other_jobs_may_still_claim(self) -> None:
+        """12-10: a fixed 20-24 GB reserve on 18-26 GB free gave the lander 1 worker a Spark."""
+        del self.env["SPARK_JOBS"]
+        sha = git(self.repo, "rev-parse", "HEAD")
+        cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 9")      # (50 - (6 + 9)) / 2
+        self.assertIn(f"spark_test_remote.sh {sha} 17 ", cmd)
+        self.assertIn("-p MemoryHigh=29G -p MemoryMax=35G", cmd)
+        self.assertRegex(cmd, r"--unit=plx-test-lander-[0-9a-f]{10}-[0-9]+-0-0 ")
+        cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 9", SPARK_MEM_FLOOR_GB="2")
+        self.assertIn(f"spark_test_remote.sh {sha} 19 ", cmd)                    # (50 - 11) / 2
+        # an unreadable headroom falls back to the old fixed reserve (never a smaller one)
+        cmd = self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 lots")
+        self.assertIn(f"spark_test_remote.sh {sha} 15 ", cmd)                    # (50 - 20) / 2
+
+    def test_the_lander_preempts_lane_runs_and_a_preempted_lane_share_runs_again(self) -> None:
+        sha = git(self.repo, "rev-parse", "HEAD")
+        lane = self.tmp / "cg" / "app.slice" / "plx-test-lane-abc-1-0-0.scope"
+        lane.mkdir(parents=True)
+        (lane / "cgroup.procs").write_text("")
+        (lane / "memory.current").write_text(str(3 << 30))
+        self.remote_run(sha, lander=True, FAKE_PROBE="20 0.0 50 1 0")
+        self.assertIn("--user stop plx-test-lane-abc-1-0-0.scope", (self.tmp / "systemctl.log").read_text())
+        end = self.tmp / "sparks" / "s7d3d" / "plx-tests" / "out" / "plx-test-lane-abc-1-0-0.scope.end"
+        self.assertTrue(end.read_text().startswith("preempted by the lander"))
+        lane.rmdir() if not any(lane.iterdir()) else shutil.rmtree(lane)
+        claim = self.tmp / "sparks" / "s7d3d" / "plx-tests" / "lander.claim"
+        claim.write_text("0")                                    # the lander's claim expired
+        ssh_log = self.tmp / "sparks" / "ssh.log"
+        ssh_log.unlink(missing_ok=True)
+        run = subprocess.run(["bash", str(SPARK_TEST), sha, "-t", "pkg.tests.test_a"], text=True, capture_output=True,
+                             timeout=300, env={**self.env, "SPARK_HOST": "s7d3d", "SPARK_CACHE": "0",
+                                               "FAKE_PROBE": "20 0.0 50 1 0", "FAKE_END_ONCE": "preempted by the lander"})
+        log = Path(run.stdout.rsplit("log ", 1)[-1].strip()).read_text()
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr + log)
+        self.assertIn("1 modules: 1 pass, 0 known red, 0 FAIL", run.stdout, log)
+        self.assertIn("run ended early: preempted by the lander", log)
+        self.assertIn("re-running after the lander (try 1)", log)
+        self.assertEqual(sum(f"spark_test_remote.sh {sha} " in l for l in ssh_log.read_text().splitlines()), 2)
+
+    def test_incomplete_shard_cannot_be_overruled_by_another_shard(self) -> None:
+        sha = git(self.repo, "rev-parse", "HEAD")
+        for failure in ("stall", "missing", "broken", "partial"):
+            with self.subTest(failure=failure):
+                self.env.update(SPARK_HOST="both", SPARK_CACHE="0", FAKE_SHARD=failure)
+                code, out, log = self.spark(sha, "pkg.tests.test_a")
+                self.assertEqual(code, 95, log)
+                self.assertIn("HOST s7d3d GAVE NO RESULT", log)
+                self.assertIn("no summary", out)
+                self.assertNotIn(" modules:", out)
+
+    def test_a_stalled_run_is_no_verdict_and_says_why(self) -> None:
+        sha = git(self.repo, "rev-parse", "HEAD")
+        run = subprocess.run(["bash", str(SPARK_TEST), sha, "-t", "pkg.tests.test_a"], text=True, capture_output=True,
+                             timeout=300, env={**self.env, "SPARK_HOST": "s7d3d", "SPARK_CACHE": "0", "FAKE_PROBE": "20 0.0 50 1 0",
+                                               "FAKE_END_ONCE": "STALLED: under 1 CPU-second of progress in 20 min"})
+        self.assertEqual(run.returncode, 95, run.stdout + run.stderr)
+        log = Path(run.stdout.rsplit("log ", 1)[-1].strip()).read_text()
+        self.assertIn("run ended early: STALLED", log)
+        self.assertIn("HOST s7d3d GAVE NO RESULT", log)
+
     def test_the_lander_outweighs_a_lane_and_no_run_is_niced_pinned_or_capped(self) -> None:
         """11-18 owner: no nice, no CPU pins or caps; the lander's priority is its CPU weight;
         workers come from the host's free cores, bounded only by its free memory."""
@@ -173,7 +252,7 @@ class SparkRunCacheTests(unittest.TestCase):
         lander = self.remote_run(sha, lander=True, FAKE_PROBE=busy_host)
         for cmd in (lane, lander):
             self.assertNotRegex(cmd, r"\bnice\b|taskset", cmd)
-        self.assertIn("systemd-run --user --scope -q -p CPUWeight=100 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lane)
+        self.assertRegex(lane, r"systemd-run --user --scope -q --unit=plx-test-lane-\S+ -p CPUWeight=100 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash")
         self.assertIn(f"spark_test_remote.sh {sha} 17 ", lane)        # the idle cores
         self.assertIn("-p CPUWeight=1000 -p MemoryHigh=34G -p MemoryMax=40G -p MemorySwapMax=512M -- choom -n 800 -- bash", lander)
         self.assertIn(f"spark_test_remote.sh {sha} 20 ", lander)      # every core

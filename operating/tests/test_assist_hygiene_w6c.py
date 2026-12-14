@@ -260,8 +260,7 @@ class PlanRecoveryAndWaitsHygienePgTests(unittest.TestCase):
         )
         self.assertEqual(again["matters"], 0)
 
-    def test_stale_wait_promise_aging_and_within_14d_dedup(self):
-        # 1) Stale >30d promise and wait -> aged out
+    def test_no_wait_or_promise_ages_out_or_merges_by_title(self):
         old = NOW - dt.timedelta(days=45)
         recent = NOW - dt.timedelta(days=5)
         for mid, kind, subj, basis, due, title, cp in [
@@ -286,38 +285,13 @@ class PlanRecoveryAndWaitsHygienePgTests(unittest.TestCase):
             "INSERT INTO assist.matter_log (matter_id, at, what, detail) VALUES (%s, %s, 'requested', '{}'::jsonb)",
             ("req-stale-p", recent),
         )
+        # audit 12-08 F2/F5: nothing ages out and nothing merges by its title; every one of
+        # them stays open until the settle judge reads a later message as settling it
         res = aw.reverify(self.pg, now=NOW)
-        self.assertEqual(res["stale_aged_out"], 2)
-        self.assertEqual(res["duplicates_closed"], 1)
-
-        states = dict(
-            self.pg.execute("SELECT matter_id, (state, done_reason) FROM assist.matters").fetchall()
-        )
-        self.assertEqual(states["stale-p"], ("done", "stale_aged_out"))
-        self.assertEqual(states["stale-w"], ("done", "stale_aged_out"))
-        self.assertEqual(states["future-due-p"], ("open", None))
-        self.assertEqual(states["req-stale-p"], ("open", None))
-        self.assertEqual(states["old-conv"], ("open", None))        # conversations never auto-aged
-        self.assertEqual(states["fresh-w1"], ("done", "duplicate_superseded"))
-        self.assertEqual(states["fresh-w2"], ("open", None))        # newest kept
-        self.assertEqual(states["po-w1"], ("open", None))           # distinct PO codes never merged
-        self.assertEqual(states["po-w2"], ("open", None))
-
-    def test_read_time_dedupe_list_items_keeps_drafted_and_distinct_codes(self):
-        t_new = NOW - dt.timedelta(days=1)
-        t_old = NOW - dt.timedelta(days=6)
-        items = [
-            {"item_id": "1", "owner": ANN, "kind_of_matter": "wait", "sender": "Apex",
-             "summary": "Waiting for freight quote from Apex", "subject": "", "note": "", "basis_at": t_new, "body": ""},
-            {"item_id": "2", "owner": ANN, "kind_of_matter": "wait", "sender": "Apex",
-             "summary": "Waiting for the freight quote from Apex", "subject": "", "note": "", "basis_at": t_old, "body": "Drafted nudge"},
-            {"item_id": "3", "owner": ANN, "kind_of_matter": "wait", "sender": "Apex",
-             "summary": "Waiting for quote on PO4401", "subject": "", "note": "", "basis_at": t_new, "body": ""},
-            {"item_id": "4", "owner": ANN, "kind_of_matter": "wait", "sender": "Apex",
-             "summary": "Waiting for quote on PO4402", "subject": "", "note": "", "basis_at": t_old, "body": ""},
-        ]
-        deduped = aph.dedupe_list_items(items)
-        self.assertEqual([i["item_id"] for i in deduped], ["2", "3", "4"])
+        self.assertEqual(res, {"closed": 0})
+        states = {r[0]: r[1] for r in self.pg.execute(
+            "SELECT matter_id, state FROM assist.matters").fetchall()}
+        self.assertEqual(set(states.values()), {"open"})
 
 
 class SupplierIssuesTeamsFastPathTests(unittest.TestCase):

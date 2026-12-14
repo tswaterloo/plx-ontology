@@ -3,6 +3,7 @@ import { formatDate, plural } from "@/lib/format";
 import { splitTables } from "@/lib/markdown";
 import { extractRecordKeysFromText } from "@/lib/record-match";
 import type { Answer } from "@/lib/types";
+import type { AnswerContext } from "@/components/answer-context";
 
 const INTERNAL_ERP_SYSTEMS = new Set(["BC", "Portal", "Sage", "FileMaker", "MC"]);
 const TYPE_TO_PREFIX: Record<string, string> = {
@@ -81,7 +82,8 @@ export type Cited = NonNullable<Answer["cited"]>[number];
 
 export interface CanvasArtifact {
   id: string;
-  kind: "chart" | "table" | "document";
+  /** ``context``: the answer's own panel (a source, a figure, How I got this, a made item) */
+  kind: "chart" | "table" | "document" | "context";
   title: string;
   subtitle: string;
   question: string;
@@ -97,6 +99,7 @@ export interface CanvasArtifact {
   documents?: NonNullable<Answer["documents"]>;
   cited?: Cited[];
   summary?: string;
+  context?: AnswerContext;
 }
 
 /** Pure: the turn is the simple Ask's (its answer carries ``cited``, or its words streamed whole). */

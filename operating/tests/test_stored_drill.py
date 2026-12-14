@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 import unittest
 from decimal import Decimal
-from types import SimpleNamespace
 from unittest import mock
 
 import psycopg
@@ -102,6 +102,8 @@ class StoredDrillDoor(unittest.TestCase):
                 self.assertEqual(c.execute("SELECT count(*) FROM measure_values").fetchone()[0], 0)
 
     def test_column_class_masking_and_row_hiding_through_door_view(self):
+        # seconds 0: no statement limit, as the product's reads run (owner 11-23); a 5 s one
+        # tested the loaded test host's speed, not the door (12-10: cut at the ceiling)
         full = self._grant(FULL)
         ops = self._grant(OPS)
         nobody = self._grant(NOBODY)
@@ -111,17 +113,17 @@ class StoredDrillDoor(unittest.TestCase):
                 lambda pg: pg.execute(
                     "SELECT measure, dims, n, sum, withheld FROM measure_values "
                     "WHERE measure IN ('revenue', 'gross_margin', 'units_sold', 'batches_on_hold')"
-                ).fetchall(), 5, person=True)
+                ).fetchall(), 0, person=True)
             ops_rows = ots.scoped_read(
                 c, ots.Door(ops.grant),
                 lambda pg: pg.execute(
                     "SELECT measure, dims, n, sum, withheld FROM measure_values "
                     "WHERE measure IN ('revenue', 'gross_margin', 'units_sold', 'batches_on_hold')"
-                ).fetchall(), 5, person=True)
+                ).fetchall(), 0, person=True)
             nobody_rows = ots.scoped_read(
                 c, ots.Door(nobody.grant),
                 lambda pg: pg.execute("SELECT count(*) FROM measure_values").fetchone()[0],
-                5, person=True)
+                0, person=True)
         self.assertEqual(nobody_rows, 0)
         self.assertTrue(full_rows)
         # OPS lacks finance: any revenue row whose col_class marks revenue must have sum/n NULL and withheld
@@ -131,6 +133,41 @@ class StoredDrillDoor(unittest.TestCase):
                 self.assertIsNone(n_val)
                 self.assertNotIn("_per", dims)
                 self.assertIn("sum", wh)
+
+    def test_a_withheld_dimension_reads_null_and_the_read_plans_in_bounded_memory(self):
+        """12-10 10:20 PM ET: planning this door read grew one backend to 40-44 GB and the
+        box's Postgres was OOM-killed ~10 times. The view nested every masked dimension's
+        CASE around the previous one (2^D copies of dims: this fixture's 10 masked
+        dimensions made an 8 MB view), and the planner does not stop on statement_timeout.
+        Now each masked dimension is written once: the read plans in a few MB, and every
+        dimension in ``withheld`` reads JSON null under its own key, nothing else nulled."""
+        with psycopg.connect(self.dsn) as c:
+            self.assertGreaterEqual(len((c.execute(
+                "SELECT masked FROM biz.door_views WHERE view = 'measure_values'"
+            ).fetchone() or [[]])[0]), 10)   # the case that blew up: many masked columns
+            size = c.execute("SELECT length(pg_get_viewdef('biz_page.measure_values'::regclass))"
+                             ).fetchone()[0]
+        self.assertLess(size, 1_000_000, "the door view's text grew past linear size")
+        for actor in (FULL, OPS):
+            door_ = self._grant(actor)
+            with psycopg.connect(self.dsn) as c:
+                plan, rows = ots.scoped_read(c, ots.Door(door_.grant), lambda pg: (
+                    [r[0] for r in pg.execute(
+                        "EXPLAIN (SUMMARY, MEMORY, COSTS OFF) SELECT measure, dims, n, sum, "
+                        "withheld FROM measure_values WHERE measure IN ('revenue', "
+                        "'gross_margin', 'units_sold', 'batches_on_hold')").fetchall()],
+                    pg.execute("SELECT measure, dims, withheld FROM measure_values"
+                               ).fetchall()), 5, person=True)
+            used = [int(m) for line in plan for m in re.findall(r"used=(\d+)kB", line)]
+            self.assertTrue(used, plan)
+            self.assertLess(used[0], 128 * 1024, f"planning used {used[0]} kB")
+            dim_withheld = 0
+            for measure, dims, wh in rows:
+                for d in set(wh) - {"sum", "_per"}:
+                    dim_withheld += 1
+                    self.assertIn(d, dims, (measure, dims, wh))
+                    self.assertIsNone(dims[d], (measure, dims, wh))
+            self.assertGreater(dim_withheld, 0, "the fixture withholds no dimension")
 
     def test_the_page_view_reads_each_measure_as_of_its_last_build(self):
         """A build that moves no value writes no row (migration 0109): through the reader's
@@ -151,7 +188,7 @@ class StoredDrillDoor(unittest.TestCase):
             got = ots.scoped_read(
                 c, ots.Door(full.grant),
                 lambda pg: pg.execute("SELECT DISTINCT as_of FROM measure_values WHERE "
-                                      "measure = 'invoices_issued'").fetchall(), 5, person=True)
+                                      "measure = 'invoices_issued'").fetchall(), 0, person=True)
             self.assertEqual([tuple(r) for r in got], [(stamp,)])
 
     def test_dclass_row_fails_closed_when_handle_is_null(self):
@@ -176,7 +213,7 @@ class StoredDrillDoor(unittest.TestCase):
                     lambda pg: pg.execute(
                         "SELECT n FROM measure_values WHERE measure = 'invoices_issued' "
                         "AND period = 'month:2026-10' AND n = 99"
-                    ).fetchall(), 5, person=True)
+                    ).fetchall(), 0, person=True)
                 self.assertEqual(got, [])
             finally:
                 c.execute("DELETE FROM biz.measure_values WHERE access_class = %s", (cid,))
@@ -203,7 +240,7 @@ class StoredDrillDoor(unittest.TestCase):
                 sql_whole, _ = M.statement("invoices_issued", period=target_month, compare=True)
                 live_whole = ots.scoped_read(
                     c, ots.Door(full.grant),
-                    lambda pg: pg.execute(sql_whole).fetchall(), 5, person=True)
+                    lambda pg: pg.execute(sql_whole).fetchall(), 0, person=True)
                 self.assertEqual(stored_whole["source"], "stored")
                 self.assertEqual(len(stored_whole["rows"]), len(live_whole))
                 self.assertEqual(stored_whole["rows"][0][0], str(live_whole[0][0]))
@@ -212,7 +249,7 @@ class StoredDrillDoor(unittest.TestCase):
                                          compare=True)
                 live_dim = ots.scoped_read(
                     c, ots.Door(full.grant),
-                    lambda pg: pg.execute(sql_dim).fetchall(), 5, person=True)
+                    lambda pg: pg.execute(sql_dim).fetchall(), 0, person=True)
                 self.assertEqual(stored_dim["source"], "stored")
                 self.assertEqual([(r[0], r[1], r[2]) for r in stored_dim["rows"]],
                                  [(r[0], None if r[1] is None else str(r[1]),
@@ -221,7 +258,7 @@ class StoredDrillDoor(unittest.TestCase):
                 sql_why, _ = M.statement("invoices_issued", period=target_month, why=True)
                 live_why = ots.scoped_read(
                     c, ots.Door(full.grant),
-                    lambda pg: pg.execute(sql_why).fetchall(), 5, person=True)
+                    lambda pg: pg.execute(sql_why).fetchall(), 0, person=True)
                 self.assertEqual(stored_why["source"], "stored")
                 self.assertEqual([r[0] for r in stored_why["rows"]], [r[0] for r in live_why])
 
@@ -252,7 +289,6 @@ class StoredDrillDoor(unittest.TestCase):
                 mv.build(self.dsn, self.dsn, ["invoices_issued"])
 
     def test_stored_series_dated_and_snapshot_matches_live_and_insight_result(self):
-        from operator_api import insights as ins
         full = self._grant(FULL)
         with psycopg.connect(self.dsn) as c:
             for mid in ("revenue", "orders_booked", "batches_on_hold", "receivables_overdue_net"):
@@ -268,16 +304,6 @@ class StoredDrillDoor(unittest.TestCase):
                     self.assertEqual(got["columns"][0], "month")
                 else:
                     self.assertNotIn("month", got["columns"])
-                spec = next((s for s in ins.declared() if s.id == f"{ins.MEASURE_TILE}{mid}"), None)
-                self.assertIsNotNone(spec)
-                read = {
-                    "got": got,
-                    "read_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-                }
-                res = ins.result(None, SimpleNamespace(key="test"), spec, (True, (), ()),
-                                 read=read, stored=True)
-                self.assertEqual(res.id, spec.id)
-                self.assertEqual(res.row_count, len(got["rows"]))
 
     def test_new_unregistered_col_class_refuses_measure_values_view(self):
         with psycopg.connect(self.dsn, autocommit=True) as c:

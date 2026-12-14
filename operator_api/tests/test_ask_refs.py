@@ -37,6 +37,30 @@ def render(text, events=(LATE, MAIL), **kw):
 
 
 class Refs(unittest.TestCase):
+    def test_answer_preserves_the_authors_attribution_in_stream_and_final(self):
+        prose = ("Portal oe order header (the FileMaker import seeds 0)\n"
+                 "Check claims against Sage Sage; FileMaker")
+        literal = "```text\nPortal oe order header: COST_NOT_VALUED\n```"
+        for stream in (True, False):
+            with self.subTest(stream=stream):
+                def printed(text):
+                    return render(text, events=(), partial=stream, stream=stream).text
+
+                self.assertEqual(printed(prose), prose)
+                self.assertEqual(printed(literal), literal)
+                for phrase in ("COST_NOT_VALUED: check claims", "Status changed to WAIT_FOR_QA.",
+                               "Code ON_HOLD or quoted 'ON_HOLD'."):
+                    self.assertEqual(printed(phrase), phrase)
+                    self.assertEqual(printed(printed(phrase)), phrase)
+
+    def test_literals_in_ask_and_shared_proposal_arguments(self):
+        exact = ("`LOT_CODE 2026-06-24` and RATE_USD.pdf "
+                 "[read](https://example.org/COST_NOT_VALUED/2026-06-24) and /tmp/LOT_CODE")
+        self.assertEqual(render(exact, events=()).text, exact)
+        # Tool argument rendering is shared with Assist and retains its old behavior.
+        shared = r._printed_args({"title": "Sage oe order header"}, {}, [])
+        self.assertEqual(shared["title"], "Sage sales order")
+
     def test_counts_sums_cells_and_arithmetic_are_printed_by_the_host(self):
         got = render(f"{{{{count({A})}}}} late, {{{{sum({A}.total, CAD)}}}} CAD; "
                      f"{{{{{A}#row=1.supplier}}}} {{{{{A}#row=1.po_number}}}} is "
@@ -524,5 +548,87 @@ class Form(unittest.TestCase):
         self.assertFalse(any("<rect" in s or "viewBox" in s for s in sent_texts))
 
 
+
+class SessionRefsOutsideMarksTests(unittest.TestCase):
+    """Live 12-09: refs the model wrote as Markdown links or bare words are source marks."""
+    TEXT = ("See [Azelis invoice 375653 (PO 5064)](graph-mail://r.afjvvp34q6), PO lines "
+            f"{A} and mail graph-mail://r.abcdefghij.")
+
+    def test_link_and_bare_ref_print_no_raw_handle(self):
+        got = r.render(self.TEXT, [LATE], today=TODAY).text
+        self.assertEqual(got, "See Azelis invoice 375653 (PO 5064), PO lines and mail.")
+
+    def test_evidence_sees_them_as_source_marks(self):
+        from operator_api import ask_evidence
+        answered = ask_evidence.Answered(r.canonical(self.TEXT, [LATE]), "")
+        self.assertEqual(sorted(answered.sources), ["graph-mail://r.abcdefghij", "graph-mail://r.afjvvp34q6", A])
+        self.assertIn("Azelis invoice 375653 (PO 5064)", answered.sources["graph-mail://r.afjvvp34q6"][0])
+
+    def test_code_and_existing_marks_are_left_alone(self):
+        t = "a `graph-mail://r.abcdefghij` b {{graph-mail://r.abcdefghij}}"
+        self.assertEqual(r.marked(t), t)
+        self.assertEqual(r.marked("[x](https://e.com/a) [y](nothing)"), "[x](https://e.com/a) [y](nothing)")
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+# live 12-08 (work log seqs 1349, 1351): "1,426,843.2894 CAD" and "down -1,110,875.7526" were
+# printed because a typed figure traced only when copied with every stored digit, and the
+# prompt offered no format; ``| money`` itself printed the stored fraction
+PO = "sql://" + "d" * 20
+PO_EV = sql(PO, ["supplier", "po_value", "whole_change", "unit_cost", "total", "total_currency"],
+            [["Multi-Mold", "1426843.2894", "-1110875.7526", "4.1213", "8687.0784", "CAD"]],
+            {"rows": 1, "exact": True, "columns": [
+                {"column": "total", "kind": "money", "nulls": 0, "distinct": 1,
+                 "sum": [{"currency": "CAD", "sum": "8687.0784"}]},
+                {"column": "unit_cost", "kind": "money", "nulls": 0, "distinct": 1,
+                 "sum": "4.1213"},
+                {"column": "po_value", "nulls": 0, "distinct": 1, "sum": "1426843.2894"},
+                {"column": "whole_change", "nulls": 0, "distinct": 1, "sum": "-1110875.7526"}]})
+
+
+class MoneyAsPeopleReadIt(unittest.TestCase):
+    def test_a_typed_figure_traces_within_the_cent_and_a_wrong_one_does_not(self):
+        traced = render("Worth 1,426,843.29 CAD, down 1,110,875.75; IPA 4.12/kg.",
+                        events=[PO_EV])
+        self.assertEqual(traced.untraced, [])
+        # a wrong cent, a coarser figure and a wrong rate stay untraced (the trace still
+        # catches a figure no read holds; rounding to fewer places is a | N reference)
+        wrong = render("Worth 1,426,843.30 CAD, about 1,426,843 CAD, IPA 4.13/kg, or 1.43.",
+                       events=[PO_EV])
+        self.assertEqual(wrong.untraced, ["4.13/kg", "1,426,843.30", "1,426,843", "1.43"])
+
+    def test_the_writer_chooses_the_format_and_money_is_printed_to_the_cent(self):
+        def one(ref):
+            got = render(f"{{{{{PO}#row=0.{ref}}}}}", events=[PO_EV])
+            self.assertEqual(got.bad, [], ref)
+            return got.text
+        self.assertEqual(one("total|money"), "8,687.08")
+        self.assertEqual(one("po_value | money CAD"), "1,426,843.29")
+        self.assertEqual(one("whole_change|0"), "-1,110,876")
+        # unsaid, a declared money column keeps its stored digits: a unit price's 4 places
+        # are a price, not noise (the host never decides a format for the writer)
+        self.assertEqual((one("unit_cost"), one("total")), ("4.1213", "8,687.0784"))
+
+    def test_a_table_column_takes_the_writer_s_format(self):
+        from operator_api import ask_show
+        got = render(f"All:\n\n{{{{table({PO}; supplier, po_value | money, unit_cost, "
+                     f"total|money, total_currency, whole_change \\| 0)}}}}",
+                     events=[PO_EV], blocks=ask_show.Blocks())
+        self.assertEqual(got.bad, [])
+        self.assertIn("| Multi-Mold | 1,426,843.29 | 4.1213 | 8,687.08 | CAD | -1,110,876 |",
+                      got.text)
+        plain = render(f"All:\n\n{{{{table({PO}; supplier, total)}}}}", events=[PO_EV],
+                       blocks=ask_show.Blocks())
+        self.assertIn("| Multi-Mold | 8,687.0784 CAD |", plain.text)
+        with self.assertRaises(r.RefError):
+            r.block(f"table({PO}; total | cents)", r.results([PO_EV]))
+
+    def test_an_answer_kept_before_table_formats_keeps_its_block_key(self):
+        from operator_api import ask_rerender
+        old = ("table", PO, None, None, ("supplier", "total"))
+        self.assertEqual(ask_rerender._key(old), ask_rerender._key((*old, ())))
+        self.assertNotEqual(ask_rerender._key(old),
+                            ask_rerender._key((*old, (("total", "money"),))))

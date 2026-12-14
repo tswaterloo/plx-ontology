@@ -1,0 +1,22 @@
+[Unit]
+Description=PLX egress proxy (allowlist for services, public-only for the web reader)
+Documentation=file://@PLX_CURRENT@/deploy/egress/README.md
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+Environment=PLX_EGRESS_MODE=log
+EnvironmentFile=-/etc/plx/egress.env
+ExecStart=/usr/bin/python3 -I @PLX_CURRENT@/deploy/egress/egress_proxy.py --services 127.0.0.1:3128 --web 127.0.0.1:3129
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+LimitCORE=0
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

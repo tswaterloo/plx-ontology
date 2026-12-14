@@ -29,8 +29,8 @@ Rules:
   the engine never reads a capture itself), so what the reader may not read never reaches
   the answer; a message it cannot read is counted, never named.
 * People: every sender and recipient passes the people exclusion first
-  (``operating.people_graph.PeopleDirectory``). A message an excluded or undecidable person
-  sent or is addressed or copied on is withheld whole (its entries leave the answer and it
+  (``operating.people_graph.PeopleDirectory``). A message whose sender or recipient resolves to
+  no one person is left out whole (who took part decides nothing) (its entries leave the answer and it
   is counted); without a usable directory nobody is named and replies and follow-ups are not
   decided (fail closed).
 * Extraction is deterministic: a figure with a currency (``ontology.units`` currency
@@ -460,7 +460,8 @@ def _read_documents(run: _Answer) -> list[_Document]:
         if not doc.recipients_read:
             states.append(UNDECIDED)
         if WITHHELD in states or UNDECIDED in states:
-            # An excluded or uncleared person sent it or is addressed on it: withheld whole.
+            # A sender or recipient that resolves to no one person (or an unreadable people
+            # exclusion): left out whole. Who took part decides nothing.
             run.withheld_messages += 1
             run.withhold |= run.record_entries(doc.oid) | (
                 run.record_entries(doc.mail) if doc.mail else set())
@@ -473,9 +474,9 @@ def _read_documents(run: _Answer) -> list[_Document]:
             or bool(domain and registrable_domain(domain) in domains))
         out.append(doc)
     if run.withheld_messages:
-        run.gap("participants_not_cleared", "inaccessible",
-                f"{run.withheld_messages} message(s) an excluded or uncleared person sent or is "
-                "addressed on are withheld whole and not read for terms")
+        run.gap("participants_undecided", "inaccessible",
+                f"{run.withheld_messages} message(s) whose sender or recipient could not be "
+                "resolved to one person are left out and not read for terms")
     if run.unreadable:
         run.gap("messages_unreadable", "inaccessible",
                 f"{run.unreadable} reached message(s) or attachment(s) gave this reader no "

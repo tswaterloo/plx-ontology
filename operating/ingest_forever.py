@@ -136,7 +136,7 @@ BRAIN_OPTIONAL_ENV = ("BRAIN_API_KEY", "BRAIN_BASE_URL", "VMC_API_KEY", "VMC_API
 # MICROSOFT_GRAPH`` reads with the mail application instead).
 MEETINGS_ENV = ("AZURE_TENANT_ID", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET")
 MEETINGS_OPTIONAL_ENV = ("PLX_MEETINGS_GRAPH_CREDENTIALS", "PLX_MEETINGS_TRANSCRIPTS_GRANTED",
-                         *GRAPH_ENV)
+                         "PLX_WRITES_LIVE_SYSTEMS", *GRAPH_ENV)
 DEFAULT_PRINCIPAL = "svc:workbench-host"   # operating/host.py DEFAULT_PRINCIPAL
 MAX_ITEMS = 20
 MAX_COUNTS = 40
@@ -366,6 +366,10 @@ def _portal_argv(state: Path, options: Mapping[str, Any]) -> list[str]:
         args += ["--relation-budget-seconds", str(options["relation_budget_seconds"])]
     if options.get("full_below_rows") is not None:   # small relations read whole (GA-F12)
         args += ["--full-below-rows", str(options["full_below_rows"])]
+    # relations read at once: every connection the service allows us (12-09: one reader
+    # left the relations of 1M rows or more 4-5 days old)
+    from integrations.source_mirror_values import MAX_SYNC_WORKERS
+    args += ["--workers", str(options.get("workers") or MAX_SYNC_WORKERS)]
     # summarize_portal reads the runs only: the sync's coverage (whole reads of the
     # mirror after the capture, no budget) outran the child's timeout (11-13)
     return args + ["--no-coverage"] + _budget(options)
@@ -516,10 +520,17 @@ def summarize_meetings(report: Mapping[str, Any]) -> dict[str, Any]:
         units.append({"complete": transcripts.get("status") == "complete", "resumed": False,
                       "reason": (_codes(transcripts.get("reasons"))
                                  or [transcripts.get("status")])[0]})
+    # the automatic transcription pass (``integrations.meeting_autotranscribe``): a failed or
+    # partial one is a partial unit with its own typed reason; dormant (its switch off) is none
+    auto = report.get("autotranscribe")
+    if isinstance(auto, Mapping) and auto.get("status") not in (None, "dormant"):
+        units.append({"complete": auto.get("status") == "complete", "resumed": False,
+                      "reason": (_codes(auto.get("reasons")) or [auto.get("status")])[0]})
     counts = run.get("counts") if isinstance(run.get("counts"), Mapping) else {}
     excluded = sum(count(counts.get(k)) or 0 for k in ("mailboxes_excluded", "events_withheld",
                                                         "tasks_withheld"))
-    return _units(units, report, excluded=excluded)
+    # Group discovery can fail before it produces any plan units.
+    return {**_units(units, report, excluded=excluded), "reasons": _codes(run.get("reasons"))}
 
 
 def summarize_sharepoint(report: Mapping[str, Any]) -> dict[str, Any]:
@@ -648,7 +659,8 @@ SOURCES: dict[str, SourceSpec] = {spec.name: spec for spec in (
     SourceSpec("portal", "portal-workbench-api", _portal_argv, summarize_portal,
                {"audience": "path", "relations": "strs", "principal": "str",
                 "clearance": "str", "tenant": "str", "budget_seconds": "seconds",
-                "relation_budget_seconds": "seconds", "full_below_rows": "int"},
+                "relation_budget_seconds": "seconds", "full_below_rows": "int",
+                "workers": "int"},
                frozenset({"audience"}), PORTAL_ENV, projected="portal_api",
                served_store=portal_mirror, writes=lambda state: (portal_mirror(state),)),
     SourceSpec("bc", "business-central", _bc_argv, summarize_bc,
@@ -858,10 +870,13 @@ def _judge(result: dict[str, Any], summary: Mapping[str, Any]) -> dict[str, Any]
     elif not total:
         result.update(status="failed", error_code="no_units_reported")
     else:
+        result["status"] = "partial"
+    if result["status"] in ("partial", "blocked"):
         reasons = {code(u["reason"]) or "incomplete" for u in units if not u["complete"]}
-        result.update(status="partial",
-                      reasons=sorted(reasons | ({"blocked_parts"} if blocked else set()))
-                      [:MAX_ITEMS])
+        reasons.update(_codes(summary.get("reasons")))
+        if blocked and result["status"] == "partial":
+            reasons.add("blocked_parts")
+        result["reasons"] = sorted(reasons)[:MAX_ITEMS]
     return result
 
 

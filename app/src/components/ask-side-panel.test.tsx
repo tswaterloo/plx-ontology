@@ -1,10 +1,10 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { SpreadsheetPreviewData } from "@/lib/api";
+import type { WorkbookGridData } from "@/lib/api";
 
 const api = vi.hoisted(() => ({
-  getSpreadsheetPreview: vi.fn(),
+  getWorkbookGrid: vi.fn(),
   getSharePointFolders: vi.fn(),
   uploadArtifactToSharePoint: vi.fn(),
   saveInsight: vi.fn(),
@@ -14,17 +14,29 @@ vi.mock("@/lib/api", async (orig) => ({ ...(await orig<object>()), ...api }));
 import type { CanvasArtifact } from "./ask-answer-helpers";
 import { AskSidePanelContent } from "./ask-side-panel";
 
-const PREVIEW: SpreadsheetPreviewData = {
+const PREVIEW: WorkbookGridData = {
+  handle: "file:f_0123456789abcdef01234567",
   name: "Robertet Sage AP and Stork Freight - Sidia fragrance 2025-2026.xlsx",
+  active: 0,
+  font: { name: "Calibri", size: 11 },
+  styles: [{}],
   sheets: [
     {
       name: "Summary",
-      title: "Summary",
-      subtitle: "",
-      headers: ["Vendor", "Amount"],
-      rows: [["Robertet", "5677.65"]],
-      total_rows: 1,
-      truncated: false,
+      hidden: false,
+      cells: [[0, 0, "Vendor", 0, "s"], [0, 1, "Amount", 0, "s"], [1, 0, "Robertet", 0, "s"], [1, 1, "5677.65", 0, "n"]],
+      cols: [],
+      rows: [],
+      merges: [],
+      freeze: { rows: 0, cols: 0 },
+      charts: [],
+      pictures: [],
+      notes: [],
+      gridlines: true,
+      default_col_px: 64,
+      default_row_px: 20,
+      max_row: 2,
+      max_col: 2,
     },
   ],
 };
@@ -45,6 +57,11 @@ const DOC_ARTIFACT: CanvasArtifact = {
       rows: [["Robertet", "5677.65"]],
     },
   ],
+  // a chart the answer drew carries its statement (for pinning); the panel never shows it
+  charts: [
+    { kind: "bar", title: "Vendor totals", labels: ["Robertet"], series: [{ name: "amount", values: [5677.65] }],
+      sql: "SELECT vendor, sum(amount) FROM ap_ledger GROUP BY 1" },
+  ] as unknown as CanvasArtifact["charts"],
   documents: [
     {
       name: "Robertet Sage AP and Stork Freight - Sidia fragrance 2025-2026.xlsx",
@@ -58,7 +75,7 @@ const DOC_ARTIFACT: CanvasArtifact = {
 describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () => {
   beforeEach(() => {
     document.body.style.overflow = "";
-    api.getSpreadsheetPreview.mockReset().mockResolvedValue(PREVIEW);
+    api.getWorkbookGrid.mockReset().mockResolvedValue(PREVIEW);
     api.getSharePointFolders.mockReset().mockResolvedValue({
       folders: [{ path: "Shared Documents/Finance", label: "Finance", file_count: 3 }],
     });
@@ -71,7 +88,7 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
 
   it("uses a clean 2-row document drawer header: filename + meta + Expand/Close on row 1 and SharePoint/Download/More on row 2", async () => {
     render(<AskSidePanelContent artifact={DOC_ARTIFACT} onClose={() => undefined} />);
-    await screen.findByTestId("spreadsheet-preview");
+    await screen.findByTestId("workbook-grid");
 
     const row1 = screen.getByTestId("side-panel-header-row-1");
     const row2 = screen.getByTestId("side-panel-actions");
@@ -96,7 +113,7 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
   it("moves focus into the expanded lightbox, locks body scroll, restores focus + scroll on close, and keeps nested Escape scoped to inner menus/popovers", async () => {
     const user = userEvent.setup();
     render(<AskSidePanelContent artifact={DOC_ARTIFACT} onClose={() => undefined} />);
-    await screen.findByTestId("spreadsheet-preview");
+    await screen.findByTestId("workbook-grid");
 
     const expandBtn = screen.getByTestId("side-panel-expand");
     await user.click(expandBtn);
@@ -128,27 +145,45 @@ describe("AskSidePanelContent lightbox, 2-row header, and clipboard safety", () 
     expect(document.activeElement).toBe(expandBtn);
   });
 
-  it("restores body scroll cleanly if unmounted while expanded and swallows SQL clipboard rejection", async () => {
+  it("restores body scroll cleanly if unmounted while expanded, and offers no statement to show", async () => {
     const user = userEvent.setup();
-    const writeText = vi.fn().mockRejectedValue(new Error("Clipboard denied"));
-    Object.defineProperty(navigator, "clipboard", {
-      value: { writeText },
-      configurable: true,
-    });
-
     const { unmount } = render(<AskSidePanelContent artifact={DOC_ARTIFACT} onClose={() => undefined} />);
-    await screen.findByTestId("spreadsheet-preview");
+    await screen.findByTestId("workbook-grid");
 
-    // Nit 1: rejected clipboard write does not throw unhandled rejection
+    // no SQL anywhere a person sees (owner 12-09): not in ··· More, not on the panel
     await user.click(screen.getByTestId("side-panel-more-btn"));
-    await user.click(screen.getByTestId("side-panel-sql-btn"));
-    await user.click(screen.getByRole("button", { name: "Copy" }));
-    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("side-panel-more-menu")).toBeInTheDocument();
+    expect(screen.queryByTestId("side-panel-sql-btn")).toBeNull();
+    expect(document.body).not.toHaveTextContent(/SELECT vendor|SQL/);
+    await user.keyboard("{Escape}");
 
     // Open lightbox then unmount directly -> body overflow restored
     await user.click(screen.getByTestId("side-panel-expand"));
     expect(document.body.style.overflow).toBe("hidden");
     unmount();
     expect(document.body.style.overflow).toBe("");
+  });
+
+  it("shows a made workbook as its grid on the sheet the workbook opens on, with no Export Excel and revisions folded", async () => {
+    const twoSheets: WorkbookGridData = {
+      ...PREVIEW,
+      active: 1,
+      sheets: [PREVIEW.sheets[0], { ...PREVIEW.sheets[0], name: "AP Ledger Detail" }],
+    };
+    api.getWorkbookGrid.mockResolvedValue(twoSheets);
+    const doc = DOC_ARTIFACT.documents![0];
+    render(
+      <AskSidePanelContent
+        artifact={{ ...DOC_ARTIFACT, documents: [{ ...doc, changes: [{ field: "B2", before: "1", after: "2" }, { field: "B3", before: "3", after: "4" }] }] }}
+        onClose={() => undefined}
+      />,
+    );
+    await screen.findByTestId("workbook-grid");
+    expect(api.getWorkbookGrid).toHaveBeenCalledWith("file:f_0123456789abcdef01234567", expect.anything());
+    expect(screen.getByTestId("workbook-tab-1")).toHaveAttribute("aria-selected", "true");
+    expect(screen.queryByRole("button", { name: /Export Excel/i })).toBeNull();
+    const rev = screen.getByTestId("side-panel-revisions") as HTMLDetailsElement;
+    expect(rev.open).toBe(false);
+    expect(rev).toHaveTextContent("2 revisions");
   });
 });

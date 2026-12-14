@@ -398,11 +398,9 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
             CREATE TABLE biz.staff (
               person_id text PRIMARY KEY, email text, name text, department text, title text);
             CREATE TABLE biz.mailbox_owners (mailbox text PRIMARY KEY, addrs text[] NOT NULL DEFAULT '{}');
-            CREATE TABLE biz.alerts (
-              rule text NOT NULL, handle text NOT NULL, state text NOT NULL,
-              why text NOT NULL, first_seen timestamptz NOT NULL,
-              private boolean NOT NULL DEFAULT false, mailbox text,
-              units integer[] NOT NULL DEFAULT '{}', objects text[]);
+            CREATE TABLE biz.purchase_orders (
+              handle text PRIMARY KEY, po_number text, supplier_po_number text, supplier text, verdict text,
+              days_late integer, record_class text, access_class integer);
             CREATE TABLE biz.access_classes (
               id integer PRIMARY KEY,
               audience_keys text[] NOT NULL,
@@ -471,10 +469,11 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
             trigger_kind="event", trigger={"event": "sharepoint_updated"},
         )
 
+        # Late orders by the one late definition; the finance-marked one is outside ordinary staff's door
         self.pg.execute(
-            "INSERT INTO biz.alerts VALUES "
-            "('po_late', 'po://1', 'open', 'PO-101 late 3 days', %s, false, NULL, '{}', ARRAY['obj-po-1'])",
-            (now,),
+            "INSERT INTO biz.purchase_orders VALUES "
+            "('po://1', 'PO-101', NULL, 'Croda', 'late', 0, 'real', 1), "
+            "('po://fin', 'PO-102', NULL, 'Croda', 'late', 0, 'real', 2)"
         )
         today = now.date()
         self.pg.execute(
@@ -500,7 +499,7 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
             out = awf.tick(self.pg, now=now + dt.timedelta(seconds=5))
 
         # Expected fires under the real access_class door (assist_workflow_door):
-        # active ordinary staff (buyer-1 and it-1) both see ordinary unmarked po_late alerts,
+        # active ordinary staff (buyer-1 and it-1) both see ordinary unmarked late orders,
         # while finance supplier_invoice_received stays withheld from ordinary staff (w_buyer_fin).
         # w_buyer_po (po://1), w_fin_inv (ap://1), w_it_po (po://1), w_leader_so (so://ok only), w_buyer_sp (sp://shared only)
         self.assertEqual(out["fired"], 5)
@@ -508,6 +507,11 @@ class AssistWorkflowAclAndDepartmentTests(unittest.TestCase):
         self.assertEqual(awf.fold(awf.rows_of(self.pg, w_buyer_fin))["runs"], [])
         self.assertEqual(len(awf.fold(awf.rows_of(self.pg, w_fin_inv))["runs"]), 1)
         self.assertEqual(len(awf.fold(awf.rows_of(self.pg, w_it_po))["runs"]), 1)
+        for wid in (w_buyer_po, w_it_po):
+            run = awf.fold(awf.rows_of(self.pg, wid))["runs"][0]
+            po_text = aj.fold(aj.rows_of(self.pg, run["job_id"]))["text"]
+            self.assertIn("po://1", po_text)
+            self.assertNotIn("po://fin", po_text)
 
         so_runs = awf.fold(awf.rows_of(self.pg, w_leader_so))["runs"]
         self.assertEqual(len(so_runs), 1)

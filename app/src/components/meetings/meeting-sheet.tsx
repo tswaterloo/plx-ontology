@@ -114,6 +114,7 @@ export function MeetingSheet({ meeting: m, now, onClose }: { meeting: UpcomingMe
         m && !m.private ? (
           <div className="flex flex-wrap items-center gap-2">
             <Link
+              prefetch={false}
               href="/ask?port=1"
               onClick={() => portToAsk(buildPort())}
               data-testid="meeting-sheet-open-ask"
@@ -224,6 +225,7 @@ export function MeetingSheet({ meeting: m, now, onClose }: { meeting: UpcomingMe
                                 <div className="min-w-0">
                                   {!p.outside && p.role !== "resource" && display ? (
                                     <Link
+                                      prefetch={false}
                                       href={`/team?person=${encodeURIComponent(display)}`}
                                       onClick={onClose}
                                       className="block truncate font-medium text-fg hover:text-accent hover:underline"
@@ -375,6 +377,7 @@ function PrepPack({
             </p>
           </div>
           <Link
+            prefetch={false}
             href="/ask?port=1"
             onClick={onOpenInAsk}
             data-testid="meeting-prep-open-ask"
@@ -470,6 +473,7 @@ export function PrepSection({ s }: { s: BriefSection }) {
                 <span className="min-w-0">
                   {href ? (
                     <Link
+                      prefetch={false}
                       href={href}
                       {...hoverPrefetchProps(`prep-rec:${href}`, () => prefetchRecordHref?.(href))}
                       className="font-medium text-fg hover:text-accent hover:underline"

@@ -666,9 +666,20 @@ def embedded_gate(conn: Any, min_share: float = EMBEDDED_MIN_SHARE) -> dict[str,
     low share is a failing report line, not a note. Expected to FAIL until the DI-06 GPU
     backfill has run (the 11-06 audit measured 38.6% overall; mail 79%, SharePoint 7.7%,
     Teams 6.2%, every pre-2026 mail chunk 0%)."""
-    rows = conn.execute(
-        "SELECT kind, count(*), count(embedding) FROM search.chunks GROUP BY kind "
-        "ORDER BY kind").fetchall()
+    from operating.pg import chunk_vectors
+    if chunk_vectors.read_mode(conn) == "narrow":
+        # The vector key is unique by kind, content and model. Count every chunk
+        # sharing a vector, including unembedded chunks in the denominator.
+        rows = conn.execute(
+            "SELECT c.kind, count(*), count(v.content_sha) FROM search.chunks c "
+            "LEFT JOIN search.chunk_vectors v ON v.kind = c.kind "
+            "AND v.content_sha = c.content_sha AND v.embed_model = "
+            "(SELECT model FROM search.embedding_config WHERE singleton) "
+            "GROUP BY c.kind ORDER BY c.kind").fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT kind, count(*), count(embedding) FROM search.chunks GROUP BY kind "
+            "ORDER BY kind").fetchall()
     words_only = set(getattr(st, "WORDS_ONLY_KINDS", ()))
     by_kind, failing = {}, []
     for kind, total, embedded in rows:

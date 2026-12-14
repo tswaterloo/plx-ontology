@@ -1568,6 +1568,30 @@ class LiveCycleRepairTest(unittest.TestCase):
                          ([True, False, False], 7))
         self.assertEqual(summary["blocked"][0]["part"], "meetings.online_meetings")
 
+    def test_blocked_meetings_keep_safe_unit_and_discovery_reasons_without_new_units(self) -> None:
+        spec = forever.SOURCES["meetings"]
+        failed = "source_error:SourceUnavailable:retried.http_503"
+        group = "cap:group_listing"
+        reason = "blocked:missing_permission:OnlineMeetings.Read.All"
+        report = {"runs": [{"reasons": [group, "https://invalid.example/path", "user@example.com"],
+                            "mailboxes": [{"status": "incomplete", "reasons": [failed]}],
+                            "transcripts": {"status": "blocked", "reasons": [reason]}}],
+                  "blocked_upstream": [{"part": "meetings.online_meetings", "http_status": 403,
+                                        "error_code": "missing_permission",
+                                        "source": "microsoft-graph", "cause": "host_misconfiguration"}]}
+        for complete in (False, True):
+            if complete:
+                report["runs"][0]["mailboxes"].append({"status": "complete"})
+            result = forever._judge(forever._base(spec), forever.summarize_meetings(report))
+            expected = "partial" if complete else "blocked"
+            self.assertEqual((result["status"], result["units"], result["units_complete"]),
+                             (expected, 2 + int(complete), int(complete)))
+            self.assertEqual(result["reasons"], sorted([failed, group, reason]
+                                                       + (["blocked_parts"] if complete else [])))
+            outcome = forever.ledger_outcome(spec, result, Path("."))
+            self.assertEqual(outcome["state"], expected)
+            self.assertIn(failed, outcome["reasons"])
+
     def test_committed_all_sources_config_covers_every_source(self) -> None:
         from integrations.bc_read import CAPTURE_ENTITY_SETS
 
@@ -1591,6 +1615,22 @@ class LiveCycleRepairTest(unittest.TestCase):
         # GA-F12: every relation of up to 70,000 rows (the manufacturing and assembly
         # orders, their lines and statuses among them) is read whole each cycle
         self.assertEqual(argv[argv.index("--full-below-rows") + 1], "70000")
+        # every connection the service allows: one reader left the 1M-row relations 4-5
+        # days old (12-09); the child's CLI takes it (a flag it lacks fails every cycle)
+        from integrations.source_mirror_values import MAX_SYNC_WORKERS
+        self.assertEqual(argv[argv.index("--workers") + 1], str(MAX_SYNC_WORKERS))
+        import argparse
+        from integrations import source_mirror
+        parsed = {}
+        real = argparse.ArgumentParser.parse_args
+
+        def grab(parser, args=None, namespace=None):
+            parsed["args"] = real(parser, args, namespace)
+            raise LookupError("parsed")
+        with mock.patch.object(argparse.ArgumentParser, "parse_args", grab), \
+                self.assertRaisesRegex(LookupError, "parsed"):
+            source_mirror.main(argv[argv.index("-m") + 2:])
+        self.assertEqual(parsed["args"].workers, MAX_SYNC_WORKERS)
         scope = json.loads(Path(config.sources["mail"]["scope"]).read_text())
         self.assertTrue(scope["all_mailboxes"]["enabled"])
         # SharePoint (business rule everything, 2026-10-27): every document library of every

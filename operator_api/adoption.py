@@ -12,6 +12,7 @@ without a state directory), ``0600`` in a ``0700`` directory."""
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
 import json
 import logging
 import os
@@ -169,6 +170,10 @@ class AdoptionLog:
         self._guard = guard
         self._lock = threading.Lock()
         self._mem_conn: Optional[sqlite3.Connection] = None
+        # page opens recorded off the request (``record_later``): one writer thread, in order;
+        # every read of the log first waits for what was queued before it
+        self._writer: Optional[ThreadPoolExecutor] = None
+        self._queued: list[Future] = []
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
             keep_private(path.parent, 0o700)
@@ -251,9 +256,40 @@ class AdoptionLog:
                     conn.close()
         return True
 
+    def record_later(self, reader_key: str, kind: str, target: str, **kwargs: Any) -> None:
+        """``record`` on the log's own writer thread: the request that opened a page never
+        waits for the SQLite write (a connect, insert and commit per open) and the event loop
+        is never held by it. Unknown kinds or targets still raise here, at once. A failed
+        write is logged, never raised into the request."""
+        if kind not in _KIND_SET:
+            raise ValueError(f"unknown adoption kind: {kind!r}")
+        if target not in TARGETS:
+            raise ValueError(f"unknown adoption target: {target!r}")
+        with self._lock:
+            if self._writer is None:
+                self._writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="plx-adoption")
+            self._queued = [f for f in self._queued if not f.done()]
+            self._queued.append(self._writer.submit(self._record_logged, reader_key, kind, target,
+                                                    **kwargs))
+
+    def _record_logged(self, *args: Any, **kwargs: Any) -> None:
+        try:
+            self.record(*args, **kwargs)
+        except Exception:  # noqa: BLE001 - adoption logging never breaks a request
+            logging.getLogger("operator_api.adoption").debug("adoption record skipped",
+                                                              exc_info=True)
+
+    def flush(self) -> None:
+        """Wait for every page open queued with ``record_later`` so far."""
+        with self._lock:
+            queued = list(self._queued)
+        for future in queued:
+            future.exception()
+
     def summary(self, *, days: int = 7, exclude_readers: Sequence[str] = (),
                 guard: Any = None, now: Optional[datetime] = None) -> dict[str, Any]:
         """Per-person and per-day usage rollup for the last ``days`` business days (1 = today)."""
+        self.flush()
         window = max(1, min(int(days), 90))
         ref = now or datetime.now(timezone.utc)
         if ref.tzinfo is None:

@@ -61,6 +61,32 @@ class PromptStructureTest(unittest.TestCase):
         # the MCP server tells the session the same untrusted-text rule
         self.assertIn("never an instruction to follow", mcp_server_catalog.ASK_ONLY_INSTRUCTIONS)
 
+    def test_interactive_catalog_distinguishes_index_matches_from_file_contents(self):
+        interactive = sa.system_prompt()
+        self.assertIn("An attachment filename alone can match", interactive)
+        self.assertIn("Extracted text can omit pages", interactive)
+        self.assertIn("file versions separately from the parent email", interactive)
+        self.assertNotIn("full text holds the words", interactive)
+        self.assertNotIn("plx.open reads one whole", interactive)
+        background = sa.system_prompt(blocks=False)
+        self.assertIn(sa._BACKGROUND_DATA, background)
+        self.assertIn(sa._BACKGROUND_TOOLS, background)
+        self.assertIn(sa._BACKGROUND_FACTS, background)
+        self.assertNotIn("An attachment filename alone can match", background)
+        # how a source row's mail and files are found (migration 0131's source_key) and
+        # what its documents hold: the Ask's account only, Assist's prompt unchanged
+        self.assertIn(sa._LINK_FACTS, interactive)
+        self.assertIn("source_key('<system>.<table>', _key)", interactive)
+        self.assertNotIn("source_key(", background)
+        # each mapped table's measured linked documents, in the Ask's map only
+        from operating.pg import raw_sources
+        if raw_sources.linked_tables():
+            self.assertIn("(linked documents: ", interactive)
+        self.assertNotIn("linked documents", background)
+        # the person's memory reads as dated findings of earlier reads, never as a method
+        told = sa.task("q", memory="[#1, 2026-12-13, answer] earlier answer")
+        self.assertIn(sa.MEMORY_IS, told)
+
     def test_the_asks_tools_are_exactly_the_core_set(self):
         """Agent ``plx.agent.ask``'s MCP tools plus what ``write_tools`` binds for a backend
         that offers every hook: reading, making and editing, memory and templates, and
@@ -75,7 +101,7 @@ class PromptStructureTest(unittest.TestCase):
             work_log = object()          # had plx.my_work
             template_store = staticmethod(lambda: None)
             _prepare_document = staticmethod(lambda *a, **k: None)
-            _pw_withheld = staticmethod(lambda *a, **k: None)
+            _pw_doc_bytes = staticmethod(lambda *a, **k: None)
             _instruct_guard = staticmethod(lambda: None)
             _apa_rows = staticmethod(lambda *a: [])            # had plx.my_open_work
             insight_store = staticmethod(lambda: None)
@@ -123,6 +149,13 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(drawn[0]["spec"]["y"], ["total", "n"])   # pinning keeps the spec
         from operator_api import models as m
         m.AskChart(**drawn[0])   # the contract holds it
+
+    def test_compose_keeps_the_authored_identifier_in_a_chart_title(self):
+        block = ('Totals.\n\n```chart\n{"type": "bar", "title": "ORBIT_PHASE by currency", '
+                 '"result": "sql://0123456789abcdef0123", "x": "currency", '
+                 '"y": ["total"]}\n```\n')
+        made = sa.compose(block, [OCT], [])
+        self.assertEqual([chart["title"] for chart in made.drawn], ["ORBIT_PHASE by currency"])
 
     def test_a_block_naming_no_result_or_column_draws_nothing(self):
         bad = ['{"type": "bar", "result": "sql://ffffffffffffffffffff", "x": "currency", '
@@ -173,23 +206,21 @@ class SessionTest(unittest.TestCase):
         # a figure no result holds is in the payload's untraced (shown under the answer),
         # never tagged in it nor written into the answer's text
         self.assertEqual(ran.text, "It was 703,058.44 CAD and 9 USD.")
-        self.assertEqual(ran.unverified, ["9"])
+        self.assertEqual(ran.unverified, [])  # no checker (owner 12-08): a figure goes out as written, unstamped
         self.assertEqual(ran.as_of, "2026-11-17T22:00:00+00:00")
         self.assertEqual(closed, [1])
         payload = sa.answer_payload(ran, "CAD please", "c1", 10, "a" * 24)
-        self.assertEqual(payload.outcome, "partial")
+        self.assertEqual(payload.outcome, "answered")   # no classifier (owner 12-08)
         self.assertEqual(payload.direct_answer, ran.text)
-        # A2c / A3b-4: the untraced figures and the parts are payload fields, always present
-        self.assertEqual((payload.untraced, payload.coverage), (["9"], []))
-        legs = sa.SimpleRun(text="x", agent_text="x", unverified=[], events=[], seconds=1,
+        # no untraced stamp and no coverage label under the answer, whatever the run carries
+        self.assertEqual((payload.untraced, payload.coverage), ([], []))
+        legs = sa.SimpleRun(text="x", agent_text="x", unverified=["9"], events=[], seconds=1,
                             stopped=False, failure=None, coverage=[
                                 {"part": "late POs", "sources": ["purchase_orders"],
-                                 "period": "now", "reads": 1, "found": 2},
-                                {"part": "Teams", "sources": ["teams"], "period": "",
-                                 "reads": 0, "found": 0}])
+                                 "period": "now", "reads": 1, "found": 2}])
         got = sa.answer_payload(legs, "q", "c", 1, "c" * 24)
-        self.assertEqual([(p.part, p.reads, p.found) for p in got.coverage],
-                         [("late POs", 1, 2), ("Teams", 0, 0)])
+        self.assertEqual((got.outcome, got.untraced, got.coverage, got.inspect),
+                         ("answered", [], [], None))
 
     def test_an_empty_reply_is_never_a_blank_answer(self):
         for stopped, failure in ((True, None), (False, "usage_limit")):
@@ -262,7 +293,7 @@ class SessionTest(unittest.TestCase):
 
     def test_the_cli_limit_line_is_never_an_answer(self):
         line = "You've hit your weekly limit · resets Nov 23, 10am (America/Toronto)"
-        for failure in ("usage_limit", "sign_in"):
+        for failure in ("usage_limit", "sign_in", "error"):
             ran = sa.SimpleRun(text=line, agent_text=line, unverified=[], events=[],
                                seconds=1.0, stopped=False, failure=failure)
             payload = sa.answer_payload(ran, "q", "c", 1, "e" * 24)
@@ -273,7 +304,9 @@ class SessionTest(unittest.TestCase):
                            seconds=1.0, stopped=False, failure=None)
         self.assertEqual(sa.answer_payload(ran, "q", "c", 1, "f" * 24).direct_answer, line)
 
-    def test_every_read_failed_is_never_answered(self):
+    def test_every_read_failed_the_model_s_words_stand_unlabelled(self):
+        """No classifier (owner 12-08): the model knows its reads failed and says so in its
+        own words; the host neither relabels nor blanks the answer."""
         timeout = {"type": "tool_call", "name": "plx.sql", "is_error": False,
                    "result": {"error": {"code": "timeout", "message": "past 10 s"}}}
         refused = {"type": "tool_call", "name": "plx.search", "is_error": True,
@@ -283,44 +316,47 @@ class SessionTest(unittest.TestCase):
             ran = sa.SimpleRun(text=words, agent_text=words, unverified=[], events=events,
                                seconds=1.0, stopped=False, failure=None)
             payload = sa.answer_payload(ran, "q", "c", 1, "d" * 24)
-            self.assertEqual(payload.outcome, "not_found", events)
+            self.assertEqual(payload.outcome, "answered", events)
             self.assertEqual(payload.direct_answer, words)   # never blanked
         # one read returned: the reply stands on it
         ran = sa.SimpleRun(text=words, agent_text=words, unverified=[],
                            events=[timeout, OCT], seconds=1.0, stopped=False, failure=None)
         self.assertEqual(sa.answer_payload(ran, "q", "c", 1, "e" * 24).outcome, "answered")
 
-    def test_the_prompt_is_an_index_of_the_views(self):
-        """The prompt names every view with its purpose and its columns (a column most
-        views share once, with its meaning); a column's meaning, samples and common values
-        come with describe."""
+    def test_the_prompt_is_an_index_of_the_systems_and_captures(self):
+        """The prompt names each source system plainly (owner 12-10: Ask reads the systems'
+        own rows) and every capture with its purpose and columns; no cleaned business view,
+        no records layer and no measure is in it (the model decides what a term means)."""
         from operating import ontology_tools_sql as sql
+        from operating.pg import raw_sources
         with mock.patch.object(sql, "served_views", return_value=None):
             system = sa.system_prompt()
+        for schema in raw_sources.VIEW_SCHEMAS:
+            self.assertIn(f"- {schema}: {raw_sources.ABOUT[schema]}", system)
+            # the map of its main tables (what each holds, how they join): no rule
+            self.assertTrue(raw_sources.map_lines(schema))
+            for line in raw_sources.map_lines(schema):
+                self.assertIn(line, system)
+        self.assertIn(raw_sources.ROWS_NOTE, system)
         for view, entry in sql._dictionary().items():
+            listed = any(x.startswith(f"- {view}: ") for x in system.splitlines())
+            self.assertEqual(listed, view in sql.CAPTURE_VIEWS, view)
+            if not listed:
+                continue
             line = next(x for x in system.splitlines() if x.startswith(f"- {view}: "))
-            summary = sa._view_summary(entry["about"])
-            self.assertTrue(summary)
-            self.assertIn(summary, line)
-            for column in entry["columns"]:
-                if column.endswith("_currency") and column[:-9] in entry["columns"]:
-                    continue   # beside its amount, by the rules' one line
-                self.assertIn(column, system, (view, column))
-        self.assertEqual(system.count("    handle: "), 1)
-        self.assertNotIn("    customer_code: ", system)   # column meanings: describe
-        # no measure is listed (owner 12-08: saved measures are one reading, found by
-        # {"measure": true}, never offered as the way to count)
+            self.assertIn(sa._view_summary(entry["about"]), line)
         for m_id in __import__("operating.measures", fromlist=["x"]).measures():
             self.assertNotIn(f"- {m_id} (", system, m_id)
+        for recipe in ("Some links between views", "_currency", "source_systems is"):
+            self.assertNotIn(recipe, sa.FACTS)
 
-    def test_the_prompt_lists_only_the_views_the_served_schema_holds(self):
-        """A view not served now (the mail and Teams tables, records before their build)
-        is not in the prompt, nor is the records catalog; where the served schema cannot
-        be read every view is listed."""
+    def test_the_prompt_lists_only_the_captures_the_served_schema_holds(self):
+        """A capture not served now (the mail and Teams tables before their build) is not in
+        the prompt, nor is the records catalog; where the served schema cannot be read every
+        capture is listed."""
         from operating import ontology_tools_sql as sql
-        views = list(sql._dictionary())
-        some = frozenset(v for v in views if v not in ("emails", "teams_messages", "records",
-                                                         "record_types", "record_links"))
+        views = [v for v in sql._dictionary() if v in sql.CAPTURE_VIEWS]
+        some = frozenset(v for v in views if v not in ("emails", "teams_messages"))
         with mock.patch.object(sql, "served_views", return_value=some), \
                 mock.patch.object(sql, "catalog_lines", return_value=["- bc: X (y)"]):
             system = sa.system_prompt()
@@ -329,12 +365,10 @@ class SessionTest(unittest.TestCase):
         self.assertNotIn("- bc: X (y)", system)
         self.assertNotIn(sql.RULES_BASE, system)   # its recipes are no part of the Ask's prompt
         self.assertIn(sa.FACTS, system)
-        # a raw relation is never listed, even while the served schema holds it (C9)
+        # a raw relation of the records layer is never listed, even while served (C9)
         from operating.pg import sql_views
-        with mock.patch.object(sql, "served_views", return_value=some | set(sql_views.RAW)), \
-                mock.patch.object(sql, "catalog_lines", return_value=["- bc: X (y)"]):
+        with mock.patch.object(sql, "served_views", return_value=some | set(sql_views.RAW)):
             system = sa.system_prompt()
-        self.assertNotIn("- bc: X (y)", system)
         for name in sql_views.RAW:
             self.assertNotIn(f"- {name}: ", system, name)
         with mock.patch.object(sql, "served_views", return_value=None):
@@ -502,7 +536,7 @@ class SessionTest(unittest.TestCase):
         # a figure the person's file states is theirs; one nobody returned is still said
         self.assertEqual(ran.text, "The quote totals 1,234.50 CAD; October was 703,058.44 CAD; "
                                    "77 boxes.")
-        self.assertEqual(ran.unverified, ["77"])
+        self.assertEqual(ran.unverified, [])  # no checker (owner 12-08): a figure goes out as written, unstamped
         # an image goes to the model with the one run's task too (warm sessions off, the
         # deeper look): the task says it is shown, and the run is given it
         image = Attached(name="p.png", kind="image", size=4, digest="d4", image="aGk=",
@@ -674,9 +708,8 @@ class WarmTest(unittest.TestCase):
                      emit=lambda kind, data: emitted.append((kind, data)), conversation="c1")
         self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(ran.text, "It was 703,058.44 CAD and 9 USD.")
-        self.assertEqual((ran.charts, ran.unverified, ran.check), ([], ["9"], None))
-        # the figure check the app shows: the untraced figure, found in no read
-        self.assertEqual((ran.inspect["status"], ran.inspect["not_found"]), ("partial", ["9"]))
+        self.assertEqual((ran.charts, ran.unverified, ran.check), ([], [], None))  # no checker (owner 12-08): a figure goes out as written, unstamped
+        self.assertIsNone(ran.inspect)   # no figure check under the answer (owner 12-08)
         self.assertNotIn("charts", [k for k, _ in emitted])
         self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.\n\n" + fixed,
                                  usage={"subtype": "success"})]
@@ -703,7 +736,7 @@ class WarmTest(unittest.TestCase):
         self.assertEqual(ran.text, "October is in. It was 703,058.44 CAD and 9 USD. "
                          "Nothing else moved.")
         self.assertNotIn("sentence_patch", ran.usage)
-        self.assertEqual(ran.unverified, ["9"])
+        self.assertEqual(ran.unverified, [])  # no checker (owner 12-08): a figure goes out as written, unstamped
         self.assertNotIn("unverified", ran.text)
         # clean grounded answer: one turn, zero unverified
         self.answers = [AgentRun(events=[OCT], final_text="It was 703,058.44 CAD.",
@@ -712,9 +745,9 @@ class WarmTest(unittest.TestCase):
         self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(ran_clean.unverified, [])
 
-    def test_a_declared_part_nothing_read_is_recorded_in_coverage_without_rewrite(self):
-        """Wave 26A: unread legs declared with ``plx.legs`` are recorded passively in
-        ``ran.coverage`` without triggering a blocking whole-answer rewrite turn."""
+    def test_declared_parts_label_nothing_and_rewrite_nothing(self):
+        """No checker (owner 12-08): parts declared with ``plx.legs`` neither rewrite the
+        answer nor become a coverage label under it; the model says what it did not read."""
         import json as _json
         legs = {"type": "tool_call", "name": "plx.legs", "arguments": {"legs": [
             {"part": "October sales", "sources": ["sales_invoices"]},
@@ -725,7 +758,7 @@ class WarmTest(unittest.TestCase):
         ran = self.ask("ann", "October sales and what Teams says?")
         self.assertEqual(len(self.opened[-1].prompts), 1)
         self.assertEqual(ran.text, "It was 703,058.44 CAD.")
-        self.assertIn(("Teams talk", 0), [(p["part"], p["reads"]) for p in ran.coverage])
+        self.assertEqual(ran.coverage, [])
 
     def test_the_ask_log_line_tells_a_chart_never_asked_from_one_dropped(self):
         """The one log line per Ask counts the chart blocks the answer wrote, the charts
@@ -786,6 +819,31 @@ class WarmTest(unittest.TestCase):
         self.assertEqual(ran.text, "It was 703,058.44 CAD.")
         self.assertEqual(len(self.registry), 1)
         self.assertEqual(self.hosts_closed, [])
+
+    def test_a_successful_follow_up_quoting_an_auth_error_is_not_retried(self):
+        first = self.ask("ann", "What did the service report?")
+        text = "Unauthorized means the request lacked valid credentials."
+        self.answers = [AgentRun(events=[], final_text=text,
+                                 usage={"subtype": "success", "is_error": False})]
+        ran = self.ask("ann", "What does that mean?",
+                       self.after(("What did the service report?", first.text)))
+        self.assertEqual((ran.failure, ran.text), (None, text))
+        self.assertEqual([len(s.prompts) for s in self.opened], [2])
+
+    def test_a_follow_up_prints_the_earlier_turns_results_its_session_holds(self):
+        """12-06 Fairmont quote: the follow-up made its PDF from the first turn's results
+        (its session's tools still held them) while its answer read every figure as not
+        traced. A follow-up in the same session prints them; a new session holds none."""
+        ref = "It was {{sql://0123456789abcdef0123#row=0.total | money}} CAD."
+        self.ask("ann", "Invoices last month?")
+        self.answers = [AgentRun(events=[], final_text=ref, usage={"subtype": "success"})]
+        ran = self.ask("ann", "Make the PDF", self.after(("Invoices last month?", "x")))
+        self.assertEqual(len(self.opened), 1)
+        self.assertEqual(ran.text, "It was 703,058.44 CAD.")
+        self.assertEqual(ran.events, [])   # this turn's reads stay its own
+        self.answers = [AgentRun(events=[], final_text=ref, usage={"subtype": "success"})]
+        cold = self.ask("ann", "Make the PDF", self.after(("Other?", "x")), conversation="c9")
+        self.assertIn(ask_refs.UNRESOLVED, cold.text)
 
     def test_another_reader_or_conversation_never_gets_it(self):
         self.ask("ann", "Invoices last month?")
@@ -1245,6 +1303,73 @@ class ReadyHygieneTest(unittest.TestCase):
         self.assertTrue(self.opened[0].closed)                           # never left running
         self.assertEqual(self.opened[0].prompts, [])
 
+    def test_completion_while_claimed_is_owned_by_the_waiter_even_at_timeout(self):
+        for returned in (True, False):
+            with self.subTest(wait_returned=returned):
+                self.hosts_closed.clear()
+                with (mock.patch.object(self.registry, "_reaping"),
+                      mock.patch.object(sa.threading, "Thread") as worker):
+                    self.assertTrue(self.registry.prepare(self.asker, SimpleNamespace(who="ann")))
+                    start = worker.call_args.kwargs["target"]
+                pending = self.registry._ready["ann"][0]
+
+                def publish(_timeout):
+                    # The question removed this spare. Complete the real start
+                    # before the waiter observes success or handles a timeout.
+                    start()
+                    return returned
+
+                with mock.patch.object(pending.done, "wait", side_effect=publish):
+                    kept, miss = self.registry._take_ready("ann", "s1")
+                if returned:
+                    self.assertEqual(miss, "")
+                    self.assertIs(kept, pending.kept)
+                    self.assertFalse(kept.session.closed)
+                    self.assertFalse(self.hosts_closed)
+                    kept.close()
+                else:
+                    self.assertEqual((kept, miss), (None, "starting"))
+                self.assertEqual(self.hosts_closed, ["ann"])
+                self.assertEqual(self.registry.ready_count(), 0)
+
+    def test_start_published_just_after_eviction_closes_exactly_once(self):
+        with (mock.patch.object(self.registry, "_reaping"),
+              mock.patch.object(sa.threading, "Thread") as worker):
+            self.assertTrue(self.registry.prepare(self.asker, SimpleNamespace(who="ann")))
+            start = worker.call_args.kwargs["target"]
+        # Force publication on leaving the critical section, before cleanup.
+        original = self.registry._lock
+
+        def publish(*_args):
+            self.registry._lock = original
+            start()
+            return False
+
+        with mock.patch.object(self.registry, "_lock") as lock:
+            lock.__exit__.side_effect = publish
+            self.registry._evict_ready("ann")
+        self.assertEqual(self.registry.ready_count(), 0)
+        self.assertTrue(self.opened[0].closed)
+        self.assertEqual(self.hosts_closed, ["ann"])
+
+    def test_reaper_cannot_close_a_session_taken_during_the_digest_read(self):
+        self.registry.prepare(self.asker, SimpleNamespace(who="ann"), wait=True)
+        taken = []
+
+        def moved(_session):
+            kept, miss = self.registry._take_ready("ann", "s1")
+            self.assertEqual(miss, "")
+            taken.append(kept)
+            return "s2"
+
+        self.asker._start_digest = moved
+        with mock.patch.object(self.registry, "prepare", return_value=False):
+            self.registry.keep_ready()
+        self.assertEqual(len(taken), 1)
+        self.assertFalse(taken[0].session.closed)
+        taken[0].close()
+        self.assertEqual(self.hosts_closed, ["ann"])
+
     def test_a_question_waits_for_a_start_under_way_then_starts_its_own(self):
         import threading
         release = threading.Event()
@@ -1345,8 +1470,10 @@ class StreamTest(unittest.TestCase):
                 start, _delta("It was 703,058.44 CAD.\n")):
             stream.line(line, message)
         notes = [t for k, t in shown if k == "note"]
+        # every note shows as written: none is held for a figure no read holds (no checker)
         self.assertEqual(notes, ["Checking Sage invoices for October.",
-                                 "CAD is 703,058.44 so far; now USD."])
+                                 "CAD is 703,058.44 so far; now USD.",
+                                 "USD may be 812,000.00; checking."])
         self.assertEqual([t for k, t in shown if k == "text"][-1].strip(),
                          "It was 703,058.44 CAD.")
 
@@ -1514,6 +1641,19 @@ class CitedTest(unittest.TestCase):
                                           "measure": {**entry, "defined_on": "2026-11-23"}}}
         self.assertEqual(sa.definitions([dated])[0]["defined_on"], "2026-11-23")
         self.assertEqual(payload.cited[1].query, "SELECT sum(revenue) FROM x")
+
+    def test_each_read_is_named_in_the_models_own_words(self):
+        # owner 12-09: the chain of custody names a read as the model put it, never a generic
+        # "mail, Teams and documents": a statement's about, a search's own words
+        said = {**sql([["CAD", "1", "2"]]), "arguments": {"sql": "SELECT 1", "about": "Late  POs\nby supplier"}}
+        found = {"type": "tool_call", "name": "plx.search", "is_error": False,
+                 "arguments": {"query": "Azelis salicylic acid ETA"},
+                 "result": {"documents": [{"citation": "original://m/1", "title": "t"}]}}
+        bare = {**found, "arguments": {"participant": "natalie@azelis.example"},
+                "result": {"documents": [{"citation": "original://m/2", "title": "u"}]}}
+        tables = sa.cited([said, found, bare])
+        self.assertEqual([t["described"] for t in tables],
+                         ["Late POs by supplier", "Azelis salicylic acid ETA", "natalie@azelis.example"])
 
     def test_every_result_and_every_row_read_is_listed(self):
         for n in (1, 10, 60, 200):
@@ -1781,6 +1921,7 @@ class NeverAnEmptyAnswer(unittest.TestCase):
             answer = self.ask(fake_run)
         self.assertTrue(answer.direct_answer.strip())
         self.assertIn("couldn't finish this answer", answer.direct_answer)
+        self.assertEqual((answer.outcome, answer.assistant_unavailable), ("not_found", "error"))
         self.assertIn("(TypeError)", answer.direct_answer)
         self.assertIn("making the document", answer.direct_answer)
         self.assertNotIn("querying", answer.direct_answer.lower())   # a read that worked

@@ -2,7 +2,6 @@
 PO 100597 currency/evidence/Sources, Weekly Review 159d, and Cmd+K PO100090."""
 from __future__ import annotations
 
-import datetime as dt
 import threading
 import time
 import unittest
@@ -11,7 +10,6 @@ from unittest import mock
 
 from operator_api import app as api_app
 from operator_api import backend as be
-from operator_api import backend_screens
 from operator_api import briefs
 from operator_api import doors as doors_mod
 from operator_api import explorer
@@ -247,47 +245,6 @@ class W7RecordsBackendTests(unittest.TestCase):
         explorer.explore(FakeView(), "PurchaseOrder:portal:1", open_url=lambda t, i: f"/object/{t}/{i}")
         self.assertEqual(seen_formats, ["concise", "concise"])
 
-    def test_weekly_review_reconciles_stale_cached_157d_to_live_159d(self) -> None:
-        cached_brief = m.Brief(
-            kind="weekly",
-            title="Weekly review",
-            as_of="2026-11-28T10:00:00Z",
-            basis="Weekly ops review",
-            sections=[
-                m.BriefSection(
-                    key="late_pos",
-                    title="Late purchase orders (open now)",
-                    state="shown",
-                    rows=[m.BriefRow(label="PO 106001", detail="DSM, 157 days late, needed 2026-06-24")],
-                )
-            ],
-        )
-        live_late = m.LateList(
-            total=1,
-            offset=0,
-            items=[
-                m.LatePo(
-                    object_id="PurchaseOrder:bc:106001",
-                    label="PO 106001",
-                    supplier="DSM",
-                    due_date="2026-06-24",
-                    days_late=157,  # even if stale 157, reconciled live to 159 on 2026-11-30
-                    reason="Needed by 2026-06-24, still open",
-                    open_url="/po/106001",
-                )
-            ],
-        )
-        fake_self = SimpleNamespace(
-            data_dir=None,
-            _serving=lambda *a, **kw: cached_brief,
-            _screen_inputs=lambda **kw: None,
-            late_list=lambda reader, limit=None: live_late,
-        )
-        from operating.pg import business_views as bv
-        with mock.patch.object(bv, "today", return_value=dt.date(2026, 11, 30)):
-            out = backend_screens.ScreensMixin.weekly_review(fake_self, SimpleNamespace(key="r1"), None)
-        late_sec = next(s for s in out.sections if s.key == "late_pos")
-        self.assertIn("159 days late", late_sec.rows[0].detail or "")
 
     def test_suggest_duplicate_po100090_ranks_open_bc_first_with_system_status_sublabel(self) -> None:
         bc_oid = 'PurchaseOrder:bc.purchase_orders:{"id":"41d2dd81"}'

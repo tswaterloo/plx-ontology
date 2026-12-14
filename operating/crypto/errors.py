@@ -16,6 +16,12 @@ class DecryptError(CryptoError):
     match where the ciphertext claims to live (for example a value copied to another row)."""
 
 
+class LabelError(DecryptError):
+    """An envelope whose access-label binding does not match how it is opened: a label-bound
+    (v2) value opened without its row's label, or an unbound (v1) value opened where the row's
+    label must be checked (the crypto service's door). Refused, never opened."""
+
+
 class KeyNotFound(CryptoError):
     """The envelope names a data key the key table does not hold."""
 

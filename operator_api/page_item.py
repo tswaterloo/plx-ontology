@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 from operating.pg import stock_reads
 
 from . import models as m
-from .page_sql import (_d, _hidden, _m, _n, _qty, _row_url, _t, _unstated, account_url,
+from .page_sql import (_d, _hidden, _m, _n, _qty, _row_url, _shows, _t, _unstated, account_url,
                        clean_number_text, clean_text, find_url)
 
 
@@ -111,7 +111,7 @@ def item_facts(h: Mapping[str, Any]) -> list[m.BizFact]:
             ("Last batch", "last_batch_code", lambda r, c: _t(r, c, find_url(r.get(c)))),
             ("Last QC status", "last_quality_status",
              lambda r, c: _t(r, c, enum_kind="status"))):
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             out.append(m.BizFact(label=label, value=cell(h, col)))
     for label, low, high, unit in (
             ("pH after 24 h", "ph_24h_min", "ph_24h_max", None),
@@ -119,7 +119,7 @@ def item_facts(h: Mapping[str, Any]) -> list[m.BizFact]:
         cell = _range(h, low, high, unit)
         if cell.text or cell.hidden:
             out.append(m.BizFact(label=label, value=cell))
-    if h.get("received_lots") is not None or _hidden(h, "received_lots"):
+    if _shows(h, "received_lots"):
         lots = _n(h, "received_lots")
         held = h.get("lots_on_hold")
         if lots.number is not None and held:
@@ -129,9 +129,9 @@ def item_facts(h: Mapping[str, Any]) -> list[m.BizFact]:
             ("Customers", "customers", _n), ("Sales orders", "orders", _n),
             ("Open orders", "open_orders", _n), ("Last ordered", "last_order_date", _d),
             ("Supplier specs", "spec_suppliers", _n)):
-        if h.get(col) is not None or _hidden(h, col):
+        if _shows(h, col):
             out.append(m.BizFact(label=label, value=cell(h, col)))
-    if h.get("supply_cost_per_kg") is not None or _hidden(h, "supply_cost_per_kg"):
+    if _shows(h, "supply_cost_per_kg"):
         out.append(m.BizFact(label="Supply cost per kg",
                              value=_m(h, "supply_cost_per_kg", max_decimals=4)))
     return out

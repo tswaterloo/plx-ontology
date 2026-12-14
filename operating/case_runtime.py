@@ -598,15 +598,12 @@ class CaseRuntime:
             return bool(named & self.staff_shared_mailboxes()) \
                 and not people_excluded(guard, sorted(named))
         if scheme == "planner-task":
-            # Plans are business records every employee reads (decision 2026-11-17); the
-            # task's people (assignees, creator, completer) must all clear the exclusion.
+            # Plans are business records every employee reads (decision 2026-11-17).
             identities = acl.get("identities")
             if acl.get("status") != "derived" or not isinstance(identities, (list, tuple)) \
                     or not all(isinstance(i, str) for i in identities):
                 return False
-            named = sorted({i.strip().lower() for i in identities
-                            if i.strip() and not i.strip().lower().startswith("group:")})
-            return not named or not people_excluded(guard, named)
+            return True   # who the task names decides nothing (owner 2026-11-21)
         if scheme == "sharepoint":
             from .staff_scope import inherits_site, site_restricted
             url = record.get("original_url")
@@ -620,12 +617,8 @@ class CaseRuntime:
                 # unique or narrower permissions than the file's library and site carry
                 # (its own or a folder's), or no known baseline: the per-file check
                 return False
-            # The people the record names (drive items record the last modifier; a creator
-            # where a source records one): at least one, all cleared by the exclusion.
-            named = [v.strip() for v in (record.get("created_by"),
-                                         record.get("last_modified_by"))
-                     if isinstance(v, str) and v.strip()]
-            return bool(named) and not people_excluded(guard, named)
+            # who created or last changed it decides nothing (owner 2026-11-21)
+            return True
         return False
 
     def staff_key_material(self) -> dict[str, Any]:
@@ -1080,6 +1073,28 @@ class CaseRuntime:
                            self._staff_item_allows(entitlement, source, acl, {})))
         return audience
 
+    def _capture_denial(self, source: str, kind: str, result: Mapping[str, Any],
+                        actor: Any = None) -> Any:
+        """None when a capture store's ``result`` is served, else the refusal state
+        (``REFUSED``: the audience, the record's own check or an excluded person's own
+        unit refused this reader; ``FAILED``: any other error). Both read alike to the
+        caller."""
+        if not result.get("ok") or result.get("kind") != kind:
+            return REFUSED if result.get("error") == "not_visible" else FAILED
+        # an excluded person's own calendar is their data: the owner's alone. Who sent a
+        # Teams message, took part in a chat, attended or organised a meeting decides
+        # nothing (2026-11-23 and 2026-12-13: the transcripts
+        # of a meeting they organised are read like any).
+        unit = str(result.get("audience_key") or "")
+        for prefix in ("meetings:calendar:",):
+            if unit.startswith(prefix):
+                from .ontology_tools_evidence import people_excluded
+                owner = unit[len(prefix):].strip().lower()
+                if people_excluded(self.people_exclusion, [owner]) \
+                        and not self._owner_reads(actor):
+                    return REFUSED
+        return None
+
     def _owner_reads(self, actor: Any) -> bool:
         """THE owner (``EmployeeEntitlement.owner``) under a usable people guard: the people
         exclusion withholds nothing from the owner. Anything
@@ -1088,72 +1103,6 @@ class CaseRuntime:
         if actor is None or self.exclusion_refusal():
             return False
         return reader_owner(getattr(self, "employee_gate", None), actor)
-
-    def _capture_denial(self, source: str, kind: str, result: Mapping[str, Any],
-                        actor: Any = None) -> Any:
-        """None when a capture store's ``result`` is served, else the refusal state
-        (``REFUSED``: the audience, the record's own check or the people rule refused this
-        reader; ``FAILED``: any other error). Both read alike to the caller."""
-        if not result.get("ok") or result.get("kind") != kind:
-            return REFUSED if result.get("error") == "not_visible" else FAILED
-        if self._owner_reads(actor):
-            return None   # the people set is the owner's alone: the owner's own gates still ran
-        if source in ("teams-channel", "teams-chat"):
-            from .ontology_tools_evidence import people_excluded
-            # A message an excluded person sent, or of a chat they are in, is withheld from
-            # every reader now, whenever it was captured (read alike: not visible).
-            row = result["row"] or {}
-            named = [row.get("from")]
-            # A conversation's own record (TeamsChat, TeamsChannel, Team): withheld whole
-            # when any participant is excluded now, so none appears as a participant (every
-            # string of the value, whatever its shape, as for ``from``).
-            named.append(row.get("participants"))
-            if source == "teams-chat":
-                named.append(((result.get("meta") or {}).get("source_acl") or {})
-                             .get("identities"))
-            if people_excluded(self.people_exclusion, named) or self.participants_withheld(
-                    named, object_ids_only=True):
-                # The guard was usable (``exclusion_refusal`` above): it decided, and every
-                # identity it names is cleared or the message is withheld.
-                return REFUSED
-        if source in ("calendar-event", "planner-task", "meeting-transcript"):
-            from .ontology_tools_evidence import people_excluded
-            # An event, task or transcript naming a person excluded since it was captured
-            # is withheld from every reader (its organizer, attendees, task people and
-            # participants; addresses decided by the bound guard when the host has one).
-            row = result["row"] or {}
-            named = [row.get(k) for k in ("organizer", "attendees", "assignees",
-                                          "created_by", "completed_by")]
-            named.append(((result.get("meta") or {}).get("source_acl") or {})
-                         .get("identities"))
-            guard = self.address_exclusion() or self.people_exclusion
-            if people_excluded(guard, named) or self.participants_withheld(named):
-                return REFUSED
-        return None
-
-    def participants_withheld(self, named: Any, *, object_ids_only: bool = False) -> bool:
-        """Whether a captured Teams message or conversation, meeting, event or task naming
-        ``named`` is withheld from every reader by the participant rule
-        (``operating.excluded_people.participants_withheld``: every object id and address it
-        names must be a cleared person or an external counterpart; an excluded or
-        undecidable one withholds it), over the people directory of this runtime
-        (``people_graph.PeopleDirectory``), built once per tool call. ``object_ids_only``: a
-        Teams record, whose people are keyed by object id (``participants_withheld``)."""
-        from integrations.capture_mail import call_memo
-        from .excluded_people import participants_withheld
-        from .people_graph import PeopleDirectory
-        memo = call_memo()
-        key = ("runtime_people_directory", id(self), id(self.people_exclusion))
-        if memo is not None and key in memo:
-            directory = memo[key]
-        else:
-            try:
-                directory = PeopleDirectory.from_runtime(self)
-            except Exception:  # noqa: BLE001 - no directory: every identity undecided
-                directory = None
-            if memo is not None:
-                memo[key] = directory
-        return participants_withheld(directory, [named], object_ids_only=object_ids_only)
 
     def _capture_read(self, path: Path) -> CaptureStore:
         """The read-only connection to a capture store (the caller holds the lock): opened
@@ -1694,10 +1643,9 @@ class CaseRuntime:
 
     def _captured_original_exclusion_clear(self, owner: Any, people: Any = None) -> bool:
         """Does the people exclusion withhold a captured original in OneDrive ``owner``
-        (None: in no OneDrive) whose source names ``people`` (a Teams chat attachment's
-        sender and members, as ``SourceLookup.teams_chat_people`` reads them; None: none)
-        from nobody? A guard that cannot decide, an excluded owner or person, or one it
-        cannot decide offline (an address needs the bound guard): False."""
+        (None: in no OneDrive) from nobody? A guard that cannot decide, an excluded owner,
+        or one it cannot decide offline: False. The people its source names (a Teams chat
+        attachment's sender and members) decide nothing."""
         return self._captured_original_exclusion(owner, people) is True
 
     def _captured_original_exclusion(self, owner: Any, people: Any = None) -> bool | str:
@@ -1707,7 +1655,8 @@ class CaseRuntime:
         from integrations.people_exclusion import PeopleExcluded
         if self.exclusion_refusal():
             return FAILED
-        if owner or people is not None:
+        del people
+        if owner:
             guard = self.address_exclusion()
             if guard is None:
                 # No directory listing: the captured directory decides what it maps
@@ -1717,24 +1666,11 @@ class CaseRuntime:
             if guard is None:
                 return FAILED
             try:
-                if owner:
-                    guard.refuse_onedrive_path(owner)
+                guard.refuse_onedrive_path(owner)
             except PeopleExcluded:
                 return REFUSED
             except Exception:  # noqa: BLE001 - undecidable: withheld
                 return FAILED
-            if people is not None:
-                from .ontology_tools_evidence import _strings, people_excluded
-                # Every person must be decidable: bound, an object id, or an address the
-                # attached directory maps.
-                if not getattr(guard, "bound", False) and not all(
-                        guard.decides(v) for v in _strings([people])):
-                    return FAILED
-                try:
-                    if people_excluded(guard, [people]):
-                        return REFUSED
-                except Exception:  # noqa: BLE001 - undecidable: withheld
-                    return FAILED
         return True
 
     def _captured_original_gate(self, unit: Mapping[str, Any], actor: Actor) -> bool | str:

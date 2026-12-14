@@ -16,7 +16,6 @@ from operating import autopilot_write as aw
 from operating import autopilot_write_adapters as wa
 from operating.session_identity import CHANNEL_CONSOLE, fixture_session
 from operating.tests.test_autopilot_write import Transport
-from operator_api import insights
 from operator_api.auth import Reader
 from operator_api.mock import MockBackend
 
@@ -92,14 +91,6 @@ class Wave1FixesTest(unittest.TestCase):
             self.assertEqual(ok["name"], "PO Summary.docx")
             self.assertGreater(ok["size"], 0)
             self.assertEqual(len(docs), 1)
-
-    def test_measure_list_populates_governed_sql(self) -> None:
-        listed = insights.measure_list()
-        self.assertGreater(len(listed), 0)
-        with_sql = [m for m in listed if m.sql and "SELECT" in m.sql.upper()]
-        self.assertGreater(len(with_sql), 0)
-        for m in with_sql:
-            self.assertNotIn("FROM biz.", m.sql)
 
 
 if __name__ == "__main__":

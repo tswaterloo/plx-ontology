@@ -144,6 +144,10 @@ class _Resolver:
         # that says its currency, data-plx-currency): every figure printed there says what
         # it is (``ask_refs.money_unsaid``), so no amount loses its cents
         self.money_context = False
+        # a customer document (a quote, a letter): every amount it prints is in the
+        # currency its own record states (``record_currency``), never one the writer says
+        self.customer = False
+        self.currencies: set[str] = set()
 
     def problem(self, where: str, why: str) -> None:
         self.problems.append(f"{where}: {why}")
@@ -196,9 +200,56 @@ class _Resolver:
             got = ask_refs.read_ref(body, self.found, self.today)
         except ask_refs.RefError:
             return
+        if self.customer:
+            self.record_currency(body, got, where)
         if ask_refs.money_unsaid(got, context=self.money_context):
             self.problem(where, f"{{{{{body}}}}} prints a number where money is in play "
                                 "without saying what it is: " + ask_refs.MONEY_FIX)
+
+    def record_currency(self, body: str, got: Any, where: str) -> None:
+        """On a customer document, an amount's currency is the one its own record states
+        (the amount's money column, or its row's currency): read again without the
+        currency the writer named (``| money CAD``, a part's ``data-plx-currency``), and a
+        problem when the record states none, or when an amount prints without ``| money``
+        (bare, it would say no currency)."""
+        from operator_api import ask_refs
+        v = got.value
+        if v.number is None:
+            return
+        if got.format != "money":
+            if v.money or v.currency:
+                self.problem(where, f"{{{{{body}}}}} is an amount: print it as "
+                             "{{...|money}}, in its record's currency")
+            return
+        own = re.sub(r"(\|\s*money)\s+[A-Za-z]{3}\s*$", r"\1", body, flags=re.I)
+        try:
+            mine = ask_refs.read_ref(own, self.found, self.today).value.currency
+        except ask_refs.RefError:
+            mine = None
+        if not mine:
+            self.problem(where, f"{{{{{body}}}}}: the record it reads states no currency "
+                         "for that amount, and a customer document never assumes one: "
+                         "read the amount with its currency column (its row's currency)")
+            return
+        self.currencies.add(mine)
+
+    def table_currencies(self, src: "Source", picks: Sequence[tuple[int, str]],
+                         columns: Sequence[Mapping[str, Any]], where: str) -> None:
+        """``record_currency`` for a table's money columns: every row's amount in the
+        currency its own row states."""
+        from operator_api import ask_refs
+        res = self.found.get(src.rid)
+        for k, (i, head) in enumerate(picks):
+            if columns[k]["type"] != "money" or res is None:
+                continue
+            col = src.columns[i]
+            got = {ask_refs.row_currency(res, row, col) for row in src.all_rows()
+                   if i < len(row) and row[i] is not None}
+            if None in got or not got:
+                self.problem(where, f"column {head!r}: a row's record states no currency "
+                             "for its amount, and a customer document never assumes one: "
+                             "read the amounts with their currency column")
+            self.currencies |= {c for c in got if c}
 
     def ref(self, raw: Any, where: str, *, printed: bool = False
             ) -> Optional[tuple[Any, Optional[int]]]:
@@ -470,6 +521,8 @@ class _Resolver:
                 columns[k] = rm.column(columns[k]["name"], ctype, cur)
                 for row in rows:
                     row[k] = rm.masked_cell(rm.typed_cell(row[k], ctype))
+        if self.customer:
+            self.table_currencies(src, picks, columns, where)
         totals = {str(k): whole["totals"][str(j)] for k, j in enumerate(idx)
                   if str(j) in (whole.get("totals") or {})}
         rename = self.rename(raw.get("rename"), where)

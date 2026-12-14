@@ -95,7 +95,7 @@ describe("/ask page optionality & display switcher integration", () => {
     resetWarmAsk();
   });
 
-  it("initializes AskOptionalityState from URL query params, runs expanded request, and defaults display view", async () => {
+  it("initializes AskOptionalityState from URL query params, runs the expanded request, and shows the answer with no view tabs", async () => {
     mockSearchParams = new URLSearchParams(
       "q=%2Fbrief+margin&mode=deep&format=table&sources=erp,mail&skill=purchasing-late-pos",
     );
@@ -115,12 +115,11 @@ describe("/ask page optionality & display switcher integration", () => {
       deep: true,
     });
 
+    // no view tabs (owner 12-09): the answer's own table is inline whatever format was asked
     await waitFor(() => {
-      expect(screen.getByTestId("ask-display-switcher")).toBeInTheDocument();
+      expect(screen.getByTestId("simple-answer")).toHaveTextContent("PO-2001");
     });
-
-    expect(screen.getByTestId("display-tab-table")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("display-panel-table")).toHaveTextContent("PO-2001");
+    expect(screen.queryByTestId("ask-display-switcher")).toBeNull();
     expect(screen.getByTestId("ask-command-bar-slot")).toBeInTheDocument();
   });
 

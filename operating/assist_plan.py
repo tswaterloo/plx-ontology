@@ -899,8 +899,6 @@ def claude_text(model: str, *, run: Optional[Callable[..., Any]] = None,
                 "--output-format", "json",
                 "--system-prompt", SYSTEM_PROMPT, "--exclude-dynamic-system-prompt-sections",
                 "--model", model]
-        env = dict(agent_environment(os.environ))
-        env["HOME"], env["CLAUDE_CONFIG_DIR"] = home, os.path.join(home, ".claude")
         held = None
         if precedents is None:
             argv += ["--max-turns", "1"]
@@ -918,6 +916,8 @@ def claude_text(model: str, *, run: Optional[Callable[..., Any]] = None,
             argv += ["--strict-mcp-config", "--mcp-config", config, "--allowedTools", TOOL_NAME]
         started = time.monotonic()
         try:
+            env = dict(agent_environment(os.environ))
+            env["HOME"], env["CLAUDE_CONFIG_DIR"] = home, os.path.join(home, ".claude")
             done = runner(argv, input=masked, capture_output=True, text=True, timeout=seconds,
                           env=env, cwd=humanize.neutral_dir(), start_new_session=True)
             reply = json.loads(done.stdout or "{}")

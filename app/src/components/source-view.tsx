@@ -1,11 +1,11 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import { ArrowUpRight, Check, ChevronRight, Copy, ExternalLink, Paperclip } from "@/lib/icons";
 import Link from "next/link";
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 
-const SentDocuments = dynamic(() => import("@/components/sent-documents").then((m) => m.SentDocuments));
+const SentDocuments = fastLazy(() => import("@/components/sent-documents").then((m) => m.SentDocuments));
 import { isIdColumn, RecordCell } from "./answer-format";
 import { getSource, peekFresh, sourceReadPath } from "@/lib/api";
 import { RecordSummaryBlock } from "./record-summary";
@@ -41,12 +41,14 @@ import {
   splitSignatureBlock,
   tokenizeMessageText,
 } from "./comms/clean-message";
+import { useSourcePages } from "./use-source-pages";
 import { QuerySource } from "./query-source";
 import { curatedFields } from "./source-chip";
 import { readableFields } from "./source-fields";
 import { StatusGlyph, SystemCode } from "./ui/glyphs";
 import { ErrorNotice } from "./ui/notice";
 import { SkeletonLines } from "./ui/skeleton";
+import { useLater } from "@/lib/use-later";
 
 export { mailField };
 
@@ -1175,6 +1177,7 @@ export function SourceDocument({
   /** optional external URL (e.g. from Source.open_url) for Outlook / Teams link */
   openUrl?: string | null;
 }) {
+  const later = useLater();
   const [all, setAll] = useState(false);
   const [rawOpen, setRawOpen] = useState(false);
   const [copiedRef, setCopiedRef] = useState(false);
@@ -1238,7 +1241,7 @@ export function SourceDocument({
       // ignore clipboard errors in restricted contexts
     }
     setCopiedRef(true);
-    window.setTimeout(() => setCopiedRef(false), 1800);
+    later(() => setCopiedRef(false), 1800);
   };
   const threadContext = message ? extractThreadContext(view.fields) : [];
 
@@ -1594,7 +1597,11 @@ export function SourceDocument({
 }
 
 /** Loads a source by handle (and its further text on demand) and shows it. */
-export function SourceLoader({
+export function SourceLoader(props: React.ComponentProps<typeof SourceSession>) {
+  return <SourceSession key={props.handle} {...props} />;
+}
+
+function SourceSession({
   handle,
   cited = [],
   quote,
@@ -1628,28 +1635,29 @@ export function SourceLoader({
 }) {
   const seeded = peekFresh?.<SourceView>(sourceReadPath(handle, 0)) ?? null;
   const [view, setView] = useState<SourceView | null>(() => seeded);
-  const [text, setText] = useState(() => seeded?.text ?? "");
+  const { text, next, err, more, loadMore } = useSourcePages(handle, view);
   const [error, setError] = useState<string | null>(null);
   const [missing, setMissing] = useState(false);
-  const [more, setMore] = useState(false);
+  const initial = useRef<AbortController | null>(null);
   const seen = useRef(onView);
   seen.current = onView;
   const load = useCallback(() => {
     const c = new AbortController();
+    initial.current?.abort();
+    initial.current = c;
     setError(null);
     setMissing(false);
     const cached = peekFresh?.<SourceView>(sourceReadPath(handle, 0)) ?? null;
     if (cached) {
       setView(cached);
-      setText(cached.text ?? "");
       seen.current?.(cached);
-      return () => c.abort();
+      return;
     }
     setView(null);
     getSource(handle, 0, c.signal)
       .then((v) => {
+        if (c.signal.aborted) return;
         setView(v);
-        setText(v.text ?? "");
         seen.current?.(v);
       })
       .catch((e) => {
@@ -1657,23 +1665,12 @@ export function SourceLoader({
         setMissing(e instanceof ApiError && e.status === 404);
         setError(plainError(e));
       });
-    return () => c.abort();
   }, [handle]);
-  useEffect(() => load(), [load]);
+  useEffect(() => {
+    load();
+    return () => initial.current?.abort();
+  }, [load]);
 
-  async function loadMore() {
-    if (!view?.next_offset) return;
-    setMore(true);
-    try {
-      const next = await getSource(handle, view.next_offset);
-      setText((t) => t + (next.text ?? ""));
-      setView(next);
-    } catch (e) {
-      setError(plainError(e));
-    } finally {
-      setMore(false);
-    }
-  }
   const pad = wide ? "mx-auto w-full max-w-[760px] px-5 pt-9 sm:px-10" : "";
   if (error && !view) {
     const H = headingLevel === 1 ? "h1" : "h2";
@@ -1696,7 +1693,7 @@ export function SourceLoader({
         <SkeletonLines lines={6} label="Loading the source" />
       </div>
     );
-  const pager = view.next_offset ? (
+  const pager = next ? (
     <div className="flex max-w-[68ch] items-center gap-3 pt-2">
       <span className="h-px flex-1 bg-border" aria-hidden />
       <button
@@ -1737,7 +1734,7 @@ export function SourceLoader({
         after={
           <>
             {pager}
-            {error && <ErrorNotice className="mt-3" message={error} />}
+            {err && <ErrorNotice className="mt-3" message={err} />}
           </>
         }
       />

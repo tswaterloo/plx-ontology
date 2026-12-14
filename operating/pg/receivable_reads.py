@@ -15,10 +15,12 @@ row ``{object_id, remaining, total, due_date, days_overdue, status, currency, ki
 with the value cell handles to cite.
 
 Left out, as ``stock_reads`` leaves them: a row no AI reader may open or whose ``remaining``
-column carries a marking or requirement, and a BC pilot or test record. A figure the views do
+column carries a marking or requirement, and a test record. A figure the views do
 not state is None, never 0: ``remaining`` None means "not stated" (so never "paid in full").
-One id on rows that disagree on remaining, due date or currency is not stated at all. A store
-that is not Postgres states nothing."""
+One id on rows that state remaining, due date or currency differently is still answered: the
+figure they differ on is None (no row is chosen over another; a currency that differs takes
+the amounts with it) and ``copies`` lists every row's figures with its view and handle. A
+store that is not Postgres states nothing."""
 
 from __future__ import annotations
 
@@ -50,7 +52,7 @@ _LINKED = _DOCUMENT + vr.from_view(
     _AR_TWIN.secondary, "amount_due", ids_alias="ls",
     join=(f"JOIN biz.{_AR_TWIN.primary} s ON s.handle = b.{_AR_TWIN.link} "
           f"JOIN biz.lineage ls ON ls.view = '{_AR_TWIN.primary}' AND ls.handle = s.handle "),
-    extra=f" AND NOT {measures.pilot_or_test_sql('s')}")
+    extra=f" AND NOT {measures.test_record_sql('s')}")
 # an open Sage document's aging, under the document's own ids
 _BALANCES = (
     "SELECT u.oid, b.amount_due, " + _cell("original_amount") + ", "
@@ -59,7 +61,12 @@ _BALANCES = (
     "l.cites -> 'amount_due' ->> 0, l.cites -> 'original_amount' ->> 0, "
     "l.cites -> 'due_date' ->> 0, NULL, b.handle "
     + vr.from_view("customer_balances", "amount_due"))
-_SQL = (_INVOICES, _DOCUMENTS, _LINKED, _BALANCES)
+_SQL = (("sales_invoices", _INVOICES), (_AR_TWIN.secondary, _DOCUMENTS),
+        (_AR_TWIN.secondary, _LINKED), ("customer_balances", _BALANCES))
+# what a copy lists of each row
+_COPY_KEYS = ("view", "handle", "remaining", "total", "due_date", "status", "currency", "kind")
+# figure -> the key holding its cite
+_CITE = {"remaining": "remaining_handle", "total": "total_handle", "due_date": "due_handle"}
 
 
 def stated(conn: Any, object_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
@@ -68,16 +75,17 @@ def stated(conn: Any, object_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
     total_handle, due_handle, status_handle}`` (``remaining``/``total`` decimal text, ``due_date``
     ISO text, ``days_overdue`` int, each None when not stated; ``kind``: invoice, credit_note
     or the Sage document type). An id with no readable row is absent. Rows of one id that
-    state different remaining, due date or currency state nothing."""
+    state remaining, due date or currency differently: those figures None, every row's in
+    ``copies`` (``view_reads.with_copies``)."""
     ids = sorted({i for i in object_ids if i})
     if not ids or not getattr(conn, "postgres", False):
         return {}
     rows: dict[str, list[dict[str, Any]]] = {}
-    for sql in _SQL:
+    for view, sql in _SQL:
         for (oid, rem, total, due, days, status, cur, kind,
              rem_h, total_h, due_h, status_h, handle) in conn.execute(
                 sql + " ORDER BY u.oid, b.handle", (json.dumps(ids),)):
-            rows.setdefault(oid, []).append({
+            rows.setdefault(oid, []).append({"view": view, "handle": handle,
                 "object_id": oid, "remaining": vr.money_text(rem), "total": vr.money_text(total),
                 "due_date": due, "days_overdue": None if days is None else int(days),
                 "status": status, "currency": cur, "kind": kind,
@@ -88,13 +96,17 @@ def stated(conn: Any, object_ids: Iterable[str]) -> dict[str, dict[str, Any]]:
                 "status_handle": status_h if status is not None else None})
     out: dict[str, dict[str, Any]] = {}
     for oid, group in rows.items():
-        if vr.disagree(group, ("remaining", "due_date", "currency"), ignore_none=True):
-            continue                        # rows disagree on a figure both state: nothing stated
         row = dict(group[0])                # the first: invoices, then documents, then balances
         for other in group[1:]:             # a later row adds what an earlier one leaves empty
             for key, value in other.items():
                 if row.get(key) is None:
                     row[key] = value
+        differ = vr.differing(group, ("remaining", "due_date", "currency"), ignore_none=True)
+        if "currency" in differ:            # an amount without its one currency states nothing
+            differ = sorted(set(differ) | {"remaining", "total"})
+        vr.with_copies(row, group, differ, _COPY_KEYS, _CITE)
+        row.pop("view")
+        row.pop("handle")
         out[oid] = row
     return out
 

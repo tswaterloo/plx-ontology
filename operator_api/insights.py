@@ -5,36 +5,22 @@ through ``plx.sql`` AS THE PERSON LOOKING (their door: their rows, their cells, 
 Freightcom row), so a dashboard tile is as live as the business tables and never shows
 anyone more than their own Ask would.
 
-Two kinds, one engine:
+One kind: **saved**, a person's own (``insights.insight``, migration 0046): a chart the Ask
+drew pinned to their dashboard (the chart keeps the statement it was drawn from:
+``simple_ask.charts``), or a statement they wrote. Only its owner lists, opens or deletes it.
+The declared built-in tiles (a catalogue of fixed formulas for every reader) are
+retired (owner 12-08/12-09: no fixed definitions behind a screen); Home's lists and Team's
+standings are the model's own answers (``panel_answers``, ``tile_insights``).
 
-* **built-in** (``insights_builtin.json``): declared definitions of the team, org and
-  customer views (work sent per person, reply time, threads waiting on
-  each person, span of control, org levels, the weekly mail pulse, customers by mail).
-  Each names no person, customer or case; a definition is a spec entry, never code.
-* **saved**: a person's own (``insights.insight``, migration 0046): a chart the Ask drew
-  pinned to their dashboard (the chart keeps the statement it was drawn from:
-  ``simple_ask.charts``), or a statement they wrote. Only its owner lists, opens or
-  deletes it.
-
-Who sees which rows of a built-in people view (the Team rule, ``TeamViewMixin._team_scope``,
-decided per request from the signed-in session only): the owner and the named Team readers
-see everyone; every other reader only their own row (``scope`` "self"); the org chart
-(``scope`` "org") is open to every staff reader as ``biz.staff`` is; a company-wide view
-(``scope`` "full") is listed only for the readers who see everyone. A person the Team rule
-hides (the owner) or the people exclusion does not clear is in no row, for every reader.
-The row filter is applied to rows the door already scoped: it only ever removes.
-
-A built-in declared ``fast`` is answered, for the readers ``insights_fast.serves`` names,
-from shared copies of the rows the comms door gives any reader (the same statement, made
-once per process and per people-exclusion stamp, the Team rule applied at read): the people
-statements took 3-11 s through each viewer's door and two ran past its 10 s limit.
+Who sees which rows of a people view (the Team rule, ``TeamViewMixin._team_scope``, decided
+per request from the signed-in session only) is applied to rows the door already scoped: it
+only ever removes.
 
 Evidence: isolated-fixture (``operator_api/tests/test_insights.py``) until the live walk
 in MASTER."""
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import json
 import logging
 import re
@@ -42,9 +28,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
-
-from operating.insight_links import BUILTIN_FILE, UNCHECKED, link_of, unchecked_for
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar
 
 from . import models as m
 from .backend_pages import same_answer_access
@@ -64,7 +48,6 @@ log = logging.getLogger(__name__)
 RUN_SECONDS = 1800.0    # a read that has hung (no socket answer), queue wait included: never a cut for speed
 AHEAD_PRIORITY = 3      # reads nobody waits on: after page reads (-1..1) and warm-ups (2)
 SAVED_ID = re.compile(r"^s([1-9][0-9]{0,17})$")
-BUILTIN_ID = re.compile(r"^[a-z][a-z0-9_]{0,60}$")
 
 # Every refusal names what is missing in plain words (the app shows these sentences as
 # they are: ``app/src/lib/errors.ts`` INSIGHT_CODES). A tile someone did not write is never
@@ -75,6 +58,8 @@ REFUSED = {
     "insight_not_saved": ("Insights can't be saved just now: who may be named in them "
                           "could not be checked. Try again shortly.", 503),
     "insight_invalid_sql": ("That statement can't be saved: {detail}", 422),
+    "insight_result_gone": ("That result is no longer kept, so it can't be pinned. Ask again "
+                            "and pin the new answer.", 404),
     "insight_chart": ("That chart can't be drawn from this statement: {detail}", 422),
     "insight_watch": ("A number to watch needs its line: {detail}.", 422),
     "insight_not_built": ("This view needs {detail}, which the business tables on this server "
@@ -115,12 +100,6 @@ class Spec:
     # <person column>, "order": "count_desc" | "as_read"} (``rolled_up``)
     rollup: Mapping[str, Any] = field(default_factory=dict)
     question: str = ""
-    # a built-in answered from the shared copies when its reader may be (``insights_fast``)
-    fast: bool = False
-    # "view.column" the statement cannot be measured without: when it returns nothing and
-    # that column holds no value anywhere, the tile says it is not measurable (an empty
-    # chart would read as "nothing waiting")
-    needs: tuple[str, ...] = ()
     # a measure the data cannot support (``operating.fill_contract``): its tile says so, with
     # the fills, instead of a figure
     unmeasurable: str = ""
@@ -131,8 +110,9 @@ class Spec:
     last_run: str = ""        # a scheduled one: when it last ran by itself, what it found
     page_id: str = ""         # saved answer page id (PLAN-P2-A7), when part of a saved page
     page_title: str = ""      # saved answer page title, when part of a saved page
-    measure: Mapping[str, str] = field(default_factory=dict)   # a built-in's declared reconciled measure link ({}: none)
-    measure_raw: Any = None                                    # full built-in measure declaration (link, reference, or missing)
+    # pinned from a cited result (``InsightSave.result``): its statement stays on the server;
+    # the tile shows ``said`` (the model's plain description) and never the statement
+    result: str = ""
 
 
 def _chart_spec(raw: Any) -> dict[str, Any]:
@@ -141,150 +121,14 @@ def _chart_spec(raw: Any) -> dict[str, Any]:
     return parse(raw) or {}
 
 
-def _rollup(raw: Any) -> dict[str, Any]:
-    if not isinstance(raw, Mapping) or not isinstance(raw.get("by"), list) \
-            or not all(isinstance(c, str) for c in raw["by"]) \
-            or not isinstance(raw.get("count"), str) or not isinstance(raw.get("counted"), str):
-        return {}
-    return {"by": list(raw["by"]), "count": raw["count"], "counted": raw["counted"],
-            "order": "count_desc" if raw.get("order") == "count_desc" else "as_read"}
-
-
-def _needs(raw: Any) -> tuple[str, ...]:
-    """The declared ``view.column`` needs that name a column a business view has; one that
-    does not is dropped (a test holds every declared one valid)."""
-    from operating.pg import business_views as bv
-    out = []
-    for n in raw if isinstance(raw, list) else ():
-        view, _, col = str(n).partition(".")
-        v = bv.VIEWS.get(view)
-        if v is not None and any(c.name == col for c in v.cols):
-            out.append(f"{view}.{col}")
-    return tuple(out)
-
-
-@functools.lru_cache(maxsize=1)
-def builtin() -> tuple[Spec, ...]:
-    """The declared built-in insights; one whose statement ``plx.sql``'s checker refuses,
-    or of an unknown scope, is left out (a test holds every one valid)."""
-    from operating import measures
-    from operating.ontology_tools_sql import ToolError, check
-    from operating.pg import business_views as bv
-    raw = json.loads(BUILTIN_FILE.read_text(encoding="utf-8"))
-    out = []
-    for e in raw.get("insights") or ():
-        sql = measures.fill(str(e.get("sql") or ""))
-        if not BUILTIN_ID.match(str(e.get("id") or "")) or e.get("scope") not in SCOPES:
-            continue
-        try:
-            check(sql)
-        except ToolError:
-            continue
-        out.append(Spec(id=e["id"], title=str(e["title"]), about=str(e["about"]), sql=sql,
-                        chart=_chart_spec(e.get("chart")), group=str(e.get("group") or ""),
-                        person=str(e.get("person") or ""), scope=e["scope"],
-                        rollup=_rollup(e.get("rollup")), fast=e.get("fast") is True,
-                        needs=_needs(e.get("needs")), measure=link_of(e.get("measure")),
-                        measure_raw=e.get("measure")))
-    return tuple(out)
-
-
-# a catalogue measure's tile id prefix: read ahead after the declared tiles (``ahead_refs``),
-# for a signed-in reader only (thirty more statements a directory employee would each cost)
-MEASURE_TILE = "measure_"
-# built-in tiles requested directly by screens outside Insights (Team -> planner_open, Home ->
-# receivables_to_chase): read ahead first so they are warm before a visit instead of queued
-# behind dozens of tiles and cold-missing with 425 (customers_waiting is also fast + warmed on Home)
-PRIORITY_TILES = ("planner_open", "receivables_to_chase")
 # brief wait on a single-tile GET before returning 425 FILLING so fast urgent tiles answer 200
 FILL_WAIT_SECONDS = 2.0
 
 
-def ahead_refs(specs: Sequence[Spec], measures: bool = True) -> list[str]:
-    """The statements read ahead of a dashboard listing ``specs``: priority built-ins first
-    (e.g. planner_open), then other declared and saved tiles, then (``measures``) the catalogue
-    measures' tiles, so the ones screens ask for directly are read first."""
-    priority = [ref(s) for s in specs if s.id in PRIORITY_TILES]
-    first = [ref(s) for s in specs if s.id not in PRIORITY_TILES and not s.id.startswith(MEASURE_TILE)]
-    rest = [ref(s) for s in specs if s.id.startswith(MEASURE_TILE)] if measures else []
-    return priority + first + rest
-
-
-# a dated measure's tile by month: whole calendar months, the 12 before this one and this one
-# so far (a moving period, so a pinned tile stays current). Not "the last 365 days": that cut
-# the first month short and still labelled it as the whole month (numbers check 12-01).
-TILE_MONTHS = "since:last_12_months"
-TILE_MONTHS_SAID = "the 12 full months before this one, and this month so far"
-
-
-def tile_statement(name: str, tile_by: Optional[str], unchecked: bool = False
-                   ) -> tuple[str, Mapping[str, Any]]:
-    """The catalogue statement a measure's tile runs (``measures.statement``)."""
-    from operating import measures as ms
-    period = TILE_MONTHS if tile_by == "month" else None
-    return ms.statement(name, by=tile_by, period=period, unchecked=unchecked)
-
-
-def measure_specs(taken: Sequence[str] = ()) -> tuple[Spec, ...]:
-    """One tile per catalogue measure (``operating/measures.json``, the agreed definitions:
-    every figure a reader sees here is the one Ask and Genie give): a dated measure by month
-    over the last 12 months, any other as it stands now. The statement is the catalogue's own
-    (``operating.measures.statement``), read through the reader's door like every insight;
-    the definition is the tile's own words. A measure the catalogue or the checker refuses is
-    left out (a test holds every one valid). ``taken``: ids already shown by a declared tile."""
-    from operating import measures as ms
-    from operating.ontology_tools_sql import ToolError, check
-    out = []
-    for name, entry in ms.measures().items():
-        if f"{MEASURE_TILE}{name}" in taken:
-            continue
-        dated = bool(entry.get("date"))
-        # the tile's own breakdown: month for a dated measure, unless the entry names the one
-        # that means something (a ledger's net over all accounts is zero: by account)
-        tile_by = entry.get("tile_by") or ("month" if dated else None)
-        why = ""
-        try:
-            try:
-                sql, _cite = tile_statement(name, tile_by)
-            except ToolError as exc:
-                if exc.code != "not_measurable":
-                    raise
-                # too thin on the data: the tile stays and says why (never left out unseen)
-                why = exc.message
-                sql, _cite = tile_statement(name, tile_by, unchecked=True)
-            check(sql)
-        except ToolError:
-            continue
-        per = bool(entry.get("per"))
-        chart = {"kind": "line", "x": "month", "y": ["value"]} if dated and not per and tile_by == "month" else {}
-        exclusions = [
-            str(p.get("says") or "").strip().rstrip(".")
-            for p in (entry.get("parameters") or ())
-            if isinstance(p, Mapping) and p.get("default") is False and p.get("says")
-        ]
-        excl_note = f" Excludes {'; '.join(exclusions)}." if exclusions else ""
-        about = str(entry.get("definition") or "") + excl_note + (
-            (f" By month: {TILE_MONTHS_SAID}." if tile_by == "month"
-             else f" By day, the last {ms.TREND_DAYS} days." if tile_by == "day"
-             else f" By {tile_by}, the last {entry.get('days', 30)} days.") if dated else "")
-        out.append(Spec(id=f"{MEASURE_TILE}{name}", title=str(entry.get("name") or name), about=about,
-                        sql=sql, chart=_chart_spec(chart),
-                        group=f"Measures: {entry.get('owner') or 'Company'}", scope="everyone",
-                        question=str(entry.get("ask") or ""), unmeasurable=why))
-    return tuple(out)
-
-
-@functools.lru_cache(maxsize=4)
-def _declared_at(_stamp: tuple[str, int, int]) -> tuple[Spec, ...]:
-    base = builtin()
-    return base + measure_specs({sp.id for sp in base})
-
-
-def declared() -> tuple[Spec, ...]:
-    """Every tile a reader can be shown that is not their own: the declared built-ins, then
-    one per catalogue measure (``measure_specs``), refreshed when the governed overlay moves."""
-    from operating import measures as ms
-    return _declared_at(ms.overlay_stamp())
+def ahead_refs(specs: Sequence[Spec]) -> list[str]:
+    """The statements read ahead of a dashboard listing ``specs`` (the reader's pinned charts),
+    in their order."""
+    return [ref(s) for s in specs]
 
 
 # ----------------------------------------------------------------------------- the store
@@ -322,8 +166,11 @@ class Store:
         rid, title, question, sql, chart, schedule, notify, watch = row
         raw_chart = chart if isinstance(chart, Mapping) else json.loads(chart or "{}")
         pmeta = page_meta(raw_chart)
+        kept_from = raw_chart.get("_from") if isinstance(raw_chart.get("_from"), Mapping) else {}
         group = f"Page: {pmeta['title']}" if pmeta.get("title") else "Mine"
-        return Spec(id=f"s{rid}", title=title, about=question or "", sql=sql,
+        return Spec(id=f"s{rid}", title=title,
+                    about=str(kept_from.get("said") or "") or question or "", sql=sql,
+                    result=str(kept_from.get("result") or ""),
                     chart=_chart_spec(raw_chart), group=group,
                     question=question or "", schedule=schedule, notify=notify,
                     watch=watch_of(watch), saved=True,
@@ -416,7 +263,10 @@ class Store:
                 "INSERT INTO insights.insight (owner, title, question, sql, chart, schedule, "
                 "notify, watch, position) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "RETURNING id",
-                (reader.key, spec.title, spec.question, spec.sql, json.dumps(dict(spec.chart)),
+                (reader.key, spec.title, spec.question, spec.sql,
+                 json.dumps({**dict(spec.chart), **({"_from": {"result": spec.result,
+                                                               "said": spec.about}}
+                                                    if spec.result else {})}),
                  spec.schedule, spec.notify, json.dumps(watch_of(spec.watch)
                                                         if spec.notify == "crosses" else {}),
                  n)).fetchone()
@@ -437,8 +287,11 @@ class Store:
         return got is not None
 
 
-def arranged(specs: Sequence[Spec], order: Sequence[str], hidden: Sequence[str]
-             ) -> tuple[list[Spec], list[Spec]]:
+_Placed = TypeVar("_Placed", Spec, m.InsightInfo)
+
+
+def arranged(specs: Sequence[_Placed], order: Sequence[str], hidden: Sequence[str]
+             ) -> tuple[list[_Placed], list[_Placed]]:
     """(shown, hidden) as the person arranged them: shown tiles in their order, then tiles
     they have not placed (new ones, in their default order); hidden ones apart. Ids the
     person kept that no longer exist are ignored, never an error."""
@@ -770,86 +623,6 @@ def unusual_sql(entry: Mapping[str, Any], days: int) -> str:
         f"END AS {UNUSUAL_COLUMN} FROM s")
 
 
-def measure_checks(state_dir: Any, ids: Sequence[str],
-                   now: Optional[dt.datetime] = None) -> dict[str, m.MeasureChecked]:
-    """Each measure's standing in the nightly number check (``operating.numbers_check``,
-    its ``<state>/numbers-check/status.json``): ``trusted`` only when the last full run is
-    newer than the alarm's age limit and every figure it compared on this measure's tile
-    (route ``insights/measure_<id>``) matched the database. Every other case is
-    ``not_verified`` with why: no run, an old or failed run, a figure that differed or
-    could not be read, or no check of this measure at all. Never a blanket verified."""
-    from operating.ops_alarms_numbers import AGE_HOURS, _status
-    from operating.numbers_check import MATCH
-    now = now or dt.datetime.now(dt.timezone.utc)
-
-    def every(status: str, why: str, at: Optional[str] = None) -> dict[str, m.MeasureChecked]:
-        return {i: m.MeasureChecked(status=status, why=why, checked_at=at, result="not_checked")
-                for i in ids}
-
-    status = _status(Path(state_dir)) if state_dir else None
-    if status is None:
-        return every("not_verified", "The nightly number check has not run here yet.")
-    at = str(status.get("checked_at") or "") or None
-    try:
-        seen = dt.datetime.fromisoformat(str(at).replace("Z", "+00:00")) if at else None
-    except ValueError:
-        seen = None
-    if seen is None or seen.tzinfo is None:
-        return every("not_verified", "The number check's last run has no readable time.", at)
-    age = (now - seen).total_seconds() / 3600
-    if age > AGE_HOURS:
-        return every("not_verified", f"The number check last ran {age:.0f} hours ago; it is "
-                     f"due every night.", at)
-    if not status.get("ok") or status.get("partial"):
-        return every("not_verified", "The number check's last run did not finish: "
-                     + str(status.get("error") or "no results") + ".", at)
-    per: dict[str, list[Mapping[str, Any]]] = {}
-    for r in status.get("results") or ():
-        if not isinstance(r, Mapping):
-            continue
-        for part in str(r.get("route") or "").split(","):
-            part = part.strip()
-            if part.startswith(f"insights/{MEASURE_TILE}"):
-                per.setdefault(part[len(f"insights/{MEASURE_TILE}"):], []).append(r)
-    from operating import measures as ms
-    checked_versions = status.get("measure_versions") if isinstance(
-        status.get("measure_versions"), Mapping) else {}
-    try:
-        current = {mid: ms.version(e) for mid, e in ms.measures().items()}
-    except Exception:  # noqa: BLE001 - said below per measure: no version, not trusted
-        log.exception("measure versions could not be read for the trusted mark")
-        current = {}
-    out: dict[str, m.MeasureChecked] = {}
-    for i in ids:
-        found = per.get(i) or []
-        if found and (not current.get(i) or checked_versions.get(i) != current[i]):
-            out[i] = m.MeasureChecked(status="not_verified", checked_at=at, result="not_checked",
-                                      why="Its definition changed after the last nightly check "
-                                          "(or the check did not record which one it checked); "
-                                          "it is marked trusted once a check of this version "
-                                          "matches.")
-            continue
-        if not found:
-            out[i] = m.MeasureChecked(status="not_verified", checked_at=at, result="not_checked",
-                                      why="No nightly check compares this measure with the "
-                                          "database yet.")
-            continue
-        bad = [r for r in found if r.get("status") != MATCH]
-        if bad:
-            differ = sum(1 for r in bad if r.get("status") == "mismatch")
-            said = (f"{differ} of {len(found)} of its figures differed from the database"
-                    if differ else f"{len(bad)} of {len(found)} of its figures could not be read")
-            out[i] = m.MeasureChecked(status="not_verified", checked_at=at,
-                                      result="differs" if differ else "not_checked", why=(
-                f"In the last nightly check {said}; it is marked trusted again once a check "
-                "matches."))
-            continue
-        out[i] = m.MeasureChecked(status="trusted", checked_at=at, why=(
-            f"All {len(found)} figures matched the database in the last nightly check."
-            if len(found) > 1 else "Matched the database in the last nightly check."))
-    return out
-
-
 def hide_builder_result(read: dict[str, Any]) -> dict[str, Any]:
     """One chart's read (as sent) for a reader who is not the owner or a Team reader: its
     statement and the views and filters parsed from it are the builder's (12-02: SQL and table
@@ -882,73 +655,6 @@ def hide_statement(payload: Any) -> Any:
     return payload
 
 
-def measure_list(state_dir: Any = None) -> list[m.MeasureInfo]:
-    """The agreed measures' definitions (``operating.measures.listing``) with each one's
-    version, the day it was set, the words people use for it, its governed SQL statement and
-    (``state_dir`` given) the nightly number check's word on it (``measure_checks``): no data
-    read, the same for every reader; none when the catalogue cannot be read."""
-    from operating import measures as ms
-    from operating.ontology_tools_sql import ToolError
-    try:
-        listed, entries = ms.listing()["measures"], _catalogue()
-    except (OSError, ValueError, KeyError):
-        return []
-    out: list[m.MeasureInfo] = []
-    checks = measure_checks(state_dir, [e["id"] for e in listed]) if state_dir else {}
-    for e in listed:
-        entry = entries.get(e["id"])
-        if entry is None:
-            continue
-        tile_by = entry.get("tile_by") or ("month" if entry.get("date") else None)
-        sql: Optional[str] = None
-        try:
-            try:
-                sql, _cite = tile_statement(e["id"], tile_by)
-            except ToolError as exc:
-                if exc.code == "not_measurable":
-                    sql, _cite = tile_statement(e["id"], tile_by, unchecked=True)
-        except Exception:  # noqa: BLE001 - SQL preview is optional metadata on MeasureInfo
-            sql = None
-        out.append(m.MeasureInfo(
-            **e,
-            version=ms.version(entry),
-            defined_on=ms.defined_on(entry) or None,
-            sql=sql,
-            checked=checks.get(e["id"]),
-        ))
-    return out
-
-
-def _catalogue() -> Mapping[str, Mapping[str, Any]]:
-    """``measures.measures()``, read again only when the catalogue file or governed overlay
-    changes (every tile's ``info`` asks for its entry)."""
-    from operating import measures as ms
-    return _catalogue_at((ms.CATALOGUE.stat().st_mtime_ns, ms.overlay_stamp()))
-
-
-@functools.lru_cache(maxsize=4)
-def _catalogue_at(_key: tuple[int, tuple[str, int, int]]) -> Mapping[str, Mapping[str, Any]]:
-    from operating import measures as ms
-    return ms.measures()
-
-
-def measure_of(spec: Spec) -> Optional[m.MeasureCited]:
-    """A catalogue measure's tile: the definition its figures are (``MeasureCited``), with
-    the day its version was set only when the catalogue's recorded version is current."""
-    if spec.saved or not spec.id.startswith(MEASURE_TILE):
-        return None
-    from operating import measures as ms
-    try:
-        entry = _catalogue().get(spec.id[len(MEASURE_TILE):])
-    except (OSError, ValueError, KeyError):
-        return None
-    if not entry:
-        return None
-    return m.MeasureCited(id=entry["id"], name=entry["name"], definition=entry["definition"],
-                          owner=entry["owner"], version=ms.version(entry),
-                          defined_on=ms.defined_on(entry) or None)
-
-
 def info(spec: Spec) -> m.InsightInfo:
     return m.InsightInfo(id=spec.id, title=spec.title, about=spec.about, group=spec.group,
                          saved=spec.saved, question=spec.question or None,
@@ -957,7 +663,6 @@ def info(spec: Spec) -> m.InsightInfo:
                          watch=m.InsightWatch(**spec.watch) if spec.watch else None,
                          last_run=spec.last_run or None,
                          fixed_dates=fixed_dates(spec.sql) if spec.saved else None,
-                         measure=measure_of(spec),
                          page_id=spec.page_id or None,
                          page_title=spec.page_title or None)
 
@@ -1010,71 +715,6 @@ def read_now(backend: Any, reader: Any, sql: str,
     return out
 
 
-_KNOWN: dict[tuple, tuple[float, bool]] = {}   # (reader, need) -> (when, any value)
-KNOWN_SECONDS = 600.0
-WHY_CACHE_SECONDS = 60.0
-WHY_CACHE_MAX = 256
-
-
-def _canonical_why_dim(dim: Any) -> str:
-    s = str(dim or "").strip().lower()
-    return re.sub(r"_(party|name|id|code)$", "", s)
-
-
-def _fmt_why_num(val: Any) -> Optional[str]:
-    """Format a numeric value for Why narratives with thousand separators and clean precision;
-    returns None for missing/null values so literal 'None' is never printed."""
-    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-    if val is None:
-        return None
-    s = str(val).strip()
-    if not s or s.lower() in ("none", "null", "nan"):
-        return None
-    try:
-        d = Decimal(s)
-    except InvalidOperation:
-        return s
-    if not d.is_finite():
-        return None
-    if d == 0:
-        return "0"
-    if d == d.to_integral_value():
-        return f"{int(d):,}"
-    q = d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-    if q == 0:
-        return f"{d.normalize():f}"
-    return f"{q:,.2f}"
-
-
-def _reader_key(reader: Any) -> tuple:
-    principals = getattr(getattr(reader, "session", None), "principals", None) or ()
-    return (getattr(reader, "key", None), getattr(reader, "mode", None),
-            ",".join(sorted(principals)))
-
-
-def _unknown_base(backend: Any, reader: Any, spec: Spec) -> Optional[str]:
-    """Plain words saying why ``spec`` (which read no rows) cannot be measured: a column it
-    needs (``spec.needs``) holds no value in any row the reader may read; None when each
-    holds one (the statement's answer is then really empty) or cannot be checked. Kept
-    ``KNOWN_SECONDS`` per column."""
-    for need in spec.needs:
-        view, _, col = need.partition(".")
-        at = time.monotonic()
-        slot = (_reader_key(reader), need)   # what a reader may read is theirs: kept per reader
-        hit = _KNOWN.get(slot)
-        if hit is None or at - hit[0] > KNOWN_SECONDS:
-            try:
-                got = read_sql(backend, reader, f"SELECT 1 FROM {view} WHERE {col} IS NOT NULL "
-                               "LIMIT 1", 10.0)
-            except Exception:  # noqa: BLE001 - unchecked: the empty answer stands
-                return None
-            hit = _KNOWN[slot] = (at, bool(got.get("rows")))
-        if not hit[1]:
-            return (f"Not measurable yet: {view}.{col} is not filled in for any message, so "
-                    "this cannot tell who is waiting. It is not that nobody is.")
-    return None
-
-
 def result(backend: Any, reader: Any, spec: Spec, scope: tuple,
            read: Optional[Mapping[str, Any]] = None, stored: bool = False) -> m.InsightResult:
     """``spec`` as ``reader`` reads it (``read``: an answer ``read_now`` gave them, kept
@@ -1093,10 +733,8 @@ def result(backend: Any, reader: Any, spec: Spec, scope: tuple,
         unknown = spec.unmeasurable     # the data is too thin for a figure: said, whatever rows read
     elif rows:
         unknown = None
-    elif stored:
-        unknown = read.get("unknown_base")   # read with the tile in the background
     else:
-        unknown = _unknown_base(backend, reader, spec)
+        unknown = read.get("unknown_base") if stored else None
     total = None
     if got.get("truncated") and not spec.person and not spec.rollup and \
             not (stored and "total" not in read):
@@ -1107,159 +745,21 @@ def result(backend: Any, reader: Any, spec: Spec, scope: tuple,
     if spec.chart:
         drawn = draw(spec.chart, columns, rows, title=spec.title, as_of=got.get("as_of"),
                      sql=spec.sql, truncated=bool(got.get("truncated")))
+        if drawn and spec.result:
+            drawn["sql"] = None       # the checks above used it; the tile never sends it
         if drawn and total is not None:
             drawn["rows_total"] = total
         chart = m.AskChart(**drawn) if drawn else None
     return m.InsightResult(
-        **info(spec).model_dump(), sql=spec.sql, columns=columns,
-        excluded=excluded_of(backend, reader, spec, read, stored=stored),
+        **info(spec).model_dump(), sql="" if spec.result else spec.sql, columns=columns,
         rows=[[_text(c) for c in r] for r in rows],
         people=[key_of(p) if p else None for p in people],
         row_count=len(rows), truncated=bool(got.get("truncated")), total_rows=total,
         checked=(m.InsightChecked(**read["checked"]) if isinstance(read.get("checked"), Mapping)
                  else None),
         not_measurable=unknown, as_of=_text(got.get("as_of")), read_at=read["read_at"], drawn=chart,
-        work=work_of(spec.sql),
+        work=None if spec.result else work_of(spec.sql),
         served=m.InsightServed(**read["fast"]) if isinstance(read.get("fast"), Mapping) else None)
-
-
-def excluded_of(backend: Any, reader: Any, spec: Spec, read: Optional[Mapping[str, Any]] = None,
-                seconds: float = RUN_SECONDS, ahead: bool = False,
-                stored: bool = False) -> list[m.ExcludedCount]:
-    """A measure tile's stated exclusions (S2), read as the reader over the tile's own
-    period (``measures.excluded_statements``: one statement per parameter left off); one
-    that cannot be read says why, never a 0. ``read``: the tile's kept answer; the counts
-    it was kept WITH (``excluded``, read at the same time through the same door,
-    ``with_excluded``) are returned as they are, so an open of a kept tile reads nothing
-    (11-23: sixteen counts read live on every open, one after another, were 56 s of the
-    dashboard's stream). Without them (a tile kept before they were), read now."""
-    if spec.saved or not spec.id.startswith(MEASURE_TILE):
-        return []
-    held = (read or {}).get("excluded")
-    if isinstance(held, list):
-        return [m.ExcludedCount(**e) for e in held]
-    if stored:
-        # said, never dropped: a stored read has no counts only when they could not be read
-        # with it; the next background read tries again
-        from operating import measures as ms
-        name = spec.id[len(MEASURE_TILE):]
-        return [m.ExcludedCount(parameter=p["id"], says=str(p.get("says") or ""),
-                                why="not counted")
-                for p, _sql in ms.excluded_statements(
-                    name, ms.TREND_DAYS if (ms.measures().get(name) or {}).get("date") else None)]
-    return _read_excluded(backend, reader, spec, seconds, ahead)
-
-
-def _read_excluded(backend: Any, reader: Any, spec: Spec, seconds: float = RUN_SECONDS,
-                   ahead: bool = False) -> list[m.ExcludedCount]:
-    from operating import measures as ms
-    name = spec.id[len(MEASURE_TILE):]
-    entry = ms.measures().get(name) or {}
-    out = []
-    for p, sql in ms.excluded_statements(name, ms.TREND_DAYS if entry.get("date") else None):
-        try:
-            got = read_sql(backend, reader, sql, seconds, ahead=ahead)
-        except Refused as exc:
-            out.append(m.ExcludedCount(parameter=p["id"], says=str(p.get("says") or ""),
-                                       why=str(exc)))
-            continue
-        said = ms.excluded_of(p, [str(c) for c in got["columns"]],
-                              [r.get("cells", []) for r in got.get("rows") or ()
-                               if isinstance(r, Mapping)])
-        out.append(m.ExcludedCount(parameter=said["parameter"], says=said["says"], n=said["n"],
-                                   value=None if said["value"] is None else _text(said["value"]),
-                                   why=None if said["n"] is not None else "not counted"))
-    return out
-
-
-def with_excluded(backend: Any, reader: Any, spec: Spec, out: dict[str, Any],
-                  seconds: float = RUN_SECONDS, ahead: bool = False) -> dict[str, Any]:
-    """A measure tile's read with its exclusion counts kept beside it (read through the same
-    door, now): the kept answer is the whole tile, so opening it reads nothing."""
-    if spec.saved or not spec.id.startswith(MEASURE_TILE):
-        return out if spec.saved or spec.measure else {**out, "checked": unchecked_for(spec.measure_raw)}
-    counted = _read_excluded(backend, reader, spec, seconds, ahead)
-    out = {**out, "checked": checked_of(backend, reader, spec, out, seconds, ahead)}
-    if any(e.n is None for e in counted):
-        # a count that could not be read is not kept: the next open reads it again, and says
-        # why in the meantime (never a kept "could not count" served for minutes)
-        return out
-    return {**out, "excluded": [e.model_dump(mode="json") for e in counted]}
-
-
-def checked_of(backend: Any, reader: Any, spec: Spec, out: Mapping[str, Any],
-               seconds: float = RUN_SECONDS, ahead: bool = False) -> dict[str, str]:
-    """The 'checked' line of a measure tile: its monthly rows summed (per currency or unit)
-    against the measure's own total over the same window, read through the same door. A
-    snapshot tile IS the measure's statement; a rate or a figure that does not add up across
-    months (a distinct count) is said not to be checked, never passed."""
-    from decimal import Decimal, InvalidOperation
-    from operating import measures as ms
-    name = spec.id[len(MEASURE_TILE):]
-    entry = ms.measures().get(name) or {}
-    if not entry.get("date"):
-        return {"status": "not_checked", "says": "This tile is the measure's own statement, "
-                "read once: there is no second figure to set it against."}
-    if entry.get("tile_by"):
-        return {"status": "not_checked", "says": f"This tile is split by {entry['tile_by']} over the "
-                f"last {entry.get('days', 30)} days, not by month: it is not totalled against the "
-                "measure's year."}
-    if ms.is_rate(entry) or not str(entry["value"]).startswith(("sum(", "count(*)")):
-        return {"status": "not_checked", "says": "This measure is a rate or a count of distinct "
-                "things: months do not add up to it, so the rows are not totalled."}
-    try:
-        # the same window the tile reads (whole months, TILE_MONTHS): the 365 days it read before
-        # 12-02 were a different window since the tile moved to whole months on 12-01, so every
-        # money tile said "differs" in red under a Trusted label
-        sql, _cite = ms.statement(name, period=TILE_MONTHS, unchecked=True)
-        whole = read_sql(backend, reader, sql, seconds, ahead=ahead)
-    except Refused as exc:
-        return {"status": "not_checked", "says": f"The measure's own total could not be read: {exc.message}"}
-    per = entry.get("per")
-
-    def totals(cols: Sequence[Any], rows: Sequence[Sequence[Any]]) -> dict[str, Decimal]:
-        names = [str(c) for c in cols]
-        v = names.index("value")
-        k = names.index(per) if per and per in names else None
-        got: dict[str, Decimal] = {}
-        for r in rows:
-            key = _text(r[k]) if k is not None else ""
-            try:
-                got[key or ""] = got.get(key or "", Decimal(0)) + Decimal(str(_text(r[v]) or 0))
-            except InvalidOperation:
-                got[key or ""] = got.get(key or "", Decimal(0))
-        return got
-    try:
-        tile = totals((out.get("got") or {}).get("columns") or [],
-                      [r.get("cells", []) for r in (out.get("got") or {}).get("rows") or ()
-                       if isinstance(r, Mapping)])
-        own = totals(whole.get("columns") or [], [r.get("cells", []) for r in whole.get("rows") or ()
-                                                  if isinstance(r, Mapping)])
-    except ValueError:
-        return {"status": "not_checked", "says": "The tile's rows or the measure's own total "
-                "carry no value column to add up."}
-    unit = f" ({per})" if per else ""
-    # a month the window cuts in two is partial in the rows and whole nowhere: the rows are
-    # the window's own rows, so the totals are the same rows summed two ways
-    differs = {k: (tile.get(k, Decimal(0)), own.get(k, Decimal(0)))
-               for k in set(tile) | set(own) if tile.get(k, Decimal(0)) != own.get(k, Decimal(0))}
-    if not differs:
-        nonzero = [(k, v) for k, v in sorted(own.items()) if k or v != 0]
-        total = ", ".join(f"{k + ' ' if k else ''}{v:,}" for k, v in nonzero) or "0"
-        return {"status": "reconciles", "says": f"The months add up to the measure's own "
-                f"total over {TILE_MONTHS_SAID}{unit}: {total}."}
-    first = sorted(differs)[0]
-    a, b = differs[first]
-    if len(differs) == 1:
-        return {"status": "differs", "says": f"The months add up to {a:,} but the measure's own "
-                f"total over the same months is {b:,}{(' for ' + first) if first else ''}. "
-                "Rows near the window's edge can move between the two reads: read again to confirm."}
-    # the count first, then every one that differs (a list is never cut)
-    each = "; ".join(f"{k or 'total'}: the months add up to {x:,}, the measure's own total is {y:,}"
-                     for k, (x, y) in sorted(differs.items()))
-    return {"status": "differs", "says": f"The months and the measure's own total over the same "
-            f"months differ in {len(differs)} places: {each}. "
-            "Rows near the window's edge can move between the two reads: read again to confirm."}
 
 
 def work_of(sql: str) -> Optional[m.QueryWork]:
@@ -1267,9 +767,8 @@ def work_of(sql: str) -> Optional[m.QueryWork]:
     views and the views made over them."""
     from operating.pg import business_views as bv
     from operating.pg.comms_identity import TABLE_OF
-    from . import insights_fast as fast
     from operating.sql_work import work
-    got = work(sql, (*bv.VIEWS, *fast.DERIVED, *TABLE_OF, "records", "record_links",
+    got = work(sql, (*bv.VIEWS, "comms_findings", *TABLE_OF, "records", "record_links",
                      "ar_daily_snapshots"))
     return m.QueryWork(**got) if got else None
 
@@ -1290,20 +789,10 @@ def filtered_sql(sql: str, edits: Sequence[Any]) -> str:
 
 # ----------------------------------------------------------------------------- the backend
 
-BUILTIN_REF = "builtin:"
-
-
-def reads_findings(spec: Spec) -> bool:
-    """A built-in whose statement reads a view over the communications findings."""
-    from . import insights_fast as fast
-    return not spec.saved and any(v in fast.DERIVED for v in fast.views_read(spec.sql))
-
-
 def ref(spec: Spec) -> str:
-    """What a tile's answer is kept and read ahead under: a built-in by its id (it may be
-    answered from the shared copies), a saved one by its statement (read as the reader:
-    a statement is a SELECT, so it never starts like a built-in's)."""
-    return BUILTIN_REF + spec.id if not spec.saved else spec.sql
+    """What a tile's answer is kept and read ahead under: its statement (read as the reader)."""
+    return spec.sql
+
 
 def _viewing_as(reader: Any) -> bool:
     return bool(getattr(getattr(reader, "session", None), "view_as", False))
@@ -1311,8 +800,8 @@ def _viewing_as(reader: Any) -> bool:
 
 class StreamOnce:
     """What one dashboard stream reads once for all its tiles, each part on first use:
-    the door's stamp, the reader's access state (``_insight_access``) and the built-ins
-    they are shown (``_builtin_for``). A tile's own answer, door and refusals are its own."""
+    the door's stamp and the reader's access state (``_insight_access``). A tile's own answer,
+    door and refusals are its own."""
 
     def __init__(self, host: Any, reader: Any, scope: tuple) -> None:
         self._host, self._reader, self._scope = host, reader, scope
@@ -1331,9 +820,10 @@ class StreamOnce:
     def access(self) -> Any:
         return self._once("access", lambda: self._host._insight_access(self._reader))
 
-    def builtins(self) -> list[Spec]:
-        return self._once("builtins", lambda: self._host._builtin_for(
-            self._reader, bool(self._scope[0])))
+    def tile_faces(self) -> list[dict[str, Any]]:
+        """The reader's tiles as shown (``tile_insights.faces``), read once for the stream."""
+        from . import tile_insights
+        return self._once("tiles", lambda: tile_insights.faces(self._host, self._reader)[0])
 
 
 class NotStored(Exception):
@@ -1349,20 +839,9 @@ class NotKept(Exception):
     """``insight_result(kept_only=True)``: nothing kept would answer the tile now."""
 
 
-def _home_fit(backend: Any, reader: Any, specs: Sequence[Spec]) -> Optional[m.HomeFit]:
-    """Home's start for ``reader`` from their work (``home_fit``); a failure is logged and said
-    as ``unread`` (the dashboard itself is never lost to it)."""
-    from . import home_fit
-    try:
-        return home_fit.fit(backend, reader, specs)
-    except Exception:  # noqa: BLE001 - said, not silent
-        log.exception("home fit failed for a reader")
-        return m.HomeFit(basis="unread", window_days=home_fit.WINDOW_DAYS)
-
-
 class InsightsMixin:
-    """``/api/insights``: the reader's dashboard (the built-ins they may see, then their
-    own), one insight read now, save (pin) and delete."""
+    """``/api/insights``: the reader's dashboard (their own tiles and pinned charts), one
+    insight read now, save (pin) and delete."""
 
     _insight_store: Any = None
 
@@ -1385,36 +864,7 @@ class InsightsMixin:
             return gone(oid) or oid in shared
         return everyone, me, gone_or_shared, known
 
-    def _builtin_for(self, reader: Any, everyone: bool) -> list[Spec]:
-        """The built-ins ``reader`` is shown: the scope's own, less the views over the
-        communications findings (message text) for a reader without full read over every
-        source and mailbox (``feedback.owner_open``). No department or title hides one:
-        each reads AS the reader, through their door, so the permission rules (finance
-        and quality markings, the people exclusion) already decide what it shows them."""
-        return [s for s in declared() if (everyone or s.scope != "full")
-                and (not reads_findings(s) or self._findings_open(reader))]
-
-    @staticmethod
-    def _findings_open(reader: Any) -> bool:
-        from .feedback import has_full_read_access, owner_open
-        session = getattr(reader, "session", None)
-        if owner_open(session):
-            return True
-        return bool(
-            getattr(session, "view_as", False)
-            and getattr(session, "full_mail", False)
-            and has_full_read_access(session)
-        )
-
-    def _insight(self, reader: Any, iid: str, everyone: bool,
-                 builtins: Optional[Sequence[Spec]] = None) -> Spec:
-        for spec in (self._builtin_for(reader, everyone) if builtins is None else builtins):
-            if spec.id == iid:
-                return spec
-        if any(s.id == iid for s in declared()):
-            # a built-in not for this reader (a full-scope or findings tile): withheld by
-            # name, never listed, nothing read
-            raise Refused("insight_withheld")
+    def _insight(self, reader: Any, iid: str, everyone: bool) -> Spec:
         store = self.insight_store() if SAVED_ID.match(iid or "") \
             and not _viewing_as(reader) else None
         spec = store.get(reader.key, iid) if store is not None else None
@@ -1424,73 +874,88 @@ class InsightsMixin:
 
     def insights_list(self, reader: Any, *,
                       warm_ids: Optional[Sequence[str]] = None) -> m.InsightList:
+        """The reader's Insights list and Home's cards (owner 12-09: every number the model's,
+        nothing preloaded): the tiles they asked (``tile_insights``: their own, then those
+        shared with them) and the charts they pinned from Ask answers (saved, ``Store``), in
+        their own arrangement. ``home`` names Home's cards: their own tiles whose model chose
+        a headline figure; none when they have none. No catalogue tile (the retired
+        built-ins, the measures) is listed or read."""
+        from . import tile_insights
         everyone = self._insight_scope(reader)[0]
-        specs = self._builtin_for(reader, everyone)
-        home = _home_fit(self, reader, specs)
-        # viewing as someone shows the built-ins as they see them, never their saved ones
-        store = None if _viewing_as(reader) else self.insight_store()
-        away: list[Spec] = []
         problem = None
-        customised = False
+        try:
+            faces, _note = tile_insights.faces(self, reader)
+        except Exception:  # noqa: BLE001 - said on the page, never an empty list unsaid
+            log.exception("insights: the reader's tiles could not be read")
+            faces = []
+            problem = "Your own charts could not be read just now. Refresh to try again."
+        items: list[m.InsightInfo] = [tile_insights.info(f) for f in faces]
+        # viewing as someone shows nothing of their own: each tile is asked as its reader
+        store = None if _viewing_as(reader) else self.insight_store()
+        saved_specs: list[Spec] = []
+        order: Sequence[str] = ()
+        hidden: Sequence[str] = ()
         if store is not None:
-            list_and_layout = getattr(store, "list_and_layout", None)
-            if callable(list_and_layout):
+            try:
+                saved_specs, (order, hidden) = store.list_and_layout(reader.key)
+            except Exception:  # noqa: BLE001 - each part read on its own below, said
+                log.exception("insights: a reader's saved charts and arrangement could not be "
+                              "read together")
                 try:
-                    saved_specs, (order, hidden) = list_and_layout(reader.key)
-                    specs += saved_specs
-                    customised = bool(order or hidden)
-                    specs, away = arranged(specs, order, hidden)
-                except Exception:  # noqa: BLE001 - try separate reads cleanly
-                    try:
-                        specs += store.list(reader.key)
-                    except Exception:  # noqa: BLE001
-                        raise
-                    try:
-                        order, hidden = store.layout(reader.key)
-                        customised = bool(order or hidden)
-                        specs, away = arranged(specs, order, hidden)
-                    except Exception:  # noqa: BLE001 - said, not silent
-                        log.exception("insights layout of a reader could not be read")
-                        problem = "Your own arrangement could not be read; the standard one is shown."
-            else:
-                specs += store.list(reader.key)
+                    saved_specs = store.list(reader.key)
+                except Exception:  # noqa: BLE001 - said, not silent
+                    log.exception("insights: a reader's pinned charts could not be read")
+                    problem = problem or ("Your pinned charts could not be read just now. "
+                                          "Refresh to try again.")
                 try:
                     order, hidden = store.layout(reader.key)
-                    customised = bool(order or hidden)
-                    specs, away = arranged(specs, order, hidden)
                 except Exception:  # noqa: BLE001 - said, not silent
                     log.exception("insights layout of a reader could not be read")
-                    problem = "Your own arrangement could not be read; the standard one is shown."
-        # When visible canvas ``warm_ids`` are supplied (by ``insights_stream``), only queue
-        # those tiles as urgent so the 6-worker pool never starves visible charts behind 70
-        # hidden catalog queries; plain ``insights_list()`` preserves full read-ahead.
-        if warm_ids is not None:
-            want = set(warm_ids)
-            warm_specs = [s for s in specs if s.id in want]
-            if warm_specs:
+                    problem = problem or ("Your own arrangement could not be read; the "
+                                          "standard one is shown.")
+        items += [info(s) for s in saved_specs]
+        shown, away = arranged(items, order, hidden)
+        if saved_specs:
+            want = set(warm_ids) if warm_ids is not None else None
+            warm = [s for s in saved_specs if want is None or s.id in want]
+            if warm:
                 keeper = self._insight_keeper()
                 try:
-                    keeper.ahead(reader, ahead_refs(warm_specs), urgent=True)
+                    keeper.ahead(reader, ahead_refs(warm), urgent=want is not None)
                 except TypeError:
-                    keeper.ahead(reader, ahead_refs(warm_specs))
-        else:
-            self._insight_keeper().ahead(reader, ahead_refs(specs))
-        items_out = [info(s) for s in specs]
-        hidden_out = [info(s) for s in away]
-        # Measures that already have a built-in tile in this catalog carry their full SQL on
-        # GET /api/insights/{id}; omitting redundant raw SQL from the list payload trims ~25 KB.
-        tiled_measures = {
-            it.measure.id for it in (*items_out, *hidden_out) if it.measure is not None
-        }
-        measures_out = [
-            mi.model_copy(update={"sql": None}) if mi.id in tiled_measures else mi
-            for mi in measure_list(getattr(self, "state_dir", None))
-        ]
-        return m.InsightList(scope="everyone" if everyone else "self",
-                             items=items_out,
-                             saving=(store is not None and not _viewing_as(reader)),
-                             measures=measures_out, hidden=hidden_out,
-                             customised=customised, layout_problem=problem, home=home)
+                    keeper.ahead(reader, ahead_refs(warm))
+        return m.InsightList(scope="everyone" if everyone else "self", items=shown,
+                             saving=(store is not None), measures=[], hidden=away,
+                             customised=bool(order or hidden), layout_problem=problem,
+                             home=m.HomeFit(basis=self._home_basis(reader),
+                                            measures=tile_insights.home_ids(faces),
+                                            window_days=0),
+                             panels=self._panels(reader))
+
+    @staticmethod
+    def _home_basis(reader: Any) -> str:
+        """The desk Home starts from (the 12-08 one, kept): the company desk for whoever may
+        read the whole company (the owner, a full reader: a permission, never a title), its
+        cards their own tiles and its panels (late purchase orders, the lists) the model's;
+        everyone else's desk is their own work's (their tiles as cards)."""
+        from . import feedback as fb
+        session = getattr(reader, "session", None)
+        try:
+            whole = fb.owner_open(session) or fb.has_full_read_access(session)
+        except Exception:  # noqa: BLE001 - the work desk stands; said in the log
+            log.warning("insights: home basis not decided; the work desk is used")
+            whole = False
+        return "company" if whole else "work"
+
+    def _panels(self, reader: Any) -> list[m.PanelAnswer]:
+        """Every screen panel with whether the reader asked it (Home's layout reads which ids
+        are still served); unreadable: none listed, said in the log."""
+        from . import panel_answers
+        try:
+            return panel_answers.panel_list(self, reader)
+        except UserFacing as refused:   # no tile store on this server: no panel is served
+            log.warning("insights: panels not listed: %s", refused.code)
+            return []
 
     def insight_layout(self, reader: Any, body: m.InsightLayout) -> m.InsightList:
         """Keep the person's own arrangement (tile order, tiles taken off) and give the
@@ -1499,8 +964,9 @@ class InsightsMixin:
         store = None if _viewing_as(reader) else self.insight_store()
         if store is None:
             raise Refused("view_as_refused" if _viewing_as(reader) else "insight_not_saved")
-        everyone = self._insight_scope(reader)[0]
-        known = {s.id for s in self._builtin_for(reader, everyone)} | {s.id for s in store.list(reader.key)}
+        from . import tile_insights
+        known = {f["id"] for f in tile_insights.faces(self, reader)[0]} \
+            | {s.id for s in store.list(reader.key)}
         unknown = [i for i in [*body.order, *body.hidden] if i not in known]
         if unknown:
             raise UserFacing("insight_layout_unknown", "A chart in your arrangement is not one "
@@ -1567,9 +1033,8 @@ class InsightsMixin:
             for iid in eager_ids:
                 yield one(iid, True)
         else:
-            # Pre-prime shared stamp & builtins once before fanning out across worker threads
+            # Pre-prime the shared stamp once before fanning out across worker threads
             try:
-                shared.builtins()
                 shared.stamp()
             except Exception:  # noqa: BLE001
                 pass
@@ -1591,224 +1056,6 @@ class InsightsMixin:
             if iid not in eager_set:
                 yield {"id": iid, "later": True}
 
-    _why_cache_lock = threading.Lock()
-
-    def insight_why_stream(self, reader: Any, iid: str, drill: Optional[str] = None,
-                           period: Optional[str] = None, against: Optional[str] = None,
-                           filter: Optional[Mapping[str, Any]] = None
-                           ) -> Iterator[dict[str, Any]]:
-        """"Why did this change?" for a measure tile, as steps: the change itself, which
-        dimension holds it (``measures.statement(why=True)``), then that dimension's parts. Each
-        step is one statement read as the reader (their door), sent as soon as it is read with
-        ``answer``: the best sentence so far, so stopping after any step ("answer now") leaves a
-        true answer. A step that cannot be read ends the stream with its typed error.
-
-        ``period`` (with ``against``) names the change ("October" against the month before),
-        ``filter`` narrows the rows it explains ("purchases from DSM"); every dimension the
-        measure declares is ranked, step 2 carries them all as ``ranking``, and ``drill`` (one
-        of them) reads that dimension's parts alone, the click behind each ranked row."""
-        from operating import measures as ms
-        from operating.ontology_tools_sql import ToolError
-        if not iid.startswith(MEASURE_TILE):
-            raise UserFacing("insight_not_measure", "Only a measure's change can be explained "
-                             "this way.", 422)
-        name = iid[len(MEASURE_TILE):]
-        entry = ms.measures().get(name)
-        if entry is None or not entry.get("date"):
-            raise UserFacing("insight_no_period", "This figure is a snapshot as it stands: it "
-                             "has no earlier period to change from.", 422)
-        self._insight_scope(reader)       # the reader's own door decides every read below
-        title = str(entry.get("name") or name)
-        per = entry.get("per")
-        best = ""
-        scope: dict[str, Any] = {k: v for k, v in (("period", period), ("against", against),
-                                                   ("filter", filter)) if v is not None}
-        total = 1 if drill is not None else 3
-        use_why_cache = WHY_CACHE_SECONDS > 0 and (hasattr(self, "doors")
-                                                   or self.insight_store() is not None)
-        access_key = self._insight_access(reader) if use_why_cache else None
-        reader_cache_key = (_reader_key(reader), _viewing_as(reader), access_key)
-        filter_key = tuple(sorted((str(k), str(v)) for k, v in filter.items())) if filter else ()
-        door_held: list[Any] = []
-
-        def _stored(**kw: Any) -> Optional[dict[str, Any]]:
-            if filter is not None or not hasattr(self, "doors"):
-                return None
-            from operating.page_reads import pool_for
-            from operating.pg import measure_values as mv
-            from . import served
-            try:
-                if not door_held:
-                    door_held.append(served._door_for(self, reader))
-                held = door_held[0]
-                door_obj, dsn = held[0], held[1]
-                with pool_for(dsn).connection() as pg:
-                    return mv.stored_compare(
-                        pg, door_obj, name, by=kw.get("by"), period=period, against=against,
-                        why=bool(kw.get("why")))
-            except Exception:  # noqa: BLE001 - logged, falls back cleanly to live statement
-                log.warning("stored drill fallback to statement for measure %s", name, exc_info=True)
-                return None
-
-        def run(n: int, says: str, **kw: Any) -> Optional[dict[str, Any]]:
-            kw_key = tuple(sorted((k, v) for k, v in kw.items()))
-            cache_key = (reader_cache_key, iid, period, against, filter_key, kw_key)
-            if use_why_cache:
-                now = time.monotonic()
-                with self._why_cache_lock:
-                    cache = self.__dict__.setdefault("_why_cache", {})
-                    hit = cache.get(cache_key)
-                    if hit is not None and now - hit[0] < WHY_CACHE_SECONDS:
-                        return {**hit[1], "step": n, "of": total, "says": says}
-                    if hit is not None:
-                        cache.pop(cache_key, None)
-            stored = _stored(**kw)
-            if stored is not None:
-                out: dict[str, Any] = {
-                    "step": n, "of": total, "says": says, "period": stored.get("period"),
-                    "columns": stored["columns"], "rows": stored["rows"], "sql": "",
-                    "source": "stored",
-                }
-            else:
-                try:
-                    sql, cite = ms.statement(name, **scope, **kw)
-                    got = read_sql(self, reader, sql, ahead=False)
-                except ToolError as exc:
-                    return {"step": n, "of": total, "says": says, "answer": best,
-                            "error": {"code": exc.code, "message": exc.message, "status": 422}}
-                except UserFacing as exc:
-                    return {"step": n, "of": total, "says": says, "answer": best,
-                            "error": {"code": exc.code, "message": exc.message, "status": exc.status}}
-                cols = [str(c) for c in got["columns"]]
-                rows = [[_text(c) for c in r.get("cells", [])] for r in got.get("rows") or ()
-                        if isinstance(r, Mapping)]
-                out = {"step": n, "of": total, "says": says, "period": cite.get("period"),
-                       "columns": cols, "rows": rows, "sql": sql, "source": "statement"}
-            if use_why_cache:
-                now = time.monotonic()
-                cached_payload = {k: v for k, v in out.items() if k not in ("step", "of", "says")}
-                with self._why_cache_lock:
-                    cache = self.__dict__.setdefault("_why_cache", {})
-                    if len(cache) >= WHY_CACHE_MAX:
-                        expired = [k for k, (ts, _) in cache.items()
-                                   if now - ts >= WHY_CACHE_SECONDS]
-                        for k in expired:
-                            cache.pop(k, None)
-                        while len(cache) >= WHY_CACHE_MAX:
-                            cache.pop(next(iter(cache)))
-                    cache[cache_key] = (now, cached_payload)
-            return out
-
-        def at(row: Sequence[Any], cols: Sequence[str], c: str) -> Optional[str]:
-            return row[cols.index(c)] if c in cols else None
-
-        if drill is not None:
-            if drill not in (entry.get("dimensions") or ()):
-                raise UserFacing("insight_no_dimension", f"{title} has no dimension "
-                                 f"{drill!r} to read the parts of.", 422)
-            only = run(1, f"The parts of {drill}", by=drill, compare=True)
-            yield {**only, "answer": ""} if "error" not in only else only
-            return
-        one = run(1, f"How {title} changed", compare=True)
-        if "error" in one:
-            yield one
-            return
-        parts = []
-        for r in one["rows"]:
-            cur = _fmt_why_num(at(r, one["columns"], "current"))
-            prev = _fmt_why_num(at(r, one["columns"], "previous"))
-            chg = _fmt_why_num(at(r, one["columns"], "change"))
-            per_val = (at(r, one["columns"], per) or "").strip() if per else ""
-            # Never emit null-value buckets like "None now against None before, a change of 0"
-            if cur is None and prev is None:
-                continue
-            if per and not per_val and (chg is None or chg == "0"):
-                continue
-            unit = f" {per_val}" if per_val else ""
-            cur_s = cur if cur is not None else "0"
-            prev_s = prev if prev is not None else "0"
-            if chg is not None:
-                parts.append(f"{cur_s} now against {prev_s} before, a change of {chg}{unit}")
-            else:
-                parts.append(f"{cur_s} now against {prev_s} before{unit}")
-        best = f"{title}: " + "; ".join(parts) if parts else f"{title}: no rows in either period."
-        yield {**one, "answer": best}
-        two = run(2, "Which dimension holds the change", why=True)
-        if "error" in two:
-            yield two
-            return
-        cols = two["columns"]
-
-        def _abs_num(v: Any) -> float:
-            if v is None:
-                return 0.0
-            try:
-                return abs(float(str(v).strip()))
-            except (TypeError, ValueError):
-                return 0.0
-
-        def _is_unspec(part: Any) -> bool:
-            s = (str(part) if part is not None else "").strip().lower()
-            return s in ("", "none", "none readable", "(none)", "null", "n/a", "unspecified")
-
-        def _row_priority(r: Sequence[Any]) -> tuple[int, int, int]:
-            has_conc = at(r, cols, "concentration_pct") is not None
-            has_move = _abs_num(at(r, cols, "top_change")) > 0
-            missing_per = bool(per and not (at(r, cols, per) or "").strip())
-            is_unspec = _is_unspec(at(r, cols, "top_part"))
-            return (
-                0 if (has_conc and has_move) else 1 if has_move else 2,
-                1 if missing_per else 0,
-                1 if is_unspec else 0,
-            )
-
-        ordered_rows = sorted(two["rows"], key=_row_priority)
-        first_top = next(
-            (r for r in ordered_rows
-             if at(r, cols, "concentration_pct") is not None and _abs_num(at(r, cols, "top_change")) > 0),
-            None,
-        ) or next((r for r in ordered_rows if at(r, cols, "concentration_pct") is not None), None)
-        if first_top is None:
-            yield {**two, "answer": best + " No dimension holds a readable part of it."}
-            return
-        win_canon = _canonical_why_dim(at(first_top, cols, "dimension"))
-        same_dim = [
-            r for r in ordered_rows
-            if _canonical_why_dim(at(r, cols, "dimension")) == win_canon
-            and at(r, cols, "concentration_pct") is not None
-            and _abs_num(at(r, cols, "top_change")) > 0
-            and not _is_unspec(at(r, cols, "top_part"))
-            and (not per or bool((at(r, cols, per) or "").strip()))
-        ]
-        top = max(same_dim, key=lambda r: _abs_num(at(r, cols, "top_change"))) if same_dim else first_top
-        if top is not ordered_rows[0]:
-            ordered_rows = [top, *[r for r in ordered_rows if r is not top]]
-        dim = at(top, cols, "dimension")
-        is_ccy_per = bool(per and (per == "currency" or per.endswith("_currency") or per.endswith("_ccy")))
-        ranking = []
-        for r in ordered_rows:
-            item = {c: r[i] for i, c in enumerate(cols)}
-            if is_ccy_per and "currency" not in item:
-                ccy_v = (at(r, cols, per) or "").strip().upper()
-                if len(ccy_v) == 3 and ccy_v.isalpha():
-                    item["currency"] = ccy_v
-            ranking.append(item)
-        top_per_val = (at(top, cols, per) or "").strip() if per else ""
-        top_unit = f" {top_per_val}" if top_per_val else ""
-        top_part_s = "Unspecified" if _is_unspec(at(top, cols, "top_part")) else str(at(top, cols, "top_part")).strip()
-        top_chg_s = _fmt_why_num(at(top, cols, "top_change")) or "0"
-        top_share_s = at(top, cols, "top_share_of_change_pct")
-        share_clause = f", {top_share_s}% of the whole change" if top_share_s is not None else ""
-        best = (f"{best}. It sits most in {dim}: {top_part_s} "
-                f"({top_chg_s}{top_unit}{share_clause}); {at(top, cols, 'parts_for_half')} of "
-                f"{at(top, cols, 'parts')} parts hold half of what moved")
-        yield {**two, "rows": ordered_rows, "answer": best, "ranking": ranking}
-        three = run(3, f"The parts of {dim}", by=dim, compare=True)
-        if "error" in three:
-            yield three
-            return
-        yield {**three, "answer": best + "."}
-
     def insight_result(self, reader: Any, iid: str, again: bool = False,
                        scope: Optional[tuple] = None,
                        kept_only: bool = False, stored_only: bool = False,
@@ -1821,9 +1068,18 @@ class InsightsMixin:
         started in the background and ``NotStored`` is raised; ``again`` then only starts the
         read again and the value stored now is returned."""
         from .insights_cache import reader_key
+        from . import panel_answers, tile_insights
+        if panel_answers.is_panel(iid):
+            # a screen's panel (a Home list): the model's answer pinned for the reader, or
+            # said not asked; nothing is read or asked here
+            return panel_answers.result(self, reader, iid)
+        if tile_insights.is_tile(iid):
+            # one of the reader's own tiles: its pinned answer as the model gave it; nothing
+            # is read or asked here (a Refresh is not an Ask again)
+            return tile_insights.one(self, reader, iid,
+                                     shared.tile_faces() if shared is not None else None)
         scope = scope or self._insight_scope(reader)
-        spec = self._insight(reader, iid, scope[0],
-                             builtins=shared.builtins() if shared is not None else None)
+        spec = self._insight(reader, iid, scope[0])
         keeper, key = self._insight_keeper(), reader_key(reader)
         stamp = shared.stamp if shared is not None else None
 
@@ -1855,44 +1111,6 @@ class InsightsMixin:
             keeper.opened(reader, ref(spec))
             have_current = keeper.kept.servable((key, ref(spec)), prior=None, stamp=stamp)
             have = have_current or keeper.kept.servable((key, ref(spec)), prior=same_access, stamp=stamp)
-            if not have_current and not again and not spec.saved:
-                fast_got: Optional[dict[str, Any]] = None
-                if spec.fast:
-                    from . import insights_fast as fast_mod
-                    maker = self._insight_fast()
-                    if maker is not None and fast_mod.serves(spec, reader, bool(scope[0])):
-                        peek = getattr(maker, "peek", None)
-                        if callable(peek):
-                            peeked = peek(spec)
-                            if peeked is not None:
-                                fast_got = dict(peeked)
-                if fast_got is None and spec.id.startswith(MEASURE_TILE) \
-                        and hasattr(self, "doors"):
-                    # Precomputed materialized measure_values series (~3-5 ms through the reader's
-                    # own door): answer immediately on cache miss instead of queuing behind slow
-                    # full-table SQL tiles in insights-ahead and returning 425 Too Early.
-                    fast_got = self._measure_stored_now(reader, spec, seconds=5.0)
-                if fast_got is not None:
-                    now_stamp = keeper.kept._stamp() if stamp is None \
-                        else keeper.kept._valid(stamp)
-                    if now_stamp is not None and keeper.kept.fresh > 0:
-                        with keeper.kept._lock:
-                            keeper.kept._keep((key, ref(spec)), fast_got, now_stamp,
-                                              keeper.kept.clock())
-                        if keeper.kept.disk is not None:
-                            disk_key = keeper.kept._disk_key((key, ref(spec)), now_stamp)
-                            if disk_key is not None:
-                                try:
-                                    keeper.kept.disk.put(
-                                        disk_key, fast_got, keeper.kept.stale_most,
-                                        **keeper.kept._disk_kw)
-                                    keeper.kept.disk.put(
-                                        ("insight_last",) + disk_key[1:3], fast_got,
-                                        keeper.kept.stale_most, **keeper.kept._disk_kw)
-                                except Exception:  # noqa: BLE001 - kept in memory
-                                    pass
-                    keeper.failed.pop((key, ref(spec)), None)
-                    return result(self, reader, spec, scope, fast_got, stored=True)
             if not have:
                 why = keeper.failed.get((key, ref(spec)))
                 if why is not None:
@@ -2034,109 +1252,13 @@ class InsightsMixin:
         state is that one."""
         before = self._insight_access(reader)
         out = self._insight_read_as(reader, what, seconds, ahead=ahead)
-        if ahead and not (out.get("got") or {}).get("rows"):
-            # an empty tile is stored with why it cannot be measured, so the page never
-            # reads it in a request
-            sp = next((x for x in declared() if ref(x) == what), None)
-            why = _unknown_base(self, reader, sp) if sp is not None else None
-            if why:
-                out = {**out, "unknown_base": why}
         after = self._insight_access(reader) if before is not None else None
         return {**out, "access": before if before is not None and before == after else None}
 
     def _insight_read_as(self, reader: Any, what: str, seconds: float = RUN_SECONDS,
                          ahead: bool = False) -> dict[str, Any]:
-        """What ``ref`` names, read for ``reader``: a built-in they may be answered for from
-        the shared copies (``insights_fast.serves``) from there; anything else (or nothing
-        made there now) through ``plx.sql`` as them (``read_now``). A saved statement is
-        always read as them, even one whose text is a built-in's."""
-        spec = next((s for s in declared() if ref(s) == what), None)
-        if spec is None:
-            return read_now(self, reader, what, seconds, ahead=ahead)
-        return with_excluded(self, reader, spec, self._insight_read_spec(
-            reader, spec, seconds, ahead), seconds, ahead)
-
-    def _insight_read_spec(self, reader: Any, spec: Spec, seconds: float,
-                           ahead: bool) -> dict[str, Any]:
-        from . import insights_fast as fast
-        if spec.fast:
-            maker = self._insight_fast()
-            if maker is not None and fast.serves(spec, reader,
-                                                 bool(self._insight_scope(reader)[0])):
-                try:
-                    return maker.get(spec)
-                except fast.Unserved as exc:
-                    # said, never silent: the live read below answers, and the answer
-                    # carries a bounded code while the raw detail stays in server logs
-                    log.warning("insight %s: fast copy not served (%s); read live",
-                                 ref(spec), exc)
-                    out = read_now(self, reader, spec.sql, seconds, ahead=ahead)
-                    return {**out, "fast": {"status": "failed", "reason": "fast_copy_unavailable"}}
-        if not spec.saved and spec.id.startswith(MEASURE_TILE) and hasattr(self, "doors"):
-            fast_got = self._measure_stored_now(reader, spec, seconds=min(seconds, 5.0),
-                                                with_access=False)
-            if fast_got is not None:
-                return fast_got
-        return read_now(self, reader, spec.sql, seconds, ahead=ahead)
-
-    def _measure_stored_now(self, reader: Any, spec: Spec, seconds: float = 5.0,
-                            *, with_access: bool = True) -> Optional[dict[str, Any]]:
-        """Read a built-in measure tile's monthly series directly from the precomputed
-        ``biz_page.measure_values`` view through the reader's own door (~3-5 ms).
-        Returns None cleanly when the door is not ready or the measure is not stored."""
-        name = spec.id[len(MEASURE_TILE):]
-        try:
-            from operating.page_reads import pool_for
-            from operating.pg import measure_values as mv
-            from . import served
-            held = served._door_for(self, reader)
-            door_obj, dsn = held[0], held[1]
-            with pool_for(dsn).connection() as pg:
-                got = mv.stored_series(pg, door_obj, name, seconds=min(seconds, 5.0))
-            if got is None:
-                return None
-            out: dict[str, Any] = {
-                "got": got, "read_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
-            }
-            if with_access:
-                access = self._insight_access(reader)
-                if access is not None:
-                    out["access"] = access
-            return out
-        except Exception:  # noqa: BLE001 - logged, caller falls back to live/queued read
-            log.warning("stored series fallback to live SQL for measure %s", name, exc_info=True)
-            return None
-
-    _insight_fast_maker: Any = None
-
-    def _insight_fast(self) -> Any:
-        """The shared fast answers (``insights_fast.Fast``) on the backend's Postgres pool;
-        None without one."""
-        from . import insights_fast as fast
-        with self._insight_keep_lock:
-            if self._insight_fast_maker is None:
-                pool = getattr(getattr(self, "memory", None), "pool", None)
-                if pool is None:
-                    return None
-                self._insight_fast_maker = fast.Fast(pool.connection, builtin)
-                self._insight_fast_maker.start()
-            return self._insight_fast_maker
-
-    def prewarm_insight_copies(self, seconds: float = 25.0) -> bool:
-        """Make the shared fast copies (``insights_fast``) before the port opens, waited for
-        at most ``seconds``; they are made in this process (the warm-up process keeps tiles
-        on disk, not these copies), so a first Insights visit was paying for them."""
-        maker = self._insight_fast()
-        if maker is None:
-            return False
-        from concurrent.futures import ThreadPoolExecutor
-        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="insights-prewarm")
-        try:
-            return bool(pool.submit(maker.prewarm).result(timeout=seconds))
-        except Exception:  # noqa: BLE001 - the first visit makes them (timeout: they go on)
-            return False
-        finally:
-            pool.shutdown(wait=False)
+        """What ``ref`` names (a statement), read for ``reader`` through ``plx.sql`` as them."""
+        return read_now(self, reader, what, seconds, ahead=ahead)
 
     _insight_keep: Any = None
     _insight_keep_lock = threading.Lock()
@@ -2166,20 +1288,19 @@ class InsightsMixin:
 
     def _insights_ahead(self, reader: Any, later: bool = False) -> int:
         """The warm-up's read ahead of ``reader``'s Insights tiles (each statement the
-        dashboard lists for them, kept on disk for the API: ``insights_cache``), waited
-        for; how many were read. Not for a viewing-as session (never kept). The measure
-        tiles too, except for a directory employee with no session (``later``)."""
+        dashboard lists for them and each built-in a screen reads by name, kept on disk for
+        the API: ``insights_cache``), waited for; how many were read. Not for a viewing-as
+        session (never kept). ``later``: a directory employee with no session (read alike)."""
         from concurrent.futures import wait
         from . import insights_cache as ic
         if ic.reader_key(reader) is None or _viewing_as(reader):
             return 0
-        everyone = self._insight_scope(reader)[0]
-        specs = self._builtin_for(reader, everyone)
+        specs: list[Spec] = []
         store = self.insight_store()
         if store is not None:
             specs += store.list(reader.key)
         # read once, not kept warm here: the API keeps warm the tiles a person opens
-        futures = self._insight_keeper().ahead(reader, ahead_refs(specs, measures=not later))
+        futures = self._insight_keeper().ahead(reader, ahead_refs(specs))
         done, _ = wait(futures, timeout=ic.AHEAD_SECONDS + 30)
         return len(done)
 
@@ -2192,8 +1313,20 @@ class InsightsMixin:
         if store is None:
             raise Refused("unavailable")
         store._writable(reader)
+        said = ""
+        statement = body.sql
+        if body.result is not None:
+            # by the stored handle: the reader's own kept result, its statement read here,
+            # on the server, and never sent back
+            from . import ask_queries
+            kept = ask_queries.store_for(self)
+            row = kept.get(ask_queries.rid_of(body.result) or "") if kept else None
+            if row is None or row.get("reader") != getattr(reader, "key", None):
+                raise Refused("insight_result_gone")
+            statement = row["statement"]
+            said = (str(row.get("described") or "") or (body.described or "")).strip()
         try:
-            sql = check(body.sql)
+            sql = check(statement or "")
         except ToolError as exc:
             raise Refused("insight_invalid_sql", exc.message) from None
         from .charts import NotDrawn, build, columns_of
@@ -2208,7 +1341,8 @@ class InsightsMixin:
         missing = [c for c in columns_of(chart) if c not in got["columns"]] if chart else []
         if missing:
             raise Refused("insight_chart", "it has no column " + ", ".join(missing))
-        spec = Spec(id="", title=body.title.strip(), about=body.question.strip(), sql=sql,
+        spec = Spec(id="", title=body.title.strip(), about=said or body.question.strip(), sql=sql,
+                    result=body.result or "",
                     chart=chart, question=body.question.strip(), schedule=body.schedule,
                     notify=body.notify, watch=watch_of(body.watch) if body.watch else None)
         return info(store.save(reader, spec))

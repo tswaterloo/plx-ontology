@@ -3,7 +3,10 @@ read is refused (``missing_source:<family>``, SCHEMA-001): it would otherwise bu
 valid, empty replacement of everything bound to that family (a unit layer), derive no
 links from its documents (a step layer), or leave its documents unmarked (the text
 re-mark). A family the served generation never read is not required, and is recorded."""
+import contextlib
+import grp
 import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -55,6 +58,44 @@ class StepSources(unittest.TestCase):
 
 
 class UnitLayerFromState(unittest.TestCase):
+    def test_kept_writers_restore_only_the_shared_projection_grant(self):
+        from ontology.delta import KEPT
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            projection = state / "projection"
+            projection.mkdir()
+            group = grp.getgrgid(projection.stat().st_gid).gr_name
+            with mock.patch.dict(os.environ, {"PLX_STATE_GROUP": group}):
+                for directory, expected in ((0o700, 0o600), (0o3770, 0o660)):
+                    projection.chmod(directory)
+                    with contextlib.ExitStack() as stack:
+                        schema_migrate.open_projection_stores(stack, state, [], fields=True)
+                        for name in KEPT:
+                            for suffix in ("", "-wal", "-shm"):
+                                file = projection / (name + suffix)
+                                self.assertEqual(stat.S_IMODE(file.stat().st_mode), expected,
+                                                 file.name)
+
+    def test_projection_grant_skips_links_and_other_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            projection = Path(tmp) / "projection"
+            projection.mkdir()
+            projection.chmod(0o3775)
+            group = grp.getgrgid(projection.stat().st_gid).gr_name
+            target = projection / "private"
+            target.touch(mode=0o600)
+            store = projection / "readings.sqlite"
+            store.touch(mode=0o600)
+            (projection / "readings.sqlite-shm").symlink_to(target)
+            os.link(target, projection / "readings.sqlite-wal")
+            with mock.patch.dict(os.environ, {"PLX_STATE_GROUP": group}):
+                schema_migrate._share_projection_store(store)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+            store.chmod(0o600)
+            with mock.patch("grp.getgrnam", return_value=mock.Mock(gr_gid=-1)):
+                schema_migrate._share_projection_store(store)
+            self.assertEqual(stat.S_IMODE(store.stat().st_mode), 0o600)
+
     def test_build_from_state_refuses_before_building(self):
         state = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(state, ignore_errors=True))

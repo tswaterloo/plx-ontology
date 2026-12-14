@@ -13,7 +13,7 @@ held), and per table:
   predicate reads 0);
 * a curated table holding one row per record of its first read type: the distinct records
   of that type its rows the reader holds (class held, ``ai_ok``) were made from
-  (``lineage.object_ids``), with the guarded view's row count read through the door as a
+  (``lineage.object_ids``), with the guarded view's row or verified copy count read through the door as a
   cross-check (a difference is a ``door_mismatch``);
 * a communications table: its rows' own records that the AI may read (``ai_ok``, not
   flagged excluded).
@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import stat
 import sys
 import time
 from pathlib import Path
@@ -84,6 +85,63 @@ def full_scope(pg: Any, s: str) -> tuple[dict[str, str], list[int]]:
     return scope["settings"], held
 
 
+def _set_reader(pg: Any, settings: Mapping[str, str]) -> None:
+    names = sorted(settings)
+    if names:
+        pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in names),
+                   [x for n in names for x in (n, settings[n])])
+    pg.execute(f"SET LOCAL ROLE {sql_views.INTERNAL_ROLE}")
+
+
+# Only aggregates cross the role boundary. Frame handles unambiguously and sort by
+# bytes. Neither the per-snapshot digest nor handles belong in a report or alarm.
+_PROFILE = """
+SELECT count(*), count(DISTINCT h COLLATE "C"),
+       sha256(convert_to(coalesce(json_agg(h ORDER BY h COLLATE "C")::text, '[]'), 'UTF8'))
+FROM admitted"""
+
+_COPY_ROWS = "SELECT handle, copies, copy_handles FROM {dst}.{view}"
+
+
+def _grouped_counts(pg: Any, s: str, settings: Mapping[str, str], held: Sequence[int],
+                    view: str) -> tuple[int, int | None] | None:
+    """Count copies only when every admitted handle is represented exactly once.
+
+    Read the expected and represented counts together. A malformed group or a
+    same-count substitution fails the comparison. A failed read returns None.
+    """
+    import psycopg
+    from operating.pg import door
+    try:
+        with pg.transaction():
+            pg.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            pg.execute(f"SET LOCAL statement_timeout = {PROBE_MS}")
+            if not door.is_v2(pg, s, view):
+                return None
+            want = pg.execute(
+                f"WITH admitted AS (SELECT t.handle AS h FROM {s}.{view} t "
+                "WHERE t.ai_ok AND t.access_class = ANY(%s)) " + _PROFILE,
+                (list(held),)).fetchone()
+            _set_reader(pg, settings)
+            rows = _COPY_ROWS.format(dst=sql_views.guarded_schema(s), view=view)
+            got = pg.execute(f"""
+                WITH grouped AS MATERIALIZED ({rows}),
+                admitted AS (
+                    SELECT x.h FROM grouped g CROSS JOIN LATERAL unnest(g.copy_handles) x(h)
+                ), observed AS ({_PROFILE})
+                SELECT observed.*, NOT EXISTS (
+                    SELECT 1 FROM grouped WHERE
+                    (copies > 0 AND array_ndims(copy_handles) = 1
+                     AND copies = cardinality(copy_handles)
+                     AND handle = ANY(copy_handles)) IS NOT TRUE
+                ) FROM observed""").fetchone()
+    except psycopg.Error:
+        return None
+    # COUNT(DISTINCT) also excludes nulls. Empty vs empty is valid coverage.
+    verified = got[3] and want[0] == want[1] and want == got[:3]
+    return want[0], got[0] if verified else None
+
+
 def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[str]
                  ) -> dict[str, Any]:
     """Through the AI's guarded views as the AI side's internal role (``plx_sql_internal``:
@@ -96,11 +154,7 @@ def _door_counts(pg: Any, s: str, settings: Mapping[str, str], views: Sequence[s
     with pg.transaction():
         pg.execute("SET TRANSACTION READ ONLY")
         pg.execute(f"SET LOCAL statement_timeout = {PROBE_MS}")
-        names = sorted(settings)
-        if names:
-            pg.execute("SELECT " + ", ".join("set_config(%s, %s, true)" for _ in names),
-                       [x for n in names for x in (n, settings[n])])
-        pg.execute(f"SET LOCAL ROLE {sql_views.INTERNAL_ROLE}")
+        _set_reader(pg, settings)
         for view in views:
             if pg.execute("SELECT to_regclass(%s)", (f"{dst}.{view}",)).fetchone()[0] is None:
                 out["views"][view] = None
@@ -173,6 +227,7 @@ def check(dsn: str, biz: str | None = None, *, now: dt.datetime | None = None
           ) -> dict[str, Any]:
     """The coverage table: per type and per system, with the findings."""
     import psycopg
+    from operating.pg import coa_identity
     s = biz or bv.SCHEMA
     now = now or dt.datetime.now(dt.timezone.utc)
     with psycopg.connect(dsn, autocommit=True) as pg:
@@ -184,6 +239,10 @@ def check(dsn: str, biz: str | None = None, *, now: dt.datetime | None = None
         owner = _owner_counts(pg, s, held)
         undecided = undecided_counts(pg, s)
         views = ["records", *sorted(n for n, o in owner.items() if o["rows"] is not None)]
+        # Only keyed COAs use the grouped contract (door.view_ddl).
+        grouped = coa_identity.VIEW in views and coa_identity.has_certificate_key(pg, s)
+        if grouped:
+            views.remove(coa_identity.VIEW)
         door_got = _door_counts(pg, s, settings, views)
         for _ in range(2):
             if door_got["views"].get("records") is not None:
@@ -195,6 +254,12 @@ def check(dsn: str, biz: str | None = None, *, now: dt.datetime | None = None
             # never report every records-only type unreachable (and never keep that as the
             # baseline) because the one read through the door failed: the run did not run
             raise RuntimeError("the records view could not be read through the door")
+        if grouped:
+            # A refresh may have committed during the other views or a retry.
+            # Compare both sides of this view at the same snapshot.
+            counts = _grouped_counts(pg, s, settings, held, coa_identity.VIEW)
+            if counts is not None:
+                owner[coa_identity.VIEW]["rows"], door_got["views"][coa_identity.VIEW] = counts
     findings: list[dict[str, Any]] = []
     for name, o in owner.items():
         seen = door_got["views"].get(name)
@@ -309,11 +374,41 @@ def render(report: Mapping[str, Any], alarms: Sequence[Mapping[str, Any]] = ()) 
     return "\n".join(lines)
 
 
-def _read(path: Path) -> Any:
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate state key")
+    return result
+
+
+def _read(path: Path) -> dict[str, Any] | None:
+    # Only an absent directory entry is missing. A dangling link or lost read is an error.
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(mode):
+        raise ValueError("invalid state file")
+    value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_keys)
+    if not isinstance(value, dict):
+        raise ValueError("invalid state")
+    return value
+
+
+def _baseline(home: Path) -> dict[str, Any] | None:
+    base = _read(home / "baseline.json")
+    if base is None:
+        prior = _read(home / "status.json")
+        if prior is None or (prior.get("schema") == STATUS_SCHEMA and
+                             prior.get("ok") is False and prior.get("baseline_pending") is True):
+            return None
+        raise ValueError("missing baseline")
+    known, shares = base.get("known_unreachable"), base.get("shares")
+    if not (isinstance(known, list) and all(isinstance(t, str) and t.strip() for t in known)
+            and isinstance(shares, dict) and all(t.strip() and type(v) in (int, float)
+                                                 and 0 <= v <= 1 for t, v in shares.items())):
+        raise ValueError("invalid baseline")
+    return base
 
 
 def _write(path: Path, doc: Any) -> None:
@@ -328,19 +423,36 @@ def run(dsn: str, state_dir: Path) -> dict[str, Any]:
     next baseline."""
     home = state_dir / STATUS_DIR
     home.mkdir(parents=True, exist_ok=True)
-    baseline = _read(home / "baseline.json")
+    pending = False
     try:
+        try:
+            baseline = _baseline(home)
+        except (OSError, ValueError, RecursionError):
+            raise ValueError("source coverage baseline unavailable or invalid") from None
+        pending = baseline is None
         report = check(dsn)
+        # Establish the first baseline before publishing a successful initialization.
+        if pending:
+            _write(home / "baseline.json", next_baseline(report, None))
     except Exception as exc:   # noqa: BLE001 - the alarm says the check could not run
         status = {"schema": STATUS_SCHEMA, "ok": False,
                   "checked_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                   "error": f"{type(exc).__name__}: {exc}"[:300]}
+        if pending:
+            status["baseline_pending"] = True
         _write(home / "status.json", status)
         return status
     alarms = alarming(report, baseline)
     status = {**report, "ok": True, "alarms": alarms}
     _write(home / "status.json", status)
-    _write(home / "baseline.json", next_baseline(report, baseline))
+    if not pending:
+        # Publish an alarm for a newly unreachable type before acknowledging it
+        # in the baseline. A failed acknowledgement must leave the alarm in view.
+        try:
+            _write(home / "baseline.json", next_baseline(report, baseline))
+        except OSError:
+            status.update(ok=False, error="source coverage baseline could not be saved")
+            _write(home / "status.json", status)
     return status
 
 

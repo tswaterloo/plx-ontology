@@ -87,13 +87,13 @@ def _with_links(row: Mapping[str, Any], text: str) -> str:
 
 
 def _message(payload: str) -> Optional[dict[str, str]]:
-    """A chat message's time, sender id, name and text; None for anything else (a system
-    event, a deleted message, an empty one)."""
+    """A chat or channel message's time, sender id, name and text; None for anything else
+    (a system event, a deleted message, an empty one)."""
     try:
         row = (json.loads(payload) or {}).get("row") or {}
     except (TypeError, ValueError):
         return None
-    if row.get("kind") != "chat_message" or row.get("deleted_at") or \
+    if row.get("kind") not in ("chat_message", "channel_message") or row.get("deleted_at") or \
             (row.get("message_type") or "message") != "message":
         return None
     text = str(row.get("body_text") or "").strip()

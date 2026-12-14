@@ -403,6 +403,8 @@ class Guard:
             ex = load_exclusion()
         except Exception:  # noqa: BLE001 - no guard: nothing is learned
             ex = None
+        if people is not None and hasattr(people, "for_tuning"):
+            people = people.for_tuning()   # learning bars partner-touched items
         clear = getattr(people, "identity_clear", None) if people is not None else None
         return cls(ex if ex is not None else _UNAVAILABLE, clear=clear)
 
@@ -1888,7 +1890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             people = None
             if args.store:
                 from . import proactive_engine as pe
-                people = pe._people(Path(args.store))
+                people = pe._people(Path(args.store)).for_tuning()   # learning bars partner-touched items
             summary = run(ledger, new, guard=Guard.from_env(people), now=now,
                           roles=_roles_of(args.state_dir))
         except Blocked as exc:

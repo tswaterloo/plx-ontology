@@ -1,0 +1,22 @@
+# Whether the model login the Workbench's own jobs run on (PLX_CHAT_ASK_CLAUDE_HOME: autopilot,
+# the alert judge, readings, classifiers) still works: one one-word Haiku call on it, exactly as
+# the jobs make theirs (operating/claude_logins.py). The verdict (ok, seconds, a class name:
+# never a prompt, reply or token) goes to <state>/claude-logins/status.json, which the
+# reliability alarms read (check claude_login_probe); a failed call also fails this unit, so its
+# OnFailure alarm fires at once. A revoked login once went unnoticed for hours.
+[Unit]
+Description=PLX live check of the model login the Workbench's jobs run on
+
+[Service]
+Type=oneshot
+User=@PLX_USER@
+Group=@PLX_GROUP@
+WorkingDirectory=@PLX_CURRENT@
+EnvironmentFile=/etc/plx/ingest.env
+Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/data/venv/bin/python3 -m operating.claude_logins probe --state-dir ${PLX_INGEST_STATE}
+Nice=10
+CPUWeight=20
+MemoryMax=512M
+TimeoutStartSec=3min
+UMask=0022

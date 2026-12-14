@@ -196,6 +196,10 @@ class Context:
     # upload id -> the reader's own kept file a card attaches ({"upload_id", "name", "kind",
     # "size", "digest", "people", "data": bytes}); None: not theirs or unreadable (refused)
     attachment: Callable[[str], Mapping[str, Any] | None] | None = None
+    # the external domains the company has real history with (``operating.known_domains``:
+    # two-way captured mail, or a supplier/customer record's contact address); None: unread,
+    # so only the configured additions and the draft's own recipient count
+    history_domains: Callable[[Iterable[str]], Iterable[str]] | None = None
 
     @property
     def internal_domains(self) -> frozenset[str]:
@@ -482,7 +486,13 @@ def review(card: Mapping[str, Any], kind: str, edits: Mapping[str, Any] | None,
         drafted_to = (card.get("draft") or {}).get("to") or {}
         draft_to = drafted_to.get("address")
         # a recipient only proposed (from the reader's own mail) is no known domain
-        known = _domains(ctx.environ.get(KNOWN_DOMAINS_ENV)) | (
+        # known: the company's own mail and record history, plus the admin's additions
+        try:
+            history = {d.lower() for d in ctx.history_domains(ctx.internal_domains)} \
+                if ctx.history_domains else set()
+        except Exception:
+            history = set()
+        known = history | _domains(ctx.environ.get(KNOWN_DOMAINS_ENV)) | (
             {_domain(draft_to)} if draft_to and "@" in draft_to
             and not drafted_to.get("proposed") else set())
 

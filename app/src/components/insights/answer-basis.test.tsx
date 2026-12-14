@@ -3,11 +3,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Answer, MeasureInfo } from "@/lib/types";
 
 const saveInsight = vi.fn(async (body: unknown) => ({ id: "s1", ...(body as object) }));
-vi.mock("@/lib/api", () => ({ saveInsight: (b: unknown) => saveInsight(b) }));
+const sidebar = vi.hoisted(() => ({ recent: [] as { question: string; asked_at: string }[] }));
+vi.mock("@/lib/api", () => ({
+  saveInsight: (b: unknown) => saveInsight(b),
+  getAskChats: async () => ({ available: true, chats: sidebar.recent.map((r, i) => ({ conversation_id: `c${i}`, title: r.question.slice(0, 12), question: r.question, named: false, pinned: false, questions: 1, last_at: r.asked_at })) }),
+}));
 
 import { AnswerBasis, answerBasis, pinOfAnswer } from "./answer-basis";
 import { GenieOneBar } from "./genie-one-bar";
-import { DEEP_QUESTIONS, SAMPLE_GROUPS, firstGroup } from "./sample-questions";
 
 type Cited = NonNullable<Answer["cited"]>[number];
 const revenue = { id: "revenue", name: "Revenue invoiced", definition: "Net line revenue on posted sales invoices.", owner: "Finance", version: "v1", period: "2026-11 (2026-11-01 to 2026-11-30) by invoice_date" };
@@ -84,13 +87,14 @@ describe("pinOfAnswer: a sensible default chart from the answer's own table", ()
 describe("AnswerBasis on an Insights answer", () => {
   const answer = { cited: [measureTable], charts: [] } as unknown as Answer;
 
-  it("shows Trusted, the definition and time window; SQL only for Advanced readers; pins to My charts", async () => {
+  it("shows Trusted, the definition and time window; never the statement, not even to Advanced readers (owner 12-09); pins to My charts", async () => {
     const { rerender } = render(<AnswerBasis answer={answer} question="What were our sales last month?" measures={[info("revenue", trusted)]} advanced={false} />);
     expect(screen.getByTestId("answer-trusted")).toBeTruthy();
     expect(screen.getByTestId("answer-how")).toHaveTextContent("Time window: 2026-11");
     expect(screen.queryByTestId("answer-sql")).toBeNull();
     rerender(<AnswerBasis answer={answer} question="What were our sales last month?" measures={[info("revenue", trusted)]} advanced />);
-    expect(screen.getByTestId("answer-sql")).toHaveTextContent("SELECT revenue_currency");
+    expect(screen.queryByTestId("answer-sql")).toBeNull();
+    expect(document.body).not.toHaveTextContent("SELECT revenue_currency");
     fireEvent.click(screen.getByTestId("answer-pin"));
     await waitFor(() => expect(screen.getByTestId("answer-pinned")).toBeTruthy());
     expect(saveInsight.mock.calls[0][0]).toMatchObject({ sql: measureTable.query, chart: { kind: "kpi", facet: "revenue_currency" } });
@@ -105,17 +109,26 @@ describe("AnswerBasis on an Insights answer", () => {
   });
 });
 
-describe("The question box: one box, one Deep switch, sample questions by team", () => {
-  it("opens on the reader's team with no filler line, and sends a sample as the plain ask or as Deep", () => {
+describe("The question box: one box, one Deep switch, the person's own recent questions", () => {
+  it("offers only the questions this person asked (no fixed list per team), each once, and sends one as the plain ask or as Deep", async () => {
+    sidebar.recent = [
+      { question: "Which batches failed QC this week?", asked_at: "2026-12-09T14:00:00Z" },
+      { question: "which batches failed QC this week?", asked_at: "2026-12-08T14:00:00Z" },
+      { question: "Open orders for Sidia", asked_at: "2026-12-07T14:00:00Z" },
+    ];
     const onSubmit = vi.fn();
     const onMode = vi.fn();
-    const { unmount } = render(<GenieOneBar mode="chat" onModeChange={onMode} onSubmitPrompt={onSubmit} roles={["quality"]} />);
+    const { unmount } = render(<GenieOneBar mode="chat" onModeChange={onMode} onSubmitPrompt={onSubmit} />);
     // 12-05 owner: no explanatory line under the plain box (the Deep switch says what Deep does)
     expect(screen.queryByTestId("genie-mode-hint")).toBeNull();
-    expect(screen.getByTestId("samples-quality")).toHaveAttribute("aria-selected", "true");
-    const first = SAMPLE_GROUPS.find((g) => g.id === "quality")!.questions[0];
-    fireEvent.click(screen.getByText(first));
-    expect(onSubmit).toHaveBeenCalledWith(first, "chat");
+    const chips = await screen.findByTestId("genie-one-chips");
+    expect(chips.querySelectorAll("button")).toHaveLength(2);
+    // the whole question as asked, not the conversation's shortened title
+    expect(screen.getByTitle("Open orders for Sidia")).toBeTruthy();
+    expect(screen.queryByText(/Questions people ask/)).toBeNull();
+    expect(screen.queryByRole("tablist")).toBeNull();
+    fireEvent.click(screen.getByText("Open orders for Sidia"));
+    expect(onSubmit).toHaveBeenCalledWith("Open orders for Sidia", "chat");
     // typed question: sent once, box cleared
     fireEvent.change(screen.getByTestId("genie-one-input"), { target: { value: "  open orders by customer " } });
     fireEvent.click(screen.getByTestId("genie-one-submit"));
@@ -127,9 +140,24 @@ describe("The question box: one box, one Deep switch, sample questions by team",
     expect(onMode).toHaveBeenCalledWith("agent");
     unmount();
     render(<GenieOneBar mode="agent" onModeChange={onMode} onSubmitPrompt={onSubmit} />);
-    expect(screen.queryByTestId("samples-quality")).toBeNull();
-    fireEvent.click(screen.getByText(DEEP_QUESTIONS[0]));
-    expect(onSubmit).toHaveBeenLastCalledWith(DEEP_QUESTIONS[0], "agent");
+    fireEvent.click(await screen.findByText("Which batches failed QC this week?"));
+    expect(onSubmit).toHaveBeenLastCalledWith("Which batches failed QC this week?", "agent");
+  });
+
+  it("shows the six newest, and Show all reaches every one of the person's questions", async () => {
+    sidebar.recent = Array.from({ length: 60 }, (_, i) => ({ question: `Question number ${i}?`, asked_at: `2026-12-${String(1 + (i % 9)).padStart(2, "0")}T${String(i % 24).padStart(2, "0")}:00:00Z` }));
+    render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onSubmitPrompt={vi.fn()} />);
+    const chips = await screen.findByTestId("genie-one-chips");
+    expect(chips.querySelectorAll("button[title]")).toHaveLength(6);
+    fireEvent.click(screen.getByTestId("genie-one-chips-all"));
+    expect(chips.querySelectorAll("button[title]")).toHaveLength(60);
+  });
+
+  it("a person who has asked nothing sees no suggested questions, only where theirs will show", async () => {
+    sidebar.recent = [];
+    render(<GenieOneBar mode="chat" onModeChange={vi.fn()} onSubmitPrompt={vi.fn()} />);
+    expect(await screen.findByTestId("genie-one-chips-none")).toHaveTextContent("The questions you ask show here");
+    expect(screen.queryByTestId("genie-one-chips")).toBeNull();
   });
 
   it("text put in from a card's Ask about this lands in the box for the person to finish, not sent", () => {
@@ -142,16 +170,4 @@ describe("The question box: one box, one Deep switch, sample questions by team",
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
-  it("four questions per team; the owner and readers with no known role start on Leadership", () => {
-    for (const g of SAMPLE_GROUPS) expect(g.questions).toHaveLength(4);
-    expect(firstGroup([], true).id).toBe("leadership");
-    expect(firstGroup(undefined, false).id).toBe("leadership");
-    expect(firstGroup(["purchasing"], false).id).toBe("purchasing");
-    // Non-Finance roles & View-As hints default to the viewer's own department instead of Leadership (P1-4)
-    expect(firstGroup(["Operations / Shipping"], false).id).toBe("customer_service");
-    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_late_purchase_orders", "supplier_lead_time"] }).id).toBe("purchasing");
-    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_open_orders", "measure_late_orders"] }).id).toBe("customer_service");
-    expect(firstGroup(undefined, undefined, { homeBasis: "work", itemIds: ["measure_batches_on_hold", "complaints_latest"] }).id).toBe("quality");
-    expect(firstGroup(undefined, undefined, { homeBasis: "company", itemIds: ["measure_revenue"] }).id).toBe("leadership");
-  });
 });

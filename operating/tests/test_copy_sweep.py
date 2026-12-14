@@ -18,8 +18,8 @@ FACTS = list(WORDS.items())
 
 
 def texts(spec):
-    yield "ask", spec.get("ask")
-    yield "owner", spec.get("owner")
+    # the email and the owner note are the drafting model's words (audit 12-08 F7: no fixed
+    # sentence; ``alert_playbooks.write_texts`` checks them); only the change text is fixed
     yield "change", (spec.get("change") or {}).get("text")
     for sub in (spec.get("by_type") or {}).values():
         yield from texts(sub)

@@ -74,10 +74,11 @@ function readTabFromLocation(): { tab: ArtifactsPageTab; templateCategory: Templ
   return { tab: "deliverables", templateCategory: "all" };
 }
 
-const loadSharePointUploadPopover = () => import("./sharepoint-upload-popover");
-const SharePointUploadPopover = dynamic(() =>
-  loadSharePointUploadPopover().then((m) => m.SharePointUploadPopover),
+import { fastLazy } from "@/lib/fast-lazy";
+const SharePointUploadPopover = fastLazy(() =>
+  import("./sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
 );
+const loadSharePointUploadPopover = () => SharePointUploadPopover.preload();
 
 export type ArtifactFormatFilter = "all" | "Sheet" | "Doc" | "Slides" | "Chart" | "Workflow";
 export type ArtifactViewMode = "grid" | "list";

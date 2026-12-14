@@ -7,14 +7,14 @@ import { DOOR_KINDS } from "./format";
  * URL): moves a #ticket= value into memory and removes the fragment. Kept
  * self-contained because it is serialised into the page.
  */
-export const TICKET_BOOT_SCRIPT = `(function(){try{var h=location.hash,m=h.match(/(?:^#|&)ticket=([^&]*)/);if(m){window.__plxTicket=decodeURIComponent(m[1]||"");history.replaceState(history.state,"",location.pathname+location.search);return}var s=location.search;if(/(?:^\\?|&)ticket=/.test(s)){var p=new URLSearchParams(s);window.__plxTicket=p.get("ticket")||"";p.delete("ticket");var q=p.toString();history.replaceState(history.state,"",location.pathname+(q?"?"+q:"")+location.hash)}}catch(e){}})();`;
+export const TICKET_BOOT_SCRIPT = `(()=>{try{var l=location,h=l.hash,m=h.match(/(?:^#|&)ticket=([^&]*)/);if(m){window.__plxTicket=decodeURIComponent(m[1]||"");history.replaceState(history.state,"",l.pathname+l.search);return}var s=l.search;if(/(?:^\\?|&)ticket=/.test(s)){var p=new URLSearchParams(s);window.__plxTicket=p.get("ticket")||"";p.delete("ticket");var q=p.toString();history.replaceState(history.state,"",l.pathname+(q?"?"+q:"")+h)}}catch(e){}})();`;
 
 /**
  * Marks the page with the reader's system before it paints (<html data-os="win|mac|other">):
  * Windows draws text with ClearType, so its body text is set a touch heavier and its greys a
  * touch darker (globals.css).
  */
-export const OS_BOOT_SCRIPT = `(function(){try{var d=document.documentElement,u=navigator.userAgent;d.setAttribute("data-os",/Windows/.test(u)?"win":/Macintosh|Mac OS X|iPhone|iPad/.test(u)?"mac":"other");if(location.pathname!=="/signin"){d.setAttribute("data-shell","studio");d.setAttribute("data-w","")}}catch(e){}})();`;
+export const OS_BOOT_SCRIPT = `(()=>{try{var d=document.documentElement,u=navigator.userAgent;d.setAttribute("data-os",/Windows/.test(u)?"win":/Macintosh|Mac OS X|iPhone|iPad/.test(u)?"mac":"other");if(location.pathname!=="/signin"){d.setAttribute("data-shell","studio");d.setAttribute("data-w","")}}catch(e){}})();`;
 
 /**
  * Starts the sign-in check's two reads (/api/auth/config, /api/me) while the page's scripts
@@ -31,7 +31,10 @@ export const OS_BOOT_SCRIPT = `(function(){try{var d=document.documentElement,u=
  * fetch the page makes (lib/api.ts). One list, here, for the script and the tests. */
 export const EARLY_ROUTE_READS: Readonly<Record<string, string>> = {
   "/": "/api/home/needs",
+  "/ask": "/api/ask/chats",
   "/assist": "/api/assist/jobs",
+  "/insights": "/api/insights",
+  "/artifacts": "/api/sharepoint/folders",
   "/ops": "/api/ops/status",
   "/templates": "/api/templates",
   "/data-health": "/api/trust",
@@ -40,8 +43,13 @@ export const EARLY_ROUTE_READS: Readonly<Record<string, string>> = {
   "/activity": "/api/actions/log",
   "/team": "/api/team",
 };
-/** Routes whose page makes a second read of its own at once (not through useRead), started with the HTML too. */
+/** Routes whose page makes additional reads at once, started with the HTML too. */
 export const EARLY_EXTRA_READS: Readonly<Record<string, readonly string[]>> = {
+  "/assist": ["/api/suggestions", "/api/autopilot/drafts"],
   "/data-health": ["/api/data-health"],
 };
-export const EARLY_READS_SCRIPT = `(function(){try{if(typeof window.__plxTicket==="string"||/(?:^#|&)ticket=/.test(location.hash)||/(?:^\\?|&)ticket=/.test(location.search)||typeof fetch!=="function")return;var f=function(p,et){var h={Accept:"application/json"},c=null;if(et){try{var raw=sessionStorage.getItem("plx.etag-session.v1  "+p);if(raw){var j=JSON.parse(raw);if(j&&typeof j.etag==="string"&&typeof j.text==="string"){c=j;h["If-None-Match"]=j.etag}}}catch(e){}}return fetch(p,{credentials:"same-origin",headers:h}).then(function(r){var g=function(k){try{return r.headers&&typeof r.headers.get==="function"?r.headers.get(k):null}catch(e){return null}};var door=g("x-plx-door"),sess=g("x-plx-session");if(r.status===304&&c){try{if(r.body&&r.body.cancel)r.body.cancel()}catch(e){}try{return{ok:true,status:304,body:JSON.parse(c.text),text:c.text,etag:g("etag")||c.etag,door:door||(typeof c.door==="string"?c.door:null),session:sess}}catch(e){return{ok:false,status:304}}}if(!r.ok){try{if(r.body&&r.body.cancel)r.body.cancel()}catch(e){}return{ok:false,status:r.status,door:door,session:sess}}var etag=g("etag");if(typeof r.text==="function"){return r.text().then(function(t){return{ok:true,status:r.status,body:JSON.parse(t),text:t,etag:etag,door:door,session:sess}})}return r.json().then(function(b){return{ok:true,status:r.status,body:b,etag:etag,door:door,session:sess}})}).catch(function(){return{ok:false,status:0}})};var E={at:Date.now(),config:f("/api/auth/config",true)};if(location.pathname==="/signin"){window.__plxEarly=E;return}E.me=f("/api/me",true);var va=false;try{va=!!sessionStorage.getItem("plx-view-as")}catch(e){}if(!va){E["r:/api/sidebar"]=f("/api/sidebar",true);var M=${JSON.stringify(EARLY_ROUTE_READS)}[location.pathname];if(M)E["r:"+M]=f(M,true);var X=${JSON.stringify(EARLY_EXTRA_READS)}[location.pathname];if(X)for(var i=0;i<X.length;i++)E["r:"+X[i]]=f(X[i],true);var O=/^\\/object\\/([A-Za-z][A-Za-z0-9_]{0,59})\\/([^\\/]+)\\/?$/.exec(location.pathname);if(O){var id;try{id=decodeURIComponent(O[2])}catch(e){id=O[2]}if(id&&id.length<=700){var b="/api/object/"+O[1]+"/"+encodeURIComponent(id);E["r:"+b+"?quick=1&core=1"]=f(b+"?quick=1&core=1",true);E["r:"+b+"?quick=1"]=f(b+"?quick=1",true);var D=${JSON.stringify(DOOR_KINDS)}[O[1]];if(D&&id.indexOf(O[1]+":")===0){var bz="/api/biz/page?"+new URLSearchParams({kind:D,record:id}).toString();E["r:"+bz]=f(bz,true)}}}}window.__plxEarly=E}catch(e){}})();`;
+const _compactMap = (m: Readonly<Record<string, string>>) =>
+  Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.replace(/^\/api\//, "")]));
+const _compactExtra = (m: Readonly<Record<string, readonly string[]>>) =>
+  Object.fromEntries(Object.entries(m).map(([k, v]) => [k, v.map((u) => u.replace(/^\/api\//, ""))]));
+export const EARLY_READS_SCRIPT = `(()=>{try{var w=window,l=location,P=JSON.parse,S=sessionStorage,B="/api/";if(typeof w.__plxTicket=="string"||/(?:^#|&)ticket=/.test(l.hash)||/(?:^\\?|&)ticket=/.test(l.search)||!w.fetch)return;var f=p=>{var h={Accept:"application/json","X-PLX-Wire":"1"},c=null;try{var v=S.getItem("plx.etag-session.v1  "+p),j=v&&P(v);if(j&&typeof j.etag=="string"&&typeof j.text=="string"){c=j;h["If-None-Match"]=j.etag}}catch(e){}return fetch(p,{credentials:"same-origin",headers:h}).then(r=>{var g=k=>{try{return r.headers?.get?.(k)??null}catch(e){return null}},x=()=>{try{r.body?.cancel?.()}catch(e){}},d=g("x-plx-door"),u=g("x-plx-session"),W=g("x-plx-wire")==="1",q=(o,s,b,t,e,D=d)=>({ok:o,status:s,body:b,text:t,etag:e,wire:W&&s!==304,door:D,session:u});if(r.status===304&&c){x();try{return q(!0,304,P(c.text),c.text,g("etag")||c.etag,d||(typeof c.door=="string"?c.door:null))}catch(e){return{ok:!1,status:304}}}if(!r.ok){x();return q(!1,r.status)}var e=g("etag");return r.text?r.text().then(t=>q(!0,r.status,P(t),t,e)):r.json().then(b=>q(!0,r.status,b,void 0,e))}).catch(()=>({ok:!1,status:0}))},p=l.pathname,E={at:Date.now(),config:f(B+"auth/config")},A=u=>E["r:"+B+u]=f(B+u);if(p==="/signin"){w.__plxEarly=E;return}E.me=f(B+"me");var va=!1;try{va=!!S.getItem("plx-view-as")}catch(e){}if(!va){A("sidebar");var M=${JSON.stringify(_compactMap(EARLY_ROUTE_READS))}[p],X=${JSON.stringify(_compactExtra(EARLY_EXTRA_READS))}[p],O=/^\\/object\\/([A-Za-z][A-Za-z0-9_]{0,59})\\/([^\\/]+)\\/?$/.exec(p);if(M)A(M);if(X)X.forEach(A);if(O){var id;try{id=decodeURIComponent(O[2])}catch(e){id=O[2]}if(id&&id.length<=700){var b="object/"+O[1]+"/"+encodeURIComponent(id),D=${JSON.stringify(DOOR_KINDS)}[O[1]];A(b+"?quick=1&core=1");A(b+"?quick=1");if(D&&id.indexOf(O[1]+":")===0)A("biz/page?"+new URLSearchParams({kind:D,record:id}))}}}w.__plxEarly=E}catch(e){}})();`;

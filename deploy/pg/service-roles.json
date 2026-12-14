@@ -1,0 +1,455 @@
+{
+ "note": "Postgres login per remaining service before the handover (coordinator 12-10: narrowest role, superuser only where Postgres demands it). Evidence: STATIC scan of each entry module and its direct imports (sqlite statements excluded by hand); each row is confirmed by a measured run before its unit switches (log_statement=ddl + application_name for 24 h, then a dry run as the role).",
+ "services": {
+  "ops-daily-summary.service": {
+   "os_user": "plx-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "ops-expiry.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "ops-watch.service": {
+   "os_user": "plx-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-ai-watcher.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-alert-judge.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-alerts.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "superuser (build)",
+   "why": "CREATE VIEW <s>_page.alerts (alerts.py)"
+  },
+  "plx-answer-bank.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-app.service": {
+   "os_user": "plx-web",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-ask-canary.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-assist-job.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-plan.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-precedents.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-prepared.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-readings-fresh.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "superuser (build)",
+   "why": "same code as plx-assist-readings"
+  },
+  "plx-assist-readings.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "superuser (build)",
+   "why": "CREATE SCHEMA/VIEW reading_by_handle (assist_readings.py)"
+  },
+  "plx-assist-routines.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-score.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-assist-worker.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-assist-workflows.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-autopilot-fast-serve.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-autopilot-follow.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-backup.service": {
+   "os_user": "plx-backup",
+   "pg_role": "plx_backup_reader (new: pg_read_all_data, logical dumps)",
+   "why": "pg_dump of every schema"
+  },
+  "plx-bare-mentions.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-business-comms-recheck.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE SCHEMA/VIEW (business_comms.py sealed schemas, shown_as views)"
+  },
+  "plx-generic-records.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "the records follower split out of plx-business-views (12-11): writes biz.records/record_links and re-makes their guarded views (door.follow), which must stay a superuser's like the views'"
+  },
+  "plx-business-views.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE VIEW in biz_page/biz_sql/biz_person each build; those guarded views must stay a superuser's (operating/pg/rls.py: RLS would apply through a non-superuser view)"
+  },
+  "plx-capture-backup.service": {
+   "os_user": "plx-backup",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-capture-restore-test.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-claude-login-probe.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-comm-text.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE FUNCTION ontology.*_unit (text_units.py; some SECURITY DEFINER)"
+  },
+  "plx-comms-indexes.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader + CREATE on biz (index builds on biz tables need the table owner: biz tables are postgres' -> owner role or superuser; decide with T7)",
+   "why": "CREATE INDEX on biz comms tables"
+  },
+  "plx-daily-changes.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE SCHEMA via access_classes.py"
+  },
+  "plx-delta-compact.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-delta.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-doc-style.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-exclusion-leak.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE SCHEMA via access_classes.py"
+  },
+  "plx-expiry.service": {
+   "os_user": "plx-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-graph-subscriptions.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-ingest.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-jobq-worker.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobq_rw (new: DML on plx_jobq tables)",
+   "why": "job queue rows in database plx_jobq"
+  },
+  "plx-labour.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-learning.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-raw-sources.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "writes raw_store and the portal/filemaker/sage views (code DDL: one table and view per mirror relation)"
+  },
+  "plx-link-marks.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-mail-links.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-mc-dispatcher.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-numbers-check.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-offbox-copy.service": {
+   "os_user": "plx-backup",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-offbox-restic.service": {
+   "os_user": "plx-backup",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-offbox-restore-test.service": {
+   "os_user": "plx-backup",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-ontology-pg-follow.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-ops-health.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-ops-memory.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-org-capture.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-own-issued.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-people-excluded.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-pg-upkeep.service": {
+   "os_user": "plx-ops",
+   "pg_role": "superuser (extension op)",
+   "why": "pg_repack must run as superuser; VACUUM/ANALYZE/REINDEX alone would be pg_maintain (PG 17)"
+  },
+  "plx-physical-backup.service": {
+   "os_user": "plx-backup",
+   "pg_role": "plx_standby (REPLICATION, existing)",
+   "why": "base backup + WAL over replication"
+  },
+  "plx-physical-guard.service": {
+   "os_user": "plx-backup",
+   "pg_role": "plx_svc_reader + pg_monitor",
+   "why": "checks backup/slot state"
+  },
+  "plx-physical-restore-retry-1210.service": {
+   "os_user": "plx-backup",
+   "pg_role": "plx_standby (REPLICATION)",
+   "why": "transient retry of the physical restore"
+  },
+  "plx-plan-pull.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-plan-resident@0-of-4.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-plan-resident@1-of-4.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-plan-resident@2-of-4.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-plan-resident@3-of-4.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-proactive-inc.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-proactive-whole.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-qbank-refresh.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-quality-watch.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-reply-drafts.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-search-dedup.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-search-follow.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-search-generation.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "plx_loader (-> plx_owner, data schemas)",
+   "why": "ARCH T7 writer for ontology/search/memory tables; no code DDL"
+  },
+  "plx-sheet-readings.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-source-checked.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE VIEW (source_checked.py)"
+  },
+  "plx-source-coverage.service": {
+   "os_user": "plx-ingest",
+   "pg_role": "superuser (build)",
+   "why": "CREATE SCHEMA via access_classes.py"
+  },
+  "plx-spark-cred-sync.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-spark-health.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-spark-standby-tunnel@s7d3d.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-spark-state-sync.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-standby-wal-ship@s7d3d.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "plx_standby (REPLICATION) + own login with EXECUTE pg_switch_wal()",
+   "why": "standby_wal_ship.py switch_wal (grantable function)"
+  },
+  "plx-standby2-slot-check.service": {
+   "os_user": "plx-spark-ops",
+   "pg_role": "pg_monitor",
+   "why": "reads pg_replication_slots, pg_current_wal_lsn"
+  },
+  "plx-storage-hygiene.service": {
+   "os_user": "plx-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-suite.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-system-activity.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-team-activity.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-truth-check.service": {
+   "os_user": "plx-ops",
+   "pg_role": "plx_svc_reader (new: plx_sql_reader + plx_rls_full + pg_monitor, read only)",
+   "why": "reads only (static scan)"
+  },
+  "plx-usage-meter.service": {
+   "os_user": "plx-ops",
+   "pg_role": "none (no box Postgres login)",
+   "why": "no Postgres client in its entry (static); Spark wrappers read the Spark's own standby"
+  },
+  "plx-work-graph.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  },
+  "plx-write-readiness.service": {
+   "os_user": "plx-jobs",
+   "pg_role": "plx_jobs_writer (new: DML + table DDL in assist/insights/templates, SELECT via plx_sql_reader, plx_rls_full)",
+   "why": "writes its own tables (static scan); no code DDL found"
+  }
+ }
+}

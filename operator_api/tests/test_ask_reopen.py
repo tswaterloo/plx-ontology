@@ -190,6 +190,17 @@ class _Fixture(unittest.TestCase):
 
 
 class SqlResultsReopen(_Fixture):
+    def test_saved_row_in_a_shared_turn_rechecks_under_the_recipient(self):
+        answer = self.keep(mark=self.mark)
+        snapshot = aq.store_for(self.backend).get(aq.rid_of(RID))
+        row = aq._row_handle(snapshot, 0, 0)
+        self.assertTrue(row)
+        self.refuse = "not_permitted"
+        shaped = {**answer, "evidence": [{"handle": row}]}
+        self.assertEqual(ar.withheld_now(self.backend, self.ross, shaped,
+                                         shared_owner_key=self.ana.key), ar.REFUSED)
+        self.assertEqual(self.sql_reads, [STATEMENT])
+
     def test_same_door_opens_without_reading_again(self) -> None:
         answer = self.keep(mark="door-now")
         self.assertEqual(self.withheld(answer), (None, []))
@@ -424,6 +435,188 @@ class SqlResultsReopen(_Fixture):
             self.assertEqual(len(self.sql_reads), n)
 
 
+class OwnAnswerReopen(_Fixture):
+    """12-09: a person's OWN old chat said "could not be read again just now" on a slow
+    re-read. Own answers are withheld only on a proven loss (``withheld_own``); a shared
+    answer keeps the strict decision (``withheld_now``)."""
+
+    def own(self, answer, handles=(RID,), reader=None):
+        ar._DECIDED.clear()
+        answer = {**answer, "facts": [{"handle": h} for h in handles]}
+        note: list[str] = []
+        held = ar.withheld_own(self.backend, reader or self.ana, answer, unsettled=note)
+        return held, note, answer
+
+    def test_a_slow_reread_shows_the_own_answer_with_a_note_and_strict_still_withholds(self):
+        answer = self.keep()
+        self.refuse = "insight_too_slow"
+        held, note, shaped = self.own(answer)
+        self.assertIsNone(held)
+        self.assertEqual(note, [ar.UNREAD])
+        self.assertIn("2026-12-09 14:30", ar.not_rechecked("2026-12-09T14:30:11Z"))
+        ar._DECIDED.clear()
+        self.assertEqual(ar.withheld_now(self.backend, self.ana, shaped), ar.UNREAD)
+
+    def test_an_unread_result_never_hides_a_refused_one_or_a_refused_record(self):
+        first = self.keep()
+        second = self.keep(rid=RID2, statement=STATEMENT + " ORDER BY 1")
+        both = {"cited": first["cited"] + second["cited"], "answer_id": "a1"}
+        # the first re-read is slow (unread), the second is refused: the loss is still found
+        calls = []
+
+        def call(tool, args):
+            calls.append(args.get("sql"))
+            return {"error": {"code": "insight_too_slow" if len(calls) == 1
+                              else "not_permitted", "message": "x"}}
+        self.backend.reads = NS(run=lambda reader, fn, **kw: fn(NS(_call=call)))
+        held, _note, _ = self.own(both, handles=(RID, RID2))
+        self.assertEqual(held, ar.REFUSED)
+        # a slow result beside a record the door refuses (finance-marked): withheld
+        self.refuse = "insight_too_slow"
+        self.backend.reads = NS(run=lambda reader, fn, **kw: fn(NS(_call=lambda t, a: {
+            "error": {"code": "insight_too_slow", "message": "x"}})))
+        record = "bc://production/c1/purchaseOrders/p9@1"
+        self.refused_handles = {record}
+        held, _note, _ = self.own(first, handles=(RID, record))
+        self.assertEqual(held, ar.SOURCE_CLOSED)
+
+    def test_a_refused_result_or_record_withholds_the_own_answer(self):
+        answer = self.keep()
+        self.refuse = "not_permitted"
+        self.assertEqual(self.own(answer)[0], ar.REFUSED)
+        self.refuse = None
+        self.now = {"columns": COLUMNS, "rows": [{"cells": ROWS[0]}]}     # moved, door keeps rows
+        self.assertEqual(self.own(answer)[0], ar.MOVED)
+
+    def test_shared_raw_rechecks_same_digest_and_mixed_view_under_current_recipient(self):
+        statement = ("SELECT customer, owed FROM portal.summary "
+                     "JOIN customer_balances USING (customer)")
+        saved = self.keep(mark=self.mark, statement=statement)
+        answer = {**saved, "evidence": [{"handle": RID}]}
+        self.keeps = False  # curated view access alone would skip the raw read
+        self.full = frozenset()  # even a full view reader needs the raw grant check
+
+        def shared(**kw):
+            return ar.withheld_now(self.backend, self.ross, answer,
+                                   shared_owner_key=self.ana.key, **kw)
+
+        self.assertIsNone(shared())
+        self.now = {"columns": COLUMNS, "rows": [{"cells": [r[0], None]} for r in ROWS]}
+        self.assertEqual(shared(), ar.UNDECIDED)
+        self.refuse = "not_permitted"
+        self.assertEqual(shared(), ar.REFUSED)
+        self.assertEqual(shared(budget=ar.Budget(0)), ar.UNDECIDED)
+        self.assertEqual(self.sql_reads, [statement] * 3)
+        self.assertIsNone(ar.withheld_own(self.backend, self.ana, answer))
+        self.assertEqual(len(self.sql_reads), 3)
+
+    def test_shared_full_reader_must_recheck_a_second_cardless_raw_table(self):
+        from operator_api.errors import UserFacing
+        first = "SELECT customer, owed FROM portal.summary"
+        second = "SELECT customer, owed FROM portal.summary WHERE owed IS NOT NULL"
+        a = self.keep(statement=first)
+        b = self.keep(rid=RID2, statement=second)
+        snapshot = aq.store_for(self.backend).get(aq.rid_of(RID))
+        row = aq._row_handle(snapshot, 0, 0)
+        answer = {**a, "cited": a["cited"] + b["cited"], "evidence": [{"handle": row}]}
+        self.full = frozenset()
+        masked = {"columns": COLUMNS, "rows": [{"cells": [r[0], None]} for r in ROWS]}
+        for reply, expected in ((self.now, None), (masked, ar.UNDECIDED),
+                                (UserFacing("insight_withheld", "refused"), ar.REFUSED)):
+            with mock.patch("operator_api.insights.read_sql", side_effect=[self.now, reply]) as run:
+                self.assertEqual(ar.withheld_now(self.backend, self.ross, answer,
+                                                 shared_owner_key=self.ana.key), expected)
+                self.assertEqual([(c.args[1], c.args[2]) for c in run.call_args_list],
+                                 [(self.ross, first), (self.ross, second)])
+
+    def test_shared_cardless_named_and_legacy_raw_queries_never_skip_the_gate(self):
+        answer = self.keep(statement="SELECT customer, owed FROM portal.summary")
+        self.full = frozenset()
+        self.refuse = "not_permitted"
+        for named in (True, False):
+            if not named:
+                answer["cited"][0].pop("result")
+            self.assertEqual(ar.withheld_now(self.backend, self.ross, answer,
+                                             shared_owner_key=self.ana.key), ar.REFUSED)
+        self.assertEqual(len(self.sql_reads), 2)
+
+    def test_shared_sql_marker_checks_stored_statement_and_rejects_a_missing_table(self):
+        statement = "SELECT customer, owed FROM portal.summary"
+        answer = self.keep(statement=statement)
+        answer["_sql_tables"] = [0]
+        answer["cited"][0].pop("query")
+        self.full = frozenset()
+        self.refuse = "not_permitted"
+
+        def held(data):
+            return ar.withheld_now(self.backend, self.ross, data, shared_owner_key=self.ana.key)
+
+        self.assertEqual(held(answer), ar.REFUSED)
+        self.assertEqual(self.sql_reads, [statement])
+        for indices in ([0], [True], [-1], [1], None):
+            self.assertEqual(held({**answer, "_sql_tables": indices, "cited": []}), ar.NOT_KEPT)
+        search = {"columns": ["title"], "rows": [["Example"]], "query": None}
+        self.assertIsNone(held({"cited": [search]}))
+        self.assertEqual(held({"cited": [search], "_sql_tables": [0]}), ar.NOT_KEPT)
+
+    def test_shared_saved_row_requires_the_original_snapshot_even_for_a_full_reader(self):
+        a = self.keep(statement="SELECT customer, owed FROM portal.summary")
+        store = aq.store_for(self.backend)
+        snapshot = store.get(aq.rid_of(RID))
+        h = aq._row_handle(snapshot, 0, 0)
+        self.full = frozenset()
+        def held(handle=h, cited=a["cited"]):
+            answer = {**a, "evidence": [{"handle": handle}], "cited": cited}
+            return ar.withheld_now(self.backend, self.ross, answer,
+                                   shared_owner_key=self.ana.key)
+        with mock.patch.object(store, "get", return_value=None):
+            self.assertEqual(held(), ar.NOT_KEPT)
+        self.assertEqual(held(cited=[]), ar.NOT_KEPT)
+        self.assertEqual(held(h + "x"), ar.NOT_KEPT)
+        self.assertEqual(held(h.replace("#saved=0.", "#saved=1.")), ar.NOT_KEPT)
+        original = a["cited"][0]
+        for changed in ({"query": "SELECT 1"}, {"rows": ROWS[:1]}, {"as_of": "another"}):
+            self.assertEqual(held(cited=[{**original, **changed}]), ar.NOT_KEPT)
+        self.assertEqual(held(cited=[original, {**original, "rows": ROWS[:1]}]), ar.NOT_KEPT)
+        self.assertEqual(self.sql_reads, [])
+
+    def test_error_inside_recipient_check_never_retries_as_own(self):
+        calls = []
+
+        def check(reader, handles, **kwargs):
+            calls.append(kwargs.get("shared_owner_key"))
+            if kwargs.get("shared_owner_key"):
+                raise TypeError("internal read failure")
+            return None
+
+        self.backend.ask_withheld = check
+        self.assertEqual(ar.withheld_now(self.backend, self.ross, {},
+                                         shared_owner_key=self.ana.key), ar.UNDECIDED)
+        self.assertEqual(calls, [self.ana.key])
+
+    def test_shared_raw_duplicate_labels_cannot_hide_a_redacted_cell(self):
+        self.assertFalse(ar._contained(["code", "code"], [["a", "a"]],
+                                       ["code", "code"], [[None, "a"]], exact=True))
+        self.assertTrue(ar._contained(["code", "code"], [["a", "b"]],
+                                      ["code", "code"], [["a", "b"]], exact=True))
+
+    def test_shared_curated_keeps_the_ordinary_decision_cache(self):
+        saved = self.keep(mark=self.mark)
+        answer = {**saved, "evidence": [{"handle": RID}]}
+        for _ in range(2):
+            self.assertIsNone(ar.withheld_now(self.backend, self.ross, answer,
+                                              shared_owner_key=self.ana.key))
+        self.assertEqual(self.sql_reads, [STATEMENT])
+
+    def test_a_shared_answer_stays_strict_whatever_the_reader_is(self):
+        answer = self.keep()
+        self.refuse = "insight_too_slow"
+        ar._DECIDED.clear()
+        shaped = {**answer, "facts": [{"handle": RID}]}
+        self.assertEqual(ar.withheld_now(self.backend, self.ross, shaped,
+                                         shared_owner_key="staff:ana"), ar.UNREAD)
+
+
 class HostSourcesReopen(_Fixture):
     def test_every_host_source_is_read_again_no_count_cut(self) -> None:
         many = [f"sharepoint://site/d{i}@1" for i in range(60)]
@@ -475,6 +668,49 @@ class HostSourcesReopen(_Fixture):
 
 ROW_VIEW = "customer_balances"
 ROW = "record://customer_balances/Univar?party=Univar"
+
+
+class OnlyARefusalIsALoss(_Fixture):
+    """12-09: the owner's late-PO tile said "A source of this answer is no longer open to
+    you": its answer cited ``workbench://plx.sql`` (a tool's reference, no record the door
+    keeps) and session results that had expired. Neither is a refusal by the reader's door,
+    so neither may count as a lost source (``tiles`` withholds a pinned answer only then)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        from operator_api.workspace.object_workspace import NOT_GRANTED, _withheld
+        self.not_granted = {"bc://production/c1/purchaseOrders/p9@1"}
+        # the real door's answer: a handle with no audience unit is "not granted"
+        self.backend.feedback_grant = lambda reader, handles: (frozenset(), {
+            h: (_withheld(NOT_GRANTED) if h.startswith("workbench://")
+                or h in self.not_granted else None) for h in handles})
+
+    def lost(self, why) -> bool:
+        from operator_api import tiles
+        return why in tiles._lost_reasons()
+
+    def test_an_expired_session_result_and_a_tool_reference_are_unread_not_lost(self):
+        expired = "sql://" + "9e" * 10            # in no store and no cited table any more
+        answer = {"answer_id": "a1", "cited": []}
+        for handles in ([expired], ["workbench://plx.sql"],
+                        [expired, "workbench://plx.sql", "api://public.app_purchase_order/x@1"]):
+            with self.subTest(handles=handles):
+                why, _ = self.withheld(answer, handles=handles)
+                self.assertIsNotNone(why)           # a chat turn still fails closed
+                self.assertFalse(self.lost(why), why)
+        # a full reader opens the expired result as it is (nothing to re-read)
+        self.full = True
+        self.assertIsNone(self.withheld(answer, handles=[expired])[0])
+
+    def test_a_record_the_door_refuses_is_still_a_loss(self):
+        why, _ = self.withheld({}, handles=["workbench://plx.sql",
+                                            "bc://production/c1/purchaseOrders/p9@1"])
+        self.assertEqual(why, ar.SOURCE_CLOSED)
+        self.assertTrue(self.lost(why))
+        # a handle the door left undecided is not a loss either
+        self.backend.feedback_grant = lambda reader, handles: (frozenset(), {})
+        why, _ = self.withheld({}, handles=["api://public.app_purchase_order/x@1"])
+        self.assertEqual(why, ar.UNDECIDED)
 
 
 class RowsReadWithoutTheirHandle(_Fixture):

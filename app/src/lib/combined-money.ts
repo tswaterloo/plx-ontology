@@ -120,7 +120,7 @@ const signed = (p: number) => {
   return `${r > 0 ? "+" : r < 0 ? "−" : ""}${Math.abs(r)}%`;
 };
 
-/** Where the converted total's rate comes from, said on the card itself: "US$ at 1.25, the Sage invoice rate";
+/** Where the converted total's rate comes from, said on the card itself: "US$ at <the stated rate>, the Sage invoice rate";
  *  null when nothing was converted or no rate is stated (the total then names no rate it does not have). */
 export function rateStatement(c: CombinedMonth, caption: (source: string) => string): string | null {
   const rate = rateText(c.rate);

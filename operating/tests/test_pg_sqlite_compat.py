@@ -964,6 +964,35 @@ class CompatTests(unittest.TestCase):
             self.assertNotEqual(again[0], first[0])
             self.assertEqual(again[1:], first[1:])
 
+    def test_a_nested_login_reaps_the_idle_reader_only(self):
+        """The warm worker can need another login to decide a gate between SQL rounds."""
+        from unittest import mock
+        from operating.pg import pool
+        from operating.pg.sqlite_compat import PgCompatConnection
+
+        with mock.patch.object(pool, "session_budget", return_value=pool.SessionBudget(2)), \
+                mock.patch.object(pool, "idle_keep_seconds", return_value=60):
+            active = PgCompatConnection(self.dsn)
+            self.addCleanup(active.close)
+            idle = PgCompatConnection(self.dsn)
+            self.addCleanup(idle.close)
+            original = active._conn
+            seen = []
+
+            def gate(handle):
+                with pool.connect(self.dsn, attach_keys=False) as lookup:
+                    seen.append(lookup.execute("SELECT 1").fetchone()[0])
+                return handle.endswith("/1@x")
+
+            active.create_function("plx_gate_nested", 1, gate)
+            rows = active.execute("SELECT object_id FROM object_versions "
+                                  "WHERE plx_gate_nested(l1_handle)").fetchall()
+            self.assertEqual([row[0] for row in rows], ["A:b:1"])
+            self.assertTrue(seen)
+            self.assertTrue(idle._conn.closed)
+            self.assertIs(active._conn, original)
+            self.assertFalse(original.closed)
+
     def test_a_long_in_list_kept_on_the_session_reads_the_same_rows(self):
         """An owner's audience list (thousands of keys) is read from the session's
         principal-key set by its digest, never planned member by member: ``IN`` and ``NOT

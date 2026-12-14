@@ -36,7 +36,7 @@ def po(n, **over):
     row = {"handle": f"api://po/{n}@v", "po_number": f"PO1{n:05d}",
            "supplier_po_number": f"PO{n}", "supplier": "Actera", "supplier_handle": "bc://v/1",
            "order_date": date(2026, 10, 1), "requested_date": None, "promised_date": None,
-           "status": "open", "total": Decimal("10"), "total_basis": "header",
+           "status": "open", "subtotal": Decimal("10"),
            "source_systems": "filemaker,portal"}
     row.update(over)
     return row
@@ -48,7 +48,7 @@ class Pg:
 
     def __init__(self, rows, *, shared=(), lines=None, docs=None, broken=(), unbuilt=False):
         self.rows, self.shared, self.lines = rows, set(shared), lines or {}
-        self.unbuilt = unbuilt      # the view has no header_lines_differ column until its rebuild
+        self.unbuilt = unbuilt      # the view has no subtotal column until its rebuild
         self.docs, self.broken = docs or {}, set(broken)
         self.rolled = 0
 
@@ -59,8 +59,8 @@ class Pg:
         if sql.startswith("SELECT count(*) FILTER"):    # the disagreement count of the view
             if self.unbuilt:
                 raise AssertionError("the count read a column the view does not have")
-            return Result([(sum(bool(r.get("header_lines_differ")) for r in self.rows),
-                            sum(r.get("header_lines_differ") is not None for r in self.rows))])
+            return Result([(sum(bool(r.get("lines_differ")) for r in self.rows),
+                            sum(r.get("lines_differ") is not None for r in self.rows))])
         if sql.startswith("SELECT * FROM biz.purchase_orders ORDER BY md5"):
             cols = list(self.rows[0])
             return Result([tuple(r.values()) for r in self.rows][:p["n"]], cols)
@@ -108,9 +108,9 @@ class Score(unittest.TestCase):
         rows = [po(1),                                                      # passes
                 po(2, supplier_po_number=None, po_number="PO100439"),       # shared number
                 po(3, supplier=None),                                       # no supplier
-                po(4, total=Decimal("0"), total_basis="header"),            # 0, lines priced
+                po(4, subtotal=Decimal("0")),           # 0 beside priced lines: the summary's
                 po(5, order_date=None),                                     # no date
-                po(6, total=None, total_basis="lines")]                     # computed, said
+                po(6, subtotal=None)]                   # no header amount: nothing compared
         docs = {r["handle"]: {"gm://a": ev, "sp://log": log, "sp://png": lead}
                 for r in rows}
         pg = Pg(rows, shared={"PO100439"},
@@ -119,11 +119,13 @@ class Score(unittest.TestCase):
                 docs={r["handle"]: list(docs[r["handle"]]) for r in rows})
         got = self.run_score(pg, docs)["kinds"]["purchase_order"]
         failed = {f["handle"]: set(f["failed"]) for f in got["fails"]}
+        # a header beside lines that differ is no failure of the order: the view's one
+        # summary count says it (two statements, neither chosen)
         self.assertEqual(failed, {rows[1]["handle"]: {"identity"},
                                   rows[2]["handle"]: {"counterparty"},
-                                  rows[3]["handle"]: {"totals"},
                                   rows[4]["handle"]: {"dates"}})
-        self.assertEqual((got["n"], got["pass"], got["pct"]), (6, 2, 33.3))
+        self.assertEqual((got["n"], got["pass"], got["pct"]), (6, 3, 50.0))
+        self.assertEqual(got["rules"]["totals"], {"pass": 4, "fail": 0, "na": 2})
         # today's page lists only the evidence: the lead and the log are not on it
         self.assertEqual(got["rules"]["links"], {"pass": 6, "fail": 0, "na": 0})
         # the page before 12-02 listed everything it found: both rules fail on every row
@@ -137,18 +139,19 @@ class Score(unittest.TestCase):
         self.assertEqual(again["kinds"]["purchase_order"]["handles"], got["handles"])
 
     def test_a_partial_sum_of_priced_lines_is_no_check_of_a_missing_header(self):
-        """A header with no value and three lines of which two carry a trusted price: the sum
-        of those two is not the order's value, so the totals rule does not apply (neither a
-        pass as 'computed' nor a failure); with every line priced it is judged as before."""
-        rows = [po(1, total=None, total_basis="lines_unverified"),
-                po(2, total=None, total_basis="lines")]
+        """Three lines of which two carry a trusted price: the sum of those two is no figure
+        to compare a header with, so the totals rule does not apply; a header no copy states
+        is compared with nothing (the lines' sum never stands in for it); a stated header
+        equal to its fully priced lines passes."""
+        rows = [po(1), po(2, subtotal=None), po(3, subtotal=Decimal("30"))]
         pg = Pg(rows, lines={rows[0]["handle"]: (3, 2, Decimal("30")),
-                             rows[1]["handle"]: (2, 2, Decimal("30"))})
+                             rows[1]["handle"]: (2, 2, Decimal("30")),
+                             rows[2]["handle"]: (2, 2, Decimal("30"))})
         got = self.run_score(pg)["kinds"]["purchase_order"]
-        self.assertEqual(got["rules"]["totals"], {"pass": 1, "fail": 0, "na": 1})
+        self.assertEqual(got["rules"]["totals"], {"pass": 1, "fail": 0, "na": 2})
 
     def test_many_disagreeing_orders_are_one_summary_item_not_one_failure_each(self):
-        rows = [po(n, header_lines_differ=n % 4 != 0) for n in range(1, 41)]
+        rows = [po(n, lines_differ=n % 4 != 0) for n in range(1, 41)]
         pg = Pg(rows, lines={r["handle"]: (1, 1, Decimal("9310")) for r in rows})
         res = self.run_score(pg)
         kind = res["kinds"]["purchase_order"]
@@ -163,7 +166,7 @@ class Score(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        rows = [po(n, header_lines_differ=n <= 3) for n in range(1, 11)]
+        rows = [po(n, lines_differ=n <= 3) for n in range(1, 11)]
         pg = Pg(rows, lines={r["handle"]: (1, 1, Decimal("10")) for r in rows})
         day1, day2 = (datetime(2026, 12, d, 6, tzinfo=timezone.utc) for d in (1, 2))
         with tempfile.TemporaryDirectory() as tmp:
@@ -173,7 +176,7 @@ class Score(unittest.TestCase):
             self.assertIsNone(first["disagreements"]["purchase_order"]["change"])
             self.assertIsNone(first["disagreements"]["purchase_order"]["share_change"])
             for r in rows[3:6]:
-                r["header_lines_differ"] = True
+                r["lines_differ"] = True
             second = self.run_score(Pg(rows, lines=pg.lines))
             rq.write_status(state, second, now=day2)
             shown = second["disagreements"]["purchase_order"]
@@ -185,14 +188,14 @@ class Score(unittest.TestCase):
         import tempfile
         from datetime import datetime, timezone
         from pathlib import Path
-        rows = [po(n, header_lines_differ=n <= 3) for n in range(1, 11)]
+        rows = [po(n, lines_differ=n <= 3) for n in range(1, 11)]
         lines = {r["handle"]: (1, 1, Decimal("10")) for r in rows}
         at = lambda d, h: datetime(2026, 12, d, h, tzinfo=timezone.utc)  # noqa: E731
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             rq.write_status(state, self.run_score(Pg(rows, lines=lines)), now=at(1, 6))
             for r in rows[3:6]:
-                r["header_lines_differ"] = True
+                r["lines_differ"] = True
             for hour in (6, 9, 12):             # three runs on the one day: each says +3
                 res = self.run_score(Pg(rows, lines=lines))
                 rq.write_status(state, res, now=at(2, hour))

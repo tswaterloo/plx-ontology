@@ -178,6 +178,18 @@ def _markdown_to_plain(text: str) -> str:
     return plain.strip()
 
 
+def _distinct(addresses: Sequence[Any], taken: Sequence[Any]) -> list[str]:
+    """``addresses`` lower-cased and trimmed, each once, none already in ``taken``."""
+    seen = {str(a).strip().lower() for a in taken if a}
+    out: list[str] = []
+    for a in addresses:
+        a = str(a).strip().lower()
+        if a and a not in seen:
+            seen.add(a)
+            out.append(a)
+    return out
+
+
 class BriefEmailMixin:
     """Needs ``_uploads()``, ``_instruct_guard()``, ``_mailbox(reader)`` and ``state_dir``."""
 
@@ -213,6 +225,8 @@ class BriefEmailMixin:
 
         title = scrub(body.title) or "Workbench brief"
         summary = scrub(body.summary)
+        # an answer's drafted email (``AskEmailDraft``): its body as written, its recipients
+        drafted = scrub(body.body) if body.body is not None else None
         charts: list[dict[str, Any]] = []
         for raw_chart in body.charts or ():
             if not isinstance(raw_chart, Mapping):
@@ -233,7 +247,7 @@ class BriefEmailMixin:
             if isinstance(c, Mapping) and (c.get("sql") or c.get("measure"))
         ]
 
-        if not summary and not charts:
+        if not summary and not charts and not drafted:
             raise UserFacing("invalid_request", "Nothing to email: provide a summary or a chart.", 422)
 
         upload_id: Optional[str] = None
@@ -270,7 +284,9 @@ class BriefEmailMixin:
 
         # Build the plain-text email body (summary + chart source notes + attachment line)
         parts: list[str] = []
-        if summary:
+        if drafted:
+            parts.append(_markdown_to_plain(drafted))
+        elif summary:
             plain_summary = _markdown_to_plain(summary)
             if plain_summary:
                 parts.append(plain_summary)
@@ -295,31 +311,35 @@ class BriefEmailMixin:
         subject = title if len(title) <= ca.MAX_SUBJECT else title.rsplit(" ", 1)[0]
         if len(subject) > ca.MAX_SUBJECT:
             subject = "Workbench brief"
-        caller_to = bool(body.to and "@" in str(body.to))
+        caller_to = bool(str(body.to or "").strip())
+        # a drafted email with no address on record proposes no one (the person adds one);
+        # anything else goes to the person themself unless the caller names someone
         to_addr = (str(body.to).strip().lower() if caller_to
+                   else None if drafted is not None
                    else self._mailbox(reader))  # type: ignore[attr-defined]
+        for a in [*([body.to] if caller_to else []), *body.also_to, *body.cc]:
+            local, at, domain = str(a).strip().partition("@")
+            if not (local and at and domain) or any(c.isspace() for c in str(a).strip()):
+                raise UserFacing("invalid_request", "Each recipient must be one email address.",
+                                 422)
+        also_to = _distinct(body.also_to, [to_addr])
+        cc = _distinct(body.cc, [to_addr, *also_to])
         card_id = BRIEF_CARD + secrets.token_hex(10)
-        people = _addresses_in(subject, email_body, title, summary, citations, charts)
         self._brief_drafts().put(reader.key, card_id, {
             "subject": subject, "body": email_body, "to": to_addr,
-            "to_proposed": caller_to,
-            "upload_id": upload_id, "attachment_name": attachment_name, "people": people,
+            "to_proposed": caller_to, "also_to": also_to, "cc": cc,
+            "upload_id": upload_id, "attachment_name": attachment_name,
         })
         return m.EmailDraftPrepared(
             card_id=card_id, subject=subject, body=email_body, to=to_addr,
+            also_to=also_to, cc=cc,
             attachment_name=attachment_name, upload_id=upload_id,
         )
 
     def brief_email_card(self, reader: Reader, card_id: str) -> Optional[dict[str, Any]]:
-        """Rebuild a prepared brief/answer email card strictly for its reader, re-checking
-        people exclusion on named addresses."""
+        """Rebuild a prepared brief/answer email card strictly for its reader (the send clears its recipients)."""
         row = self._brief_drafts().get(reader.key, card_id)
         if row is None:
-            return None
-        from .feedback import _excluded_address
-        guard = self._instruct_guard()  # type: ignore[attr-defined]
-        named = row.get("people") or ()
-        if named and (guard is None or any(_excluded_address(guard, str(a)) for a in named)):
             return None
         to = row.get("to")
         to_proposed = row["to_proposed"] if "to_proposed" in row else (to != self._mailbox(reader))  # type: ignore[attr-defined]
@@ -340,6 +360,9 @@ class BriefEmailMixin:
             "draft": {
                 "channel": "email",
                 "to": draft_to,
+                # the drafted email's other recipients and copies: proposed, checked at review
+                "also_to": list(row.get("also_to") or ()),
+                "cc": list(row.get("cc") or ()),
                 "subject": row.get("subject") or "Workbench brief",
                 "body": row.get("body") or "",
                 "facts": [],

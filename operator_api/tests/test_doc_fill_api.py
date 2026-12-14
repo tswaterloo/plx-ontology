@@ -113,15 +113,13 @@ class DocFillApi(ti.InstructApi):
             "name": "Q.xlsx", "data": base64.b64encode(FORM).decode(), "record": "PO 90412",
             "source": "sharepoint://drive-other/item-x@e1"})
         self.assertEqual(r.status_code, 404, r.text)
-        # a value naming an excluded person never enters the file
+        # a value naming an excluded person is a mention, not their data: it is not dropped
+        # (e9c97136ce), so the record's two supplier names
+        # disagree and the field is left for the reader, never one of them picked
         self.backend.excluded_value = True
         fill = self.ask(self.ana, "fill this form for PO 90412").json()["fills"][0]
         name = next(f for f in fill["fields"] if f["label"] == "Supplier Name")
-        self.assertEqual(name["after"], "Maple Leaf")
-        data = self.ana.get(fill["download_url"]).content
-        self.assertNotIn(ti.EXCLUDED.encode(), b"".join(
-            zipfile.ZipFile(io.BytesIO(data)).read(n) for n in
-            zipfile.ZipFile(io.BytesIO(data)).namelist()))
+        self.assertEqual((name["status"], name["after"]), ("ambiguous", ""))
         # an attachment that is no form: the Ask goes on as an instruction (the model)
         self.ask(self.ana, "fill this form for PO 90412", form=b"plain words", name="a.txt")
         self.assertEqual(len(self.model.prompts), 1)
@@ -140,10 +138,14 @@ class DocFillApi(ti.InstructApi):
         # Ben cannot read that email: nothing to fill from, so he is asked for the record
         self.assertNotEqual(self.ask(self.ben, "fill this in",
                                      {"kind": "email", "handle": MAIL}).status_code, 200)
-        # a thread value naming a person kept out never enters the file
+        # a thread value naming a person kept out is a mention, not their data: it is
+        # written like any other (e9c97136ce)
         self.backend.excluded_value = True
         out = self.ask(self.ana, "fill this in", {"kind": "email", "handle": MAIL})
-        self.assertNotEqual(out.status_code, 200)
+        self.assertEqual(out.status_code, 200, out.text)
+        got = {f["label"]: f for f in out.json()["fills"][0]["fields"]}
+        self.assertEqual((got["Incoterms"]["status"], got["Incoterms"]["after"]),
+                         ("filled", ti.EXCLUDED))
 
     def test_a_card_number_it_read_never_enters_a_filled_file(self):
         """An earlier filled card authorisation in the form's thread: the terms are

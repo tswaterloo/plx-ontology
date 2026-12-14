@@ -278,8 +278,11 @@ class Triage(Engine):
         w, owed = self.world()
         summary = self.run_rules(w)
         self.assertEqual(summary["detectors"][it.RULE], "complete")
-        (gap,) = self.mine(OURS_OID)
-        self.assertEqual(gap["object_id"], owed)
+        gaps = self.mine(OURS_OID)
+        # the owed ask, and the one an excluded person is copied on: who took part decides
+        # nothing (business rule 2026-11-21)
+        self.assertEqual(len(gaps), 2)
+        (gap,) = [g for g in gaps if g["object_id"] == owed]
         self.assertEqual(gap["event"]["asked_by"], OUTSIDE)
         self.assertNotIn("could you confirm", json.dumps(gap).lower())
         # another user's mailbox is never shown: the approver sees only their own
@@ -287,16 +290,16 @@ class Triage(Engine):
         self.assertNotEqual(theirs["object_id"], owed)
         # an administrator, a reader with no employee identity, sees nobody's
         self.assertEqual(self.read(kinds=[it.KIND], limit=1000)["gaps"], [])
-        # the excluded person's mailbox and the thread naming them were never judged
+        # the excluded person's own mailbox was never judged
         self.assertEqual(self.mine(EXCLUDED_OID), [])
         skipped = summary["not_evaluated"][it.RULE]
-        self.assertEqual(skipped.get("participants_not_cleared"), 1)
+        self.assertIsNone(skipped.get("participants_not_cleared"))
         self.assertGreaterEqual(skipped.get("not_cleared_unread", 0), 1)
         # a restricted reader without the mailbox's grant sees nothing (it rests on absence)
         self.assertEqual(self.mine(OURS_OID, may_read=lambda key: key != f"mail:{OURS_OID}"),
                          [])
         # the reader's list drafts a reply, never sent
-        listed = it.triage(self.mine(OURS_OID), AS_OF)
+        listed = it.triage([g for g in gaps if g["object_id"] == owed], AS_OF)
         (line,) = listed["lines"]
         self.assertEqual((line["draft"]["status"], line["draft"]["sent"], listed["sent"]),
                          ("draft_not_sent", False, 0))
@@ -551,10 +554,12 @@ class OneToOneChats(Engine):
                 self.assertLess(time.monotonic() - started, 60)
                 self.assertEqual(summary["detectors"][it.RULE], "complete")
                 gaps = self.mine(OURS_OID)
-                self.assertEqual(len(gaps), n)
+                # the chat with an excluded person is served to the colleague it asks
+                self.assertEqual(len(gaps), n + 1)
                 self.assertEqual({g["event"]["channel"] for g in gaps}, {"teams"})
-                self.assertEqual(len({g["object_id"] for g in gaps}), n)
-                for oid in (barred, unknown, group):
+                self.assertEqual(len({g["object_id"] for g in gaps}), n + 1)
+                self.assertIn(barred, {g["object_id"] for g in gaps})
+                for oid in (unknown, group):
                     self.assertNotIn(oid, {g["object_id"] for g in gaps})
                 self.assertEqual(self.mine(EXCLUDED_OID), [])
                 # the people exclusion unavailable: blocked, nothing raised
@@ -757,7 +762,8 @@ class Labels(Engine):
                          (3, 1, 1))
         self.assertEqual(section["by_state"], {"requested": 1, "done": 2})
         self.assertNotIn("lot code", json.dumps(gaps))
-        self.assertEqual(summary["not_evaluated"][lc.RULE].get("participants_not_cleared"), 1)
+        # the request an excluded person is copied on is judged like any other
+        self.assertIsNone(summary["not_evaluated"].get(lc.RULE, {}).get("participants_not_cleared"))
         # a reader without the thread's mailbox sees none of it
         self.assertEqual(self.read(kinds=list(lc.KINDS), limit=1000,
                                    may_read=lambda key: key != f"mail:{OURS_OID}")["gaps"],

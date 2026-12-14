@@ -9,7 +9,8 @@ Enumerated:
   joined), read with ``ast``; what it claims: its docstring's first line; set against
   ``operator_api/openapi.json`` (an endpoint missing there is a contract gap);
 * Home modules: ``MODULES`` in ``app/src/app/(w)/home-modules.ts``;
-* Insights tiles: ``operator_api/insights_builtin.json`` and the served list (``GET /api/insights``).
+* Insights tiles: the served list (``GET /api/insights``): each person's own tiles (the declared
+  built-ins are retired, 12-09).
 
 Coverage, per feature, by the checks that read it against a truth or open it:
 * ``numbers``: the number check (``operating/numbers_checks.py``) reads the endpoint or tile;
@@ -114,12 +115,6 @@ def home_modules(root: Path) -> list[dict[str, Any]]:
     return out
 
 
-def insights(root: Path) -> list[dict[str, Any]]:
-    data = json.loads((root / "operator_api" / "insights_builtin.json").read_text())
-    return [{"kind": "insight", "id": i["id"], "title": i.get("title", ""), "group": i.get("group", ""),
-             "claims": str(i.get("about", ""))[:300]} for i in data.get("insights", [])]
-
-
 def openapi_paths(root: Path) -> set[str]:
     data = json.loads((root / "operator_api" / "openapi.json").read_text())
     return {f"{m.upper()} {p}" for p, ops in data.get("paths", {}).items() for m in ops if m in METHODS}
@@ -143,7 +138,7 @@ def _template_rx(path: str) -> re.Pattern[str]:
 
 
 def static(root: Path) -> dict[str, Any]:
-    feats = pages(root) + endpoints(root) + home_modules(root) + insights(root)
+    feats = pages(root) + endpoints(root) + home_modules(root)
     spec = openapi_paths(root)
     numbers_src = _literals([root / "operating" / "numbers_checks.py", root / "operating" / "numbers_check.py"])
     called = _api_literals(numbers_src)

@@ -27,6 +27,9 @@ FULL, OPS, NOBODY = tab.FULL, tab.OPS, tab.NOBODY
 BUDGET_MS = 2000
 
 
+# ea3df4d5eb: a text column whose copies state different text shows every copy joined (no copy chosen)
+CRODA = "Croda Canada / CRODA"
+
 class Pages(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -51,9 +54,7 @@ class Pages(unittest.TestCase):
                 break
             except psycopg.errors.InternalError:
                 time.sleep(0.5 * (attempt + 1))
-        from operating.pg import alerts as pg_alerts
         with psycopg.connect(cls.dsn, autocommit=True) as c:
-            pg_alerts.ensure(c, bv.SCHEMA)   # the batch page reads its hold through the guarded alerts view
             c.execute(f"GRANT {sql_views.ROLE} TO CURRENT_USER")
             c.execute(f"GRANT {sql_views.PAGE_ROLE} TO CURRENT_USER")
             c.execute(f"GRANT {sql_views.PAGE_INTERNAL_ROLE} TO CURRENT_USER")
@@ -151,14 +152,14 @@ class Pages(unittest.TestCase):
         # same name is its own account, found as such, with clear EFT vs purchasing role)
         croda_hits = [s for s in self.find("croda") if s.type == "Supplier"]
         self.assertEqual([(s.type, s.label) for s in croda_hits],
-                         [("Supplier", "Croda Canada"), ("Supplier", "CRODA CANADA (EFT)")])
-        self.assertIn("Purchasing vendor", croda_hits[0].sublabel or "")
-        self.assertIn("Payment vendor (EFT)", croda_hits[1].sublabel or "")
+                         [("Supplier", "CRODA CANADA (EFT)"), ("Supplier", CRODA)])   # ea3df4d5eb
+        self.assertIn("Payment vendor (EFT)", croda_hits[0].sublabel or "")
+        self.assertIn("Purchasing vendor", croda_hits[1].sublabel or "")
         # a name mistyped finds the close spelling, marked as one; a string that is close to
         # nothing finds nothing (never the nearest name for any text)
         near = self.find("Crodda")
         self.assertEqual([(s.type, s.label, s.match) for s in near if s.type == "Supplier"][:1],
-                         [("Supplier", "Croda Canada", "fuzzy")])
+                         [("Supplier", CRODA, "fuzzy")])
         self.assertEqual(self.find("zzqxjv"), [])
         # a number opens its record: the PO, first, exact; its page is the order page
         po = self.find("PO-1")
@@ -483,11 +484,11 @@ class Pages(unittest.TestCase):
             got["reads"]["customer_order_count"]["columns"].index("orders")], n_orders)
         self.assertEqual(self.section(page, "open_orders").total, n_open)
         inv = self.truth("SELECT invoice_number FROM {biz}.sales_invoices WHERE customer_handle "
-                         "= %s AND NOT COALESCE(pilot, false) ORDER BY invoice_date DESC NULLS "
+                         "= %s AND COALESCE(record_class, '') <> 'test' ORDER BY invoice_date DESC NULLS "
                          "LAST, invoice_number DESC, handle LIMIT 10", (h,))
         self.assertEqual([r[0].text for r in self.section(page, "invoices").rows],
                          [r[0] for r in inv])
-        self.assertNotIn("PILOT-1", page.model_dump_json())   # BC pilot data is not used
+        self.assertIn("PILOT-1", page.model_dump_json())   # BC pilot data is read, its class says so
         self.assertTrue(page.sources.startswith("Sources: "))
         self.assertNotIn("emails", [s.key for s in page.sections])   # no source yet: absent
 
@@ -578,7 +579,7 @@ class Pages(unittest.TestCase):
         raw_h = self.handle("products", "name", "Base Oil")
         raw = ps.item(self.backend(FULL), None, raw_h)
         specs = self.section(raw, "specs")
-        self.assertEqual([(r[0].text, r[2].text) for r in specs.rows], [("Croda Canada", "6 - 8")])
+        self.assertEqual([(r[0].text, r[2].text) for r in specs.rows], [(CRODA, "6 - 8")])
         raw_facts = {f.label: f.value for f in raw.facts}
         # FileMaker's hint is its own fact, never part of the name; a zero price is no price
         self.assertEqual((raw.title, raw_facts["Hint"].text), ("Base Oil", "Jojoba"))
@@ -614,7 +615,10 @@ class Pages(unittest.TestCase):
         page = ps.batch(self.backend(FULL), None, h)
         self.assertEqual((page.kind, page.title), ("batch", "Batch BC-1A"))
         facts = {f.label: f.value for f in page.facts}
-        self.assertEqual(facts["Hold"].text, "QC holds this batch")
+        # the Portal copy holds it, FileMaker released it: each said with its system, no
+        # hold chosen and none hidden (owner 12-09: never blank on disagreement)
+        self.assertEqual(facts["Hold"].text, "Portal: On-Hold; FileMaker: Released")
+        self.assertEqual(facts["Hold"].why, ps.DISPUTED_WHY)
         self.assertEqual(facts["Product"].text, "Shampoo Base")
         qc = self.section(page, "qc")
         self.assertEqual([(r[0].text, r[1].text) for r in qc.rows][0], ("pH after 24 h", "5.6"))
@@ -641,16 +645,25 @@ class Pages(unittest.TestCase):
         self.assertEqual(len(seen), everything)
         self.assertEqual(len(set(seen)), len(seen))
         # a filter is the SQL truth
-        # the hold filter is the batches_on_hold measure (a cancelled batch is on no hold)
-        from operating.measures import where_sql
-        held = self.truth("SELECT count(*) FROM {biz}.batches WHERE " + where_sql("batches_on_hold"))[0][0]
+        # the hold filter is the stored flag (12-09: no measure re-reads it); yes, no and not
+        # recorded add up to every batch, none lost
+        held = self.truth("SELECT count(*) FROM {biz}.batches WHERE on_hold AND "
+                          "status IS DISTINCT FROM 'Cancelled'")[0][0]
         on_hold = ps.record_list(self.backend(FULL), None, "batches", filters={"on_hold": "yes"})
         self.assertEqual(on_hold.total, held)
         not_held = ps.record_list(self.backend(FULL), None, "batches", filters={"on_hold": "no"})
+        unknown = ps.record_list(self.backend(FULL), None, "batches",
+                                 filters={"on_hold": "unknown"})
+        ended = ps.record_list(self.backend(FULL), None, "batches", filters={"on_hold": "ended"})
         everything = self.truth("SELECT count(*) FROM {biz}.batches")[0][0]
-        self.assertEqual(on_hold.total + not_held.total, everything)
+        self.assertEqual(on_hold.total + not_held.total + unknown.total + ended.total,
+                         everything)
         by_text = ps.record_list(self.backend(FULL), None, "batches", q="bc-1a")
         self.assertIn("BC-1A", [r[0].text for r in by_text.table.rows])
+        # its QC copies disagree: the list's on-hold cell says each, never a blank
+        one = next(r for r in by_text.table.rows if r[0].text == "BC-1A")
+        held = one[by_text.column_keys.index("on_hold")]
+        self.assertEqual((held.text, held.hidden), ("Portal: On-Hold; FileMaker: Released", False))
         # a pattern is text, never a pattern
         self.assertEqual(ps.record_list(self.backend(FULL), None, "batches", q="%").total, 0)
         # a reader sees only the batches its door shows
@@ -710,6 +723,8 @@ class Pages(unittest.TestCase):
             (day, day, day, day))
         got = self.years(page)
         for cur, this_year, last in truth:
+            if cur is None:   # a total with no currency is no year row (page_sql: ``if cur is None: continue``)
+                continue
             self.assertEqual(got[cur][0], this_year)
             self.assertEqual(got[cur][1], last)
         self.assertEqual(got["CAD"][0] + got["CAD"][1], Decimal("160.00"))
@@ -759,18 +774,17 @@ class Pages(unittest.TestCase):
             self.page("customer", NOBODY, handle=h)
 
     def test_supplier_page_numbers_are_the_sql_truth(self):
-        h = self.handle("suppliers", "name", "Croda Canada")
+        h = self.handle("suppliers", "name", CRODA)
         page = self.page("supplier", handle=h)
-        self.assertEqual(page.title, "Croda Canada")
+        self.assertEqual(page.title, CRODA)
         truth = {cur: Decimal(str(amt)) for cur, amt in self.truth(
             "SELECT amount_due_currency, sum(amount_due) FROM {biz}.supplier_balances "
             "WHERE supplier_handle = %s GROUP BY 1", (h,))}
         self.assertEqual({k: v[0] for k, v in self.owed(page).items()}, truth)
         n_open, n_late, n_pilot_open = self.truth(
-            # a BC pilot order is left out of open and late like every measure's default,
-            # said beside the count
-            "SELECT count(*) FILTER (WHERE NOT coalesce(pilot, false)), "
-            "count(*) FILTER (WHERE verdict = 'late' AND NOT coalesce(pilot, false)), "
+            # a1867b7c62: no default pilot exclusion; a BC pilot order is counted like any
+            # other and said beside the count
+            "SELECT count(*), count(*) FILTER (WHERE verdict = 'late'), "
             "count(*) FILTER (WHERE coalesce(pilot, false)) FROM "
             "{biz}.purchase_orders WHERE status = 'open' AND supplier_handle = %s",
             (h,))[0]
@@ -779,7 +793,7 @@ class Pages(unittest.TestCase):
         if n_late:
             self.assertIn(f"{n_late} late", sec.note)
         if n_pilot_open:
-            self.assertIn(f"{n_pilot_open} BC pilot left out", sec.note)
+            self.assertIn(f"{n_pilot_open} of them BC pilot", sec.note)
         # every PO of the account, counted over all of them, as each reader may read them
         # (12-02 live: "POs on record 5", the links one page listed, of Croda's 109)
         def po_count(actor):
@@ -787,17 +801,16 @@ class Pages(unittest.TestCase):
                                                              "params": {"handle": h}}]}, actor)
             block = got["reads"]["supplier_po_count"]
             return dict(zip(block["columns"], block["rows"][0]))
-        # a BC pilot order is left out of the placed count and said beside it; drafts apart
+        # a1867b7c62: a BC pilot order is in the placed count, said beside it; drafts apart
         pilot = "coalesce(pilot, false)"
         placed, drafts, pilots, every = self.truth(
-            "SELECT count(*) FILTER (WHERE status IS DISTINCT FROM 'draft' AND NOT "
-            "coalesce(pilot, false)), "
+            "SELECT count(*) FILTER (WHERE status IS DISTINCT FROM 'draft'), "
             "count(*) FILTER (WHERE status = 'draft'), count(*) FILTER "
             f"(WHERE status IS DISTINCT FROM 'draft' AND {pilot}), count(*) "
             "FROM {biz}.purchase_orders WHERE supplier_handle = %s",
             (h,))[0]
         self.assertTrue(placed)
-        self.assertEqual(placed + drafts + pilots, every)   # no PO lost or counted twice
+        self.assertEqual(placed + drafts, every)   # no PO lost or counted twice
         self.assertEqual((po_count(FULL)["placed"], po_count(FULL)["drafts"],
                           po_count(FULL)["pilot"]), (placed, drafts, pilots))
         self.assertEqual(po_count(OPS)["orders"], int(self.sql(
@@ -806,24 +819,24 @@ class Pages(unittest.TestCase):
         self.assertNotIn("PO-FIN", ops.model_dump_json())
         self.assertEqual(self.section(ops, "open_orders").total, int(self.sql(
             "SELECT count(*) FROM purchase_orders WHERE status = 'open' AND "
-            f"NOT coalesce(pilot, false) AND supplier_handle = '{h}'", OPS)[0][0]))
+            f"supplier_handle = '{h}'", OPS)[0][0]))
 
     def test_a_supplier_page_lists_other_accounts_by_its_name_never_merged(self):
         """Served 11-18: BC's payment vendor "EZ CHEMICALS (EFT)" holds the balance while
         the POs name the purchasing vendor "EZ Chemicals" (the page said "None open"
         beside 57k owed). Each page lists the other account and its open POs; neither
         page's numbers include the other's."""
-        croda = self.handle("suppliers", "name", "Croda Canada")
+        croda = self.handle("suppliers", "name", CRODA)
         eft = self.handle("suppliers", "name", "CRODA CANADA (EFT)")
         page = self.page("supplier", handle=eft)
         self.assertIn("Payment vendor (EFT)", page.subtitle or "")
         same = self.section(page, "same_name")
         open_pos = self.truth("SELECT count(*) FROM {biz}.purchase_orders WHERE status = "
-                              "'open' AND NOT coalesce(pilot, false) AND supplier_handle = %s",
+                              "'open' AND supplier_handle = %s",
                               (croda,))[0][0]
         self.assertGreater(open_pos, 0)
         self.assertEqual([(r[0].text, r[2].number) for r in same.rows],
-                         [("Croda Canada", str(open_pos))])
+                         [(CRODA, str(open_pos))])
         self.assertIn("Purchasing vendor", same.rows[0][3].text or "")
         self.assertTrue(same.rows[0][0].href.endswith(quote(croda, safe="")))
         self.assertEqual(self.section(page, "open_orders").total, 0)   # never merged
@@ -876,7 +889,7 @@ class Pages(unittest.TestCase):
         # the model's path: plx.sql returns it like any supplier (owner 11-23)
         names = [r[0].get("untrusted_text") if isinstance(r[0], dict) else r[0]
                  for r in self.sql("SELECT name FROM suppliers", FULL)]
-        self.assertIn("Croda Canada", names)
+        self.assertIn(CRODA, names)
         self.assertIn("FreightCom Inc", names)
         self.assertEqual(int(self.sql(f"SELECT count(*) FROM suppliers WHERE handle = "
                                       f"'{h}'", FULL)[0][0]), 1)

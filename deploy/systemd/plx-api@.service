@@ -33,6 +33,9 @@ WorkingDirectory=@PLX_CURRENT@
 EnvironmentFile=/etc/plx/workbench-api.env
 # the measured system-of-record precedence (plx-precedence-measure.service writes it)
 Environment=PLX_PRECEDENCE_TABLE=/data/plx-state/precedence/measured.json
+# the headless browser plx.build_file shows an interactive page or a drawing with (and
+# designed pages print with when WeasyPrint is missing): read-only, world-readable
+Environment=PLX_REPORT_CHROMIUM=/data/tools/pw-browsers/chromium_headless_shell-1248/chrome-headless-shell-linux64/chrome-headless-shell
 # every model call counted (operating/model_ledger.py: no prompt or answer text)
 Environment=PLX_MODEL_LEDGER=/var/lib/plx-workbench/model-calls.jsonl
 # the model that writes a reply from a person's one line (POST /api/autopilot/items/{id}/reply-from-line,

@@ -11,8 +11,9 @@ form for PO 1234" with the form attached, and the Autopilot page's form filler
   name exactly, and the reader's own earlier copies of the same form agree on
   (``form_sources``, ``operating.doc_gather.form_facts``), planned nearest source first
   (``doc_gather.plan_form``). With no record and nothing read, nothing is filled (the
-  answer says to name the record). A value that names a person the people exclusion
-  keeps out never enters the file, nor a payment card's number, security code or expiry
+  answer says to name the record). A value that merely names a person the people
+  exclusion keeps out is a mention and is written like any other (e9c97136ce); a secret-looking string never enters the file, nor a payment
+  card's number, security code or expiry
   (``_card_fact``): a card authorisation form gets those blanks left for the reader to
   write themselves, even when an earlier filled copy holds them. One rule for every form
   (no guess at which form is the reader's own payment form): the filled file is served
@@ -217,8 +218,9 @@ class DocFillMixin:
         except df.FillRefused as refused:
             raise _refuse(refused.code) from None
         facts, notes, ref = facts + more, notes + more_notes, ref or found
-        # a value naming a person kept out (or a secret-looking string) is not used, nor a
-        # payment card's number, security code or expiry (``_card_fact``)
+        # a secret-looking string is not used (``feedback.clean``; a mention of a person
+        # kept out is not their data, e9c97136ce), nor a payment card's number, security
+        # code or expiry (``_card_fact``)
         facts = [f for f in facts if clean(f.value, guard, len(f.value) + 1) == f.value
                  and not _card_fact(f)]
         if named is None and not facts:

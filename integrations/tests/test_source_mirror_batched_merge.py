@@ -104,6 +104,54 @@ def kill_after(calls):
 class BatchedMergeTests(SyncTestCase):
     kill_after = staticmethod(kill_after)
 
+    def test_takeover_loses_if_the_owner_commits_a_batch_during_health_check(self):
+        small_relation(self.fake, BIG, count=28)
+        first = self.mirror(page_size=10, merge_batch_rows=8)
+        second = self.mirror(page_size=10, merge_batch_rows=8)
+        with self.kill_after(9), self.assertRaises(Killed):
+            first.refresh(OPS, BIG)
+        progress = dict(first._progress(BIG))
+        merge = json.loads(progress["merge_json"])
+        self.assertEqual(merge["rows_merged"], 8)
+        health = second._health
+
+        def while_checking():
+            # Same owner and same page count, eight more committed rows.
+            with self.kill_after(9), self.assertRaises(Killed):
+                first._merge_batches(BIG, merge["entry"], progress, merge["health_after"],
+                                     "plx", None)
+            return health()
+
+        with patch.object(second, "_health", side_effect=while_checking):
+            with self.assertRaises(MirrorError) as stale:
+                second._resume(BIG, merge["entry"], json.loads(progress["columns_json"]),
+                               "lazy_fill")
+        self.assertEqual(stale.exception.code, "capture_superseded")
+        latest = second._progress(BIG)
+        self.assertEqual(latest["owner"], progress["owner"])
+        self.assertEqual(json.loads(latest["merge_json"])["rows_merged"], 16)
+        second.refresh(OPS, BIG)
+        state = dump(self.path, BIG)
+        self.assertEqual(state["capture"][0]["keys_new"], 28)
+        self.assertEqual(state["relation_state"][0]["row_count"], 28)
+        self.assertEqual(len(state["row_current"]), 28)
+        self.assertEqual(state["leftover"], 0)
+
+    def test_resumed_legacy_first_fill_recounts_when_old_batch_total_is_short(self):
+        small_relation(self.fake, BIG, count=28)
+        mirror = self.mirror(page_size=10, merge_batch_rows=8)
+        with self.kill_after(17), self.assertRaises(Killed):
+            mirror.refresh(OPS, BIG)
+        with mirror._write():
+            progress = json.loads(mirror._progress(BIG)["merge_json"])
+            self.assertEqual(progress["rows_merged"], 16)
+            progress["rows_merged"] = 8
+            mirror._db.execute("UPDATE sync_progress SET merge_json = ? WHERE relation = ?",
+                               (json.dumps(progress), BIG))
+        mirror.refresh(OPS, BIG)
+        self.assertEqual(mirror._state(BIG)["row_count"], 28)
+        self.assertTrue(mirror._counts_current(mirror._state(BIG)))
+
     def test_killed_merge_resumes_to_exactly_the_uninterrupted_result(self):
         big_relation(self.fake, 60)
         # The run stages every page, then dies in the merge's third batch.
@@ -582,6 +630,35 @@ class OrderingTests(SyncTestCase):
                    for query in self.fake.queries_for("public.gen_a")]
         self.assertEqual(len(cursors), len(set(cursors)))
         self.assertEqual(self.covered(mirror, "public.gen_a")["rows_current"], 200)
+
+    def test_a_relation_past_its_refresh_bound_goes_first_whatever_its_size(self):
+        # 12-09: the 1M-row relations, always after every smaller one, were 4-5 days old
+        from integrations.source_mirror_values import REFRESH_BOUND_SECONDS
+        self.fake.catalog["public.gen_a"] = {
+            "columns": ["id", "code", "updated_at"], "key": ["id"], "domain": "orders",
+            "since": {"column": "updated_at", "mode": "timestamptz"}}
+        self.fake.tables["public.gen_a"] = [
+            {"id": i, "code": f"A-{i}", "updated_at": "2026-09-28T00:00:00Z"}
+            for i in range(30)]
+        small = ["public.gen_b", "public.gen_c", "public.gen_d"]
+        for name in small:
+            small_relation(self.fake, name)
+        mirror = self.timed(large_relation_rows=20)
+        names = ["public.gen_a", *small]
+        mirror.sync(OPS, relations=names)          # a fill: its size is known after it
+        self.clock.advance(60)
+        within = mirror.sync(OPS, relations=names)
+        self.assertEqual([r["relation"] for r in within["runs"]], [*small, "public.gen_a"])
+        self.clock.advance(REFRESH_BOUND_SECONDS - 600)
+        mirror.sync(OPS, relations=small)          # the small ones read again since
+        self.clock.advance(1200)                   # gen_a alone is past the bound
+        report = mirror.sync(OPS, relations=names)
+        self.assertEqual([r["relation"] for r in report["runs"]], ["public.gen_a", *small])
+        self.assertTrue(all(r["outcome"] == "captured" for r in report["runs"]))
+        # read again within the bound: back behind the smaller ones
+        self.clock.advance(60)
+        again = mirror.sync(OPS, relations=names)
+        self.assertEqual(again["runs"][-1]["relation"], "public.gen_a")
 
     def test_a_relation_slice_lets_the_rest_run_then_returns_the_leftover_budget(self):
         self.fake.catalog["public.gen_a"] = {"columns": ["id", "code", "updated_at"],

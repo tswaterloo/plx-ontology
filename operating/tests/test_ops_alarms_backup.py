@@ -47,9 +47,15 @@ class BackupStoreChecks(unittest.TestCase):
             (self.capture / "last-run.json").write_text(json.dumps(last))
 
     def write_offbox(self, status: str, hours: float, problems=()) -> None:
+        # a run finishes ~20 h after its set was made (one set carried to completion)
+        made = (NOW - timedelta(hours=hours + 20)).strftime("%Y%m%dT%H%M%SZ")
         (self.offbox / "status.json").write_text(json.dumps(
-            {"status": status, "finished_at": iso(hours), "host": "sb4ec",
+            {"status": status, "finished_at": iso(hours), "host": "sb4ec", "pg_set": made,
              "problems": list(problems)}))
+        # a proven restore of the copy (ops_alarms_backup.restore_verdict): the copy cases
+        # here are about the copy; the restore test's own cases are in tests/test_offbox_restic
+        (self.offbox / "restore-status.json").write_text(json.dumps(
+            {"status": "green", "behind": False, "holds": "x", "finished_at": iso(5)}))
 
     def write_set(self, missing: list) -> None:
         (self.sets / "daily" / "manifest-20261118T092506Z.json").write_text(json.dumps(
@@ -83,8 +89,9 @@ class BackupStoreChecks(unittest.TestCase):
                                             "backup_set_partial", "/etc/plx/new.env"),
             "off-box copy failed": (lambda: self.write_offbox("failed", 1, ["spark_space"]),
                                     "backup_offbox", "spark_space"),
+            # no new complete copy for 30 h: the set it holds is 50 h old (bound 48 h)
             "off-box copy stale": (lambda: self.write_offbox("green", 30),
-                                   "backup_offbox", "30.0 h old"),
+                                   "backup_offbox", "BEHIND: the newest complete set off-box is"),
         }
         for name, (break_it, key, reason) in cases.items():
             with self.subTest(name):

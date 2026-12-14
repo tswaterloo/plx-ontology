@@ -211,10 +211,28 @@ ASK_SESSION_FLOOR_GB = 8.0        # no further session starts with less availabl
 # MemAvailable) admitted one session at a time and every other question waited unseen.
 ASK_CGROUP_MARGIN_GB = 2.0
 ASK_SESSION_RAMP_SECONDS = 90.0   # a session admitted this recently is still growing
-# Sessions at once at most: the CPUs a session's model CLI and host share, not memory.
-ASK_SESSIONS_MOST = max(4, (os.cpu_count() or 8) // 2)
+# Sessions at once at most: the box's Ask slots (``operating.ask_slots``: measured 12-09,
+# a host setting), shared by every API process through ``SessionSlots.box``.
+from operating import ask_slots as _ask_slots  # noqa: E402
+ASK_SESSIONS_MOST = _ask_slots.slot_count()
 # How often a question waiting for a session is told where it stands.
 ASK_WAIT_REPORT_SECONDS = 10.0
+
+
+@contextmanager
+def _slot_waits() -> Iterator[dict[str, float]]:
+    """One acquisition's condition waits, attributed at the start of each poll."""
+    waits: dict[str, float] = {}
+    try:
+        yield waits
+    finally:
+        # Outside the condition. A failing log handler must never strand a slot.
+        if waits:
+            try:
+                logging.getLogger("operator_api.ask").info(json.dumps({
+                    "ask_slot_wait_ms": {k: round(v * 1000) for k, v in waits.items()}}))
+            except Exception:  # noqa: BLE001 - diagnostic only
+                pass
 
 
 class SessionSlots:
@@ -226,14 +244,18 @@ class SessionSlots:
     MemAvailable (counted twice, 13 GB available admitted one session at a time and the
     2026-11-08 graded asks were refused as busy after their wait). Waiting questions are
     admitted first come, first served, and each is told how many wait ahead of it.
-    ``available``: MemAvailable in GB (tests)."""
+    ``box``: the box's Ask slots (``operating.ask_slots.BoxSlots``) every API process
+    shares; a session is admitted only with one of them too, and each wait is written for
+    the alarm. ``available``: MemAvailable in GB (tests)."""
 
     POLL_SECONDS = 1.0
 
     def __init__(self, most: int,
                  available: Callable[[], Optional[float]] = lambda: session_memory_gb(),
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 box: "Optional[_ask_slots.BoxSlots]" = None) -> None:
         self.most = max(1, int(most))
+        self.box = box
         self.held = 0
         self._available = available
         self._clock = clock
@@ -241,19 +263,34 @@ class SessionSlots:
         # its release takes its own entry back (API-003: an ended session reserves none).
         self._admitted: list[tuple[float, int]] = []
         self._queue: list[object] = []
+        self._since: dict[int, float] = {}   # each waiting ticket's start (monotonic)
         self._cond = threading.Condition()
 
-    def _admits(self) -> bool:
+    def _try_admit(self, ticket: object) -> Optional[str]:
+        """Return the first blocker, or take the shared slot and return None."""
+        if self._queue[0] is not ticket:
+            return "fifo"
         if self.held >= self.most:
-            return False
-        if self.held == 0:
-            return True
-        free = self._available()
-        if free is None:
-            return True
-        now = self._clock()
-        self._admitted = [a for a in self._admitted if now - a[0] < ASK_SESSION_RAMP_SECONDS]
-        return free - ASK_SESSION_FLOOR_GB >= ASK_SESSION_GB * (1 + len(self._admitted))
+            return "local_capacity"
+        if self.held:
+            free = self._available()
+            if free is not None:
+                now = self._clock()
+                self._admitted = [a for a in self._admitted
+                                  if now - a[0] < ASK_SESSION_RAMP_SECONDS]
+                needed = ASK_SESSION_GB * (1 + len(self._admitted))
+                if not (free - ASK_SESSION_FLOOR_GB >= needed):
+                    return "memory"
+        if self.box is not None and not self.box.take():
+            return "shared_slot"
+        return None
+
+    def _said(self) -> None:
+        # what waits here now, for the alarm (``ask_slots.alarm_checks``)
+        if self.box is not None:
+            now = time.monotonic()
+            longest = max((now - t for t in self._since.values()), default=0.0)
+            self.box.status(waiting=len(self._queue), longest=longest, held=self.held)
 
     def waiting(self) -> int:
         """Questions waiting for a session now."""
@@ -269,40 +306,58 @@ class SessionSlots:
         ends = None if timeout is None else started + max(0.0, timeout)
         ticket = object()
         told = None
-        with self._cond:
+        alarmed = False
+        with _slot_waits() as waits, self._cond:
             self._queue.append(ticket)
+            self._since[id(ticket)] = started
             try:
-                while self._queue[0] is not ticket or not self._admits():
+                while (reason := self._try_admit(ticket)) is not None:
                     if not blocking:
                         return False
                     now = time.monotonic()
                     left = None if ends is None else ends - now
                     if left is not None and left <= 0:
                         return False
-                    if report is not None and (told is None
-                                               or now - told >= ASK_WAIT_REPORT_SECONDS):
+                    if told is None or now - told >= ASK_WAIT_REPORT_SECONDS:
                         told = now
-                        report(self._queue.index(ticket), now - started)
+                        if report is not None:
+                            report(self._queue.index(ticket), now - started)
+                        self._said()
+                        if not alarmed and now - started >= _ask_slots.wait_alarm_seconds():
+                            alarmed = True
+                            logging.getLogger("operator_api.ask").warning(json.dumps({
+                                "ask_waiting_for_slot": round(now - started),
+                                "ahead": self._queue.index(ticket), "held_here": self.held,
+                                "slots": self.box.count if self.box else self.most}))
                     # memory frees without a release: look again each POLL_SECONDS
+                    before = time.monotonic()
                     self._cond.wait(self.POLL_SECONDS if left is None
                                     else min(self.POLL_SECONDS, left))
+                    waits[reason] = waits.get(reason, 0.0) + (time.monotonic() - before)
                 self.held += 1
                 self._admitted.append((self._clock(), threading.get_ident()))
+                if self.box is not None:
+                    self.box.waited(time.monotonic() - started)
                 return True
             finally:
                 self._queue.remove(ticket)
+                self._since.pop(id(ticket), None)
+                self._said()
                 self._cond.notify_all()
 
     def release(self) -> None:
         """End the calling thread's session: its slot, and its admission (if still within
         the ramp) no longer reserves memory for it."""
         me = threading.get_ident()
+        if self.box is not None:
+            self.box.give()
         with self._cond:
             self.held = max(0, self.held - 1)
             for index in range(len(self._admitted) - 1, -1, -1):
                 if self._admitted[index][1] == me:
                     del self._admitted[index]
                     break
+            self._said()
             self._cond.notify_all()
 
 
@@ -468,10 +523,6 @@ ACCESS_WORKERS = 2
 # (11-19 cold round: "access check queued 1.0-1.2 s, ran 0.1 s"), past the 3 s a page
 # waits for its check on a loaded box, then the page was read again in full.
 CHECK_WORKERS = 2
-# The weekly-review workers (7-12 min builds), on their own queue so no page read waits behind
-# one: the API's, and the warm-up process's (its screens read side by side).
-WEEKLY_WORKERS = 1
-WEEKLY_WORKERS_WARM = 1
 SECTION_START_SECONDS = 300   # how long the API waits for the pool before it serves
 PREWARM_SECONDS = 60          # the known readers' policies decided before it serves
 # The readers' kept pages on disk (``page_store``) and the attachment page counts, in the

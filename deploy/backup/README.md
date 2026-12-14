@@ -47,6 +47,12 @@ sets (hard links). A set is `plx-<stamp>.dump`, `state-<stamp>.tar.gz`,
 exceed `PLX_BACKUP_MAX_GB` (20). No run starts when `/data` would keep less than
 `PLX_BACKUP_MIN_FREE_GB` (200) free (exit 5).
 
+Rotation protects the newest set, the most recent dump with intact state, and the
+newest whole set, even above the byte cap. These can be three different dates after
+consecutive failures. A run missing required configuration exits 7. The restore check fails on
+that set, and off-box selection looks back for a whole set. The restic restore check
+also rejects a partial manifest already present in a snapshot.
+
 ## Run by hand
 
     deploy/backup/backup.sh          # 0 ok, 3 a state store missing, 4 off-site failed,
@@ -98,7 +104,46 @@ Pick a set: `S=/data/backups/daily; T=<stamp>`.
    column is slow (same rows).
 5. Start the services again; `systemctl status 'plx-*'`.
 
-## Off-box copy to a Spark (owner, 15 Nov 2026; no S3)
+## Restic recovery without S3
+
+The active `plx-offbox-restic` and `plx-offbox-restore-test` services use
+`offbox_restic.py`. The older whole-file procedure below applies only to its
+own repository format.
+
+1. Recover on a separate, trusted machine with fresh private storage. Use the
+   configured data repository over SFTP and obtain its restic password from
+   independent escrow. Keep it off the data host. Check that the separate
+   secrets-archive passphrase and any keys required for sealed pieces are also
+   recoverable. Stop if either host's identity or recovery material is uncertain.
+2. Inspect the repository's snapshots for `plx-box`. Select a complete snapshot
+   by full ID and confirm its single PG date tag. Exclude pending and incomplete
+   attempts. A green `restore-status.json` records the exact ID sampled, when
+   available. Several retries can share a date. A seeding result only reports
+   repository growth.
+3. Check repository integrity, then restore that full ID into an empty private
+   directory. Keep both the dated daily set and its accompanying capture tree
+   together. Check all declared file hashes and lengths against the two restored
+   manifests before extraction. Verify the separate encrypted archive opens,
+   test the restored databases and capture archives in isolation, and confirm
+   the schema-only sources can be rebuilt before cutover. The daily procedure
+   above covers the local artifacts after recovery.
+4. The scheduled restore checks a share of packs and a file sample. It always
+   checks the digest of a declared encrypted secrets archive. It does not prove
+   the inner passphrase works, or that a complete rebuild succeeded.
+
+One copy run carries one pinned set until restic publishes it complete (`held.json` records
+it); it stops early only when restic reports no input progress for 2 h, or at a 4-day
+backstop. A stop interrupts restic with SIGINT, on which restic 0.16 removes its repository
+lock (on SIGTERM it dies holding it). The restore test is not ordered after the copy and runs
+beside a long one: it removes only stale locks (`restic unlock`), checks with `--no-lock`,
+and holds the box's maintenance lock, which the copy's publish and prune wait on.
+
+The configured retention count applies within each host and path group. Dated
+inputs can create a group every day. Monitor repository growth and complete
+snapshot age separately. Changing retention scope requires a separate review
+of all groups and protection of the exact tested recovery point.
+
+## Legacy whole-file off-box copy (15 Nov 2026)
 
 `offbox_copy.py` (units `plx-offbox-copy`, daily 6:45 AM ET, and `plx-offbox-restore-test`,
 daily 12:30 PM ET) copies the newest healthy nightly set and the capture backup to the DGX

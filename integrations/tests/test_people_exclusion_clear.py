@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 from typing import Any
 
-from integrations import capture_mail, people_exclusion as pe
+from integrations import people_exclusion as pe
 
 EXCLUDED_OID = "11111111-2222-3333-4444-555555555555"
 NORMAL_OID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -97,9 +97,9 @@ class PeopleExclusionClearTests(unittest.TestCase):
         self.assertFalse(g_with.is_excluded("ross@1hourafter.com"))
         self.assertFalse(g_with.is_excluded("ROSS@1HOURAFTER.COM"))
 
-        # Digest and fingerprint both change when PLX_EXCLUDED_PEOPLE_CLEAR is set.
+        # The fingerprint changes when PLX_EXCLUDED_PEOPLE_CLEAR is set (the capture's purge
+        # digest went with the address purge, 2026-12-14).
         self.assertNotEqual(g_without.fingerprint(), g_with.fingerprint())
-        self.assertNotEqual(capture_mail._purge_digest(g_without), capture_mail._purge_digest(g_with))
 
     def test_clear_resolves_undecided_when_groups_listing_unavailable(self):
         api = self._api(fail_groups=True)

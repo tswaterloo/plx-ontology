@@ -95,6 +95,58 @@ class PoolTest(unittest.TestCase):
         self.assertTrue(slot.gone.is_set())
         self.assertIsNone(pool.slot_for("late", m.PAGE_SECTIONS))   # read worker reads it
 
+    def test_a_slot_past_its_limit_is_replaced_by_a_new_process_that_serves(self):
+        starts, stopped = [], threading.Event()
+
+        def serve(conn, number):
+            starts.append(number)
+            first = len(starts) == 1
+            conn.send(("ready",))
+            while (message := conn.recv()) is not None:
+                if first:
+                    stopped.wait(10)   # the first process hangs on its section
+                    return
+                conn.send(("ok", message))
+        with mock.patch.object(sp, "SECTION_SECONDS", 0.2), \
+                mock.patch.object(sp, "RESTART_SECONDS", 0.05):
+            pool = self.pool(serve)
+            old = pool.slot_for("late", m.PAGE_SECTIONS)
+            with self.assertRaises(sp.SlotGone):
+                pool.submit(old, "a", ("a", 1)).result(10)
+            deadline = time.monotonic() + 10
+            while (pool.slot_for("late", m.PAGE_SECTIONS) is None
+                   and time.monotonic() < deadline):
+                time.sleep(0.02)
+            fresh = pool.slot_for("late", m.PAGE_SECTIONS)
+            self.assertIsNotNone(fresh)   # no API restart needed
+            self.assertIsNot(fresh, old)
+            self.assertEqual(pool.submit(fresh, "a", ("a", 2)).result(10), ("a", 2))
+        stopped.set()
+        self.assertEqual((starts, pool.replaced), ([0, 0], 1))
+        pool.stop()
+        fresh.gone.wait(10)
+        time.sleep(0.2)
+        self.assertEqual(pool.replaced, 1)   # a stopped pool replaces nothing
+
+    def test_a_replacement_that_cannot_start_is_retried_with_a_longer_wait(self):
+        starts = []
+
+        def serve(conn, number):
+            starts.append(time.monotonic())
+            conn.close()   # never ready
+        with mock.patch.object(sp, "START_SECONDS", 0.1), \
+                mock.patch.object(sp, "RESTART_SECONDS", 0.05):
+            pool = sp.SectionPool(1, thread_start(serve))
+            self.addCleanup(pool.stop)
+            deadline = time.monotonic() + 10
+            while len(starts) < 4 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            pool.stop()
+        self.assertGreaterEqual(len(starts), 4)   # never given up on
+        gaps = [b - a for a, b in zip(starts, starts[1:4])]
+        self.assertLess(gaps[0], gaps[2])         # backing off, not a tight loop
+        self.assertIsNone(pool.slot_for("late", m.PAGE_SECTIONS))
+
     def test_a_slot_that_is_gone_hands_its_sections_to_the_read_worker(self):
         def serve(conn, _):
             conn.send(("ready",))

@@ -5,9 +5,15 @@ own process group, every process of it ended when bash ends), and answers one JS
 exit code, the first ``PLX_SHOWN_BYTES`` of each stream, each stream's whole size, and where it
 is kept. A stream is kept whole under /work/.plx/out up to ``PLX_OUT_BYTES``; past that it is
 counted, not kept, and the answer says so. /work is the session's size-capped tmpfs: a full
-workspace stops the write that filled it (ENOSPC), said in the answer. Standard library only."""
+workspace stops the write that filled it (ENOSPC), said in the answer. The pictures the command
+asked to show the model (``plx-show`` / ``plx-look``: ``SHOW``) go with the answer, each read
+whole, or why not. The files the command gave the person (``plx-give``: ``GIVE``) are listed
+with the answer (``give``: path, name and size, or why not); the host then reads each one in
+pieces (a ``{"read": path, "offset": n}`` line, answered ``READ_BYTES`` at a time), only a
+file the last command gave. Standard library only."""
 from __future__ import annotations
 
+import base64
 import errno
 import json
 import os
@@ -18,6 +24,11 @@ import sys
 import time
 
 OUT_DIR = "/work/.plx/out"
+SHOW = "/work/.plx/show.jsonl"   # written by plx_look.show
+SHOW_BYTES = 64 << 20             # one picture sent to the host (the protocol's memory)
+GIVE = "/work/.plx/give.jsonl"   # written by plx_give
+READ_BYTES = 8 << 20              # one piece of a given file sent to the host (protocol memory)
+_GIVEN: set = set()               # the files the last command gave (the only ones read out)
 GRACE_SECONDS = 2.0   # after bash ends: what its ended processes already wrote is read
 
 
@@ -49,11 +60,95 @@ def _take(s: dict, chunk: bytes) -> None:
                      else f"could not keep it: {exc.strerror}")
 
 
-def run(n: int, command: str, shown: int, cap: int) -> dict:
+def pictures() -> list:
+    """The pictures this command asked to show (``SHOW``): path, parts and the bytes
+    (base64), or why not."""
     try:
-        os.makedirs(OUT_DIR, exist_ok=True)
-    except OSError:
-        pass   # a full workspace: each stream says it could not be kept
+        with open(SHOW, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+    out = []
+    for line in lines:
+        try:
+            want = json.loads(line)
+            path = os.path.realpath(str(want["path"]))
+            parts = [int(p) for p in want.get("parts") or []]
+        except (ValueError, KeyError, TypeError):
+            out.append({"path": None, "why": "an unreadable show request"})
+            continue
+        item = {"path": path, "parts": parts}
+        if not path.startswith("/work/"):
+            item["why"] = "only a picture in /work is shown"
+        else:
+            try:
+                size = os.path.getsize(path)
+                if size > SHOW_BYTES:
+                    item["why"] = f"{size} bytes: larger than {SHOW_BYTES} bytes; draw it smaller"
+                else:
+                    with open(path, "rb") as fh:
+                        item["data"] = base64.b64encode(fh.read()).decode("ascii")
+            except OSError as exc:
+                item["why"] = f"could not be read: {exc.strerror}"
+        out.append(item)
+    return out
+
+
+def given() -> list:
+    """The files this command gave the person (``GIVE``), each once: path, name and size,
+    or why it is not given."""
+    _GIVEN.clear()
+    try:
+        with open(GIVE, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except FileNotFoundError:
+        return []
+    out, seen = [], set()
+    for line in lines:
+        try:
+            path = os.path.realpath(str(json.loads(line)["path"]))
+        except (ValueError, KeyError, TypeError):
+            out.append({"path": None, "why": "an unreadable give request"})
+            continue
+        if path in seen:
+            continue
+        seen.add(path)
+        if not path.startswith("/work/") or path.startswith("/work/.plx/"):
+            out.append({"path": path, "why": "only a file made in /work is given"})
+        elif not os.path.isfile(path):
+            out.append({"path": path, "why": "no such file (now)"})
+        else:
+            _GIVEN.add(path)
+            out.append({"path": path, "name": os.path.basename(path),
+                        "size": os.path.getsize(path)})
+    return out
+
+
+def read(path: object, offset: object) -> dict:
+    """One piece of a file the last command gave (``READ_BYTES`` from ``offset``)."""
+    if not isinstance(path, str) or path not in _GIVEN:
+        return {"read": path, "why": "not a file the last command gave"}
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        return {"read": path, "why": "offset: a whole number from 0"}
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(READ_BYTES)
+            more = bool(fh.read(1))
+    except OSError as exc:
+        return {"read": path, "why": f"could not be read: {exc.strerror}"}
+    return {"read": path, "offset": offset, "data": base64.b64encode(data).decode("ascii"),
+            "eof": not more}
+
+
+def run(n: int, command: str, shown: int, cap: int) -> dict:
+    _GIVEN.clear()
+    for done in (SHOW, GIVE):
+        try:
+            os.makedirs(OUT_DIR, exist_ok=True)
+            os.unlink(done)
+        except OSError:
+            pass   # none asked yet, or a full workspace: each stream says it could not be kept
     child = subprocess.Popen(["/usr/bin/bash", "-c", command], cwd="/work",
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, start_new_session=True)
@@ -87,6 +182,12 @@ def run(n: int, command: str, shown: int, cap: int) -> dict:
         out[name] = {"head": s["head"].decode("utf-8", "replace"), "bytes": s["bytes"],
                      "kept_bytes": s["kept"], "file": s["path"] if s["kept"] else None,
                      **({"not_kept": s["full"]} if s["full"] else {})}
+    asked = pictures()
+    if asked:
+        out["show"] = asked
+    gave = given()
+    if gave:
+        out["give"] = gave
     return out
 
 
@@ -109,7 +210,8 @@ def main() -> int:
     for line in proto_in:
         try:
             req = json.loads(line)
-            reply = run(int(req["n"]), str(req["command"]), shown, cap)
+            reply = (read(req["read"], req.get("offset")) if "read" in req
+                     else run(int(req["n"]), str(req["command"]), shown, cap))
         except Exception as exc:  # noqa: BLE001 - said to the host, which says it to the model
             reply = {"n": None, "runner_error": f"{type(exc).__name__}: {exc}"}
         proto_out.write(json.dumps(reply).encode("utf-8") + b"\n")

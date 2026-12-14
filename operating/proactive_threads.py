@@ -758,7 +758,7 @@ class _Thread:
             row = rows[oid]
             everyone = _people_of(row)
             if everyone is None or not everyone[0] or "@" not in everyone[0] or any(
-                    _internal(a, domains) and not people.identity_clear(a) for a in everyone):
+                    _internal(a, domains) and not people.participant_clear(a) for a in everyone):
                 self.ok = False
             moment = _instant((row.get("sent_at") or {}).get("value"))
             if moment is None:
@@ -990,7 +990,7 @@ def _teams_approvals(st: Any, as_of: date, people: Any, *, gap: Callable, cites:
         everyone = {v for v in sender.values() if v} | {m for ms in mentions.values()
                                                        for m in ms or ()}
         if any(v == "" for v in sender.values()) or any(ms is None for ms in mentions.values()) \
-                or not all(people.identity_clear(v) for v in everyone):
+                or not all(people.participant_clear(v) for v in everyone):
             skipped.note("participants_not_cleared", asks, [(o, "[]") for o in asks])
             continue
         last = asks[-1]

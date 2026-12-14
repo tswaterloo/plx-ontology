@@ -1,23 +1,24 @@
 "use client";
 
-import dynamic from "next/dynamic";
 import Link from "next/link";
 import { createPortal } from "react-dom";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { fastLazy } from "@/lib/fast-lazy";
 import { cellText, colLabel, formatCellValue, isHiddenColumn, isIdColumn, isMonthStartColumn, RecordCell } from "@/components/answer-format";
 import { AnswerCharts } from "@/components/answer-chart";
 import type { GalleryArtifact } from "@/components/artifacts/artifacts-studio";
 import { pinChartSpec, type CanvasArtifact } from "@/components/ask-answer-helpers";
+import { AnswerContextPanel } from "@/components/answer-context";
 import { saveCsv } from "@/components/charts/export";
-import { SpreadsheetPreview } from "@/components/spreadsheet-preview";
+import { FileViewer, viewOf } from "@/components/file-viewer/file-viewer";
 import { getSharePointFolders, reportHref, saveInsight, type SharePointFolderInfo } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { plainError } from "@/lib/errors";
 import { formatDate, plural, safeHref } from "@/lib/format";
-import { BarChart3, Check, Code2, Copy, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pin, Table2, X } from "@/lib/icons";
+import { BarChart3, Check, Download, Ellipsis, FileSpreadsheet, FileText, FolderUp, Maximize2, Pin, Table2, X } from "@/lib/icons";
 
-const ExcelExportButton = dynamic(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
-const SharePointUploadPopover = dynamic(() =>
+const ExcelExportButton = fastLazy(() => import("@/components/excel-export-button").then((m) => m.ExcelExportButton));
+const SharePointUploadPopover = fastLazy(() =>
   import("@/components/artifacts/sharepoint-upload-popover").then((m) => m.SharePointUploadPopover),
 );
 
@@ -62,6 +63,8 @@ const KIND_META = {
   document: { label: "Document", icon: FileText },
 } as const;
 
+/** The side panel: an answer's own context (``AnswerContextPanel``: a source, a figure, How I
+ * got this, a made item; a made file opens as a deliverable inside it) or a deliverable. */
 export function AskSidePanelContent({
   artifact,
   onClose,
@@ -71,11 +74,34 @@ export function AskSidePanelContent({
   onClose?: () => void;
   inLightbox?: boolean;
 }) {
-  const [showSql, setShowSql] = useState(false);
+  if (artifact.kind === "context" && artifact.context) {
+    const ctx = artifact.context;
+    return (
+      <AnswerContextPanel
+        ctx={ctx}
+        openKey={artifact.id}
+        onClose={onClose}
+        renderFile={(doc) => (
+          <Deliverable artifact={{ id: `doc:${doc.download_url}`, kind: "document", title: doc.name, subtitle: "", question: artifact.question, documents: [doc] }} inLightbox={inLightbox} />
+        )}
+      />
+    );
+  }
+  return <Deliverable artifact={artifact} onClose={onClose} inLightbox={inLightbox} />;
+}
+
+function Deliverable({
+  artifact,
+  onClose,
+  inLightbox = false,
+}: {
+  artifact: CanvasArtifact;
+  onClose?: () => void;
+  inLightbox?: boolean;
+}) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [sheetCount, setSheetCount] = useState<number | null>(null);
-  const [sqlCopyState, setSqlCopyState] = useState<"idle" | "copied" | "failed">("idle");
   const [pinState, setPinState] = useState<"idle" | "saving" | "pinned" | "failed">("idle");
   const [pinError, setPinError] = useState("");
   const [spUpload, setSpUpload] = useState<{ artifact: GalleryArtifact; defaultFormat: string } | null>(null);
@@ -188,11 +214,9 @@ export function AskSidePanelContent({
   }, []);
 
   useEffect(() => {
-    setShowSql(false);
     setMoreOpen(false);
     setExpanded(false);
     setSheetCount(null);
-    setSqlCopyState("idle");
     setPinState("idle");
     setPinError("");
     setSpUpload(null);
@@ -217,27 +241,10 @@ export function AskSidePanelContent({
   const primaryIsSpreadsheet = Boolean(primaryDoc && primaryDocFileId && isSpreadsheetDoc(primaryDoc.name, primaryDoc.kind));
   const primaryDownloadHref = primaryDoc ? safeHref(primaryDoc.download_url) : null;
 
-  const meta = KIND_META[artifact.kind];
+  const meta = KIND_META[artifact.kind === "context" ? "document" : artifact.kind];
   const Icon = primaryIsSpreadsheet ? FileSpreadsheet : meta.icon;
   const pinnableChart = (artifact.charts ?? []).find((c) => !!c.sql);
-  const sqlItems: { label: string; sql: string }[] = [];
-  const seenSql = new Set<string>();
-  for (const c of artifact.charts ?? []) {
-    if (c.sql && !seenSql.has(c.sql)) {
-      seenSql.add(c.sql);
-      sqlItems.push({ label: c.title || artifact.title, sql: c.sql });
-    }
-  }
-  if (artifact.table?.sql && !seenSql.has(artifact.table.sql)) {
-    seenSql.add(artifact.table.sql);
-    sqlItems.push({ label: artifact.title, sql: artifact.table.sql });
-  }
-  for (const t of artifact.cited ?? []) {
-    if (t.query && !seenSql.has(t.query)) {
-      seenSql.add(t.query);
-      sqlItems.push({ label: t.about, sql: t.query });
-    }
-  }
+  // no statement is shown to people (owner 12-09: no SQL anywhere a person sees)
 
   const exportTables = artifact.table
     ? [
@@ -286,7 +293,7 @@ export function AskSidePanelContent({
   const isGeneratedDocument = artifact.kind === "document" && docs.length > 0;
   const showExportExcel =
     !isGeneratedDocument && (exportTables.length > 0 || (artifact.charts ?? []).length > 0);
-  const hasMoreMenu = sqlItems.length > 0 || showExportExcel || Boolean(pinnableChart);
+  const hasMoreMenu = showExportExcel || Boolean(pinnableChart);
 
   const headerTitle = primaryDoc
     ? primaryDoc.name
@@ -302,7 +309,10 @@ export function AskSidePanelContent({
       ? primarySizeLabel || artifact.subtitle
       : artifact.subtitle;
 
-  const fullHeightSpreadsheet = Boolean(primaryIsSpreadsheet && primaryDoc && primaryDocFileId);
+  // one made file fills the panel, shown as it is (a workbook's grid, a document's pages)
+  const fullHeightFile = Boolean(
+    primaryDoc && primaryDocFileId && !primaryDoc.artifact_url && viewOf(primaryDoc.name, primaryDoc.kind),
+  );
 
   const moreMenuNode = hasMoreMenu ? (
     <div ref={moreRef} className={cn("relative", primaryDoc && "ml-auto")}>
@@ -340,6 +350,7 @@ export function AskSidePanelContent({
           {pinnableChart && (
             pinState === "pinned" ? (
               <Link
+                prefetch={false}
                 href="/insights"
                 data-testid="side-panel-pin-done"
                 onClick={() => setMoreOpen(false)}
@@ -364,22 +375,6 @@ export function AskSidePanelContent({
                 <span>{pinState === "saving" ? "Pinning" : "Pin to Dashboard"}</span>
               </button>
             )
-          )}
-          {sqlItems.length > 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setShowSql((v) => !v);
-                setMoreOpen(false);
-              }}
-              aria-expanded={showSql}
-              data-testid="side-panel-sql-btn"
-              className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[12.5px] font-medium text-fg transition-colors hover:bg-hover cursor-pointer"
-            >
-              <Code2 className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
-              <span>{showSql ? "Hide SQL" : "Show SQL"}</span>
-            </button>
           )}
         </div>
       )}
@@ -491,61 +486,15 @@ export function AskSidePanelContent({
         </div>
       )}
 
-      {showSql && sqlItems.length > 0 && (
-        <div className="shrink-0 space-y-2 border-b border-border bg-surface/40 px-4 py-3 plx-panel-animate" data-testid="side-panel-sql">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.04em] text-faint">SQL query</span>
-            <button
-              type="button"
-              onClick={() => {
-                const full = sqlItems.map((s) => s.sql).join("\n\n");
-                if (typeof navigator !== "undefined" && navigator.clipboard) {
-                  void navigator.clipboard
-                    .writeText(full)
-                    .then(() => {
-                      setSqlCopyState("copied");
-                      setTimeout(() => setSqlCopyState("idle"), 1800);
-                    })
-                    .catch(() => {
-                      setSqlCopyState("failed");
-                      setTimeout(() => setSqlCopyState("idle"), 2200);
-                    });
-                } else {
-                  setSqlCopyState("failed");
-                  setTimeout(() => setSqlCopyState("idle"), 2200);
-                }
-              }}
-              className={cn(
-                "inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium hover:bg-hover cursor-pointer",
-                sqlCopyState === "failed" ? "text-late" : "text-muted hover:text-fg",
-              )}
-            >
-              {sqlCopyState === "copied" ? <Check className="size-3 text-ok" strokeWidth={2.2} aria-hidden /> : <Copy className="size-3" strokeWidth={2} aria-hidden />}
-              <span>{sqlCopyState === "copied" ? "Copied" : sqlCopyState === "failed" ? "Copy failed" : "Copy"}</span>
-            </button>
-          </div>
-          {sqlItems.map((item, idx) => (
-            <div key={idx} className="space-y-1">
-              {sqlItems.length > 1 && <p className="text-[11.5px] font-medium text-muted">{item.label}</p>}
-              <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-border bg-bg p-2.5 font-mono text-[11.5px] leading-5 text-fg">
-                {item.sql}
-              </pre>
-            </div>
-          ))}
-        </div>
-      )}
 
       {/* Body fills 100% of remaining vertical height — zero dead whitespace below the grid */}
-      {fullHeightSpreadsheet && primaryDoc && primaryDocFileId ? (
+      {fullHeightFile && primaryDoc && primaryDocFileId ? (
         <div className="flex min-h-0 flex-1 flex-col">
-          <SpreadsheetPreview
-            fileId={primaryDocFileId}
+          <FileViewer
+            handle={`file:${primaryDocFileId}`}
             name={primaryDoc.name}
-            downloadUrl={primaryDoc.download_url}
-            size={primaryDoc.size}
-            embedded
-            onSheetsLoaded={setSheetCount}
-            onSaveToSharePoint={() => openSharePointUpload(primaryDoc)}
+            kind={primaryDoc.kind}
+            onSheets={setSheetCount}
           />
           {(primaryDoc.changes ?? []).length > 0 && (
             <details
@@ -659,21 +608,30 @@ export function AskSidePanelContent({
             <div className="flex min-h-0 flex-1 flex-col space-y-3">
               {docs.map((d) => {
                 const fid = extractFileId(d.download_url);
-                const showSpreadsheet = Boolean(fid && isSpreadsheetDoc(d.name, d.kind));
+                const shown = Boolean(fid && viewOf(d.name, d.kind));
                 const safeDocUrl = safeHref(d.download_url);
                 const isSingle = docs.length === 1;
                 return (
-                  <div key={d.download_url} className={cn("space-y-3", showSpreadsheet && isSingle && "flex min-h-0 flex-1 flex-col")}>
-                    {showSpreadsheet && fid ? (
-                      <SpreadsheetPreview
-                        fileId={fid}
-                        name={d.name}
-                        downloadUrl={d.download_url}
-                        size={d.size}
-                        embedded={isSingle}
-                        onSheetsLoaded={isSingle ? setSheetCount : undefined}
-                        onSaveToSharePoint={() => openSharePointUpload(d)}
-                      />
+                  <div key={d.download_url} className={cn("space-y-3", shown && isSingle && "flex min-h-0 flex-1 flex-col")}>
+                    {shown && fid ? (
+                      <div className={cn("flex flex-col overflow-hidden rounded-xl border border-border", isSingle ? "min-h-0 flex-1" : "h-[70vh]")}>
+                        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-border px-3 py-1.5">
+                          <p className="truncate text-[13px] font-semibold text-fg" title={d.name}>{d.name}</p>
+                          <div className="flex shrink-0 items-center gap-1.5">
+                            <button type="button" onClick={() => openSharePointUpload(d)} data-testid="doc-save-sharepoint" className={PANEL_BTN}>
+                              <FolderUp className="size-3.5 shrink-0" strokeWidth={2} aria-hidden />
+                              <span>Save to SharePoint</span>
+                            </button>
+                            {safeDocUrl && (
+                              <a href={safeDocUrl} download={d.name} className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-fg px-2.5 text-[12px] font-medium text-bg hover:opacity-90">
+                                <Download className="size-3.5" strokeWidth={2} aria-hidden />
+                                <span>Download</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                        <FileViewer handle={`file:${fid}`} name={d.name} kind={d.kind} />
+                      </div>
                     ) : !isSingle ? (
                       <div className="space-y-3 rounded-xl border border-border bg-bg p-4">
                         <div className="flex flex-wrap items-center justify-between gap-2">

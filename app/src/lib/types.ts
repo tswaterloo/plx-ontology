@@ -90,6 +90,7 @@ export type SidebarResponse = S["Sidebar"];
 export type NeedsAttention = S["NeedsAttention"];
 export type LatePo = S["LatePo"];
 export type LateList = S["LateList"];
+export type PanelAnswer = S["PanelAnswer"];
 export type PoClosure = S["PoClosure"];
 export type DataHealth = S["DataHealth"];
 export type DataHealthCheck = S["DataHealthCheck"];
@@ -139,8 +140,6 @@ export type BriefingCheck = S["BriefingCheck"];
 export type BriefingView = "all" | "since_visit";
 export type FeedbackRequest = S["FeedbackRequest"];
 export type FeedbackResponse = S["FeedbackResponse"];
-export type NotebookNote = S["NotebookNote"];
-export type NotebookCheckRequest = S["NotebookCheckRequest"];
 export type ItemFeedbackRequest = S["ItemFeedbackRequest"];
 export type NoteFeedbackRequest = S["NoteFeedbackRequest"];
 export type FeedbackEntry = S["FeedbackEntry"];
@@ -188,8 +187,6 @@ export type MeetingFollowUpResponse = S["MeetingFollowUp"];
 export type MyActionItemsResponse = S["MyActionItems"];
 export type ApprovalsQueue = S["ApprovalsQueue"];
 export type AlertKinds = S["AlertKinds"];
-export type AlertAudience = S["AlertAudience"];
-export type AlertAudienceType = S["AlertAudienceType"];
 export type AlertType = S["AlertType"];
 export type ReplyTriage = S["ReplyTriage"];
 export type ReplyLine = S["ReplyLine"];
@@ -220,6 +217,7 @@ export type AutopilotCountdown = S["AutopilotCountdown"];
 export type AutopilotScorecard = S["AutopilotScorecard"];
 export type AutopilotScoreDay = S["AutopilotScoreDay"];
 export type TrustPage = S["TrustPage"];
+export type TrustPlaintext = S["TrustPlaintext"];
 export type FeedStates = S["FeedStates"];
 export type FeedState = S["FeedState"];
 export type TrustFreshness = S["TrustFreshness"];
@@ -344,16 +342,9 @@ export type MeasureCandidateStatus = MeasureCandidate["status"];
 export interface AskDay { day: string; answered: number; failed: number; unavailable: number; median_ms: number | null; slowest_ms: number | null; median_steps: number | null; cost_usd?: string | null; cost_answers?: number }
 export interface AskObserved { available: boolean; days: AskDay[]; failures: { at: string; question: string | null; error: string | null }[] }
 
-/** Draft an email for a brief or answer with its chart (`POST /api/email-draft`). */
-export interface EmailDraftRequest {
-  title: string;
-  summary?: string;
-  to?: string | null;
-  charts?: Record<string, unknown>[];
-  citations?: Record<string, unknown>[];
-  format?: "xlsx" | "docx" | "pptx" | "pdf";
-  attach_file?: boolean;
-}
+/** Draft an email for a brief or answer with its chart, or the email an answer drafted
+ * (`POST /api/email-draft`): the server's own schema, one definition. */
+export type EmailDraftRequest = S["EmailDraftRequest"];
 export interface EmailDraftPrepared {
   card_id: string;
   kind: "send_email";

@@ -16,37 +16,40 @@ accepted. Every request goes through the one GET-only Graph client
 declined or marked: Tasks.ReadWrite.All is held, never used to write (the client sends no
 method but GET and the token POST).
 
-People exclusion (``integrations.people_exclusion``, fail closed). The guard must hold its
-ID list and bind (one directory listing that names nobody) before anything else; else the
-run reads nothing and reports the typed part ``meetings.people_exclusion``. Then, before
-any request naming them:
+People exclusion (``integrations.people_exclusion``, fail closed only when the list does
+not load). The guard must hold its ID list and bind (one directory listing that names
+nobody) before anything else; else the run reads nothing and reports the typed part
+``meetings.people_exclusion``. The guard this capture reads with is
+``people_capture.capture_guard`` (owner 2026-12-13, "don't keep any mail out", meetings
+included): it excludes nobody, so the excluded people's calendars and Planner tasks are
+opened, and no event, task, meeting or transcript is withheld for who organised, attended,
+was assigned, created or spoke in it, nor for a participant the guard cannot decide. Who
+may read what was captured is the normal permission model (an event's or transcript's own
+people, a plan's group; full readers all of it); an excluded person's own calendar and
+organizer unit stay the owner's (``operating.pg.people_excluded`` ``own_unit``), and their
+content stays out of tuning, evaluation and learning
+(``operating.excluded_people.tuning_barred``). The checks below stay in the code for a
+guard that does exclude (``events_withheld``, ``tasks_withheld``, ``groups_excluded``,
+``transcripts_withheld_excluded`` and ``transcripts_recheck_withheld``; each 0 under the
+capture's guard); until 2026-12-14 the Teams and meetings guard excluded them:
 
-* a mailbox (scope entry or directory listing) any of whose identities is an excluded
-  person's is never opened: no calendar, Planner or directory request names it
-  (``GraphMailReader.open_mailbox``: the object id is refused before its lookup, an address
-  once the guard is bound, every resolved identity after it);
+* a mailbox any of whose identities the guard excludes is never opened
+  (``GraphMailReader.open_mailbox``);
 * a calendar is listed with identity fields only (``LISTING_SELECT``: no subject, body,
-  location or preview). An event whose organizer or any attendee is an excluded person,
-  or whose people the guard cannot decide (an address with no decision), is withheld: no
-  content request, no record, only the count (``events_withheld``); its online meeting is
-  never looked up and its transcript never read. The calendar view's delta form answers
-  every event with its body whatever ``$select`` names (live 2026-11-04), so the capture
-  lists the view itself and reads one event's content (``CONTENT_SELECT``) only once its
-  people cleared the guard; private and confidential events are kept without content
-  (``content: "withheld_sensitivity"``);
-* a Planner task assigned to, created or completed by an excluded person is withheld the
-  same way: its details are never requested and nothing of it is kept (``tasks_withheld``).
-  Plans are found through the captured mailboxes' own tasks (``graph.user_planner_tasks``;
-  an excluded person's own task list is never requested) and, with the scope's
-  ``plan_groups``, through every Microsoft 365 group (``graph.groups``, listed with
-  ``directory_credentials``: the admin application answers 403 to ``/groups``, live
-  2026-11-04/08): a group whose members are all excluded people is skipped, one whose
-  members cannot be listed or decided is skipped whole (fail closed);
-* a transcript is read only of a meeting whose event cleared the guard, whose organizer is
-  a tenant user who is not excluded (looked up by address after the guard decided it), and
-  is kept only when every speaker the WebVTT names is the organizer or an attendee of the
-  cleared event by display name (``unknown_speaker`` withholds it whole: a guest the
-  invitation did not list could be anyone, an excluded person included).
+  location or preview), and one event's content (``CONTENT_SELECT``) is read only once its
+  people cleared the guard. The calendar view's delta form answers every event with its
+  body whatever ``$select`` names (live 2026-11-04), so the capture lists the view itself.
+  Private and confidential events are kept without content
+  (``content: "withheld_sensitivity"``); an event, group or task an HR / payroll address
+  of the deny list takes part in is withheld (``events_denied``, ``tasks_denied``);
+* Plans are found through the captured mailboxes' own tasks (``graph.user_planner_tasks``)
+  and, with the scope's ``plan_groups``, through every Microsoft 365 group
+  (``graph.groups``, listed with ``directory_credentials``: the admin application answers
+  403 to ``/groups``, live 2026-11-04/08): a group whose members cannot be listed is
+  skipped whole (fail closed);
+* a transcript is read only of a meeting whose event cleared the guard and whose organizer
+  is a tenant user (looked up by address after the guard decided it), and is kept whoever
+  speaks in it (until 2026-12-14 a speaker the invitation did not list withheld it whole).
 
 Reads per run (``MeetingsCapture.run``), each part within the scope's caps and the
 caller's time budget (``out_of_time``; a part stopped there keeps its cursor and resumes):
@@ -178,8 +181,15 @@ LISTING_SELECT = ("id,iCalUId,changeKey,organizer,attendees,start,end,isAllDay,i
                   "seriesMasterId,type,sensitivity,showAs,categories,createdDateTime,"
                   "lastModifiedDateTime")
 # One cleared event's content, read with its people again (decided on what is read).
-CONTENT_SELECT = "id,changeKey,subject,bodyPreview,location,webLink,organizer,attendees"
+CONTENT_SELECT = ("id,changeKey,subject,body,bodyPreview,location,locations,webLink,organizer,"
+                  "attendees")
 UTC_PREFER = {"Prefer": 'outlook.timezone="UTC"'}
+# The content read also asks for the body as text (the agenda, notes and dial-in an organizer
+# wrote; ``bodyPreview`` is only its first 255 characters).
+CONTENT_PREFER = {"Prefer": 'outlook.timezone="UTC", outlook.body-content-type="text"'}
+# A held event's row from before bodies were captured (no ``body_text`` key) is read once
+# more for its content, within the run's content-read cap, even with its changeKey unchanged.
+BODY_FIELD = "body_text"
 SENSITIVE = frozenset({"private", "confidential"})
 JOIN_PREFIX = "https://teams.microsoft.com/l/meetup-join/"
 TRANSCRIPT_CHECKS = "meetings_transcript_checks"
@@ -418,6 +428,15 @@ def event_people(raw: Mapping[str, Any]) -> list[str]:
     return out
 
 
+def _body_text(content: Mapping[str, Any]) -> str | None:
+    """An event's whole body as Graph gives it (text when ``CONTENT_PREFER`` was honoured;
+    an HTML body is kept as given, never guessed into text)."""
+    body = content.get("body")
+    if not isinstance(body, Mapping) or not isinstance(body.get("content"), str):
+        return None
+    return body["content"]
+
+
 def event_row(mailbox: str, listed: Mapping[str, Any],
               content: Mapping[str, Any] | None, content_state: str) -> dict[str, Any]:
     """The captured row of one event: identity fields from the listing, content
@@ -433,6 +452,11 @@ def event_row(mailbox: str, listed: Mapping[str, Any],
         "change_key": listed.get("changeKey"),
         "subject": _text((content or {}).get("subject")),
         "body_preview": _text((content or {}).get("bodyPreview"), MAX_PREVIEW),
+        # the whole body as text, never cut (``CONTENT_PREFER``); None without a content read
+        BODY_FIELD: _body_text(content) if content is not None else None,
+        "locations": [x for x in (_text(loc.get("displayName"))
+                                  for loc in (content or {}).get("locations") or []
+                                  if isinstance(loc, Mapping)) if x],
         "location": _text(location.get("displayName")) if isinstance(location, Mapping)
         else None,
         "web_link": _text((content or {}).get("webLink"), 2048),
@@ -612,14 +636,14 @@ def _new_counts() -> dict[str, int]:
         "versions_new", "task_reads_failed", "plans_found",
         "plans_read", "tasks_listed", "tasks_withheld", "task_reads", "tasks_unchanged",
         "meetings_checked", "meetings_external_organizer", "meetings_not_found",
-        "transcripts_listed", "transcripts_read", "transcripts_withheld_unknown_speaker",
+        "transcripts_listed", "transcripts_read",
         "transcripts_withheld_excluded",
         "transcripts_unaddressable", "transcripts_over_cap", "provenance_dropped",
         "transcripts_withheld_no_occurrence", "transcripts_rechecked",
         "transcripts_confirmed", "transcripts_gone", "transcripts_recheck_withheld",
         "events_denied", "groups_listed",
         "groups_excluded", "groups_unread", "plans_from_groups", "tasks_denied",
-        "events_kept_outside_window")}
+        "events_kept_outside_window", "calendars_complete", "planner_mailboxes_complete")}
 
 
 @dataclass
@@ -747,12 +771,15 @@ class MeetingsCapture:
             if "calendar" in scope.parts:
                 entry.update(self._calendar(box, scope, counts, blocked, budget, meetings,
                                             out_of_time))
+                # A failed Planner listing below changes the combined mailbox status.
+                counts["calendars_complete"] += int(entry["status"] == "complete")
             if "planner" in scope.parts:
                 found = self._mailbox_plans(box, counts, blocked)
                 if isinstance(found, str):
                     entry["reasons"] = sorted({*entry["reasons"], found})
                     entry["status"] = _status(entry["reasons"])
                 else:
+                    counts["planner_mailboxes_complete"] += 1
                     plan_ids.update(dict.fromkeys(found))
             report["mailboxes"].append(entry)
             reasons |= set(entry["reasons"])
@@ -1057,7 +1084,8 @@ class MeetingsCapture:
                 continue
             kept.append((raw, raw["changeKey"]))
         need = [raw for raw, key in kept
-                if not (raw["id"] in current and current[raw["id"]].source_version == key)
+                if not (raw["id"] in current and current[raw["id"]].source_version == key
+                        and BODY_FIELD in (current[raw["id"]].payload.get("row") or {}))
                 and str(raw.get("sensitivity") or "").lower() not in SENSITIVE]
         stop = len(need) > budget["events"]
         need = need[:budget["events"]]
@@ -1065,7 +1093,7 @@ class MeetingsCapture:
         contents = dict(zip((r["id"] for r in need), self._read_all(
             [grammar.url("graph.user_event", {"$select": CONTENT_SELECT}, user=oid,
                          event=r["id"]) for r in need],
-            api=self.calendar_api)))
+            api=self.calendar_api, headers=CONTENT_PREFER)))
         records = []
         for raw, key in kept:
             held = current.get(raw["id"])
@@ -1102,13 +1130,14 @@ class MeetingsCapture:
             self._note_meeting(row, meetings)
         return records, stop
 
-    def _read_all(self, urls: Sequence[str], *, api: Any = None) -> list[Any]:
+    def _read_all(self, urls: Sequence[str], *, api: Any = None,
+                  headers: Mapping[str, str] = UTC_PREFER) -> list[Any]:
         """GET each URL (at most ``workers`` at once); a failure reads as None."""
         client = self.api if api is None else api
 
         def one(url: str) -> Any:
             try:
-                return client.get_json(url, headers=UTC_PREFER)
+                return client.get_json(url, headers=dict(headers))
             except SourceUnavailable:
                 return None
         if len(urls) <= 1 or self.workers == 1:
@@ -1614,10 +1643,6 @@ class MeetingsCapture:
             except UnicodeDecodeError:
                 counts["provenance_dropped"] += 1
                 continue
-            speakers = {c["speaker"].casefold() for c in cues if c["speaker"]}
-            if speakers - occurrence.names:
-                counts["transcripts_withheld_unknown_speaker"] += 1
-                continue
             digest = sha256(data).hexdigest()
             row = transcript_row(organizer, meeting_id, raw, occurrence.event, cues, digest)
             records.append(CapturedRecord((organizer, meeting_id, raw["id"]),
@@ -1738,6 +1763,11 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
             blocked += [p for p in run["blocked_upstream"] if p not in blocked]
             if out_of_time() or run["status"] == "blocked":
                 break
+        # the automatic transcription pass (``meeting_autotranscribe``): nothing unless its one
+        # switch is on; its failures are typed reasons the host's summary turns into a partial unit
+        from . import meeting_autotranscribe
+        auto = meeting_autotranscribe.run_pass(capture, args.state_dir, env,
+                                               out_of_time=out_of_time)
         visible, handles = _read_back(store, actor)
         hidden, _ = _read_back(store, withheld)
         resolved = sum(1 for h in handles[:500] if store.resolve(h, actor).get("ok"))
@@ -1745,7 +1775,16 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
         last = runs[-1]
         transports = [t for t in (transport, directory_transport, calendar_transport)
                       if t is not None]
+        # The host keeps numeric top-level fields. Coverage is for the last pass,
+        # requests (including retries and HTTP 429/503) for the whole invocation.
+        mix = transport.request_mix()
         report = {
+            **{key: last["counts"][key] for key in (
+                "calendars_complete", "mailboxes_no_calendar", "planner_mailboxes_complete",
+                "plans_read", "groups_unread", "plans_from_groups")},
+            **{f"{op}_{metric}": mix.get(f"graph.{op}", {}).get(metric, 0)
+               for op in ("user_planner_tasks", "group_planner_plans")
+               for metric in ("sent", "throttled")},
             "check": "graph.meetings_capture",
             "evidence_label": "injected-transport" if transport.sender_injected
             else "live-read",
@@ -1764,10 +1803,12 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
                               "resolved_offline": resolved},
             "leak_check": {"withheld_actor_rows": sum(hidden.values()),
                            "withheld_actor_resolved": leaked},
+            "autotranscribe": auto,
             "requests_sent": sum(t.requests_sent for t in transports),
             "gets_sent": sum(t.gets_sent for t in transports),
             "operations_read": sorted(set().union(*(t.operations_read for t in transports)))}
-        report["ok"] = bool(resolved == min(len(handles), 500) and leaked == 0
+        report["ok"] = bool(auto["status"] in ("dormant", "complete")
+                            and resolved == min(len(handles), 500) and leaked == 0
                             and not sum(hidden.values())
                             and not any(r.startswith("source_error:")
                                         for r in last["reasons"]))

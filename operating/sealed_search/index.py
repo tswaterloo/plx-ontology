@@ -44,7 +44,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 import numpy as np
 
-from operating.sealed_search.packed import Packed
+from operating.sealed_search.packed import Packed, TfNibbles, VarPacked
 from operating.sealed_search.sealed import RecordReader, Sealer
 
 BM25_K1, BM25_B = 1.2, 0.75
@@ -59,7 +59,10 @@ NEAR_COS = 0.98
 # rows kept per near-identical group: judged on 34 sampled items where one and two differ
 # (docs 4.9): one per group 19 wins / 8 ties / 6 losses against today, two 14 / 9 / 10
 GROUP_CAP = 1
-BM25_MODE = "today"
+# The word list is the documented definition (bm25-exact-1210): every readable row holding a
+# query lexeme ranked with exact statistics. "today" (the database's candidate rules, a cut of
+# a frequent word's rows to 2,000 in disk order) stays for comparisons only.
+BM25_MODE = "exact"
 RARE_CAP = 2000           # retrievers.RARE_CAP
 COMMON_ELEMS = 1000       # Postgres keeps this many most-common lexemes of tsv (statistics target 100)
 BM25_POOL = 200           # retrievers.BM25_POOL
@@ -67,6 +70,35 @@ FUZZY_THRESHOLD = 0.5     # retrievers.FUZZY_THRESHOLD (pg_trgm.word_similarity_
 FUZZY_POOL = 3000         # retrievers.FUZZY_POOL: rows scored, read in table order
 DEFAULT_RERANK = 4000      # measured: every latency cell at or below today (docs 4.1)
 _THREADS = max(1, min(16, os.cpu_count() or 1))
+# What the fuzzy list (chunk headers) and the meaning list (sign bits, vectors) add; a process
+# loaded ``words_only`` serves the word list alone and never opens them (bm25-exact-1210:
+# 5.0 of the full 8.6 GB index on the 11.7M-chunk copy).
+_HEADER_ARRAYS = ("doc_hdr", "trg_hash", "trg_blob", "trg_offs", "hdr_z", "hdr_z_offs")
+
+
+# Readers' scope masks kept between delta segments (one bool and one float per chunk set:
+# about 12 MB each on 11.7M chunks); 256 could hold 3 GB past the process's measured size.
+MASK_CACHE = 32
+
+
+def _drop_cache(directory: Path) -> None:
+    """The sealed files' pages out of the page cache once read (they are ciphertext, and a
+    service's cgroup is charged for them: 2 GB above what the process holds on the box)."""
+    for f in Path(directory).iterdir():
+        try:
+            fd = os.open(f, os.O_RDONLY)
+        except OSError:
+            continue
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass   # a cache hint only: the index is loaded either way
+        finally:
+            os.close(fd)
+
+
+def _words_part(name: str) -> bool:
+    return not (name in _HEADER_ARRAYS or name.startswith("tp_") or name == "codes")
 _BLOCK = 1 << 16          # code rows per block (8 MB of xor buffer per thread)
 
 
@@ -155,20 +187,46 @@ class MemoryVectors:
         return self.rows[idx]
 
 
+class GlobalLexicon:
+    """One lexicon for every segment of a words-only build (``build.global_lexicon``): each
+    distinct lexeme's hash and text once. A lexeme is in the index only if its text is here;
+    the build checked that no two lexemes share a hash, so a segment's hash then names it."""
+
+    def __init__(self, g_hash: np.ndarray, g_blob: np.ndarray, g_offs: np.ndarray):
+        self.g_hash, self.g_blob, self.g_offs = g_hash, g_blob, g_offs
+
+    @property
+    def nbytes(self) -> int:
+        return self.g_hash.nbytes + self.g_blob.nbytes + self.g_offs.nbytes
+
+    def has(self, lexeme: str, h: int) -> bool:
+        k = int(np.searchsorted(self.g_hash, h, side="left"))
+        if k >= len(self.g_hash) or int(self.g_hash[k]) != h:
+            return False
+        a, b = int(self.g_offs[k]), int(self.g_offs[k + 1])
+        return self.g_blob[a:b].tobytes() == lexeme.encode("utf-8")
+
+
 class Segment:
     """One build slice: its chunks are global numbers [doc_start, doc_start + n)."""
 
     def __init__(self, meta: Mapping[str, Any], arrays: Mapping[str, np.ndarray],
-                 vectors: Optional[RecordReader]):
+                 vectors: Optional[RecordReader], lexicon: Optional[GlobalLexicon] = None):
         self.meta = meta
+        self.lexicon = lexicon if "lex_blob" not in arrays else None
         self.doc_start = int(meta["doc_start"])
         self.vec_start = int(meta["vec_start"])
         self.lex_hash = arrays["lex_hash"]
-        self.pd = Packed.from_arrays(arrays, "pd_")
+        if "pv_vbytes" in arrays:   # the compact form (packed.VarPacked, TfNibbles)
+            self.pd = VarPacked.from_arrays(arrays, "pv_")
+            self.post_tf = TfNibbles.from_arrays(arrays)
+        else:
+            self.pd = Packed.from_arrays(arrays, "pd_")
+            self.post_tf = arrays["post_tf"]
         self.lex_start = self.pd.starts           # list k's postings: [lex_start[k], lex_start[k+1])
-        self.lex_blob = arrays["lex_blob"].tobytes()
-        self.lex_offs = arrays["lex_offs"]
-        self.post_tf = arrays["post_tf"]
+        # a segment of a build with one lexicon keeps only its hashes (``GlobalLexicon``)
+        self.lex_blob = arrays["lex_blob"].tobytes() if self.lexicon is None else b""
+        self.lex_offs = arrays["lex_offs"] if self.lexicon is None else np.zeros(1, np.uint32)
         self.vectors = vectors
         self.has_headers = "doc_hdr" in arrays
         if self.has_headers:
@@ -209,6 +267,13 @@ class Segment:
     def postings(self, lexeme: str, h: int) -> Optional[tuple[np.ndarray, np.ndarray]]:
         lo = int(np.searchsorted(self.lex_hash, h, side="left"))
         hi = int(np.searchsorted(self.lex_hash, h, side="right"))
+        if self.lexicon is not None:
+            # the one lexicon confirms the text; its hash then names one lexeme in the segment
+            if hi == lo or not self.lexicon.has(lexeme, h):
+                return None
+            a, b = int(self.lex_start[lo]), int(self.lex_start[lo + 1])
+            return (self.pd.get(lo) + self.doc_start,
+                    self.post_tf[a:b].astype(np.float64) + 1.0)
         for k in range(lo, hi):   # the hash finds it; the stored lexeme confirms it
             if self.lex_blob[self.lex_offs[k]:self.lex_offs[k + 1]].decode("utf-8") == lexeme:
                 a, b = int(self.lex_start[k]), int(self.lex_start[k + 1])
@@ -232,10 +297,14 @@ class SealedIndex:
         self.doc_kind = docs["doc_kind"]
         self.doc_item = docs["doc_item"]
         self.doc_len = docs["doc_len"]
-        self.id_blob = docs["id_blob"].tobytes()
+        # a bytearray (a delta appends to it): a loaded one is kept as is, never copied
+        blob = docs["id_blob"]
+        self.id_blob = blob if isinstance(blob, bytearray) else bytearray(blob.tobytes())
         self.id_offs = docs["id_offs"]
-        self.codes = docs["codes"].view(np.uint64).reshape(-1, docs["codes"].shape[1] // 8)
-        self.vec_doc = docs["vec_doc"]
+        self.words_only = "codes" not in docs
+        self.codes = (np.zeros((0, max(1, self.dim // 64)), dtype=np.uint64) if self.words_only
+                      else docs["codes"].view(np.uint64).reshape(-1, docs["codes"].shape[1] // 8))
+        self.vec_doc = docs["vec_doc"] if not self.words_only else np.zeros(0, dtype=np.int64)
         self.segments = list(segments)
         self.seg_vec_starts = np.array([s.vec_start for s in self.segments], dtype=np.int64)
         self.n_docs = int(self.doc_unit.shape[0])
@@ -255,8 +324,10 @@ class SealedIndex:
 
     # ---------------------------------------------------------------------------- loading
     @classmethod
-    def load(cls, directory: Path, keyring: Any, threads: int = _THREADS) -> "SealedIndex":
-        """Open every sealed array into memory (nothing plaintext is written anywhere)."""
+    def load(cls, directory: Path, keyring: Any, threads: int = _THREADS, *,
+             words_only: bool = False) -> "SealedIndex":
+        """Open every sealed array into memory (nothing plaintext is written anywhere).
+        ``words_only``: the word list's arrays alone (no headers, sign bits or vectors)."""
         started = time.perf_counter()
         directory = Path(directory)
         head = json.loads((directory / "index.json").read_text("utf-8"))
@@ -264,33 +335,68 @@ class SealedIndex:
         manifest = sealer.read_json(directory / "manifest.sealed", "manifest")
         if manifest.get("index_id") != head["index_id"]:
             raise IndexInputError("manifest of another index")
+        if manifest.get("words_only") and not words_only:
+            # no vectors or headers in it: a full process would answer those lists empty
+            raise IndexInputError("a words-only index loads only words_only")
+        lexicon = None
+        if words_only and manifest.get("lexicon"):
+            lx = {k: sealer.read_array(directory, m, 1) for k, m in manifest["lexicon"].items()}
+            lexicon = GlobalLexicon(lx["g_hash"], lx["g_blob"], lx["g_offs"])
+
+        def wanted(name: str) -> bool:
+            if words_only and not _words_part(name):
+                return False
+            return not (lexicon is not None and name in ("lex_blob", "lex_offs"))
+
+        # every per-doc array filled in place (no list of parts then a copy of them), and at
+        # most ``threads`` sealed arrays open at once: the start's peak stays near what is held
+        names = ("doc_unit", "doc_marks", "doc_kind", "doc_item", "doc_len")
+        n_docs = int(manifest["n_docs"])
+        code_parts: list[np.ndarray] = []
         docs: dict[str, np.ndarray] = {}
-        parts: dict[str, list[np.ndarray]] = {}
+        # the chunk ids' bytes in one buffer sized from the manifest, filled segment by segment
+        id_blob = bytearray(sum(int(np.prod(seg["arrays"]["id_blob"]["shape"]))
+                                for seg in manifest["segments"]))
+        id_offs = np.empty(n_docs + 1, dtype=np.int64)
+        vec_parts: list[np.ndarray] = []
         segments = []
-        with ThreadPoolExecutor(max_workers=threads) as pool:
-            jobs = {}
-            for seg in manifest["segments"]:
-                for name, meta in seg["arrays"].items():
-                    jobs[(seg["name"], name)] = pool.submit(sealer.read_array, directory, meta, 1)
-            got = {key: job.result() for key, job in jobs.items()}
         blob_base = 0
-        for seg in manifest["segments"]:
-            arrays = {name: got[(seg["name"], name)] for name in seg["arrays"]}
-            for name in ("doc_unit", "doc_marks", "doc_kind", "doc_item", "doc_len", "codes"):
-                parts.setdefault(name, []).append(arrays[name])
-            parts.setdefault("vec_doc", []).append(arrays["vec_doc"].astype(np.int64)
-                                                   + int(seg["doc_start"]))
-            parts.setdefault("id_blob", []).append(arrays["id_blob"])
-            # each slice's offsets start at 0 and end at its blob length: drop the end, shift
-            parts.setdefault("id_offs", []).append(arrays["id_offs"][:-1].astype(np.int64)
-                                                   + blob_base)
-            blob_base += int(arrays["id_blob"].shape[0])
-            vectors = (RecordReader(sealer, directory, [seg["vectors"]])
-                       if seg.get("vectors") else None)
-            segments.append(Segment(seg, arrays, vectors))
-        parts.setdefault("id_offs", []).append(np.array([blob_base], dtype=np.int64))
-        for name, chunks in parts.items():
-            docs[name] = np.concatenate(chunks) if chunks else np.zeros(0)
+        at = 0
+        with ThreadPoolExecutor(max_workers=threads) as pool:
+            for seg in manifest["segments"]:
+                jobs = {name: pool.submit(sealer.read_array, directory, meta, 1)
+                        for name, meta in seg["arrays"].items() if wanted(name)}
+                arrays = {name: job.result() for name, job in jobs.items()}
+                n = int(arrays["doc_unit"].shape[0])
+                for name in names:
+                    a = arrays[name]
+                    if name not in docs:
+                        docs[name] = np.empty((n_docs,) + a.shape[1:], dtype=a.dtype)
+                    docs[name][at:at + n] = a
+                    arrays.pop(name)
+                if not words_only:   # one row per vector, not per doc
+                    code_parts.append(arrays.pop("codes"))
+                    vec_parts.append(arrays.pop("vec_doc").astype(np.int64)
+                                     + int(seg["doc_start"]))
+                ids = arrays.pop("id_blob")
+                id_blob[blob_base:blob_base + len(ids)] = ids.tobytes()
+                # each slice's offsets start at 0 and end at its blob length: drop the end, shift
+                id_offs[at:at + n] = arrays.pop("id_offs")[:-1].astype(np.int64) + blob_base
+                blob_base += int(ids.shape[0])
+                del ids
+                at += n
+                vectors = (RecordReader(sealer, directory, [seg["vectors"]])
+                           if seg.get("vectors") and not words_only else None)
+                segments.append(Segment(seg, arrays, vectors, lexicon))
+        if at != n_docs:
+            raise IndexInputError("the opened index does not hold the rows its manifest names")
+        _drop_cache(directory)
+        id_offs[n_docs] = blob_base
+        docs["id_offs"] = id_offs
+        docs["id_blob"] = id_blob
+        if not words_only:
+            docs["vec_doc"] = np.concatenate(vec_parts) if vec_parts else np.zeros(0, np.int64)
+            docs["codes"] = np.concatenate(code_parts)
         if not manifest["segments"]:
             raise IndexInputError("an index without segments")
         index = cls(manifest, docs, segments, time.perf_counter() - started)
@@ -302,6 +408,8 @@ class SealedIndex:
         posting = sum(s.pd.nbytes() + s.post_tf.nbytes for s in self.segments)
         lexicon = sum(s.lex_hash.nbytes + len(s.lex_blob) + s.lex_offs.nbytes
                       for s in self.segments)
+        shared = {id(s.lexicon): s.lexicon for s in self.segments if s.lexicon is not None}
+        lexicon += sum(g.nbytes for g in shared.values())
         docs = sum(a.nbytes for a in (self.doc_unit, self.doc_marks, self.doc_kind,
                                       self.doc_item, self.doc_len, self.id_offs)) + len(self.id_blob)
         headers = sum(s.doc_hdr.nbytes + s.trg_hash.nbytes
@@ -332,10 +440,11 @@ class SealedIndex:
         """The docs (any alive state) whose chunk id is one of ``ids``: a hash of every id,
         made on first use (this process's own ``hash``; each hit confirmed by its id)."""
         if self._id_hash is None or len(self._id_hash) != self.n_docs:
-            blob, offs = bytes(self.id_blob), self.id_offs
-            hashes = np.fromiter((hash(blob[offs[d]:offs[d + 1]]) for d in range(self.n_docs)),
+            blob, offs = memoryview(self.id_blob), self.id_offs   # no copy of the ids
+            hashes = np.fromiter((hash(bytes(blob[offs[d]:offs[d + 1]]))
+                                  for d in range(self.n_docs)),
                                  dtype=np.int64, count=self.n_docs)
-            self._id_order = np.argsort(hashes, kind="stable")
+            self._id_order = np.argsort(hashes, kind="stable").astype(np.int32)
             self._id_hash = hashes[self._id_order]
         out = []
         for cid in dict.fromkeys(ids):
@@ -370,12 +479,16 @@ class SealedIndex:
             return {"dropped": dropped, "added": 0}
         meta = {"name": f"d{len(self.segments):04d}", "doc_start": self.n_docs,
                 "vec_start": int(self.codes.shape[0]), "n_docs": n_new, "delta": True}
-        seg = Segment(meta, arrays, MemoryVectors(vectors))
+        if self.words_only:   # the word list's arrays alone, as loaded
+            seg = Segment(meta, {k: v for k, v in arrays.items() if _words_part(k)}, None)
+        else:
+            seg = Segment(meta, arrays, MemoryVectors(vectors))
         for name in ("doc_unit", "doc_marks", "doc_kind", "doc_item", "doc_len"):
             self._grow(name, np.asarray(arrays[name], dtype=getattr(self, name).dtype))
-        self._grow("vec_doc", arrays["vec_doc"].astype(np.int64) + self.n_docs)
-        self._grow("codes", np.ascontiguousarray(arrays["codes"]).view(np.uint64)
-                   .reshape(-1, self.codes.shape[1]))
+        if not self.words_only:
+            self._grow("vec_doc", arrays["vec_doc"].astype(np.int64) + self.n_docs)
+            self._grow("codes", np.ascontiguousarray(arrays["codes"]).view(np.uint64)
+                       .reshape(-1, self.codes.shape[1]))
         if not isinstance(self.id_blob, bytearray):
             self.id_blob = bytearray(self.id_blob)
         base = len(self.id_blob)
@@ -389,7 +502,8 @@ class SealedIndex:
         if self._id_hash is not None:   # the new ids hashed in (no full re-hash)
             hs = np.array([hash(i.encode("utf-8")) for i in new_ids], dtype=np.int64)
             all_h = np.concatenate([self._id_hash, hs])
-            all_d = np.concatenate([self._id_order, np.arange(meta["doc_start"], self.n_docs)])
+            all_d = np.concatenate([self._id_order, np.arange(meta["doc_start"], self.n_docs,
+                                                               dtype=np.int32)])
             order = np.argsort(all_h, kind="stable")
             self._id_hash, self._id_order = all_h[order], all_d[order]
         self._after_extend(cutoff, units, kinds)
@@ -448,7 +562,7 @@ class SealedIndex:
         avgdl = float(self.doc_len[mask].mean()) if n else 1.0
         got = (mask, mask[self.vec_doc], n, max(avgdl, 1.0) if n else 1.0)
         with self._lock:
-            if len(self._masks) > 256:
+            if len(self._masks) > MASK_CACHE:
                 self._masks.clear()
             self._masks[key] = got
         return got
@@ -617,6 +731,8 @@ class SealedIndex:
         without the near-identical grouping (measurement only, docs 4.9). With it, rows a
         group moves past are replaced from deeper in the exact ranking (the shaped window
         doubles, then the re-ranked pool grows), so a long run never shortens the list."""
+        if self.words_only:
+            raise IndexInputError("this process holds the word index only (words_only)")
         if not vectors:
             return []
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
@@ -702,14 +818,30 @@ class SealedIndex:
             buf = self._local.scores = np.zeros(self.n_docs, dtype=np.float64)
         return buf
 
+    def _take_scores(self) -> np.ndarray:
+        """A zeroed score buffer (one per doc): the one kept between requests when free (the
+        search process answers each request on a new thread, so a thread's own buffer was
+        allocated and zeroed again every time: 94 MB), else a new one for this request."""
+        with self._lock:
+            buf = self.__dict__.pop("_spare_scores", None)
+        if buf is None or buf.shape[0] != self.n_docs:
+            buf = np.zeros(self.n_docs, dtype=np.float64)
+        return buf
+
+    def _give_scores(self, buf: np.ndarray) -> None:
+        with self._lock:
+            if "_spare_scores" not in self.__dict__ and buf.shape[0] == self.n_docs:
+                self._spare_scores = buf
+
     def bm25(self, scope: Mapping[str, Any], lexemes: Sequence[str], limit: int,
              mode: Optional[str] = None) -> list[tuple[str, float]]:
-        """``mode`` "today" (the default, BM25_MODE): retrievers.bm25's candidate rules: every
-        readable row of a lexeme in at most RARE_CAP readable rows, and, only when those give
-        fewer than the pool, rows holding every more frequent lexeme (RARE_CAP of them, table
-        order); statistics counted exactly. "exact": every row holding any lexeme ranked.
-        Judged on real questions (docs/sealed-search.md 4.5), the exact candidate set lost to
-        today's rules more often than it won, so today's rules are kept."""
+        """``mode`` "exact" (the default, BM25_MODE): every readable row holding any lexeme
+        ranked with exact statistics. "today": retrievers.bm25's old candidate rules (every
+        readable row of a lexeme in at most RARE_CAP readable rows and, only when those give
+        fewer than the pool, RARE_CAP rows holding every more frequent lexeme in table order),
+        kept for comparisons. Judged on real questions (docs/sealed-search.md 4.5) the exact
+        set won 76 and lost 53 of the fused top 10s; the cut it replaces made the list depend
+        on the query plan (KNOWN-GAPS 12-10)."""
         mode = mode or BM25_MODE
         if mode not in ("today", "exact"):
             raise IndexInputError(f"unknown bm25 mode {mode!r}")
@@ -745,7 +877,7 @@ class SealedIndex:
                 present = [l for l in present if l not in heavy]
         if not present:
             return []
-        scores = self._buffer()
+        scores = self._take_scores()
         touched = []
         try:
             for lexeme in present:
@@ -756,11 +888,18 @@ class SealedIndex:
                 scores[docs] += idf * tf * (BM25_K1 + 1) / (
                     tf + BM25_K1 * (1 - BM25_B + BM25_B * dl / avgdl))
                 touched.append(docs)
-            cand = np.unique(np.concatenate(touched))
+            # every doc a lexeme touched holds a positive sum (idf > 0, tf > 0): a scan of the
+            # buffer finds them sorted, where np.unique of the touched lists sorted millions
+            # (1.9 s of 2.2 s for an 11-lexeme question on the 11.7M-chunk copy)
+            # (a few touched docs: their sorted union is cheaper than a pass over every doc)
+            total = sum(len(t) for t in touched)
+            cand = (np.unique(np.concatenate(touched)) if total * 32 < self.n_docs
+                    else np.flatnonzero(scores))
             vals = scores[cand].copy()
         finally:
             for docs in touched:
                 scores[docs] = 0.0
+            self._give_scores(scores)
         keep = vals > 0
         cand, vals = cand[keep], vals[keep]
         # every candidate is ranked; only the order of the best few needs the chunk ids: take

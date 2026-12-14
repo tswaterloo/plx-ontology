@@ -613,11 +613,11 @@ def _governed_entry_from_candidate(
             "Measure id must be 2 to 51 lowercase letters, digits, or underscores starting with a letter.",
         )
 
-    base_ids = set(ms.base_measures()) | set(ms.reports())
+    base_ids = set(ms.base_measures())
     if mid in base_ids:
         raise CandidateError(
             "measure_id_exists",
-            f"A built-in measure or report named '{mid}' already exists; choose a distinct id.",
+            f"A built-in measure named '{mid}' already exists; choose a distinct id.",
             status=409,
         )
 

@@ -862,9 +862,11 @@ def employee_resolver(employee_policy: Path, portal_access: Path | None,
     # The people exclusion, as the MCP hosts give it: a full-read grant and the job-title
     # path apply only while it is usable (unset or invalid: neither grants anything).
     from integrations.people_exclusion import ReloadingExclusion
+    from operating import portal_departments
     return EmployeePermissionResolver(policy, access, directory=directory,
                                       people_exclusion=ReloadingExclusion.from_env(
-                                          env, state_dir=state_dir))
+                                          env, state_dir=state_dir),
+                                      departments=portal_departments.provider(state_dir))
 
 
 if __name__ == "__main__":

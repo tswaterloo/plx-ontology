@@ -1854,9 +1854,26 @@
             "title": "Can Check",
             "type": "boolean"
           },
+          "check_state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A fact with a stored check: holds, contradicted, unrunnable or not re-run yet (operator_api.notebook_recheck).",
+            "title": "Check State"
+          },
           "id": {
             "title": "Id",
             "type": "string"
+          },
+          "retired": {
+            "description": "The fact is retired: kept as history, no longer current.",
+            "title": "Retired",
+            "type": "boolean"
           },
           "status": {
             "enum": [
@@ -1876,7 +1893,9 @@
             "enum": [
               "read",
               "added",
-              "checked"
+              "checked",
+              "revised",
+              "retired"
             ],
             "title": "Used",
             "type": "string"
@@ -2155,6 +2174,14 @@
             "title": "Drafts",
             "type": "array"
           },
+          "email_drafts": {
+            "description": "Each email the answer drafted, as the session wrote it (its ```email block): what the answer's Draft email opens for review.",
+            "items": {
+              "$ref": "#/components/schemas/AskEmailDraft"
+            },
+            "title": "Email Drafts",
+            "type": "array"
+          },
           "evidence": {
             "description": "Exact original items (emails, Teams messages, SharePoint files, calendar events, ERP records, web pages) read during this Ask turn, with direct links to open each original in its source system.",
             "items": {
@@ -2260,6 +2287,17 @@
             },
             "title": "Prepared",
             "type": "array"
+          },
+          "presentation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TilePresentation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A tile's answer only: how its card shows it, the model's choice bound to its own results (``operator_api.tile_presentation``)."
           },
           "profitability": {
             "anyOf": [
@@ -3391,6 +3429,18 @@
             "title": "Pinned",
             "type": "boolean"
           },
+          "question": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Its latest question, whole, as you asked it.",
+            "title": "Question"
+          },
           "questions": {
             "title": "Questions",
             "type": "integer"
@@ -3565,6 +3615,18 @@
         "additionalProperties": false,
         "description": "A file the Ask made for you: its name, kind, size and download link; for an edited\ncopy or a redline, every change in it (before and after) to review before using it.",
         "properties": {
+          "artifact_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An interactive page (HTML the Ask built): shown in a frame that runs its own scripts with no network, no parent and no cookies.",
+            "title": "Artifact Url"
+          },
           "changes": {
             "description": "An edited copy's or a redline's changes, in order (empty for a new file).",
             "items": {
@@ -3578,15 +3640,7 @@
             "type": "string"
           },
           "kind": {
-            "enum": [
-              "docx",
-              "xlsx",
-              "pdf",
-              "pptx",
-              "csv",
-              "txt",
-              "md"
-            ],
+            "description": "The file's own kind (its extension): any file a program can make (``plx.build_file``).",
             "title": "Kind",
             "type": "string"
           },
@@ -3763,6 +3817,41 @@
           "body"
         ],
         "title": "AskDraft",
+        "type": "object"
+      },
+      "AskEmailDraft": {
+        "additionalProperties": false,
+        "description": "An email an Ask answer drafted (``ask_blocks.take_emails``): the addresses as the\nsession wrote them, its subject and body; nothing is sent from it.",
+        "properties": {
+          "body": {
+            "title": "Body",
+            "type": "string"
+          },
+          "cc": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cc",
+            "type": "array"
+          },
+          "subject": {
+            "title": "Subject",
+            "type": "string"
+          },
+          "to": {
+            "description": "Recipients' addresses; empty when none is on record.",
+            "items": {
+              "type": "string"
+            },
+            "title": "To",
+            "type": "array"
+          }
+        },
+        "required": [
+          "subject",
+          "body"
+        ],
+        "title": "AskEmailDraft",
         "type": "object"
       },
       "AskFailure": {
@@ -5569,7 +5658,7 @@
             "type": "array"
           },
           "engine": {
-            "default": "structured",
+            "default": "model",
             "title": "Engine",
             "type": "string"
           },
@@ -6986,6 +7075,71 @@
         "title": "AutopilotChoiceModeRequest",
         "type": "object"
       },
+      "AutopilotClosed": {
+        "additionalProperties": false,
+        "description": "A matter Assist closed for you because a later message settled it, with why: the\nreading model's reason and the words of the message that show it (audit 12-08).",
+        "properties": {
+          "channel": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel"
+          },
+          "closed_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed At"
+          },
+          "item_id": {
+            "title": "Item Id",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "description": "answered, kept, owner_acted, answered_in_thread or answered_later: who wrote the message that settled it.",
+            "title": "Reason",
+            "type": "string"
+          },
+          "sender": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sender"
+          },
+          "summary": {
+            "default": "",
+            "title": "Summary",
+            "type": "string"
+          },
+          "why": {
+            "default": "",
+            "description": "The model's reason and the quoted words.",
+            "title": "Why",
+            "type": "string"
+          }
+        },
+        "required": [
+          "item_id"
+        ],
+        "title": "AutopilotClosed",
+        "type": "object"
+      },
       "AutopilotColleagues": {
         "additionalProperties": false,
         "description": "Whom an alert can be passed to: an opaque key and a name each, never an id.",
@@ -7550,6 +7704,14 @@
         "additionalProperties": false,
         "description": "Your open work, newest first: each item kept true against its source.",
         "properties": {
+          "closed": {
+            "description": "What Assist closed for you in the list's window (all with ``all_ages``), newest first, each with why.",
+            "items": {
+              "$ref": "#/components/schemas/AutopilotClosed"
+            },
+            "title": "Closed",
+            "type": "array"
+          },
           "items": {
             "items": {
               "$ref": "#/components/schemas/AutopilotPrepared"
@@ -10189,6 +10351,19 @@
         "title": "Body_tile_add_api_tiles_post",
         "type": "object"
       },
+      "Body_tile_edit_api_tiles__tile_id__patch": {
+        "properties": {
+          "question": {
+            "title": "Question",
+            "type": "string"
+          }
+        },
+        "required": [
+          "question"
+        ],
+        "title": "Body_tile_edit_api_tiles__tile_id__patch",
+        "type": "object"
+      },
       "Body_tile_share_api_tiles__tile_id__share_post": {
         "properties": {
           "to": {
@@ -10200,6 +10375,19 @@
           "to"
         ],
         "title": "Body_tile_share_api_tiles__tile_id__share_post",
+        "type": "object"
+      },
+      "Body_tiles_freshness_api_tiles_freshness_put": {
+        "properties": {
+          "freshness": {
+            "title": "Freshness",
+            "type": "string"
+          }
+        },
+        "required": [
+          "freshness"
+        ],
+        "title": "Body_tiles_freshness_api_tiles_freshness_put",
         "type": "object"
       },
       "Body_tiles_seen_api_tiles_seen_post": {
@@ -11266,7 +11454,8 @@
               "rd_project",
               "unapplied_remittance",
               "short_payment",
-              "statement_difference"
+              "statement_difference",
+              "model_alert"
             ],
             "title": "Event Type",
             "type": "string"
@@ -11457,7 +11646,8 @@
               "rd_project",
               "unapplied_remittance",
               "short_payment",
-              "statement_difference"
+              "statement_difference",
+              "model_alert"
             ],
             "title": "Event Type",
             "type": "string"
@@ -11712,7 +11902,8 @@
               "rd_project",
               "unapplied_remittance",
               "short_payment",
-              "statement_difference"
+              "statement_difference",
+              "model_alert"
             ],
             "title": "Event Type",
             "type": "string"
@@ -11984,7 +12175,8 @@
               "rd_project",
               "unapplied_remittance",
               "short_payment",
-              "statement_difference"
+              "statement_difference",
+              "model_alert"
             ],
             "title": "Event Type",
             "type": "string"
@@ -12736,6 +12928,18 @@
             "title": "Columns",
             "type": "array"
           },
+          "described": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How these rows get their figures, in the session's own plain words (``plx.sql``'s ``about``): what people read in place of the statement.",
+            "title": "Described"
+          },
           "measure": {
             "anyOf": [
               {
@@ -13054,6 +13258,81 @@
           "why"
         ],
         "title": "ConflictValue",
+        "type": "object"
+      },
+      "ConversationMessage": {
+        "additionalProperties": false,
+        "description": "One message of a conversation as the reader may read it (``/api/source/conversation``):\nits header and the text the records hold of it (``preview``: an email's opening lines; a\nTeams message's text); an email's full body opens from ``/api/source`` by its handle.",
+        "properties": {
+          "at": {
+            "default": "",
+            "title": "At",
+            "type": "string"
+          },
+          "attachments": {
+            "default": 0,
+            "title": "Attachments",
+            "type": "integer"
+          },
+          "cc": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cc",
+            "type": "array"
+          },
+          "cited": {
+            "default": false,
+            "title": "Cited",
+            "type": "boolean"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Kind"
+          },
+          "mailbox": {
+            "default": "",
+            "title": "Mailbox",
+            "type": "string"
+          },
+          "preview": {
+            "default": "",
+            "title": "Preview",
+            "type": "string"
+          },
+          "sender": {
+            "default": "",
+            "title": "Sender",
+            "type": "string"
+          },
+          "subject": {
+            "default": "",
+            "title": "Subject",
+            "type": "string"
+          },
+          "to": {
+            "items": {
+              "type": "string"
+            },
+            "title": "To",
+            "type": "array"
+          }
+        },
+        "required": [
+          "handle"
+        ],
+        "title": "ConversationMessage",
         "type": "object"
       },
       "CopyCheck": {
@@ -14570,7 +14849,7 @@
         "description": "The order's due date as the one PO reader decides it, with where it comes from.",
         "properties": {
           "basis": {
-            "description": "requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one); lead_time: the order date plus the order's lead time; supplier_lead_time: expected from the supplier's lead time (the order date plus the lead time the supplier's item record states), the lowest trust. A default date is never a due date.",
+            "description": "requested: a requested-by date a record states; vendor_eta: the supplier's confirmed date (no record states one). lead_time and supplier_lead_time appear only on trails stored before 12-08, a date worked out from a lead time (the old method, no longer made; ``note`` says so). A default date is never a due date.",
             "enum": [
               "requested",
               "vendor_eta",
@@ -14584,6 +14863,18 @@
             "description": "The due date (ISO).",
             "title": "Date",
             "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when the date was not stated by any system: \"worked out from lead time (old method)\".",
+            "title": "Note"
           },
           "source": {
             "$ref": "#/components/schemas/Source",
@@ -14602,6 +14893,13 @@
         "additionalProperties": false,
         "description": "A prepared brief/answer email card ready for /api/actions/preview and confirm.",
         "properties": {
+          "also_to": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Also To",
+            "type": "array"
+          },
           "attachment_name": {
             "anyOf": [
               {
@@ -14620,6 +14918,13 @@
           "card_id": {
             "title": "Card Id",
             "type": "string"
+          },
+          "cc": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Cc",
+            "type": "array"
           },
           "kind": {
             "const": "send_email",
@@ -14666,10 +14971,40 @@
         "additionalProperties": false,
         "description": "Draft an email carrying a brief or answer and its chart(s), for confirm-before-send.",
         "properties": {
+          "also_to": {
+            "description": "Further recipients after ``to`` (an answer's drafted email).",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 19,
+            "title": "Also To",
+            "type": "array"
+          },
           "attach_file": {
             "default": false,
             "title": "Attach File",
             "type": "boolean"
+          },
+          "body": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The email's own body as drafted (an answer's ```email block): sent as written in place of the summary; with no ``to`` the card proposes no recipient.",
+            "title": "Body"
+          },
+          "cc": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 20,
+            "title": "Cc",
+            "type": "array"
           },
           "charts": {
             "items": {
@@ -15240,6 +15575,18 @@
             },
             "title": "Backs",
             "type": "array"
+          },
+          "can_open": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "False when this reader can see the evidence but cannot open it separately.",
+            "title": "Can Open"
           },
           "copy_label": {
             "anyOf": [
@@ -16132,6 +16479,17 @@
             ],
             "title": "Answer"
           },
+          "answer_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Answer Id"
+          },
           "app_version": {
             "anyOf": [
               {
@@ -16153,6 +16511,18 @@
             },
             "title": "Claims",
             "type": "array"
+          },
+          "conversation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Ask conversation the entry is about: open it at ``/ask?c=<id>``, read with the viewer's own access.",
+            "title": "Conversation Id"
           },
           "expected": {
             "anyOf": [
@@ -16821,6 +17191,58 @@
           "items"
         ],
         "title": "FileList",
+        "type": "object"
+      },
+      "FilePages": {
+        "additionalProperties": false,
+        "description": "A file as its pages (``/api/files/pages``): how many, the first page's size in\npoints; each page is drawn by ``/api/files/pages/{page}`` at the zoom asked.",
+        "properties": {
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "height_pt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Height Pt"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "pages": {
+            "title": "Pages",
+            "type": "integer"
+          },
+          "width_pt": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Width Pt"
+          }
+        },
+        "required": [
+          "handle",
+          "name",
+          "kind",
+          "pages"
+        ],
+        "title": "FilePages",
         "type": "object"
       },
       "FillCitation": {
@@ -17566,6 +17988,187 @@
         "title": "GraphRequest",
         "type": "object"
       },
+      "GridRows": {
+        "additionalProperties": false,
+        "description": "More rows of one sheet (``/api/files/grid/rows``): their cells as in ``GridSheet``\nand the first row after them holding cells (None: none).",
+        "properties": {
+          "cells": {
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "title": "Cells",
+            "type": "array"
+          },
+          "more_from": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "More From"
+          }
+        },
+        "required": [
+          "cells"
+        ],
+        "title": "GridRows",
+        "type": "object"
+      },
+      "GridSheet": {
+        "additionalProperties": false,
+        "description": "One sheet laid out as on screen (``operating.xlsx_grid``): ``cells`` as ``[row, col,\ntext, style, kind]`` (0-based; ``style`` an index into the workbook's ``styles``; kind\n``n`` number, ``s`` text, ``b`` boolean, ``e`` error, ``d`` date), every cell of it;\n``cols``/``rows`` the widths and heights the sheet sets (px), ``merges`` as ``[r1, c1, r2,\nc2]``, ``freeze`` the frozen rows and columns, its charts and pictures where anchored,\nand ``notes``: what this view does not draw.",
+        "properties": {
+          "cells": {
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "title": "Cells",
+            "type": "array"
+          },
+          "charts": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Charts",
+            "type": "array"
+          },
+          "cols": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Cols",
+            "type": "array"
+          },
+          "default_col_px": {
+            "title": "Default Col Px",
+            "type": "integer"
+          },
+          "default_row_px": {
+            "title": "Default Row Px",
+            "type": "integer"
+          },
+          "filled_rows": {
+            "default": 0,
+            "description": "Rows of the sheet that hold cells.",
+            "title": "Filled Rows",
+            "type": "integer"
+          },
+          "freeze": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Freeze",
+            "type": "object"
+          },
+          "gridlines": {
+            "default": true,
+            "title": "Gridlines",
+            "type": "boolean"
+          },
+          "hidden": {
+            "default": false,
+            "title": "Hidden",
+            "type": "boolean"
+          },
+          "max_col": {
+            "title": "Max Col",
+            "type": "integer"
+          },
+          "max_row": {
+            "title": "Max Row",
+            "type": "integer"
+          },
+          "merges": {
+            "items": {
+              "items": {
+                "type": "integer"
+              },
+              "type": "array"
+            },
+            "title": "Merges",
+            "type": "array"
+          },
+          "more_from": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The first row whose cells are not in ``cells`` (``/api/files/grid/rows`` gives them); None: every row is here.",
+            "title": "More From"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "pictures": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Pictures",
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "rtl": {
+            "default": false,
+            "title": "Rtl",
+            "type": "boolean"
+          },
+          "tab_color": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tab Color"
+          }
+        },
+        "required": [
+          "name",
+          "cells",
+          "cols",
+          "rows",
+          "merges",
+          "freeze",
+          "charts",
+          "pictures",
+          "notes",
+          "default_col_px",
+          "default_row_px",
+          "max_row",
+          "max_col"
+        ],
+        "title": "GridSheet",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -17863,10 +18466,10 @@
       },
       "HomeFit": {
         "additionalProperties": false,
-        "description": "How Home starts for you, learned from what you work on (``operator_api.home_fit``):\nyour own Customize choices always win over it.",
+        "description": "Home's metric cards: your own tiles whose answer the model gave as one headline figure\n(``operator_api.tile_insights``), nothing preloaded; your own Customize choices always win\nover it.",
         "properties": {
           "basis": {
-            "description": "company: the company view (owner, full reader, company-wide leader); work: cards picked from the records you acted on; none: no measured work, the standard start; unread: your work could not be read now, the standard start.",
+            "description": "company: the company desk (the owner and full readers): its metric cards are your own tiles (``measures``) and its panels the model's answers; work: your own desk, its cards your own tiles (none when you have none). none and unread are no longer served (kept for older pages).",
             "enum": [
               "company",
               "work",
@@ -17885,11 +18488,11 @@
                 "type": "null"
               }
             ],
-            "description": "When that work was last counted (ISO).",
+            "description": "Not served.",
             "title": "Counted At"
           },
           "measures": {
-            "description": "Measure tile ids for the cards, in card order (basis work).",
+            "description": "Your own tiles' ids for the cards, in the order you added them.",
             "items": {
               "type": "string"
             },
@@ -17897,12 +18500,12 @@
             "type": "array"
           },
           "window_days": {
-            "description": "The window the work is read over, in days.",
+            "description": "Not served (always 0): kept for older pages.",
             "title": "Window Days",
             "type": "integer"
           },
           "work": {
-            "description": "The kinds of record you acted on that a measure is over, weightiest first.",
+            "description": "Not served (always empty): the cards are your own tiles.",
             "items": {
               "$ref": "#/components/schemas/HomeWork"
             },
@@ -18427,6 +19030,37 @@
               }
             ],
             "title": "Verified At"
+          },
+          "when": {
+            "anyOf": [
+              {
+                "enum": [
+                  "now",
+                  "today",
+                  "soon",
+                  "later",
+                  "unstated"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How soon it needs the person, in the model's word (operating.needs_judgement.WHEN); Home groups by it.",
+            "title": "When"
+          },
+          "when_label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The when, as Home's group heading.",
+            "title": "When Label"
           }
         },
         "required": [
@@ -19535,7 +20169,7 @@
                 "type": "null"
               }
             ],
-            "description": "How your Home starts, from what you work on."
+            "description": "Home's metric cards: your own tiles."
           },
           "items": {
             "items": {
@@ -19557,11 +20191,19 @@
             "title": "Layout Problem"
           },
           "measures": {
-            "description": "The agreed measures Ask and the charts use, with their definitions.",
+            "description": "Not served (always empty): no catalogue of measures is listed (owner 12-09).",
             "items": {
               "$ref": "#/components/schemas/MeasureInfo"
             },
             "title": "Measures",
+            "type": "array"
+          },
+          "panels": {
+            "description": "Every panel the 12-08 screens show, each with whether you asked it: a Home module naming an id that is neither here nor in ``items`` is no longer served (it is left off, never read).",
+            "items": {
+              "$ref": "#/components/schemas/PanelAnswer"
+            },
+            "title": "Panels",
             "type": "array"
           },
           "saving": {
@@ -19972,6 +20614,7 @@
       },
       "InsightSave": {
         "additionalProperties": false,
+        "description": "Pin a statement, or a query result an answer cited. ``result`` (``sql://<id>``) pins\nby the stored result handle: the statement stays on the server (people never see one),\nthe tile reads it again as whoever opens it, and ``described`` is the plain description\nthe answer gave it. Exactly one of ``sql`` and ``result``.",
         "properties": {
           "chart": {
             "anyOf": [
@@ -19982,6 +20625,19 @@
                 "type": "null"
               }
             ]
+          },
+          "described": {
+            "anyOf": [
+              {
+                "maxLength": 600,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model's plain description of what the result is (``CitedTable.described``).",
+            "title": "Described"
           },
           "notify": {
             "default": "never",
@@ -20001,6 +20657,19 @@
             "title": "Question",
             "type": "string"
           },
+          "result": {
+            "anyOf": [
+              {
+                "pattern": "^sql://[0-9a-f]{20}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A result your answer cited (``CitedTable.result``).",
+            "title": "Result"
+          },
           "schedule": {
             "default": "",
             "enum": [
@@ -20013,10 +20682,17 @@
             "type": "string"
           },
           "sql": {
-            "maxLength": 8000,
-            "minLength": 1,
-            "title": "Sql",
-            "type": "string"
+            "anyOf": [
+              {
+                "maxLength": 8000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sql"
           },
           "title": {
             "maxLength": 160,
@@ -20038,8 +20714,7 @@
           }
         },
         "required": [
-          "title",
-          "sql"
+          "title"
         ],
         "title": "InsightSave",
         "type": "object"
@@ -22058,12 +22733,12 @@
             "type": "integer"
           },
           "id": {
-            "description": "The date basis the orders are late against (date_basis), 'stale' for the no-sign-of-life group, or the id of a stated exclusion.",
+            "description": "The date basis the orders are past (date_basis), 'stale' for the quiet sub-count, or the id of a stated exclusion.",
             "title": "Id",
             "type": "string"
           },
           "kind": {
-            "description": "listed: in the list's total and paged by it; no_sign_of_life: the stale=true list; left_out: counted and said, not listed by default.",
+            "description": "listed: in the list's total and paged by it; no_sign_of_life: the quiet ones (nothing recorded since the date), a sub-count of the listed and the stale=true filter; left_out: counted and said, not listed by default.",
             "enum": [
               "listed",
               "no_sign_of_life",
@@ -22167,6 +22842,17 @@
         "additionalProperties": false,
         "description": "Every late purchase order this reader may see, a page at a time, longest late first\n(Home and the late-list answer show the first ones; \"show all\" pages the rest).",
         "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PanelAnswer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model's answer this list is (the late purchase orders panel): its rows are the orders the model judged really late and worth chasing, each with its reason; nothing is listed until you ask it."
+          },
           "as_of": {
             "anyOf": [
               {
@@ -22179,7 +22865,7 @@
             "title": "As Of"
           },
           "buckets": {
-            "description": "Every group the late orders fall into, read with the total in one transaction: the listed groups add up to total, the no-sign-of-life group is stale_total, and what the measure leaves out by default is counted.",
+            "description": "Every group the orders past their date fall into, read with the total in one transaction: the listed groups add up to total, the quiet sub-count is stale_total (inside total), and what the measure leaves out by default is counted.",
             "items": {
               "$ref": "#/components/schemas/LateBucket"
             },
@@ -22247,7 +22933,7 @@
                 "type": "null"
               }
             ],
-            "description": "How many more late orders are in the 'probably closed or missed in the data' group (asked with stale=true); never hidden.",
+            "description": "Of total, how many have nothing recorded since their date (no receipt, record change or message; listed alone with stale=true): a fact, never a verdict and never taken out of total.",
             "title": "Stale Total"
           },
           "total": {
@@ -22316,7 +23002,7 @@
                 "type": "null"
               }
             ],
-            "description": "What due_date is: a stated date (requested, line expected, supplier promised) or an estimate (lead_time, supplier_lead_time: order date plus a lead time). An estimate is lower trust and is said so.",
+            "description": "Where due_date comes from: a date a system stated (requested, line expected, supplier promised); never one worked out from a lead time.",
             "title": "Date Basis"
           },
           "days_late": {
@@ -22376,7 +23062,7 @@
             "type": "array"
           },
           "stale": {
-            "description": "True for an order in the 'probably closed or missed in the data' group: very late and nothing shows it alive since its needed-by date.",
+            "description": "True for an order read through the quiet filter: nothing recorded since its date (no receipt, record change or message). A fact, never a verdict.",
             "title": "Stale",
             "type": "boolean"
           },
@@ -25204,7 +25890,7 @@
                 "type": "null"
               }
             ],
-            "description": "Late orders in the 'probably closed or missed in the data' group; not in late_total or late_pos (the late list shows them).",
+            "description": "Of late_total, the orders with nothing recorded since their date (no receipt, record change or message): a fact, inside late_total.",
             "title": "Stale Total"
           },
           "status": {
@@ -25380,6 +26066,21 @@
         "additionalProperties": false,
         "description": "A free note on a page, a record, a list, the app itself or anything else.",
         "properties": {
+          "answer_id": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "minLength": 1,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The Ask answer on screen when the note was written. Kept only when it is the writer's own answer; its question and conversation are read from what the server kept of it, never from the request.",
+            "title": "Answer Id"
+          },
           "app_version": {
             "anyOf": [
               {
@@ -25547,6 +26248,18 @@
             "title": "At",
             "type": "string"
           },
+          "audit": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Audit"
+          },
           "by": {
             "title": "By",
             "type": "string"
@@ -25593,6 +26306,18 @@
             "title": "Evidence",
             "type": "array"
           },
+          "evidence_check": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence Check"
+          },
           "faded": {
             "default": false,
             "title": "Faded",
@@ -25606,6 +26331,18 @@
             "default": false,
             "title": "Outranked",
             "type": "boolean"
+          },
+          "retired": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Retired"
           },
           "source": {
             "enum": [
@@ -26401,6 +27138,98 @@
           "open_url"
         ],
         "title": "OrderRow",
+        "type": "object"
+      },
+      "PanelAnswer": {
+        "additionalProperties": false,
+        "description": "A panel of a 12-08 screen answered by the Ask model as you (``operator_api.panel_answers``):\nwhat it asks, whether it was asked, and when. It is asked only when you ask\n(``POST /api/panels/{panel}/ask``: adding the panel, Ask, Ask again); otherwise the\nanswer pinned for you is shown with its time.",
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The data the pinned answer read was as of (ISO).",
+            "title": "As Of"
+          },
+          "asked_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the pinned answer was worked out (ISO).",
+            "title": "Asked At"
+          },
+          "left_out": {
+            "description": "Rows of the answer this screen could not match to a record, in the answer's own words (Team: a name no person on the page carries, or more than one does; late purchase orders: a number no order you may open matches).",
+            "items": {
+              "type": "string"
+            },
+            "title": "Left Out",
+            "type": "array"
+          },
+          "matched_many": {
+            "description": "Late purchase orders whose number matched more than one order: not linked to any of them.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Matched Many",
+            "type": "array"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What to say on the panel, in plain words.",
+            "title": "Note"
+          },
+          "panel": {
+            "description": "The panel's id (the path of its Ask).",
+            "title": "Panel",
+            "type": "string"
+          },
+          "question": {
+            "description": "What the model is asked, in plain words.",
+            "title": "Question",
+            "type": "string"
+          },
+          "status": {
+            "description": "not_asked: you have not asked it; asking: being worked out; ready: the pinned answer is shown; failed: the run gave none (note says why); unlisted: answered, but not as a list this panel can show (note says so; the whole answer opens on Insights).",
+            "enum": [
+              "not_asked",
+              "asking",
+              "ready",
+              "failed",
+              "unlisted"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "panel",
+          "title",
+          "question",
+          "status"
+        ],
+        "title": "PanelAnswer",
         "type": "object"
       },
       "Person": {
@@ -35200,6 +36029,97 @@
         "title": "Source",
         "type": "object"
       },
+      "SourceConversation": {
+        "additionalProperties": false,
+        "description": "The conversation a cited email or Teams message sits in (``source_viewer``): an\nemail's every message in order, one per message; a Teams chat around the message,\n``earlier``/``later`` the cursors of the next pages (None: none left that side).\n``complete`` False with ``note``: the rest could not be listed (said, never empty).",
+        "properties": {
+          "chat_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Chat Type"
+          },
+          "complete": {
+            "default": true,
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "earlier": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Earlier"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "kind": {
+            "enum": [
+              "email",
+              "teams"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "later": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Later"
+          },
+          "messages": {
+            "items": {
+              "$ref": "#/components/schemas/ConversationMessage"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "required": [
+          "handle",
+          "kind"
+        ],
+        "title": "SourceConversation",
+        "type": "object"
+      },
       "SourceQuery": {
         "additionalProperties": false,
         "description": "How a figure an answer cites (a ``sql://`` result) was worked out, for a business\nreader: what was read and kept, in words; the result; and the records behind it, each\nopening in its own system. ``statement`` is the SQL itself (the app shows it to\nAdvanced readers only, as Insights does).",
@@ -35892,152 +36812,6 @@
           "kinds"
         ],
         "title": "SourcesLeftOut",
-        "type": "object"
-      },
-      "SpreadsheetDocumentBlock": {
-        "additionalProperties": false,
-        "description": "One block of a document sheet: a title, heading or text line, or a row of fields.",
-        "properties": {
-          "cells": {
-            "anyOf": [
-              {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Cells"
-          },
-          "text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Text"
-          },
-          "type": {
-            "enum": [
-              "title",
-              "heading",
-              "text",
-              "fields"
-            ],
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type"
-        ],
-        "title": "SpreadsheetDocumentBlock",
-        "type": "object"
-      },
-      "SpreadsheetPreview": {
-        "additionalProperties": false,
-        "description": "Parsed multi-tab preview of an Excel or CSV file made for you.",
-        "properties": {
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "sheets": {
-            "items": {
-              "$ref": "#/components/schemas/SpreadsheetPreviewSheet"
-            },
-            "title": "Sheets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "title": "SpreadsheetPreview",
-        "type": "object"
-      },
-      "SpreadsheetPreviewSheet": {
-        "additionalProperties": false,
-        "description": "One parsed worksheet of a spreadsheet made for you.",
-        "properties": {
-          "blocks": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/SpreadsheetDocumentBlock"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Blocks"
-          },
-          "headers": {
-            "items": {
-              "type": "string"
-            },
-            "title": "Headers",
-            "type": "array"
-          },
-          "kind": {
-            "anyOf": [
-              {
-                "const": "document",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Kind"
-          },
-          "name": {
-            "title": "Name",
-            "type": "string"
-          },
-          "rows": {
-            "items": {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            "title": "Rows",
-            "type": "array"
-          },
-          "subtitle": {
-            "default": "",
-            "title": "Subtitle",
-            "type": "string"
-          },
-          "title": {
-            "default": "",
-            "title": "Title",
-            "type": "string"
-          },
-          "total_rows": {
-            "default": 0,
-            "title": "Total Rows",
-            "type": "integer"
-          },
-          "truncated": {
-            "default": false,
-            "title": "Truncated",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "name"
-        ],
-        "title": "SpreadsheetPreviewSheet",
         "type": "object"
       },
       "StatementEdit": {
@@ -37050,7 +37824,7 @@
                 "type": "null"
               }
             ],
-            "description": "Their standing in their role by contribution and need (leadership's Team page, 28 days)."
+            "description": "Their standing in their role as the model judged it when the Team reader asked (``TeamView.panels``); null until it was asked or when the model did not place them."
           },
           "standing_7": {
             "anyOf": [
@@ -37061,7 +37835,7 @@
                 "type": "null"
               }
             ],
-            "description": "Their standing in their role by contribution and need over the last 7 days."
+            "description": "Not served (always null): the model's standing is one answer, over the window it states (``standing``)."
           },
           "tasks": {
             "default": 0,
@@ -37155,20 +37929,104 @@
       },
       "TeamStanding": {
         "additionalProperties": false,
-        "description": "A person's own figures (``operator_api.team_rank``) over the window, never a score, a\nrank or a role group; ``why`` says them in words.",
+        "description": "Where a person stands among the people of their role, as the Ask model judged it when\nthe Team reader asked (``operator_api.panel_answers``: the Most output and Needs support\npanels): the model's place for them within the role it named, and why, in its words.\nNull fields: the model did not place them in that list.",
         "properties": {
           "closed": {
-            "title": "Closed",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Closed"
+          },
+          "compared_with": {
+            "title": "Compared With",
+            "type": "string"
           },
           "handled": {
-            "description": "Records created or changed in BC, Portal, Sage, FileMaker, SharePoint, Planner and Mission Control.",
-            "title": "Handled",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Handled"
+          },
+          "need_of": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many the model placed in this role, Needs support.",
+            "title": "Need Of"
+          },
+          "need_rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "1 = most in need of support in the role, the model's order.",
+            "title": "Need Rank"
+          },
+          "need_why": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model's words for the Needs support place.",
+            "title": "Need Why"
+          },
+          "of": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "How many the model placed in this role, Most output.",
+            "title": "Of"
+          },
+          "output_rank": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "1 = most output in the role, the model's order.",
+            "title": "Output Rank"
           },
           "replies": {
-            "title": "Replies",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Replies"
           },
           "reply_minutes": {
             "anyOf": [
@@ -37181,21 +38039,31 @@
             ],
             "title": "Reply Minutes"
           },
+          "role": {
+            "title": "Role",
+            "type": "string"
+          },
           "waiting": {
-            "title": "Waiting",
-            "type": "integer"
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting"
           },
           "why": {
+            "default": "",
+            "description": "The model's words for the Most output place.",
             "title": "Why",
             "type": "string"
           }
         },
         "required": [
-          "closed",
-          "replies",
-          "handled",
-          "waiting",
-          "why"
+          "role",
+          "compared_with"
         ],
         "title": "TeamStanding",
         "type": "object"
@@ -37301,6 +38169,14 @@
           "note": {
             "title": "Note",
             "type": "string"
+          },
+          "panels": {
+            "description": "The Most output and Needs support panels: the model's standings when you asked them (each person's ``standing``), with their state.",
+            "items": {
+              "$ref": "#/components/schemas/PanelAnswer"
+            },
+            "title": "Panels",
+            "type": "array"
           },
           "people": {
             "items": {
@@ -38123,6 +38999,343 @@
         "title": "TemplateSuggestions",
         "type": "object"
       },
+      "TileFigureValue": {
+        "additionalProperties": false,
+        "description": "A tile's figure as the host computed it from one result cell: the number (exact, as\ntext), its currency when the result says, whether it is money, its unit (``pct``).",
+        "properties": {
+          "currency": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Currency"
+          },
+          "money": {
+            "default": false,
+            "title": "Money",
+            "type": "boolean"
+          },
+          "number": {
+            "title": "Number",
+            "type": "string"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unit"
+          }
+        },
+        "required": [
+          "number"
+        ],
+        "title": "TileFigureValue",
+        "type": "object"
+      },
+      "TilePresentation": {
+        "additionalProperties": false,
+        "description": "How a tile's card shows its answer (``operator_api.tile_presentation``): the model\nchose ``show``; every figure and row is printed from the results the answer read. A\nchoice that could not be bound is ``refused`` (why, in words): the card shows the\nanswer's words.",
+        "properties": {
+          "area": {
+            "anyOf": [
+              {
+                "enum": [
+                  "finance",
+                  "sales",
+                  "purchasing",
+                  "quality",
+                  "production",
+                  "team",
+                  "insights"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Area"
+          },
+          "chart": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AskChart"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "compare": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Compare"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Detail"
+          },
+          "direction": {
+            "anyOf": [
+              {
+                "enum": [
+                  "up",
+                  "down",
+                  "flat"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Direction"
+          },
+          "figure": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Figure"
+          },
+          "figure_value": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TileFigureValue"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "left_off": {
+            "description": "Optional parts left off: a figure in them no result it read holds.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Left Off",
+            "type": "array"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "period": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Period"
+          },
+          "refused": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Refused"
+          },
+          "show": {
+            "anyOf": [
+              {
+                "enum": [
+                  "figure",
+                  "series",
+                  "list",
+                  "table",
+                  "status"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Show"
+          },
+          "status": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Status"
+          },
+          "table": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TileTable"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "title": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title"
+          },
+          "tone": {
+            "anyOf": [
+              {
+                "enum": [
+                  "good",
+                  "warn",
+                  "bad",
+                  "neutral"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tone"
+          }
+        },
+        "title": "TilePresentation",
+        "type": "object"
+      },
+      "TileTable": {
+        "additionalProperties": false,
+        "description": "Rows a tile's card shows: a table the host printed from one result (``ask_show``).",
+        "properties": {
+          "caption": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Caption"
+          },
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "complete": {
+            "default": true,
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "result": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Result"
+          },
+          "rows": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "total": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Total"
+          }
+        },
+        "title": "TileTable",
+        "type": "object"
+      },
       "TimeSaved": {
         "additionalProperties": false,
         "description": "Per person and week, the minutes the Workbench saved them, from their work log: an\nestimate whose ``method`` says how it is counted. A reader sees their own; the owner\nmay see everyone's (``all_readers``). ``available`` False (nothing shown) while the\npeople exclusion is not loaded.",
@@ -38864,6 +40077,17 @@
             "title": "Lines",
             "type": "array"
           },
+          "plaintext": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TrustPlaintext"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The plaintext meter; absent on servers without it."
+          },
           "switches": {
             "items": {
               "$ref": "#/components/schemas/TrustSwitch"
@@ -38876,6 +40100,114 @@
           "checked_at"
         ],
         "title": "TrustPage",
+        "type": "object"
+      },
+      "TrustPlaintext": {
+        "additionalProperties": false,
+        "description": "The plaintext meter (operating/crypto/plaintext_meter.py): sensitive values stored in\nplaintext and plaintext copies on the box and the Sparks. Progress toward 0, not an alarm,\nuntil encryption is switched on. Counts only.",
+        "properties": {
+          "as_of": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "As Of"
+          },
+          "by_class": {
+            "items": {
+              "$ref": "#/components/schemas/TrustPlaintextClass"
+            },
+            "title": "By Class",
+            "type": "array"
+          },
+          "copies": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plaintext stores and copies found on disk (box and Sparks).",
+            "title": "Copies"
+          },
+          "copies_by_host": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Copies By Host",
+            "type": "object"
+          },
+          "status": {
+            "description": "ok: every classified place counted; partial: some not (why says which); not_run: the meter has not run; failed: its last run failed (why).",
+            "enum": [
+              "ok",
+              "partial",
+              "unknown",
+              "not_run",
+              "failed"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "target": {
+            "default": 0,
+            "title": "Target",
+            "type": "integer"
+          },
+          "values": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plaintext sensitive values in Postgres (large tables estimated from samples); null when not measured.",
+            "title": "Values"
+          },
+          "why": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Why"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "TrustPlaintext",
+        "type": "object"
+      },
+      "TrustPlaintextClass": {
+        "additionalProperties": false,
+        "properties": {
+          "data_class": {
+            "description": "The key class (operating/crypto/classes.py): comms, identity or search.",
+            "title": "Data Class",
+            "type": "string"
+          },
+          "values": {
+            "title": "Values",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "data_class",
+          "values"
+        ],
+        "title": "TrustPlaintextClass",
         "type": "object"
       },
       "TrustSwitch": {
@@ -40987,6 +42319,54 @@
           "at"
         ],
         "title": "WorkLogTurn",
+        "type": "object"
+      },
+      "WorkbookGrid": {
+        "additionalProperties": false,
+        "description": "A workbook laid out as Excel shows it (``/api/files/grid``): every sheet, the sheet\nit opens on (``active``), its default font and the cell styles (``b``, ``i``, ``u``,\n``s`` strike, ``sz`` points, ``c`` colour, ``f`` font, ``bg`` fill, ``ha``/``va``\nalignment, ``wrap``, ``ind`` indent, ``rot`` rotation, ``bt``/``bb``/``bl``/``br``\nborders as CSS).",
+        "properties": {
+          "active": {
+            "title": "Active",
+            "type": "integer"
+          },
+          "font": {
+            "additionalProperties": true,
+            "title": "Font",
+            "type": "object"
+          },
+          "handle": {
+            "title": "Handle",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "sheets": {
+            "items": {
+              "$ref": "#/components/schemas/GridSheet"
+            },
+            "title": "Sheets",
+            "type": "array"
+          },
+          "styles": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Styles",
+            "type": "array"
+          }
+        },
+        "required": [
+          "handle",
+          "name",
+          "active",
+          "font",
+          "styles",
+          "sheets"
+        ],
+        "title": "WorkbookGrid",
         "type": "object"
       },
       "Workload": {
@@ -43405,7 +44785,7 @@
     },
     "/api/assist/items/{item_id}/refine": {
       "post": {
-        "description": "Refine an Assist draft, reply, or Quote/PO payload in-place inside the card.\nReturns a preview with structured change notes for Before/After comparison; never\nsends emails or writes to external systems.",
+        "description": "Refine an Assist draft, reply, or Quote/PO payload in-place inside the card: the\ndrafting model rewrites it from the instruction, every figure and recipient bound to\nthe draft, the instruction and the card's facts (``operating.draft_refine``). Returns\na preview with the change notes for Before/After comparison; never sends emails or\nwrites to external systems.",
         "operationId": "assist_item_refine_api_assist_items__item_id__refine_post",
         "parameters": [
           {
@@ -47530,7 +48910,8 @@
                 "rd_project",
                 "unapplied_remittance",
                 "short_payment",
-                "statement_difference"
+                "statement_difference",
+                "model_alert"
               ],
               "title": "Event Type",
               "type": "string"
@@ -47705,7 +49086,8 @@
                   "rd_project",
                   "unapplied_remittance",
                   "short_payment",
-                  "statement_difference"
+                  "statement_difference",
+                  "model_alert"
                 ],
                 "type": "string"
               },
@@ -49515,6 +50897,167 @@
         ]
       }
     },
+    "/api/files/grid": {
+      "get": {
+        "description": "A workbook your access opens now laid out as Excel shows it (every sheet, cell,\nformat, fill, border, merged cell, frozen pane and chart; ``operating.xlsx_grid``).\nNot one you may open reads as not found.",
+        "operationId": "file_grid_api_files_grid_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkbookGrid"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "File Grid",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/grid/rows": {
+      "get": {
+        "description": "Rows ``start`` to ``end`` (exclusive) of a sheet of that workbook: every row of\na sheet is reachable this way, window by window.",
+        "operationId": "file_grid_rows_api_files_grid_rows_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sheet",
+            "required": true,
+            "schema": {
+              "maximum": 100000,
+              "minimum": 0,
+              "title": "Sheet",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "start",
+            "required": true,
+            "schema": {
+              "minimum": 0,
+              "title": "Start",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "end",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "End",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GridRows"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "File Grid Rows",
+        "tags": [
+          "search"
+        ]
+      }
+    },
     "/api/files/original": {
       "get": {
         "description": "The original of a mail attachment or SharePoint file your access opens now (the\nbytes as captured). Not one you may open reads as not found; one you may open whose\noriginal was not kept (only its text) is 410 ``original_not_held``. A PDF or image is\nshown inline unless ``download``; anything else is only ever a download.",
@@ -49588,6 +51131,172 @@
           }
         },
         "summary": "File Original",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/pages": {
+      "get": {
+        "description": "A file your access opens now (one the Ask made for you, ``file:<id>``; a mail\nattachment or SharePoint file) as its pages, as Word, PowerPoint, Excel or a PDF\nreader prints it (``file_pages``): how many and the page size. Not one you may\nopen reads as not found.",
+        "operationId": "file_pages_count_api_files_pages_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FilePages"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "File Pages Count",
+        "tags": [
+          "search"
+        ]
+      }
+    },
+    "/api/files/pages/{page}": {
+      "get": {
+        "description": "Page ``page`` of that file drawn as an image at ``dpi`` (the viewer's zoom).\nNot one you may open, or no such page, reads as not found.",
+        "operationId": "file_pages_image_api_files_pages__page__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "page",
+            "required": true,
+            "schema": {
+              "maximum": 1000000,
+              "minimum": 1,
+              "title": "Page",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "dpi",
+            "required": false,
+            "schema": {
+              "default": 110,
+              "maximum": 288,
+              "minimum": 48,
+              "title": "Dpi",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "File Pages Image",
         "tags": [
           "search"
         ]
@@ -50085,7 +51794,7 @@
     },
     "/api/insights": {
       "get": {
-        "description": "Your dashboard: the built-in team, org and customer insights you may see, then\nthe ones you pinned or saved.",
+        "description": "Your dashboard: the tiles you asked (your own, then those shared with you) and\nthe charts you pinned from Ask; ``home`` names Home's cards (your own tiles whose\nanswer is a headline figure). No catalogue is listed.",
         "operationId": "insights_list_api_insights_get",
         "responses": {
           "200": {
@@ -51183,161 +52892,6 @@
         ]
       }
     },
-    "/api/insights/{insight_id}/why": {
-      "get": {
-        "description": "Why did this figure change: step by step (one JSON object per line), each step read\nas you and sent as it is read with the best answer so far; stop reading at any step.\n``period`` (and ``against``) names the change, ``filter`` (JSON, a dimension to its\nvalues) narrows the rows explained, ``drill`` reads one ranked dimension's parts.",
-        "operationId": "insight_why_api_insights__insight_id__why_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "insight_id",
-            "required": true,
-            "schema": {
-              "pattern": "^[a-z0-9_]{1,61}$",
-              "title": "Insight Id",
-              "type": "string"
-            }
-          },
-          {
-            "in": "query",
-            "name": "drill",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Drill"
-            }
-          },
-          {
-            "in": "query",
-            "name": "period",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Period"
-            }
-          },
-          {
-            "in": "query",
-            "name": "against",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 64,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Against"
-            }
-          },
-          {
-            "in": "query",
-            "name": "filter",
-            "required": false,
-            "schema": {
-              "anyOf": [
-                {
-                  "maxLength": 2000,
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Filter"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Successful Response"
-          },
-          "401": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Unauthorized"
-          },
-          "403": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Forbidden"
-          },
-          "404": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Not Found"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Conflict"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Unprocessable Entity"
-          },
-          "503": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            },
-            "description": "Service Unavailable"
-          }
-        },
-        "summary": "Insight Why",
-        "tags": [
-          "insights"
-        ]
-      }
-    },
     "/api/instruct/files/{file_id}": {
       "get": {
         "description": "A document an instruction made for you.",
@@ -51399,10 +52953,10 @@
         ]
       }
     },
-    "/api/instruct/files/{file_id}/preview": {
+    "/api/instruct/files/{file_id}/artifact.html": {
       "get": {
-        "description": "Parsed multi-tab spreadsheet preview of an Excel or CSV document made for you.",
-        "operationId": "instruct_file_preview_api_instruct_files__file_id__preview_get",
+        "description": "An interactive page the Ask built for you (``plx.build_file``), read through the\nfile's own door, under its own policy (``file_build.ARTIFACT_CSP``: its own scripts\nrun, nothing is fetched, no parent, its own origin).",
+        "operationId": "instruct_file_artifact_api_instruct_files__file_id__artifact_html_get",
         "parameters": [
           {
             "in": "path",
@@ -51417,9 +52971,9 @@
         "responses": {
           "200": {
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
-                  "$ref": "#/components/schemas/SpreadsheetPreview"
+                  "type": "string"
                 }
               }
             },
@@ -51427,7 +52981,7 @@
           },
           "401": {
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
@@ -51437,7 +52991,7 @@
           },
           "404": {
             "content": {
-              "application/json": {
+              "text/html": {
                 "schema": {
                   "$ref": "#/components/schemas/ErrorResponse"
                 }
@@ -51449,14 +53003,14 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/HTTPValidationError"
                 }
               }
             },
-            "description": "Unprocessable Entity"
+            "description": "Validation Error"
           }
         },
-        "summary": "Instruct File Preview",
+        "summary": "Instruct File Artifact",
         "tags": [
           "actions"
         ]
@@ -52201,7 +53755,7 @@
     },
     "/api/late": {
       "get": {
-        "description": "Every late purchase order you may see that is neither closed nor probably closed, a\npage at a time, longest late first (Home shows the first ones: \"show all\").\n``stale=true``: the very late ones that show no sign of life instead (probably closed\nor missed in the data).",
+        "description": "Home's late purchase orders: the orders the model judged really late and worth\nchasing when you asked (``answer``: the panel, ``POST /api/panels/late_purchase_orders/ask``),\nin its order, each with its reason, a page at a time. Nothing is listed or asked\nuntil you ask it. Each order your records name carries its own facts (dates, value,\nlines). ``stale``: the model's list has no quiet group (none listed).",
         "operationId": "late_list_api_late_get",
         "parameters": [
           {
@@ -53931,6 +55485,70 @@
         "summary": "Page",
         "tags": [
           "object"
+        ]
+      }
+    },
+    "/api/panels/{panel}/ask": {
+      "post": {
+        "description": "Ask a panel now, as you (you added it, or pressed Ask or Ask again): the model\nworks it out from the data in the background and its answer is pinned for you.",
+        "operationId": "panel_ask_api_panels__panel__ask_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "panel",
+            "required": true,
+            "schema": {
+              "pattern": "^[a-z][a-z0-9_]{0,40}$",
+              "title": "Panel",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PanelAnswer"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Panel Ask",
+        "tags": [
+          "home"
         ]
       }
     },
@@ -56663,6 +58281,92 @@
         ]
       }
     },
+    "/api/source/conversation": {
+      "get": {
+        "description": "The conversation a cited email or Teams message sits in, as this reader may read\nit (``source_viewer.conversation``): the email's every message in order, or the Teams\nchat around the message (``cursor`` pages earlier or later). A source the reader\ncannot open is not found, as on ``/api/source``; a message they may not read is\nnever listed.",
+        "operationId": "source_conversation_api_source_conversation_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "handle",
+            "required": true,
+            "schema": {
+              "maxLength": 2000,
+              "minLength": 3,
+              "title": "Handle",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "default": "",
+              "maxLength": 4000,
+              "title": "Cursor",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceConversation"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Source Conversation",
+        "tags": [
+          "object"
+        ]
+      }
+    },
     "/api/source/records": {
       "get": {
         "description": "The records citing a source (the ones read from it and the ones linked to\nthose), as this reader may read them. A source the reader cannot open is not\nfound, as on ``/api/source``; a record they cannot read is left out.",
@@ -56921,7 +58625,7 @@
     },
     "/api/team": {
       "get": {
-        "description": "Per person: activity in every captured system over 7 and 28 days, open work,\nmedian reply time, a daily trend and busiest hours. The owner and the named Team\nreaders see everyone; every other reader only their own row. Each row carries a\nweekly tracker (done, received, closed, reply time, time saved). Leadership only\n(``team_access``): 403 for anyone else.",
+        "description": "Per person: activity in every captured system over 7 and 28 days, open work,\nmedian reply time, a daily trend and busiest hours. The owner and the named Team\nreaders see everyone; every other reader only their own row. Each row carries a\nweekly tracker (done, received, closed, reply time, time saved) and their standing in\ntheir role as the model judged it when you asked (``panels``). Leadership only\n(``team_access``): 403 for anyone else.",
         "operationId": "team_view_api_team_get",
         "responses": {
           "200": {
@@ -58147,6 +59851,66 @@
         ]
       }
     },
+    "/api/tiles/freshness": {
+      "put": {
+        "description": "How fresh your tiles are kept: ``live`` (each time you look and the data moved),\n``hourly`` or ``morning`` (once a day, your first look). Asked once, remembered.",
+        "operationId": "tiles_freshness_api_tiles_freshness_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_tiles_freshness_api_tiles_freshness_put"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tiles Freshness",
+        "tags": [
+          "tiles"
+        ]
+      }
+    },
     "/api/tiles/seen": {
       "post": {
         "description": "The tiles now on your screen: one never answered is asked in the background; one\nanswered is checked against the data it read.",
@@ -58324,6 +60088,76 @@
           }
         },
         "summary": "Tile Open",
+        "tags": [
+          "tiles"
+        ]
+      },
+      "patch": {
+        "description": "Change a tile's question. Your own is changed in place, and every answer to its\nold words goes (asked afresh as each reader); a suggested or shared one becomes your\nown question with the new words, on the same board, and the original is taken off.",
+        "operationId": "tile_edit_api_tiles__tile_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "tile_id",
+            "required": true,
+            "schema": {
+              "pattern": "^(d-[a-z0-9_]{1,60}|t[0-9a-f]{16})$",
+              "title": "Tile Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_tile_edit_api_tiles__tile_id__patch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Not Found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Tile Edit",
         "tags": [
           "tiles"
         ]

@@ -16,7 +16,6 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from integrations import bc_read, live_source_grammar as grammar
-from integrations.bc_case_evidence import CAVEATS, bc_leads_for_number
 from integrations.bc_read import CASE_ENTITY_SETS, BusinessCentralReader
 from integrations.live_source_guard import (LiveSourceAudience, NotVisible, ReadOnlyGuardError,
                                             SourceUnavailable, check_request,
@@ -425,67 +424,6 @@ class FindByNumberTests(unittest.TestCase):
         found = reader.find_by_number(FINANCE, COMPANY, "purchaseOrders", "PO10123")
         self.assertEqual((found["status"], found["match_count"]), ("partially_withheld", 0))
         self.assertTrue(found["ambiguous"])
-
-
-class CaseLeadTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.f = Fixture()
-
-    def test_sales_number_returns_cited_leads_across_companies_with_caveats(self):
-        leads = bc_leads_for_number(self.f.reader, FINANCE, "SO100351", side="sales")
-        self.assertEqual(leads["evidence_role"], "lead")
-        self.assertFalse(leads["identity_asserted"])
-        self.assertTrue(leads["complete"])
-        self.assertTrue(leads["ambiguous"])
-        self.assertEqual(leads["status"], "ambiguous")
-        by_key = {(c["company_id"], c["entity_set"], c["id"]): c for c in leads["candidates"]}
-        self.assertEqual(set(by_key), {(COMPANY, "salesOrders", gid(2)),
-                                       (COMPANY, "salesOrders", gid(3)),
-                                       (COMPANY, "salesInvoices", gid(5)),
-                                       (COMPANY2, "salesOrders", gid(4))})
-        so = by_key[(COMPANY, "salesOrders", gid(2))]
-        self.assertTrue(so["citation"].startswith(f"bc://production/{COMPANY}/salesOrders/"))
-        self.assertEqual(so["summary"]["totalAmountIncludingTax"], "50000.00")
-        self.assertIn(CAVEATS["order_number_rewritten"], so["matched_by"][0]["caveats"])
-        other = by_key[(COMPANY, "salesOrders", gid(3))]
-        self.assertEqual(other["matched_by"][0]["field"], "externalDocumentNumber")
-        self.assertIn(CAVEATS["external_doc_no_overwritten"], other["matched_by"][0]["caveats"])
-        invoice = by_key[(COMPANY, "salesInvoices", gid(5))]
-        self.assertEqual(sorted(m["field"] for m in invoice["matched_by"]),
-                         ["externalDocumentNumber", "orderNumber"])  # one candidate, two routes
-        self.assertTrue(all(c["identity_asserted"] is False for c in leads["candidates"]))
-        self.assertIn(CAVEATS["lead_not_identity"], leads["caveats"])
-        self.assertTrue(all(m == "GET" for m, _ in self.f.entity_calls()))
-
-    def test_unpermitted_and_unavailable_searches_are_visible_gaps(self):
-        self.f.routes[f"{BASE}/companies({COMPANY})/salesInvoices"] = j(400, {"error": {}})
-        leads = bc_leads_for_number(self.f.reader, BUYER, "PO10123", side="both",
-                                    company_ids=[COMPANY])
-        statuses = {(s["entity_set"], s["field"]): s["status"] for s in leads["searches"]}
-        self.assertEqual(statuses[("purchaseOrders", "number")], "single_candidate")
-        self.assertEqual(statuses[("purchaseInvoices", "orderNumber")], "not_permitted")
-        self.assertFalse(leads["complete"])
-        self.assertTrue(leads["ambiguous"])  # one visible candidate, but gaps remain
-        self.assertEqual(leads["status"], "ambiguous")
-        self.assertFalse(any("purchaseInvoices" in url or "salesInvoices" in url
-                             for _, url in self.f.entity_calls()))  # no I/O when not permitted
-        finance = bc_leads_for_number(self.f.reader, FINANCE, "PO10123", side="both",
-                                      company_ids=[COMPANY])
-        failed = [s for s in finance["searches"] if s["entity_set"] == "salesInvoices"]
-        self.assertTrue(failed and all(s["status"] == "unavailable" for s in failed))
-        po_candidates = {c["entity_set"] for c in finance["candidates"]}
-        self.assertEqual(po_candidates, {"purchaseOrders", "purchaseInvoices"})
-        pinv = [c for c in finance["candidates"] if c["entity_set"] == "purchaseInvoices"][0]
-        self.assertIn(CAVEATS["field_unverified_live"], pinv["matched_by"][0]["caveats"])
-
-    def test_no_company_grant_and_bad_number(self):
-        leads = bc_leads_for_number(self.f.reader, NOBODY, "PO10123")
-        self.assertEqual(leads["status"], "none_found_incomplete")
-        self.assertEqual(self.f.sender.calls, [])
-        with self.assertRaises(ValueError):
-            bc_leads_for_number(self.f.reader, FINANCE, "PO'1")
-        with self.assertRaises(ValueError):
-            bc_leads_for_number(self.f.reader, FINANCE, "PO1", side="hr")
 
 
 class CaseEntityProbeTests(unittest.TestCase):

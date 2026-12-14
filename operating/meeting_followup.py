@@ -1,7 +1,7 @@
 """Meeting autopilot: every recorded meeting is followed up by itself.
 
 Once a transcript is admitted (``integrations.meeting_transcripts``: one shape for Teams
-WebVTT and Circleback/Granola exports, the people exclusion fail closed, the ``meeting``
+WebVTT and Circleback/Granola exports, a usable people guard required, the ``meeting``
 marking and ``hr`` + ``pii`` for pay, HR or personal content), ``follow_up`` makes its
 follow-up in four steps and ``FollowUps`` keeps it under ``<state>/meeting-followups/``:
 
@@ -762,24 +762,13 @@ def people_for(state_dir: str | Path, environ: Mapping[str, str] | None = None) 
 
 
 def readmit(record: Mapping[str, Any], people: Any) -> str | None:
-    """Why a kept follow-up may no longer be read (the exclusion as it stands now), or None:
-    ``people_exclusion_unavailable`` (nothing is read, nothing deleted), ``excluded_person``
-    or ``undecided_person`` (the follow-up is deleted)."""
+    """Why a kept follow-up may not be read now, or None: ``people_exclusion_unavailable``
+    when the people guard is not usable (nothing is read, nothing deleted). Who took part
+    decides nothing (owner 2026-12-13): a follow-up naming a person excluded since, or one
+    the guard cannot decide, is read as before, by the people ``visible`` lets see it. Until
+    2026-12-14 such a follow-up was deleted."""
     if people is None or getattr(people, "unavailable", "absent"):
         return "people_exclusion_unavailable"
-    everyone = _people(record.get("meeting") or {})
-    if not everyone:
-        return "undecided_person"
-    for person in everyone:
-        address = person.get("address")
-        try:
-            if not address or not people.decides(address):
-                return "undecided_person"
-            if people.is_excluded(address) or (person.get("oid") and people.is_excluded(
-                    person["oid"])):
-                return "excluded_person"
-        except Exception:  # noqa: BLE001 - a guard that cannot decide withholds
-            return "undecided_person"
     return None
 
 
@@ -787,10 +776,9 @@ class FollowUps:
     """The follow-ups of one state directory: one JSON file per meeting, replaced whole.
 
     Every read (``get``, ``all``: the page, my action items, Ask, the prep brief, tracking
-    and nudges all read through them) re-checks the people exclusion as it stands now
-    (``readmit``): a follow-up naming a person since excluded, or one the guard cannot
-    decide, is deleted and never returned; with the guard unavailable nothing is returned.
-    ``people``: the guard (default: this host's, ``people_for``)."""
+    and nudges all read through them) checks the people guard is usable (``readmit``): with
+    it unavailable nothing is returned (and nothing deleted). Who sees a follow-up is
+    ``visible``. ``people``: the guard (default: this host's, ``people_for``)."""
 
     def __init__(self, state_dir: str | Path, people: Any = None) -> None:
         self.dir = Path(state_dir) / STORE_DIR
@@ -819,15 +807,9 @@ class FollowUps:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
-        why = readmit(record, self.people)
-        if why is None:
+        if readmit(record, self.people) is None:
             return record
-        self.withheld += 1
-        if why != "people_exclusion_unavailable":
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
+        self.withheld += 1   # the guard is unavailable: nothing read, nothing deleted
         return None
 
     def get(self, meeting_id: str) -> dict[str, Any] | None:
@@ -856,9 +838,7 @@ class FollowUps:
             return {"status": "withheld", "reason": exc.code}
         try:
             transcript = mt.admit(parsed, people)
-        except mt.TranscriptRefused as exc:
-            if exc.code != "people_exclusion_unavailable":
-                self.delete(parsed["meeting_id"])   # a kept follow-up no longer admitted
+        except mt.TranscriptRefused as exc:   # only an unusable guard: nothing deleted
             return {"status": "withheld", "reason": exc.code}
         held = self.get(transcript["meeting_id"])
         if held and held["meeting"].get("citation") == transcript["citation"]:

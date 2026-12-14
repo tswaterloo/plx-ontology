@@ -1,7 +1,8 @@
 """The one read of a customer invoice's balance (``operating.pg.receivable_reads``) on a throwaway
 Postgres holding ``biz.sales_invoices``, ``biz.customer_balances`` and the permission classes: it
 answers what the views state, so a Sage invoice with no raw status has a balance and a status, a
-pilot record has none, an unstated balance is None (never 0), and disagreeing rows state nothing.
+pilot record is answered like any (no default pilot exclusion, owner 12-09), an unstated balance is None (never 0), and rows that state a figure
+differently are still answered: that figure None, every row's in ``copies``.
 
 SYNTHETIC rows only; evidence label: isolated-fixture."""
 from __future__ import annotations
@@ -104,14 +105,22 @@ class ReceivableReads(unittest.TestCase):
         self.assertEqual((row["remaining_handle"], row["due_handle"], row["status_handle"]),
                          ("rem-1", "docdue-2", "docst-2"))
 
-    def test_a_pilot_document_or_one_the_views_disagree_on_states_nothing(self):
+    def test_a_pilot_document_is_stated_and_views_that_differ_are_all_shown(self):
         handle = self.invoice("SalesInvoice:p", None, due=None)
         self.document(handle, "9", "2026-01-10", record_class="pilot")
         other = self.invoice("SalesInvoice:d", "10", due=None)
         self.document(other, "12", "2026-01-10")
         got = receivable_reads.stated(self.conn, ["SalesInvoice:p", "SalesInvoice:d"])
-        self.assertEqual(got["SalesInvoice:p"]["remaining"], None)   # only the pilot document
-        self.assertNotIn("SalesInvoice:d", got)
+        # its pilot document states it (a1867b7c62: a pilot record is counted, not hidden)
+        self.assertEqual(got["SalesInvoice:p"]["remaining"], "9")
+        # the invoice and its document state 10 and 12: the invoice is still answered (audit
+        # 12-08 D10: never dropped), no view is chosen over the other, each is listed
+        row = got["SalesInvoice:d"]
+        self.assertIsNone(row["remaining"])
+        self.assertIsNone(row["remaining_handle"])
+        self.assertEqual(sorted((c["view"], c["remaining"]) for c in row["copies"]),
+                         [("receivable_documents", "12"), ("sales_invoices", "10")])
+        self.assertTrue(all(c["handle"] for c in row["copies"]))
 
     def test_an_open_sage_document_states_its_days_overdue_under_its_own_id(self):
         self.balance("RelSageArOpenDocument:x", "40.50", 30)
@@ -127,7 +136,7 @@ class ReceivableReads(unittest.TestCase):
         self.assertIsNone(got["SalesInvoice:none"]["remaining"])
         self.assertEqual(got["SalesInvoice:zero"]["remaining"], "0")
 
-    def test_withheld_rows_pilot_and_marked_columns_are_left_out(self):
+    def test_withheld_test_rows_and_marked_columns_are_left_out_a_pilot_kept(self):
         self.invoice("SalesInvoice:pilot", "9", record_class="pilot")
         self.invoice("SalesInvoice:test", "9", record_class="test")
         self.invoice("SalesInvoice:finance", "9", access=2)
@@ -136,10 +145,10 @@ class ReceivableReads(unittest.TestCase):
         self.invoice("SalesInvoice:real", "9", col=2)    # only the due date is marked
         ids = ["SalesInvoice:" + n for n in ("pilot", "test", "finance", "no-ai", "marked", "real")]
         got = receivable_reads.stated(self.conn, ids)
-        self.assertEqual(list(got), ["SalesInvoice:real"])
+        self.assertEqual(sorted(got), ["SalesInvoice:pilot", "SalesInvoice:real"])
         self.assertIsNone(got["SalesInvoice:real"]["due_date"])
 
-    def test_two_rows_that_disagree_state_nothing(self):
+    def test_rows_that_state_a_figure_differently_are_answered_with_every_copy(self):
         self.invoice("SalesInvoice:clash", "10")
         self.invoice("SalesInvoice:clash", "20")
         self.invoice("SalesInvoice:viewclash", "10")
@@ -148,7 +157,17 @@ class ReceivableReads(unittest.TestCase):
         self.invoice("SalesInvoice:same", "10.00")
         got = receivable_reads.stated(self.conn, ["SalesInvoice:clash", "SalesInvoice:viewclash",
                                                   "SalesInvoice:same"])
-        self.assertEqual(list(got), ["SalesInvoice:same"])
+        self.assertEqual(sorted(got), ["SalesInvoice:clash", "SalesInvoice:same",
+                                       "SalesInvoice:viewclash"])
+        self.assertEqual((got["SalesInvoice:same"]["remaining"],
+                          "copies" in got["SalesInvoice:same"]), ("10", False))
+        for oid, said in (("SalesInvoice:clash", ["10", "20"]),
+                          ("SalesInvoice:viewclash", ["10", "12"])):
+            row = got[oid]
+            self.assertIsNone(row["remaining"], oid)       # never one copy's figure, never 0
+            self.assertEqual(sorted(c["remaining"] for c in row["copies"]), said, oid)
+            # an alert reading it finds no balance stated (it says balance_unknown), never 0
+            self.assertNotIn("remaining_amount", receivable_reads.as_props(got)[oid])
 
     def test_a_store_without_the_views_and_no_ids_state_nothing(self):
         self.assertEqual(receivable_reads.stated(sqlite3.connect(":memory:"), ["SalesInvoice:a"]), {})

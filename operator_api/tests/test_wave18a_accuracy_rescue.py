@@ -62,16 +62,20 @@ class Bug4CatalogViewDiscoveryHintsTests(unittest.TestCase):
         self.assertIn("ical_uid", meetings_about)
         self.assertIn("Exchange calendar", meetings_about)
 
-        # 2. records (SharePointListItem)
-        records_about = d["records"]["about"]
-        self.assertIn("SharePointListItem", records_about)
-        self.assertIn("SharePoint lists", records_about)
-        self.assertIn("SharePointListItem", d["records"]["columns"]["type"])
+        # 2. SharePoint list items: since the door cutover (c9965fef9e) the raw records view
+        # is not the model's; the list items have their own view, named first for lists
+        self.assertNotIn("records", d)
+        lists_about = d["sharepoint_list_items"]["about"]
+        self.assertIn("SharePointListItem", lists_about)
+        self.assertIn("FIRST for SharePoint lists", lists_about)
+        self.assertIn("list_name", d["sharepoint_list_items"]["columns"])
 
         # 3. sales_orders
         so_about = d["sales_orders"]["about"]
         self.assertIn("status = 'open'", so_about)
-        self.assertIn("open_state = 'live'", so_about)
+        # 12-08: open_state states what is owed; no column judges stale or late
+        self.assertIn("open_state says what is owed", so_about)
+        self.assertNotIn("'live'", so_about)
         self.assertIn("open_state", d["sales_orders"]["columns"]["status"])
 
         # 4. batches
