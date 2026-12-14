@@ -3225,6 +3225,15 @@ class NotebookNote(_Model):
     # the owner's audit: who wrote it, when, in which session, each revision or retirement
     # and how many times its check was re-run (shown to a full reader only)
     audit: Optional[dict[str, Any]] = None
+    untrusted_by: Optional[list[str]] = Field(
+        None, json_schema_extra=_optional,
+        description="Set when the session that wrote it had read outside text (mail, chats, "
+                    "files: ``operating.taint``): what it read, kept with the note.")
+    counted: Optional[bool] = Field(
+        None, json_schema_extra=_optional,
+        description="Set only on the answer to a person's check: whether their check moved "
+                    "the note (False: the writer's own check, or a note about a person checked "
+                    "by someone other than them or their manager; kept, changing nothing).")
 
 
 class NotebookList(_Model):
@@ -3264,6 +3273,14 @@ class PersonCorrectionRequest(_Model):
     theirs it replaces."""
     text: str = Field(min_length=1, max_length=4000)
     replaces: list[str] = Field(default_factory=list, max_length=200)
+
+
+class NotebookAddRequest(_Model):
+    """A note a person writes in plain words (the owner, from Admin). ``readable_by_all``: the
+    writer says it carries no finance, personal or pricing detail, so every reader may read
+    it; otherwise it carries every marking the writer holds (shown to readers holding them)."""
+    text: str = Field(min_length=1, max_length=4000)
+    readable_by_all: bool = False
 
 
 class NotebookCheckRequest(_Model):

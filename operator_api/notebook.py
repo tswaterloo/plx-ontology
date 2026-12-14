@@ -1356,6 +1356,27 @@ def from_correction(backend: Any, reader: Any, entry: Mapping[str, Any]) -> Opti
         markings=context.get("markings"), feedback_id=entry.get("id"))
 
 
+def from_person(backend: Any, reader: Any, text: Any, *, readable_by_all: bool = False
+                ) -> dict[str, Any]:
+    """A note a person writes in their own words (Admin's Notes): source ``person``, its writer
+    the reader, a candidate until someone other than its writer confirms it (``check``: a
+    writer's own check does not count). Its markings: none when the writer says it carries no
+    finance, personal or pricing detail (``readable_by_all``); else every sensitive marking the
+    writer holds as they write it (unknown: every marking), as a correction carries those its
+    answer was served under. Refused for a read-only session and for a text ``_clean_text``
+    refuses (empty, too long, a secret-looking string)."""
+    if read_only(reader):
+        raise NoteRefused("this session reads the notebook and writes nothing in the "
+                          "person's name")
+    guard = fb.exclusion()
+    text = _clean_text(text, guard)
+    markings = [] if readable_by_all else fb.served_markings(backend, reader)
+    return store_for(backend).add(
+        text=text, source="person", author=reader.key,
+        author_name=fb._who(reader, guard)["reader_name"], markings=markings,
+        evidence=[{"kind": "written_by_the_person", "at": _now()}])
+
+
 # ---- what the answer shows -----------------------------------------------------------------
 
 def _is_notes(event: Mapping[str, Any]) -> bool:

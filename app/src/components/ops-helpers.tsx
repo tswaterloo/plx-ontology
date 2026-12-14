@@ -121,14 +121,15 @@ const ADMIN_TABS = [
   { href: "/ops", label: "Reliability", ops: true, admin: false },
   { href: "/data-health", label: "Data health", ops: true, admin: false },
   { href: "/feedback", label: "Feedback triage", ops: false, admin: true },
+  { href: "/notes", label: "Notes", ops: false, admin: false, owner: true },
 ] as const;
 
-/** Lightweight Admin section tabs (Reliability, Data health, Feedback triage) without pulling the legacy shell. */
+/** Lightweight Admin section tabs (Reliability, Data health, Feedback triage, Notes) without pulling the legacy shell. */
 export function AdminSectionTabs({ className }: { className?: string }) {
   const { state } = useAuth();
   const me = state.status === "signed-in" ? state.me : null;
   const path = usePathname() ?? "";
-  const children = ADMIN_TABS.filter((t) => (t.ops ? isOpsReader(me) : t.admin ? !!me?.feedback_admin : true));
+  const children = ADMIN_TABS.filter((t) => ("owner" in t ? !!me?.owner : t.ops ? isOpsReader(me) : t.admin ? !!me?.feedback_admin : true));
   if (children.length < 2) return null;
   return (
     <nav

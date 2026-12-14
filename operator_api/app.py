@@ -4858,6 +4858,25 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         return JSONResponse(m.NotebookList(notes=[m.NotebookNote(**n) for n in got],
                                            total=len(got)).model_dump(mode="json"))
 
+    @app.post("/api/notebook", response_model=m.NotebookNote, tags=["feedback"],
+              responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
+                         422: {"model": m.ErrorResponse}})
+    def notebook_add(body: m.NotebookAddRequest, who: Reader = Depends(reader)) -> Response:
+        """Add a note in plain words (the owner, from Admin): kept with you as its writer, a
+        candidate until someone else confirms it (your own check does not count)."""
+        if notebook.read_only(who):
+            return problem("notebook_read_only", 403)
+        if not is_owner(who):
+            return problem("forbidden", 403)
+        try:
+            note = notebook.from_person(backend, who, body.text,
+                                        readable_by_all=body.readable_by_all)
+        except notebook.NoteRefused as refused:
+            return JSONResponse({"error": {"code": "refused", "message": str(refused)}},
+                                status_code=422, headers={"Cache-Control": "no-store"})
+        return JSONResponse(m.NotebookNote(**notebook.readable_note(backend, who, note["id"]))
+                            .model_dump(mode="json"))
+
     @app.post("/api/notebook/{note_id}/check", response_model=m.NotebookNote, tags=["feedback"],
               responses={401: {"model": m.ErrorResponse}, 403: {"model": m.ErrorResponse},
                          404: {"model": m.ErrorResponse}})
@@ -4883,7 +4902,8 @@ def create_app(backend: Any, auth: Any, *, allowed_origins: frozenset[str] = fro
         if checked.get("about") and checked["about"] == oid and not body.holds and said:
             store.correct(oid, text=said, by=who.key, by_name=by["reader_name"],
                           replaces=[note_id])
-        return JSONResponse(m.NotebookNote(**notebook.readable_note(backend, who, note_id))
+        shown = notebook.readable_note(backend, who, note_id)
+        return JSONResponse(m.NotebookNote(**shown, counted=checked["counted"])
                             .model_dump(mode="json"))
 
     @app.get("/api/people/notes", response_model=m.PersonNotes, tags=["feedback"],

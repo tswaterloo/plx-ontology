@@ -16,7 +16,7 @@ export function isOpsReader(me: { ops_reader?: boolean } | null | undefined): bo
 
 const LazyAdminAlarm = dynamic(() => import("./shell").then((m) => m.AdminAlarm));
 
-const ADMIN_PATHS = ["/ops", "/data-health", "/feedback", "/trust"];
+const ADMIN_PATHS = ["/ops", "/data-health", "/feedback", "/notes", "/trust"];
 
 /** The reliability line, loaded on demand only on Admin screens so non-admin routes never bundle the legacy shell. */
 export function AdminAlarm() {

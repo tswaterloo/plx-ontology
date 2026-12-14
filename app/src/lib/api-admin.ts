@@ -21,6 +21,8 @@ import type {
   FeedbackStatus,
   ItemFeedbackRequest,
   LabourPage,
+  NotebookList,
+  NotebookNote,
   MeetingFollowUpResponse,
   MyActionItemsResponse,
   NoteFeedbackRequest,
@@ -306,6 +308,21 @@ export async function getAllFeedback(filters: { kind: string; status?: string },
 /** Triage (the owner and the admins only). */
 export async function setFeedbackStatus(id: string, status: FeedbackStatus): Promise<FeedbackEntry> {
   return (await (await call(`/api/feedback/${encodeURIComponent(id)}/status`, { method: "POST", json: { status } })).json()) as FeedbackEntry;
+}
+
+/** The data notebook as this reader may read it: every note, the server's rules decide each. */
+export function getNotebook(signal?: AbortSignal): Promise<NotebookList> {
+  return getJson<NotebookList>("/api/notebook", signal);
+}
+
+/** A note in plain words (the owner only): kept as a candidate with the reader as its writer. */
+export async function addNote(text: string, readableByAll: boolean): Promise<NotebookNote> {
+  return (await (await call("/api/notebook", { method: "POST", json: { text, readable_by_all: readableByAll } })).json()) as NotebookNote;
+}
+
+/** Whether a note holds; `counted` on the answer says whether the check moved it. */
+export async function checkNote(id: string, holds: boolean, said?: string): Promise<NotebookNote> {
+  return (await (await call(`/api/notebook/${encodeURIComponent(id)}/check`, { method: "POST", json: { holds, ...(said ? { said } : {}) } })).json()) as NotebookNote;
 }
 
 /** The Trust page: freshness, answer scores, alert precision, autopilot, switches. */

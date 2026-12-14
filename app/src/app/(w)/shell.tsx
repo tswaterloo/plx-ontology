@@ -77,7 +77,7 @@ const GROUPS: { label: string | null; collapsible?: boolean; items: Place[] }[] 
     { href: "/assist", label: "Assist", tone: "assist", icon: Tray, count: "assist" },
     { href: "/insights", label: "Insights", tone: "insights", icon: ChartBar },
     { href: "/team", label: "Team", tone: "team", icon: UsersThree },
-    { href: "/ops", label: "Admin", tone: "ops", icon: Pulse, match: (p) => p === "/ops" || p === "/data-health" || p === "/feedback" },
+    { href: "/ops", label: "Admin", tone: "ops", icon: Pulse, match: (p) => p === "/ops" || p === "/data-health" || p === "/feedback" || p === "/notes" },
   ] },
 ];
 const NAV = GROUPS.flatMap((g) => g.items);
@@ -195,7 +195,7 @@ function readStoredAssistReady(vaKey: string): number | undefined {
   return undefined;
 }
 
-const ADMIN_ALARM_PATHS = ["/ops", "/data-health", "/feedback", "/trust"];
+const ADMIN_ALARM_PATHS = ["/ops", "/data-health", "/feedback", "/notes", "/trust"];
 
 function ShellAdminAlarm() {
   const path = usePathname() ?? "/";

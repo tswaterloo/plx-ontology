@@ -121,6 +121,11 @@ class Notebook(unittest.TestCase):
         self.assertEqual(made["note"][taint.CARRIED], ["plx.open: graph-mail"])
         self.assertNotIn(taint.CARRIED, clean["note"])
         self.assertFalse(any(taint.CARRIED in e for e in made["note"]["evidence"]))
+        # the API serves it with its mark (live 12-14: a marked note made GET /api/notebook 500)
+        listed = client_for(self.backend, "staff:ben").get("/api/notebook")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual({n["id"]: n.get(taint.CARRIED) for n in listed.json()["notes"]},
+                         {made["note"]["id"]: ["plx.open: graph-mail"], clean["note"]["id"]: None})
         for query, tainted in (("outstanding", True), ("freight", False)):
             got = self.notes_tool(reader("staff:ben", "Ben")).call(
                 {"action": "read", "query": query})
@@ -243,6 +248,56 @@ class Notebook(unittest.TestCase):
                             json={"holds": True, "said": "matches the Sage screen"})
         self.assertEqual(agreed.json()["status"], "confirmed")
         self.assertEqual(agreed.json()["checks"][-1]["said"], "matches the Sage screen")
+
+    def test_the_owner_adds_a_note_in_plain_words_and_the_notebook_rules_still_judge_it(self):
+        # Admin's Notes: only the owner adds; the note is theirs (source person), a candidate
+        # their own check never moves, carrying the owner's markings unless they say it holds
+        # none; a reader without those markings never sees it
+        owner_key = key_of("staff:owner")
+        self.backend.held_markings = Grants({"staff:owner": frozenset(fb.SENSITIVE)})
+        is_owner = lambda session: owner_key in ",".join(   # noqa: E731
+            sorted(getattr(session, "principals", ()) or ()))
+        with mock.patch.object(fb, "owner_open", is_owner):
+            owner = client_for(self.backend, "staff:owner")
+            ana = client_for(self.backend, "staff:ana")
+            # anyone else: refused, nothing kept
+            self.assertEqual(ana.post("/api/notebook", json={"text": "x"}).status_code, 403)
+            # an empty or secret-looking text: refused with why, nothing kept
+            for text in ("   ", "the key is sk-ant-api03-" + "a" * 40):
+                with self.subTest(text=text):
+                    got = owner.post("/api/notebook", json={"text": text})
+                    self.assertEqual(got.status_code, 422, got.text)
+                    self.assertTrue(got.json()["error"]["message"])
+            self.assertEqual(self.store.all(), [])
+            made = owner.post("/api/notebook", json={"text": "Sage keeps one rate per invoice."})
+            self.assertEqual(made.status_code, 200, made.text)
+            note = made.json()
+            self.assertEqual((note["source"], note["status"], note["yours"], note["can_check"]),
+                             ("person", "candidate", True, False))
+            kept = self.store.get(note["id"])
+            self.assertEqual((kept["author"], kept["markings"]),
+                             (owner_key, sorted(fb.SENSITIVE)))
+            # the writer's own check is kept and counts for nothing, even a dispute
+            for holds in (True, False):
+                own = owner.post(f"/api/notebook/{note['id']}/check", json={"holds": holds})
+                self.assertEqual((own.json()["counted"], own.json()["status"]),
+                                 (False, "candidate"))
+            plain = owner.post("/api/notebook", json={"text": "BC is the pilot system.",
+                                                      "readable_by_all": True}).json()
+            self.assertEqual(self.store.get(plain["id"])["markings"], [])
+            # a reader without the owner's markings: the plain note only, and its check counts
+            listed = ana.get("/api/notebook").json()
+            self.assertEqual([n["id"] for n in listed["notes"]], [plain["id"]])
+            self.assertNotIn("one rate per invoice", json.dumps(listed))
+            self.assertEqual(ana.post(f"/api/notebook/{note['id']}/check",
+                                      json={"holds": True}).status_code, 404)
+            agreed = ana.post(f"/api/notebook/{plain['id']}/check", json={"holds": True}).json()
+            self.assertEqual((agreed["counted"], agreed["status"]), (True, "confirmed"))
+            # viewing as someone writes nothing in their name
+            with mock.patch.object(nb, "read_only", lambda who: True):
+                self.assertEqual(owner.post("/api/notebook", json={"text": "y"}).status_code,
+                                 403)
+        self.assertEqual(len(self.store.all()), 2)
 
     def test_ask_receives_counts_for_its_own_checks_without_their_contents(self):
         from operator_api import simple_ask

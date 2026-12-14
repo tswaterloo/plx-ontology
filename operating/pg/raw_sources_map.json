@@ -141,13 +141,18 @@
    ],
    [
     "portal.generated_purchase_order",
-    "FileMaker purchase orders (ponumber, status, idsupplier, currency), the source for filemaker.purchase_orders and the Portal imports. audittimestampcreated is the FileMaker creation timestamp in UTC. auditlog contains pipe-delimited history including dateRequested (M/D/YYYY or blank). datearrive is empty in the capture. costsurcharge_c is an order field, distinct from invoicing. A bulk edit touched historical headers in July 2025. Many headers marked Cancel have Complete lines and positive receipts.",
+    "FileMaker purchase orders (ponumber, status, idsupplier, currency), the source for filemaker.purchase_orders and the Portal imports. audittimestampcreated is the FileMaker creation timestamp in UTC. auditlog contains pipe-delimited history including dateRequested (M/D/YYYY or blank); the current requested date is its own column, daterequested, on portal.generatedpo (same orders, same id). datearrive is empty in the capture. costsurcharge_c is an order field, distinct from invoicing. A bulk edit touched historical headers in July 2025. Many headers marked Cancel have Complete lines and positive receipts.",
     "portal.generated_purchase_order_item.idpogen = generated_purchase_order.id; generated_purchase_order.idsupplier = portal.supplier.id"
    ],
    [
     "portal.generated_purchase_order_item",
     "FileMaker source order lines (description, idproductsupp). Line status and header status can differ. qty is the ordered quantity and itemcost is its unit price, which can carry fractions of a cent. These same lines appear in filemaker.purchase_order_items.",
     ""
+   ],
+   [
+    "portal.generatedpo",
+    "The same FileMaker purchase orders as portal.generated_purchase_order (5,704 of 5,704 match on id, 12-14) with more FileMaker fields. daterequested is the date the order was requested for, YYYY-MM-DD text, set on 5,165 of 5,704 orders (12-14; blank on the rest).",
+    "portal.generatedpo.id = portal.generated_purchase_order.id (100%)"
    ],
    [
     "portal.raw_material",

@@ -28,6 +28,7 @@ export const PAGE_INTROS = {
   "/ops": "",
   "/data-health": "Is the data complete, fresh and correct, system by system, with the problems first.",
   "/feedback": "Feedback you sent, and what became of it.",
+  "/notes": "What people and the Ask have learned about the company's data, and whether it holds.",
 } as const satisfies Record<string, string>;
 
 /** The page's one sentence. `path` must be a key of PAGE_INTROS (a typo is a type error). */

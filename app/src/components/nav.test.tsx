@@ -35,10 +35,11 @@ describe("the sidebar: one fixed list (owner, 11-17: items moved depending on th
     const ops = navSectionsFor({ ops_reader: true }).find((s) => s.key === "admin")!;
     expect(ops.children.map((c) => c.href)).toEqual(["/ops", "/data-health"]);
     const owner = navSectionsFor({ ops_reader: true, owner: true }).find((s) => s.key === "admin")!;
-    expect(owner.children.map((c) => c.href)).toEqual(["/ops", "/data-health"]);
+    expect(owner.children.map((c) => c.href)).toEqual(["/ops", "/data-health", "/notes"]);   // Notes: the owner only
     const fb = navSectionsFor({ feedback_admin: true }).find((s) => s.key === "admin")!;
     expect(fb.children.map((c) => c.href)).toEqual(["/feedback"]);
     expect(fb.href).toBe("/feedback"); // its link goes where this reader may go
+    expect(navFor({ ops_reader: true, feedback_admin: true }).map((n) => n.href)).not.toContain("/notes");
     expect(navFor({ access_label: "Viewing with full-read access" }).map((n) => n.href)).not.toContain("/ops");
   });
 

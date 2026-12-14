@@ -3327,7 +3327,12 @@ export type paths = {
          */
         get: operations["notebook_list_api_notebook_get"];
         put?: never;
-        post?: never;
+        /**
+         * Notebook Add
+         * @description Add a note in plain words (the owner, from Admin): kept with you as its writer, a
+         *     candidate until someone else confirms it (your own check does not count).
+         */
+        post: operations["notebook_add_api_notebook_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -16608,6 +16613,21 @@ export type components = {
             page?: string | null;
         };
         /**
+         * NotebookAddRequest
+         * @description A note a person writes in plain words (the owner, from Admin). ``readable_by_all``: the
+         *     writer says it carries no finance, personal or pricing detail, so every reader may read
+         *     it; otherwise it carries every marking the writer holds (shown to readers holding them).
+         */
+        NotebookAddRequest: {
+            /**
+             * Readable By All
+             * @default false
+             */
+            readable_by_all: boolean;
+            /** Text */
+            text: string;
+        };
+        /**
          * NotebookCheckRequest
          * @description A person's word on a note: it holds (they agree) or it does not, and what they know.
          */
@@ -16653,6 +16673,11 @@ export type components = {
             confirmed_at?: string | null;
             /** Confirmed By */
             confirmed_by?: string | null;
+            /**
+             * Counted
+             * @description Set only on the answer to a person's check: whether their check moved the note (False: the writer's own check, or a note about a person checked by someone other than them or their manager; kept, changing nothing).
+             */
+            counted?: boolean | null;
             /** Evidence */
             evidence?: {
                 [key: string]: unknown;
@@ -16691,6 +16716,11 @@ export type components = {
             supported_at?: string | null;
             /** Text */
             text: string;
+            /**
+             * Untrusted By
+             * @description Set when the session that wrote it had read outside text (mail, chats, files: ``operating.taint``): what it read, kept with the note.
+             */
+            untrusted_by?: string[] | null;
             /**
              * Yours
              * @default false
@@ -32176,6 +32206,57 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    notebook_add_api_notebook_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NotebookAddRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NotebookNote"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Unprocessable Entity */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
                 };
             };
         };

@@ -132,6 +132,7 @@ WALK_INSIDE = frozenset({
     ("POST", "/api/measures/candidates/{candidate_id}/dismiss"),
     ("POST", "/api/memory"), ("PUT", "/api/memory/{item_id}"),
     ("POST", "/api/notebook/{note_id}/check"),          # the data notebook's own state
+    ("POST", "/api/notebook"),                          # a note in the person's words
     ("DELETE", "/api/memory/{item_id}"), ("POST", "/api/memory/{item_id}/done"),
     ("POST", "/api/my-work/{item_id}/write"),           # a write intent, prepared only
     ("POST", "/api/prepared/{prepared_id}/dismiss"),

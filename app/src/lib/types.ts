@@ -146,6 +146,9 @@ export type FeedbackEntry = S["FeedbackEntry"];
 export type FeedbackList = S["FeedbackList"];
 export type FeedbackStatus = S["FeedbackStatusRequest"]["status"];
 export type FeedbackKind = FeedbackEntry["kind"];
+export type NotebookNote = S["NotebookNote"];
+export type NotebookList = S["NotebookList"];
+export type NotebookStatus = NotebookNote["status"];
 
 /** Events on the POST /api/ask stream (`x-sse-events` in the OpenAPI document). */
 export type AskEvent =

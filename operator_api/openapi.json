@@ -26169,6 +26169,28 @@
         "title": "NoteFeedbackRequest",
         "type": "object"
       },
+      "NotebookAddRequest": {
+        "additionalProperties": false,
+        "description": "A note a person writes in plain words (the owner, from Admin). ``readable_by_all``: the\nwriter says it carries no finance, personal or pricing detail, so every reader may read\nit; otherwise it carries every marking the writer holds (shown to readers holding them).",
+        "properties": {
+          "readable_by_all": {
+            "default": false,
+            "title": "Readable By All",
+            "type": "boolean"
+          },
+          "text": {
+            "maxLength": 4000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "NotebookAddRequest",
+        "type": "object"
+      },
       "NotebookCheckRequest": {
         "additionalProperties": false,
         "description": "A person's word on a note: it holds (they agree) or it does not, and what they know.",
@@ -26298,6 +26320,18 @@
             ],
             "title": "Confirmed By"
           },
+          "counted": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set only on the answer to a person's check: whether their check moved the note (False: the writer's own check, or a note about a person checked by someone other than them or their manager; kept, changing nothing).",
+            "title": "Counted"
+          },
           "evidence": {
             "items": {
               "additionalProperties": true,
@@ -26379,6 +26413,21 @@
           "text": {
             "title": "Text",
             "type": "string"
+          },
+          "untrusted_by": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Set when the session that wrote it had read outside text (mail, chats, files: ``operating.taint``): what it read, kept with the note.",
+            "title": "Untrusted By"
           },
           "yours": {
             "default": false,
@@ -54907,6 +54956,66 @@
           }
         },
         "summary": "Notebook List",
+        "tags": [
+          "feedback"
+        ]
+      },
+      "post": {
+        "description": "Add a note in plain words (the owner, from Admin): kept with you as its writer, a\ncandidate until someone else confirms it (your own check does not count).",
+        "operationId": "notebook_add_api_notebook_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NotebookAddRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NotebookNote"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Forbidden"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "description": "Unprocessable Entity"
+          }
+        },
+        "summary": "Notebook Add",
         "tags": [
           "feedback"
         ]

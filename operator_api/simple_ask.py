@@ -144,7 +144,9 @@ NOTEBOOK_LINE = ("plx.notes is a notebook of what people have learned about this
 # and the systems keep books a figure can be checked against
 CARE_LINE = ("People make real decisions on these answers, and figures can be checked against "
              "the systems' own books. When a figure matters and an independent source exists, "
-             "check it. If a figure looks surprising against before, say so and find out why.")
+             "check it. If a figure looks surprising against before, say so and find out why. "
+             "If you will not do part of what was asked, say so in a line and still do every "
+             "other part in full.")
 # the Ask's own sessions have the two tools that serve it (said beside it, not as a method)
 CARE_TOOLS_LINE = ("plx.checking can show an answer while you verify it. "
                    "plx.history shows what earlier answers said.")

@@ -44,6 +44,7 @@ export const PLACES: Record<string, { icon: LucideIcon; hue: string }> = {
   "/ops": { icon: Activity, hue: "text-muted" },
   "/data-health": { icon: Gauge, hue: "text-muted" },
   "/feedback": { icon: MessageSquareText, hue: "text-muted" },
+  "/notes": { icon: BookMarked, hue: "text-muted" },
   "/memory": { icon: BookMarked, hue: "text-muted" },
   "/records": { icon: Database, hue: "text-muted" },
   "/orders": { icon: ClipboardList, hue: "text-muted" },

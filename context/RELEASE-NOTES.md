@@ -408,6 +408,12 @@ Changed:
 Changed:
 - Needs you: MC approvals MC already decided leave the Decisions list
 
+## Update 2026-12-14
+Changed:
+- Ask's table map: FileMaker requested date is portal.generatedpo.daterequested
+- Ask does every part it can and makes reasonable scope choices itself
+- never ends on an offer
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

@@ -71,7 +71,9 @@ LEAST_OPTIONS, MOST_OPTIONS = 2, 4
 # The capability, said once in the Ask's prompt (owner's words, 12-08): not a rule.
 PROMPT_LINE = ("- You can ask the person a question with options when you need their "
                "choice to answer well (plx.ask_person); their answer comes back as its "
-               "result and you go on from it.")
+               "result and you go on from it. When a reasonable choice is yours to make "
+               "(a scope, a period, what to include), make it, say which, and do the work; "
+               "never end an answer on an offer to do work you could do now.")
 
 SPEC = {
     "name": NAME,

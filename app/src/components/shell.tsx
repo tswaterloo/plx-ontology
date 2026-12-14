@@ -390,6 +390,7 @@ export const NAV_SECTIONS: NavSection[] = [
       { href: "/ops", label: "Reliability", ops: true },
       { href: "/data-health", label: "Data health", ops: true },
       { href: "/feedback", label: "Feedback triage", admin: true },
+      { href: "/notes", label: "Notes", owner: true },
     ],
   },
 ];
@@ -416,7 +417,7 @@ export function navSectionsFor(me: NavReader): NavSection[] {
     if (s.grant && !me?.team_leader) continue;
     const children = s.children.filter((c) => placeFor(c, me));
     if (s.children.length && !children.length) continue;
-    const gated = s.children.length > 0 && s.children.every((c) => c.ops || c.admin);
+    const gated = s.children.length > 0 && s.children.every((c) => c.ops || c.admin || c.owner);
     out.push({ ...s, href: gated ? children[0].href : s.href, children });
   }
   return out;
@@ -1445,7 +1446,7 @@ function MobileTitleBar() {
 }
 
 /** Pages that draw their own Toolbar; the shell adds no phone title bar over them.*/
-export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/quotes", "/data-health", "/quality", "/preview"];
+export const TOOLBAR_PAGES: string[] = ["/meetings", "/team", "/ask", "/po", "/ao", "/customer", "/supplier", "/object", "/source", "/feedback", "/assist", "/ops", "/templates", "/help", "/account", "/order", "/insights", "/artifacts", "/quotes", "/data-health", "/quality", "/preview", "/notes"];
 
 /** What the content area holds until the sign-in is read: drawn in the server's HTML too, so a
  * slow first load never shows an empty page (it fades in after 600 ms, so a fast one never flickers). */
