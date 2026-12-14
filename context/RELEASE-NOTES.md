@@ -404,6 +404,10 @@ Changed:
 - URGENT tile loop: a viewer whose door the runner does not share is asked for once per door, never per look
 - failed-run retry once
 
+## Update 2026-12-14
+Changed:
+- Needs you: MC approvals MC already decided leave the Decisions list
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

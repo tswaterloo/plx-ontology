@@ -869,6 +869,10 @@ class BriefsMixin:
         if raw is None:
             raise alerts_not_read()
         lines = raw["lines"]
+        decided = self._decided_at_source(lines)
+        if decided:
+            lines = [x for x in lines if str(x.get("object_id") or "") not in decided]
+            raw = {**raw, "lines": lines, "total": len(lines)}
         self._with_drafts(reader, lines)
         for line in lines:
             card = reply_card(line)
@@ -876,6 +880,35 @@ class BriefsMixin:
                 line["card_id"] = card["id"]
                 line["offers"] = ca.offers(card)
         return m.ReplyTriage(**{k: v for k, v in raw.items() if k != "schema"})
+
+    def _decided_at_source(self, lines: Iterable[Mapping[str, Any]]) -> set[str]:
+        """The ``object_id`` of each line about a Mission Control approval that Mission
+        Control no longer holds as pending (approved, rejected, withdrawn, superseded): the
+        decision was made, so nothing is owed. An approval whose status is not read (no
+        Postgres, not in ``biz.mission_control_items`` yet, a failed read) keeps its line."""
+        wanted = {oid: gate for oid, gate in
+                  ((str(x.get("object_id") or ""), mc_approval_gate(x.get("object_id")))
+                   for x in lines) if gate}
+        if not wanted:
+            return set()
+        provider = getattr(self, "pg", None)
+        if not getattr(self, "pg_dsn", None) or not callable(provider):
+            return set()
+        try:
+            pool = provider()
+            if pool is None:
+                return set()
+            with pool.connection() as conn:
+                rows = conn.execute(
+                    "SELECT item_id, status FROM biz.mission_control_items "
+                    "WHERE item_kind = 'approval' AND item_id = ANY(%s)",
+                    (sorted(set(wanted.values())),)).fetchall()
+        except Exception:  # noqa: BLE001 - unread status keeps the line
+            LOG.warning("mission control approval status not read", exc_info=True)
+            return set()
+        status = {str(gate): str(st or "").strip().lower() for gate, st in rows}
+        return {oid for oid, gate in wanted.items()
+                if status.get(gate) not in (None, "", "pending")}
 
     def _with_drafts(self, reader: Reader, lines: list[dict[str, Any]]) -> None:
         """The model's drafts the background job kept for these lines (``reply_drafts``), in
@@ -1278,3 +1311,19 @@ class BriefsMixin:
         return self.page_cache.kept(view, key, lambda: upcoming_model(view, who, state_dir, pg=pg_provider),
                                     page_handles,
                                     copy=lambda model: model.model_copy(deep=True))
+
+
+def mc_approval_gate(object_id: Any) -> Optional[str]:
+    """The Mission Control approval gate id an ``MCApproval`` object id names
+    (``MCApproval:<table>:{"id": "apg_...", ...}``), else None."""
+    import json
+    text = str(object_id or "")
+    type_name, _, rest = text.partition(":")
+    if type_name != "MCApproval":
+        return None
+    _, _, key = rest.partition(":")
+    try:
+        gate = json.loads(key).get("id") if key.startswith("{") else None
+    except (ValueError, AttributeError):
+        return None
+    return str(gate) if gate else None

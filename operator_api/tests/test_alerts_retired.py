@@ -182,6 +182,47 @@ class Replies(unittest.TestCase):
             b.reply_triage(object())
 
 
+class DecidedApprovals(unittest.TestCase):
+    """A reply line about a Mission Control approval that Mission Control already decided
+    (approved, withdrawn, ...) owes nothing and leaves the list; a pending one, an unknown
+    one, a line about anything else, or an unread status keeps its line."""
+
+    OIDS = {g: 'MCApproval:mission_control.approvals:{"id":"%s","scope":"live"}' % g
+            for g in ("apg_done", "apg_wait", "apg_new")}
+
+    def backend(self, rows=None, fail=False):
+        class Conn:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def execute(s, sql, params):
+                if fail:
+                    raise RuntimeError("down")
+                assert "biz.mission_control_items" in sql
+                return SimpleNamespace(fetchall=lambda: [r for r in rows if r[0] in params[0]])
+        b = briefs.BriefsMixin()
+        b.pg_dsn = "x"
+        b.pg = lambda: SimpleNamespace(connection=lambda: Conn())
+        lines = [{"object_id": self.OIDS[g]} for g in ("apg_done", "apg_wait", "apg_new")]
+        lines.append({"object_id": "Email:mail:abc"})
+        b._judged_replies = lambda reader: {"as_of": "2026-12-14", "total": len(lines),
+                                            "lines": lines, "sent": 0, "writes": 0}
+        return b
+
+    def test_decided_lines_leave_and_the_rest_stay(self):
+        b = self.backend(rows=[("apg_done", "approved"), ("apg_wait", "pending")])
+        got = b._decided_at_source(b._judged_replies(None)["lines"])
+        self.assertEqual(got, {self.OIDS["apg_done"]})
+
+    def test_an_unread_status_keeps_every_line(self):
+        b = self.backend(fail=True)
+        self.assertEqual(b._decided_at_source(b._judged_replies(None)["lines"]), set())
+
+    def test_the_gate_id_is_read_from_the_object_id_only(self):
+        self.assertEqual(briefs.mc_approval_gate(self.OIDS["apg_done"]), "apg_done")
+        for other in ("Email:mail:abc", "MCApproval:t:notjson", None, ""):
+            self.assertIsNone(briefs.mc_approval_gate(other))
+
+
 class WorkflowTriggers(unittest.TestCase):
     def test_po_late_and_qc_hold_read_facts_and_customer_change_the_owners_judgement(self):
         from operating import assist_workflows as aw
