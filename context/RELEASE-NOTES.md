@@ -414,6 +414,13 @@ Changed:
 - Ask does every part it can and makes reasonable scope choices itself
 - never ends on an offer
 
+## Update 2026-12-14
+Changed:
+- Ask shows no raw why/gap text: one-line fenced blocks parse
+- decision-rules keep key follows the grammar
+- Rishi plan A: mail and Teams text can be read live from Microsoft 365 at question time (switch PLX_COMMS_TEXT, default stored: no change)
+- reversible gated deletion tool, not run
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

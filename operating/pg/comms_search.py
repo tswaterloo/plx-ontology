@@ -1412,6 +1412,24 @@ def open_sql(views: Sequence[str], *, guarded: str, biz: str,
             "t ON true ORDER BY t.field_id, t.start")
 
 
+def live_fields_sql(views: Sequence[str], *, guarded: str, biz: str) -> str:
+    """The text fields ``open_sql`` would serve of one row (parameter h) through the
+    guarded views, without their stored text: field_id, field_path, text_digest,
+    sender_class (the same row, object and unmarked-field filter as ``open_sql``), and the
+    row's ``reply_to`` for a Teams message (a channel reply is read under its parent). Read
+    when the text comes live (``operating.comms_live_text``), so it holds once the stored
+    chunks are gone."""
+    parts = []
+    for view in views:
+        reply = "e.reply_to" if view == "teams_messages" else "NULL::text"
+        parts.append(f"SELECT '{view}'::text AS view, e.handle, {reply} AS reply_to FROM "
+                     f"{_door(guarded, view)} e WHERE e.handle = %(h)s")
+    return ("SELECT fd.field_id, fd.field_path, fd.text_digest, fd.sender_class, g.reply_to "
+            "FROM (" + " UNION ALL ".join(parts) + " LIMIT 1) g JOIN ontology.text_fields fd "
+            "ON fd.version_handle = g.handle AND fd.object_id IN ("
+            + _objects(views, biz, "g") + ") AND fd.markings = '[]' ORDER BY fd.field_id")
+
+
 def exists_sql(views: Sequence[str], *, biz: str,
                whole: Mapping[str, str] | None = None) -> str:
     """Whether a handle is a comms row at all (then ``open`` answers it, never the old
@@ -1448,6 +1466,12 @@ def snippet(body: Any, words: Sequence[str]) -> tuple[str, bool] | None:
         text = zlib.decompress(bytes(body)).decode("utf-8", "replace")
     except zlib.error:
         return None
+    return snippet_text(text, words)
+
+
+def snippet_text(text: str, words: Sequence[str]) -> tuple[str, bool]:
+    """``snippet`` of a text already read (a stored body, or one read live:
+    ``operating.comms_live_text.snippets``)."""
     low = text.lower()
     at = min((i for i in (low.find(w.lower()) for w in words) if i >= 0), default=0)
     start = max(0, at - SNIPPET_CHARS // 3)

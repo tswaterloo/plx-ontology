@@ -916,12 +916,14 @@ class SqlTool:
 
     def comms_search(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
         """The AI's search: ``_comms_search`` over the guarded views."""
-        return self._comms_search(args, actor, sql_views.guarded_schema())
+        return _live_snippets(self._comms_search(args, actor, sql_views.guarded_schema()),
+                              args)
 
     def person_search(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
         """A person's own search (the app's pages, never the model): Freightcom mail and
         messages the reader may read are shown."""
-        return self._comms_search(args, actor, sql_views.person_schema())
+        return _live_snippets(self._comms_search(args, actor, sql_views.person_schema()),
+                              args)
 
     def comms_open(self, args: dict[str, Any], actor: Any) -> dict[str, Any]:
         """The AI's open: ``_comms_open`` over the guarded views."""
@@ -2127,6 +2129,8 @@ class SqlTool:
         shared_more = [False]
         mail_atts: list[dict[str, Any]] = []
         mail_atts_more = [False]
+        live_fields: list[Any] = []
+        live = _live_text()
 
         def work(pg: Any) -> Any:
             views = cs.present(pg, guarded, opening=True)
@@ -2136,6 +2140,12 @@ class SqlTool:
             rows = pg.execute(cs.open_sql(views, guarded=guarded, biz=biz,
                                           teams_members=tm),
                               {"h": handle}).fetchall()
+            if rows and live:
+                # the text fields the reader's views serve, read without their stored text
+                # (``comms_live_text``): the live read is of exactly these
+                live_fields.extend(pg.execute(cs.live_fields_sql(views, guarded=guarded,
+                                                                 biz=biz),
+                                              {"h": handle}).fetchall())
             if rows:
                 if rows[0][0] == "teams_messages":
                     found_files, trunc_files = self._shared_files(pg, guarded, handle)
@@ -2200,7 +2210,14 @@ class SqlTool:
             raise ToolError("egress_withheld", "this item is never shown to the assistant")
         if moment is not None and read_ceiling.after(rows[0][4], moment):
             raise ToolError("not_found", "no such message")   # it had not happened yet
+        text_source = None
+        if live:
+            from operating import comms_live_text
+            rows, text_source = comms_live_text.opened_rows(
+                rows, live_fields, live_fields[0][4] if live_fields else None)
         out = cs.opened(rows, offset=offset, most=most, near=tuple(near))
+        if text_source is not None:
+            out["text_source"] = text_source
         if shared:
             out["shared_files"] = shared
             if shared_more[0]:
@@ -4537,6 +4554,29 @@ def _type_categories(pg: Any, oids: set[int]) -> dict[int, str]:
     return kinds
 
 
+def _live_text() -> bool:
+    """Whether mail and Teams text is read live (``operating.comms_live_text``); a switch
+    value it does not know refuses the read, said (never a guessed mode)."""
+    from integrations import comms_live
+    from operating import comms_live_text
+    try:
+        return comms_live_text.live()
+    except comms_live.SwitchInvalid as exc:
+        raise ToolError("not_configured", str(exc)) from None
+
+
+def _live_snippets(result: Any, args: Mapping[str, Any]) -> Any:
+    """A comms search result with its mail and Teams snippets read live when the switch is
+    on (``comms_live_text.snippets``)."""
+    if not _live_text():
+        return result
+    from operating import comms_live_text
+    from operating.pg import comms_search as cs
+    query = args.get("query") if isinstance(args, Mapping) else None
+    words = cs.terms(query) if isinstance(query, str) and query.strip() else []
+    return comms_live_text.snippets(result, words, snippet=cs.snippet_text)
+
+
 def _fetch(pg: Any, sql: str, said: str | None = None
            ) -> tuple[list[str], RowStore, bool, dict[str, Any]]:
     """``sql``'s columns and EVERY row of its result, run once in this snapshot and kept in a
@@ -4566,6 +4606,12 @@ def _fetch(pg: Any, sql: str, said: str | None = None
     every = (f"SELECT {', '.join(shown) or '*'} FROM (\n{sql}\n) AS plx_q"
              f"{'(' + ', '.join(names) + ')' if names else ''}")
     store = RowStore()
+    # mail and Teams ``said`` cells read live, batch by batch (``comms_live_text``)
+    said_cols = []
+    tally: dict[str, int] = {}
+    if _live_text():
+        from operating import comms_live_text
+        said_cols = comms_live_text.said_columns(found)
     try:
         with pg.cursor(name=f"plx_sql_{threading.get_ident()}") as cur:
             cur.execute(every)
@@ -4573,6 +4619,8 @@ def _fetch(pg: Any, sql: str, said: str | None = None
                 batch = cur.fetchmany(FETCH_BATCH)
                 if not batch:
                     break
+                if said_cols:
+                    batch = comms_live_text.said_cells(pg, batch, said_cols, tally)
                 store.extend(batch)
         cats = [{"N": result_profile.NUMBER, "D": result_profile.DATE}.get(
             kinds.get(int(d.type_code), "X"), result_profile.OTHER) for d in described]
@@ -4584,8 +4632,10 @@ def _fetch(pg: Any, sql: str, said: str | None = None
     except BaseException:
         store.close()
         raise
+    live_note = comms_live_text.said_note(tally) if said_cols else None
     return cols, store, False, {**profile,
-                                **result_profile.statement_facts(said or sql, profile)}
+                                **result_profile.statement_facts(said or sql, profile),
+                                **({"text_source": live_note} if live_note else {})}
 
 
 VISIBLE_HANDLES = 5000   # handles asked of a view per statement (every handle is asked)

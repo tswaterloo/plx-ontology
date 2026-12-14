@@ -217,3 +217,25 @@ class DraftedEmail(unittest.TestCase):
         made = sa.compose("Chaser:\n" + block("email", EMAIL), [], [])
         self.assertEqual(len(made.emails), 1)
         self.assertNotIn("```email", made.text)
+
+
+class OneLineBlocks(unittest.TestCase):
+    """12-14 live: the prompt shows a block on one line (```why ["..."] ```); the model wrote
+    it that way and the reader, which wanted a newline after the tag, left it in the answer as
+    raw text. Both shapes are read the same."""
+
+    def test_one_line_why_and_gap_are_taken_out_of_the_text(self):
+        from operator_api import ask_blocks as b
+        text = ('Answer here.\n\n```why ["a", "b"]```\n\n'
+                '```gap {"missing":"how often","would_live":"the app log"}```\n')
+        rest, why = b.take_why(text)
+        self.assertEqual(why, ["a", "b"])
+        rest, asked, gaps = b.take(rest)
+        self.assertEqual(rest.strip(), "Answer here.")
+        self.assertEqual(gaps, [{"what": "how often", "where_it_would_live": "the app log"}])
+
+    def test_a_longer_word_starting_with_a_tag_is_not_a_block(self):
+        from operator_api import ask_blocks as b
+        text = 'Text\n```whyever\nkeep me\n```\n'
+        self.assertEqual(b.take_why(text)[1] in (None, []), True)
+        self.assertIn("keep me", b.take_why(text)[0])

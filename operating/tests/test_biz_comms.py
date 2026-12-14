@@ -1755,6 +1755,80 @@ class EmailsThroughTheDoor(unittest.TestCase):
             self.assertEqual(tool.comms_search({"query": "agreed"}, tmp.OWNER)["documents"],
                              [])
 
+    def test_live_text_reads_only_what_the_door_serves(self):
+        """Security plan part A (``PLX_COMMS_TEXT=live``): open, search snippets and SQL
+        ``said`` cells come from Microsoft 365, read only for what this reader's guarded
+        views served (an out-of-scope item and a NULL cell are never asked for), and every
+        result says so."""
+        import psycopg
+        from integrations import comms_live as cl
+        from operating.pg import mail_said
+
+        class Live:
+            def __init__(self):
+                self.asked = []
+
+            def read(self, handles, *, reply_to=None):
+                self.asked += list(dict.fromkeys(handles))
+                return {x: cl.Got(x, cl.OK, text=f"LIVE agreed text {x}",
+                                  preview="LIVE preview, agreed", sha256="0" * 64)
+                        for x in dict.fromkeys(handles)}
+        live = Live()
+        self.addCleanup(cl.use, cl.use(live))
+        mine, narrow = self.handles(tmp.OWNER), self.handles(tmp.NARROW)
+        narrow_rows = self.handles(tmp.NARROW, view="emails")
+        hit = sorted(self.found(tmp.OWNER, query="agreed"))[0]
+        with psycopg.connect(self.dsn) as pg:
+            want_said = pg.execute(f"SELECT {mail_said.said_sql('%s')}",
+                                   ("LIVE preview, agreed",)).fetchone()[0]
+        with mock.patch.dict(os.environ, {cl.SWITCH: "live"}), \
+                mock.patch.object(ts, "_people_tag", return_value=self.tag):
+            out = self.tool().comms_open({"citation": hit}, tmp.OWNER)
+            self.assertEqual(out["text"]["untrusted_text"], f"LIVE agreed text {hit}")
+            self.assertEqual(out["text_source"]["source"], "microsoft365_live")
+            self.assertIn("application credential", out["text_source"]["note"])
+            self.assertFalse(out["text_source"]["same_as_stored"])
+            live.asked.clear()
+            denied = sorted(mine - narrow)[0]
+            self.assertEqual(self.tool().comms_open({"citation": denied}, tmp.NARROW),
+                             {"not_comms": True})
+            self.assertEqual(live.asked, [])
+            # search: snippets of the narrow reader's own hits only
+            found = self.tool().comms_search({"query": "agreed", "limit": 50}, tmp.NARROW)
+            self.assertTrue(set(live.asked) <= narrow_rows | narrow, set(live.asked) - narrow)
+            shown = [d for d in found["documents"] if d.get("snippet") and "match" not in d]
+            self.assertTrue(shown)
+            for doc in shown:
+                self.assertTrue(doc["snippet"]["untrusted_text"].startswith("LIVE agreed"))
+            # SQL: each served said cell read live from its row's handle; NULL never read
+            live.asked.clear()
+            got = self.sql(tmp.NARROW, "SELECT handle, said FROM emails ORDER BY handle")
+            cells = [[_cell(c) for c in r["cells"]] for r in got["rows"]]
+            self.assertTrue(cells)
+            served = [c for c in cells if c[1] is not None]
+            self.assertTrue(all(c[1] == want_said for c in served), cells)
+            self.assertEqual(set(live.asked), {c[0] for c in served})
+            self.assertTrue(set(live.asked) <= narrow_rows)
+            self.assertEqual(got["profile"]["text_source"]["said_live"], len(served))
+            # a said column without its handle is not read live, and says so
+            live.asked.clear()
+            got = self.sql(tmp.NARROW, "SELECT said FROM emails")
+            self.assertEqual(live.asked, [])
+            self.assertEqual(got["profile"]["text_source"]["said_unpaired"], len(served))
+        # an unknown switch value serves nothing and says why
+        with mock.patch.dict(os.environ, {cl.SWITCH: "yes"}), \
+                mock.patch.object(ts, "_people_tag", return_value=self.tag):
+            out = self.tool().call("plx.sql", {"sql": "SELECT handle, said FROM emails"},
+                                   tmp.OWNER)
+            self.assertEqual(out["error"]["code"], "not_configured", out)
+        # switch off (unset): today's stored text, no live read
+        live.asked.clear()
+        with mock.patch.object(ts, "_people_tag", return_value=self.tag):
+            out = self.tool().comms_open({"citation": hit}, tmp.OWNER)
+        self.assertIn("agreed", out["text"]["untrusted_text"])
+        self.assertNotIn("text_source", out)
+        self.assertEqual(live.asked, [])
+
     def test_a_replay_ceiling_shows_nothing_from_after_its_moment(self):
         """A replay of a past moment (``read_ceiling``): plx.sql, the search (every page,
         any ``until``) and open see exactly the mail before it, the same rows the

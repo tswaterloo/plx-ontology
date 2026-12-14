@@ -505,7 +505,7 @@
    "why": "joins phrases of a back-reference (and/but/or lead words): text plumbing"
   },
   {
-   "key": "word-regex|operator_api/ask_blocks.py|<module>|'```[ \\\\t]*(clarify|gap)[ \\\\t]*\\\\n(.*?)\\\\n[ \\\\t]*```[ \\\\t]*\\\\n?'",
+   "key": "word-regex|operator_api/ask_blocks.py|<module>|'```[ \\\\t]*(clarify|gap)\\\\b[ \\\\t]*\\\\n?(.*?)\\\\n?[ \\\\t]*```[ \\\\t]*\\\\n?'",
    "class": "safety",
    "why": "fenced block grammar; 2-4 options in a question back (a readable choice, from the prompt contract)"
   },

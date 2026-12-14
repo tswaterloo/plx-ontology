@@ -432,6 +432,13 @@ TEMPLATES: dict[str, tuple[str, str]] = {
                                       "{message:teams_message_id}/replies"),
     "graph.chat_members": (GRAPH, "/v1.0/chats/{chat:teams_thread}/members"),
     "graph.chat_messages": (GRAPH, "/v1.0/chats/{chat:teams_thread}/messages"),
+    # One Teams message by id, read at question time (``integrations.comms_live``, security
+    # plan part A: the text is read live and not stored); a channel reply by its parent.
+    "graph.chat_message": (GRAPH, "/v1.0/chats/{chat:teams_thread}/messages/"
+                                  "{message:teams_message_id}"),
+    "graph.channel_message": (GRAPH, _CHANNEL + "/messages/{message:teams_message_id}"),
+    "graph.channel_message_reply": (GRAPH, _CHANNEL + "/messages/{parent:teams_message_id}"
+                                           "/replies/{message:teams_message_id}"),
     # The Teams census (``capture_teams.TeamsCapture.census``): every team, one team's
     # and one chat's own record (names, read only once its members cleared the people
     # guard) and the tenant's 30-day per-team activity report (counts, no content).

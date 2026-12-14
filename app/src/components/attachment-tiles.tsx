@@ -85,12 +85,20 @@ export function AttachmentTiles({
           >
             {isImgPreview ? (
               <>
-                {/* eslint-disable-next-line @next/next/no-img-element */}
-                <img
-                  src={f.previewUrl}
-                  alt={f.name}
-                  className="size-full object-cover"
-                />
+                <a
+                  href={f.previewUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={`Open ${f.name}`}
+                  className="block size-full cursor-zoom-in"
+                >
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={f.previewUrl}
+                    alt={f.name}
+                    className="size-full object-cover"
+                  />
+                </a>
                 <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/60 px-1.5 py-0.5 text-[10px] font-medium text-white">
                   {f.name}
                 </span>

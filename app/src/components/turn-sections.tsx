@@ -91,7 +91,7 @@ export function TurnSections({ onJump }: { onJump: () => void }) {
     <details
       ref={disclosure}
       hidden={items.length < 2}
-      className="absolute left-0 top-full z-20 text-[15px] text-fg print:hidden"
+      className="absolute right-0 top-full z-20 mt-1.5 text-[13px] text-muted print:hidden"
       onToggle={(e) => {
         const control = e.currentTarget;
         setOpen(control.open);
@@ -117,7 +117,7 @@ export function TurnSections({ onJump }: { onJump: () => void }) {
         Sections
       </summary>
       {open && (
-        <ol className={`absolute left-0 max-h-[35dvh] w-64 max-w-[65vw] overflow-y-auto overscroll-contain rounded-xl border border-border bg-raised p-1 shadow-pop ${above ? "bottom-full" : "top-full"}`}>
+        <ol className={`absolute right-0 max-h-[35dvh] w-64 max-w-[65vw] overflow-y-auto overscroll-contain rounded-xl border border-border bg-raised p-1 shadow-pop ${above ? "bottom-full" : "top-full"}`}>
           {items.map((item, i) => (
             <li key={i}>
               <button type="button" aria-label={`${i + 1}. ${item.label}`} className={`flex w-full cursor-pointer gap-2 rounded-lg py-2 pr-2 text-left text-fg hover:bg-hover focus-visible:bg-hover ${item.target.tagName === "H3" ? "pl-5" : "pl-2"}`}

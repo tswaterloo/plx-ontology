@@ -1003,9 +1003,6 @@ function Ask() {
       optionality={optionality}
       onOptionalityChange={setOptionality}
       optionalitySkills={optionalitySkills}
-      scopes={ASK_SPACES}
-      scopeId={spaceId}
-      onScopeChange={(id) => setSpaceId(id as AskSpaceId)}
       onDraftChange={empty ? setDraftQuery : undefined}
       onSubmit={(question, pins, files, opts) => dispatchAsk("submit", question, pins, files, opts)}
       onQueue={(question, pins, files, opts) => dispatchAsk("queue", question, pins, files, opts)}
@@ -1277,7 +1274,7 @@ function Ask() {
                       {turnFiles.length > 0 && (
                         <AttachmentTiles
                           items={turnFiles}
-                          align="start"
+                          align="end"
                           testId="turn-attachments"
                           className={showQuestionHeading ? "mb-2" : undefined}
                         />

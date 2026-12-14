@@ -47,8 +47,8 @@ from typing import Any, Mapping, Optional
 
 MAX_QUESTION = MAX_OPTION = MAX_GAP = 20000  # abuse guard: over it the block is refused, never cut
 
-_ITEMS = re.compile(r"```[ \t]*items[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
-_BLOCK = re.compile(r"```[ \t]*(clarify|gap)[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
+_ITEMS = re.compile(r"```[ \t]*items\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
+_BLOCK = re.compile(r"```[ \t]*(clarify|gap)\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
 
 # the prompt offers the gap block only: a question back to the person is the tool
 # ``plx.ask_person`` (``ask_person``: the run pauses and goes on from the answer); a clarify
@@ -117,7 +117,7 @@ ASSUMPTIONS_LINE = (
     "```assumptions [\"...\", \"...\"] ``` block; the host shows them beside the answer. An "
     "assumption that changes a figure is also said in the answer's own words, in a short "
     "clause next to that figure.")
-_ASSUMPTIONS = re.compile(r"```[ \t]*assumptions[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\n?",
+_ASSUMPTIONS = re.compile(r"```[ \t]*assumptions\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?",
                           re.S | re.I)
 
 # why this is the answer (owner 12-09: sources, custody, assumptions and "why this answer" in one
@@ -126,7 +126,7 @@ _ASSUMPTIONS = re.compile(r"```[ \t]*assumptions[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\
 WHY_LINE = (
     "- Why: you can explain what evidence decided the answer in your own words. "
     'The host displays a ```why ["...", "..."] ``` block beside the answer.')
-_WHY = re.compile(r"```[ \t]*why[ \t]*\n(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
+_WHY = re.compile(r"```[ \t]*why\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
 
 
 _FENCE_LINE = re.compile(r"^[ \t]*```", re.M)
@@ -308,7 +308,7 @@ EMAIL_LINE = (
     "records hold them (to may be empty when none is on record: say so). Any words you give "
     "the person to send (also when asked what to say to someone) go in this block, never as a "
     "quote in the text; the person opens it from the answer to review it before any send.")
-_EMAIL = re.compile(r"```[ \t]*email[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n?", re.S | re.I)
+_EMAIL = re.compile(r"```[ \t]*email\b[ \t]*\n?(.*?)\n?[ \t]*```[ \t]*\n?", re.S | re.I)
 _EMAIL_KEYS = {"to", "cc", "subject", "body"}
 
 
