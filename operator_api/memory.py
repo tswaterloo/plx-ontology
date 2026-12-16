@@ -102,8 +102,10 @@ LOG_KINDS = ("question", "answer", "tool_call", "clarify", "draft", "edit", "dec
 RELEARNED = frozenset({"learn", "clarify", "chat"})
 # ``chat``: what the person told the Ask about themselves, read from their chats by a model
 # (``Memory.distill``); ``ask``: an instruction they asked it to keep (``Memory.state``)
+# ``meeting``: an action item a recorded meeting gave the person (``operating.meeting_followup.
+# commitments``: the model's reading of the transcript, its owner shown by the transcript)
 SOURCES = frozenset({"ask", "clarify", "assist", "autopilot", "feedback", "action", "learn",
-                     "working", "you", "chat"})
+                     "working", "you", "chat", "meeting"})
 # A kept Ask answer as a source (``ask://<answer_id>``): decided by the rule a reopened chat
 # turn uses (``ask_reopen.withheld_own``, ``Backend._memory_decisions``), since what it cites
 # beside host records (its query results ``sql://``, their rows ``record://``) is the

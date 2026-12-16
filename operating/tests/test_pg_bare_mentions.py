@@ -680,6 +680,11 @@ class PgTests(unittest.TestCase):
             self.assertIsNone(c.execute("SELECT to_regclass('ontology.bare_mentions_next')"
                                         ).fetchone()[0])
         self.assertEqual(after, {k: v for k, v in first.items() if k in after})
+        # the kept row was not even locked: an upsert locks every conflicting row before its
+        # WHERE skips it, a WAL record per kept row shipped to the standby (12-16: 3.6 GB in 8 h)
+        with self.conn() as c:
+            self.assertEqual(c.execute("SELECT count(*) FROM ontology.bare_mentions "
+                                       "WHERE xmax::text <> '0'").fetchone()[0], 0)
 
     def test_a_refresh_during_the_build_is_redone_after_its_merge(self):
         self.mail(1, "WINN01")

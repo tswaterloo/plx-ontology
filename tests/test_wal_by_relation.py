@@ -26,6 +26,9 @@ class Tally(unittest.TestCase):
         self.assertEqual(got["rel"], {"1663/16385/305656270": 70079, "-small": 98})
         self.assertEqual(got["fpi"], {"1663/16385/305656270": 70000 - 79})
         self.assertEqual(got["rmgr"], {"Heap": 70079, "Btree": 64, "Transaction": 34})
+        # 12-16: the record kind told the upserts' row locks (Heap/LOCK) from real writes
+        self.assertEqual(got["kind"], {"1663/16385/305656270 Heap/INSERT": 70079,
+                                       "-small -small": 98})
 
     def test_an_unreadable_segment_is_counted_not_dropped(self):
         lines = [json.dumps({"segments": 3}),
@@ -39,6 +42,7 @@ class Tally(unittest.TestCase):
         text = w.report(s, {"1663/16385/305656270": "biz.records"})
         self.assertIn("2 of 3 segments read (1 unreadable)", text)
         self.assertIn("biz.records", text)
+        self.assertRegex(text, r"Heap/INSERT\s+biz\.records")
         self.assertEqual(sorted(s["hours"]), ["12-05 08", "12-05 09"])
 
 

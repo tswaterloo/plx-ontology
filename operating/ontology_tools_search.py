@@ -853,10 +853,13 @@ def _merged(results: list[dict[str, Any]]) -> dict[str, Any]:
         out["completeness"]["reason"] = (cut[0].get("reason") if cut else None) or next(
             ((r.get("completeness") or {}).get("reason") for r in results
              if (r.get("completeness") or {}).get("reason")), "page_cap")
-    for key in ("egress_withheld", "unchecked"):
+    for key in ("egress_withheld", "unchecked", "meetings_elsewhere"):
         left = sum(r.get(key, 0) for r in results)
         if left:
             out[key] = left
+    named = sorted({n for r in results for n in r.get("meetings_elsewhere_organizers") or ()})
+    if named:
+        out["meetings_elsewhere_organizers"] = named
     timed_out = list(dict.fromkeys(
         src for r in results for src in (r.get("timed_out_sources") or ()) if src
     ))

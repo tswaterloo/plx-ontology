@@ -16,6 +16,9 @@ own exclusion, finance and pay checks on every write (``Memory.remember``); the 
 ledger already dropped excluded people and finance signals before (fail closed both ways).
 
     python3 -m operator_api.learning_memory distil --state-dir DIR [--store STORE]
+
+``distil`` also writes each recorded meeting's action items into their owners' memory as
+commitments (``meeting_commitments``: ``operating.meeting_followup.commitments``).
 """
 
 from __future__ import annotations
@@ -94,9 +97,30 @@ def factory(environ: Optional[dict] = None) -> Optional[Callable[[], Any]]:
     return make
 
 
+def meeting_commitments(state_dir: Any, make: Optional[Callable[[], Any]] = None
+                        ) -> dict[str, Any]:
+    """Each recorded meeting's action items into their owners' memory
+    (``operating.meeting_followup.commitments``: the meeting switch, memory's own checks),
+    with this module's writer; ``not_configured`` without Postgres, a failure said."""
+    make = make or factory()
+    if make is None:
+        return {"status": "not_configured"}
+    from operating import meeting_followup as mf
+    try:
+        return mf.commitments(mf.FollowUps(state_dir), make())
+    except Exception as exc:  # noqa: BLE001 - said in the job's output
+        return {"status": "failed", "reason": type(exc).__name__}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     learning.MEMORY_FACTORY = factory()
-    return learning.main(argv)
+    code = learning.main(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args[:1] == ["distil"] and "--state-dir" in args:
+        import json
+        state_dir = args[args.index("--state-dir") + 1]
+        print(json.dumps({"meeting_commitments": meeting_commitments(state_dir)}))
+    return code
 
 
 if __name__ == "__main__":

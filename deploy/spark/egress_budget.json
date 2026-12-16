@@ -34,7 +34,7 @@
     "plx-restore-test.service": {
       "budget_gb_day": 14.3,
       "kill": false,
-      "what": "nightly restore test of the Postgres dump: it streams the whole dump to sb4ec's throwaway Postgres (spark_restore.py), so one run sends the dump's size (sent/dump = 1.00 on 12-14 and 12-15). Budget = the largest measured run x 1.3 (10.98 x 1.3 = 14.3 GB/day). A day with a second run (a re-run after a failure) sends twice and alarms: that day really cost twice. Sending nothing is possible only by restoring from the off-box copy on the Spark side (devloop/DECISIONS/open-alarms-1215c-restore-test-egress.md)",
+      "what": "nightly restore test of the Postgres dump. Since 12-16 it restores on the box into a throwaway cluster of its own on /data2 (plx-restore-test.service sets PLX_RESTORE_REMOTE_HOST=local; spark_restore.py), so it sends nothing; this budget is kept for its undo (back to sb4ec), where it streams the whole dump to sb4ec's throwaway Postgres, so one run sends the dump's size (sent/dump = 1.00 on 12-14 and 12-15). Budget = the largest measured run x 1.3 (10.98 x 1.3 = 14.3 GB/day). A day with a second run (a re-run after a failure) sends twice and alarms: that day really cost twice. Sending nothing is possible only by restoring from the off-box copy on the Spark side (devloop/DECISIONS/open-alarms-1215c-restore-test-egress.md)",
       "judge": "day",
       "measured": [
         {"run": "2026-12-10 18:00 ET", "gb": 9.61, "how": "meter hour tally; dump of set 20261210T201616Z 9.59 GB"},

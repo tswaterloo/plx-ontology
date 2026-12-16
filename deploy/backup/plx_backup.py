@@ -1294,7 +1294,9 @@ def _restore_set(daily: Path, stamp: str,
     remote = _env("PLX_RESTORE_REMOTE_HOST", "")
     skipped = None
     if remote:
-        pass   # the box's disk is not the restore's: the Spark holds the throwaway copy
+        # the live cluster's disk is not the restore's: the Spark, or ("local") the box's own
+        # throwaway cluster on /data2, holds the copy; restore_on checks that disk itself
+        pass
     else:
         skipped = restore_disk_guard(dump) if dump.is_file() else None
         if dump.is_file() and skipped is None:   # the live read only when the dump alone fits

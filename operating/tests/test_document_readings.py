@@ -794,6 +794,10 @@ class ApplyTests(_PgCase):
         # nothing in the store moved: every object, version and live link as it was
         self.assertEqual(self.store(), before)
         self.assertEqual(dr.apply(self.dsn)["written"], 0)   # idempotent
+        # and no kept row even locked (an upsert locks every conflicting row before its WHERE
+        # skips it: a WAL record per row shipped to the standby, 12-16: 1.1 GB in 8 h)
+        self.assertEqual(self.conn.execute(f"SELECT count(*) FROM {dr.TYPES_TABLE} "
+                                           "WHERE xmax::text <> '0'").fetchone()[0], 0)
         # a new reading of a document replaces its rows; undo takes it back exactly
         self.conn.execute(f"UPDATE {dr.TABLE} SET record_type = 'SupplierInvoice', "
                           "confidence = 'high' WHERE doc_key = (SELECT doc_key FROM "

@@ -12,9 +12,10 @@ whole and their own personal sources:
   kind the mail capture's directory listing records) not listed as restricted
   (``RESTRICTED_SHARED_ENV``); never another person's personal mailbox;
 * ``org:chart`` (``ORG_CHART_KEY``): the org chart, with a usable people exclusion;
-* ``meetings:`` the reader's own calendar and transcripts, and every Planner plan (plans
-  are business records: a plan's unit names no members, so its people decide nothing but
-  the exclusion).
+* ``meetings:`` the reader's own calendar, every organizer's transcript unit (each
+  transcript's own item rule decides: its people and their departments,
+  ``operating.meeting_audience``), and every Planner plan (plans are business records: a
+  plan's unit names no members, so its people decide nothing but the exclusion).
 
 The people exclusion decides on top only for a person's OWN data: a mailbox or calendar
 of an excluded person is denied by an exact entry; who else a unit names decides nothing. When the exclusion is not
@@ -476,8 +477,12 @@ def staff_grants(keys: Iterable[str], units: Mapping[str, Unit], *, own: str,
             owner = owner.strip().lower()
             if part == "calendar":
                 granted = bool(own) and owner == own and not excluded([owner])
-            elif part == "organizer":   # transcripts are not the organizer's alone (12-13)
-                granted = bool(own) and owner == own
+            elif part == "organizer":
+                # transcripts are not the organizer's alone (12-13): every employee holds
+                # the unit, and the item rule decides each transcript (its people, their
+                # departments: ``business_comms`` / ``meeting_audience``, owner 12-16).
+                # Was: the organizer only, so an attendee never read their meeting.
+                granted = bool(own)
             elif part == "plan":
                 granted = _planner_id(owner)
             else:

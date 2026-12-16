@@ -496,8 +496,10 @@ def _load(pg: Any, s: str, rows: list, corr: list, keys: list, failed: list, ref
         pg.execute(f"DROP TABLE IF EXISTS {stage}")
     if keys:
         stamp_audience(pg, s, keys)
-    marked = page_items.mark_stale(pg, KIND, [k for k in stale if k not in set(keys + gone)], s) \
-        if stale else 0
+    # the tab reads a page's staleness off its head item alone (``operator_api.served``
+    # HISTORY_HEAD_SQL): only the head is marked, never every line of the page
+    marked = page_items.mark_stale(pg, KIND, [k for k in stale if k not in set(keys + gone)], s,
+                                   section=HEAD) if stale else 0
     if gone:
         pg.execute(f"INSERT INTO {s}.page_requests (page_kind, page_key) SELECT %s, unnest(%s::text[]) "
                    "ON CONFLICT DO NOTHING", (KIND, gone))

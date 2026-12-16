@@ -69,6 +69,14 @@ class RecordComms(unittest.TestCase):
         self.assertEqual(got, [(m, "emails", "mail-1", handle) for m in members])
         again = rc.build(self.dsn, S)
         self.assertEqual((again["inserted"], again["updated"], again["deleted"]), (0, 0, 0))
+        # an unchanged row is not even locked (an upsert locks every conflicting row before its
+        # WHERE skips it: 12-16, 10.3 GB of WAL in 8 h shipped to the standby off AWS)
+        self.assertEqual(self.truth(f"SELECT count(*) FROM {S}.record_comms "
+                                    "WHERE xmax::text <> '0'"), [(0,)])
+        self.put([("mail-1", ["api://nowhere/%7B%7D@x-2", handle])])   # 'at' moves
+        moved = rc.build(self.dsn, S)
+        self.assertEqual((moved["inserted"], moved["updated"], moved["deleted"]),
+                         (0, len(members), 0))
         self.put([("mail-1", [])])     # no longer names it
         self.assertEqual(rc.build(self.dsn, S)["deleted"], len(members))
         self.assertEqual(self.truth(f"SELECT count(*) FROM {S}.record_comms"), [(0,)])

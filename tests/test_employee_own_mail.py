@@ -366,7 +366,11 @@ class OwnMailTest(unittest.TestCase):
         self.assertEqual(visible(runtime, A), set(), "scoped A, B no report")
         self.assertEqual(visible(runtime, world.OID_N), set(), "staff N")
         self.assertEqual(visible(runtime, OWNER), set(acls), "owner")
-        self.assertEqual(visible(runtime, B), set(acls), "B's own")
+        # B's own transcript: read by B only while the one meeting switch lets attendees
+        # read (``meeting_audience``, owner 2026-12-16: off by default, full readers only)
+        self.assertEqual(visible(runtime, B), {"calendar-event"}, "B's own, switch off")
+        with mock.patch.dict(os.environ, {"PLX_MEETING_STAFF_ACCESS": "attendees"}):
+            self.assertEqual(visible(runtime, B), set(acls), "B's own")
         org_chart(self.root, {B: A})
         runtime = self.runtime(full_readers=(A,))
         self.assertEqual(visible(runtime, A), set(acls), "scoped A, B reports to A")

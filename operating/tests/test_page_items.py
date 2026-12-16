@@ -78,8 +78,18 @@ class PageItems(unittest.TestCase):
             t = self.restage(c, [key])      # the same staged text again: masked to the same text
             c.execute(f"UPDATE {t} SET payload = payload || jsonb_build_object('note', %s::text) "
                       "WHERE section = 'header' AND jsonb_typeof(payload) = 'object'", (note,))
+            physical = ("SELECT 'item', handle, xmin::text, xmax::text, ctid::text FROM "
+                        "{biz}.page_items WHERE page_key = %(k)s UNION ALL SELECT 'lineage', "
+                        "l.handle, l.xmin::text, l.xmax::text, l.ctid::text FROM {biz}.lineage l "
+                        "JOIN {biz}.page_items i ON i.handle = l.handle AND i.page_key = %(k)s "
+                        "WHERE l.view = 'page_items' ORDER BY 1, 2")
+            before = self.truth(physical, {"k": key})
             again = pi.apply(c, "record", t, keys=[key], code_fp="t", job="test", schema=S)
             self.assertEqual((again["masked"], again["updated"], again["inserted"]), (0, 0, 0))
+            # not even locked (xmax as it was): an upsert locks every conflicting row before its
+            # WHERE skips it, a WAL record per kept item shipped to the standby off AWS
+            self.assertEqual(self.truth(physical, {"k": key}), before)
+            self.assertTrue(any(r[0] == 'lineage' for r in before))
         rp.build(self.dsn)    # the fixture's own items back (their code print, their payloads)
 
     def test_applying_1_10_60_pages_costs_the_same_statements(self):

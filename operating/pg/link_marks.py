@@ -210,7 +210,14 @@ _GROUPED = ("SELECT r.name, r.markings, h.handle, max(r.until COLLATE \"C\") FRO
             "r(name, markings, gated, until) CROSS JOIN LATERAL (SELECT ''::text AS handle "
             "UNION ALL SELECT json_array_elements_text(r.gated::json)) h GROUP BY 1, 2, 3")
 # into a keyed table (one writer at a time: a layer's fold, the build's catch-up)
-_ADD = ("INSERT INTO {table} AS k (link_type, markings, handle, until) " + _GROUPED +
+_ADD = ("INSERT INTO {table} AS k (link_type, markings, handle, until) SELECT g.* FROM ("
+        + _GROUPED + ") g(link_type, markings, handle, until) "
+        # only a moved end reaches the upsert: ON CONFLICT DO UPDATE locks every conflicting
+        # row before its WHERE skips it, a WAL record per kept key (12-16: 0.8 GB of Heap
+        # LOCK in 8 h on link_marks, shipped to the standby off AWS)
+        "WHERE NOT EXISTS (SELECT 1 FROM {table} x WHERE x.link_type = g.link_type AND "
+        "x.markings = g.markings AND x.handle = g.handle AND "
+        "GREATEST(x.until, g.until) IS NOT DISTINCT FROM x.until)"
         " ON CONFLICT (link_type, markings, handle) DO UPDATE "
         "SET until = GREATEST(k.until, EXCLUDED.until) "
         # only a moved end is written: an unconditional DO UPDATE wrote a new version of

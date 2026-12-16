@@ -217,11 +217,7 @@ def tool_table(tools: OntologyTools, runtime: Any, *,
                                    schema=schema if schema is not None else tools.schema)
     # plx.agenda: a meeting's agenda read through this same table (operating/meeting_agenda.py).
     from . import meeting_agenda
-    meeting_agenda.register(table, schema if schema is not None else tools.schema,
-                            held_markings=lambda actor: tools.policy.held_markings(actor),
-                            follow_ups=getattr(runtime, "state_dir", None)
-                            if isinstance(getattr(runtime, "state_dir", None), (str, Path))
-                            else None)
+    meeting_agenda.register(table, schema if schema is not None else tools.schema)
     # plx.changes: what changed since a time, over this table's store and read policy.
     from . import ontology_tools_changes
     ontology_tools_changes.register(table, tools, prime=True)

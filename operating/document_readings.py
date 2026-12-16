@@ -1196,7 +1196,13 @@ def apply(dsn: str, *, share: Optional[float] = None, dry_run: bool = False,
                     out["written"] = pg.execute(
                         f"INSERT INTO {TYPES_TABLE} (object_id, held_as, read_as, doc_key, "
                         "confidence, run_id, at) SELECT object_id, held_as, read_as, doc_key, "
-                        "confidence, %(run)s, %(at)s::timestamptz FROM dr_read "
+                        "confidence, %(run)s, %(at)s::timestamptz FROM dr_read d "
+                        # only new or moved objects reach the upsert: ON CONFLICT DO UPDATE
+                        # locks every conflicting row before its WHERE skips it, a WAL record
+                        # per kept row (12-16: 1.1 GB of Heap LOCK in 8 h, shipped off AWS)
+                        f"WHERE NOT EXISTS (SELECT 1 FROM {TYPES_TABLE} t WHERE t.object_id = "
+                        "d.object_id AND (t.held_as, t.read_as, t.doc_key, t.confidence) IS NOT "
+                        "DISTINCT FROM (d.held_as, d.read_as, d.doc_key, d.confidence)) "
                         "ON CONFLICT (object_id) DO UPDATE SET held_as = EXCLUDED.held_as, "
                         "read_as = EXCLUDED.read_as, doc_key = EXCLUDED.doc_key, "
                         "confidence = EXCLUDED.confidence, run_id = EXCLUDED.run_id, "

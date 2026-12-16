@@ -667,13 +667,8 @@ class AgendaTool:
     """``plx.agenda`` over a dispatch ``call(name, arguments, actor)``."""
 
     def __init__(self, call: Callable[..., Mapping[str, Any]], schema: Any,
-                 directory: Path = AGENDA_DIR,
-                 held_markings: Callable[[Any], Any] | None = None,
-                 follow_ups: Path | str | None = None) -> None:
+                 directory: Path = AGENDA_DIR) -> None:
         self.dispatch, self.schema, self.directory = call, schema, directory
-        self.follow_ups = follow_ups
-        self.people: Any = None   # None: the host's people exclusion (re-checked per read)
-        self.held_markings = held_markings
         self._agendas: dict[str, Agenda] | None = None
 
     def agendas(self) -> dict[str, Agenda]:
@@ -686,11 +681,8 @@ class AgendaTool:
             else ["arguments must be an object"]
         if problems:
             return {"error": {"code": "invalid_input", "message": problems[0][:300]}}
-        if sum(k in arguments for k in ("agenda", "follow_up")) != 1:
-            return {"error": {"code": "invalid_input",
-                              "message": "give exactly one of agenda or follow_up"}}
-        if "follow_up" in arguments:
-            return self.follow_up(arguments["follow_up"], actor)
+        if "agenda" not in arguments:
+            return {"error": {"code": "invalid_input", "message": "agenda is required"}}
         try:
             agendas = self.agendas()
         except (AgendaSpecError, OSError, ValueError) as exc:
@@ -711,32 +703,14 @@ class AgendaTool:
                         limit=arguments.get("limit", DEFAULT_LIMIT))
 
 
-    def follow_up(self, question: str, actor: Any) -> dict[str, Any]:
-        """The Ask skill over meeting follow-ups (``operating.meeting_followup.ask``): only
-        follow-ups of meetings the actor attended or organised, an hr-marked one only with
-        the hr marking; nothing without the actor's markings or a follow-up store."""
-        from . import meeting_followup as mf
-        if self.held_markings is None or self.follow_ups is None:
-            return {"error": {"code": "follow_up_not_served",
-                              "message": "this host keeps no meeting follow-ups"}}
-        try:
-            held = frozenset(self.held_markings(actor))
-        except Exception:  # noqa: BLE001 - an undecidable reader reads nothing
-            return {"error": {"code": "follow_up_not_served",
-                              "message": "the reader's markings could not be read"}}
-        viewer = mf.Viewer.of(getattr(actor, "principals", ()), held)
-        return mf.ask(mf.FollowUps(self.follow_ups, self.people), viewer, question)
 
-
-def register(table: dict[str, dict[str, Any]], schema: Any,
-             held_markings: Callable[[Any], Any] | None = None,
-             follow_ups: Path | str | None = None) -> AgendaTool:
+def register(table: dict[str, dict[str, Any]], schema: Any) -> AgendaTool:
     """Serve ``plx.agenda`` in a host tool table (``ontology_host.tool_table``): its reads
     are that table's ``plx.find``/``plx.object``/``plx.around`` handlers, so it runs for the
     actor the host passes (employee-gated) under the policy the host decided for the call,
     as ``plx.investigate`` does."""
     tool = AgendaTool(lambda name, arguments, actor: table[name]["handler"](arguments, actor),
-                      schema, held_markings=held_markings, follow_ups=follow_ups)
+                      schema)
     if TOOL_NAME in table:
         raise ValueError(f"tool already registered: {TOOL_NAME}")
     table[TOOL_NAME] = dict(TOOL, handler=tool.call)

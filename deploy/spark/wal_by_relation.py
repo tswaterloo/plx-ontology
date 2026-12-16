@@ -46,8 +46,11 @@ SMALL = 65536   # per segment, relations under this are summed as "-small"
 def tally(lines: Iterable[str]) -> dict[str, Any]:
     """pg_waldump's record lines -> bytes per relation key (``spc/db/node[/fork]``, the first
     block a record names; ``-<rmgr>`` for a record naming none), full-page-image bytes per
-    key, bytes per resource manager. Lines that are not records are skipped."""
+    key, bytes per resource manager, and bytes per relation and record kind (``kind``:
+    ``<key> <rmgr>/<desc>``; 12-16 it showed 24% of the box's WAL was ``Heap/LOCK``: upserts
+    locking rows they then left as they were). Lines that are not records are skipped."""
     rel: collections.Counter = collections.Counter()
+    kind: collections.Counter = collections.Counter()
     fpi: collections.Counter = collections.Counter()
     rmgr: collections.Counter = collections.Counter()
     for line in lines:
@@ -59,6 +62,7 @@ def tally(lines: Iterable[str]) -> dict[str, Any]:
         key = (f"{b.group(1)}/{b.group(2)}/{b.group(3)}" + (f"/{b.group(4)}" if b.group(4) else "")
                if b else f"-{m.group(1)}")
         rel[key] += tot
+        kind[f"{key} {m.group(1)}/{m.group(4)}"] += tot
         rmgr[m.group(1)] += tot
         if "FPW" in m.group(5):
             fpi[key] += tot - rec
@@ -66,7 +70,11 @@ def tally(lines: Iterable[str]) -> dict[str, Any]:
     out = {k: v for k, v in rel.items() if v >= SMALL}
     if small:
         out["-small"] = small
-    return {"rel": out, "fpi": {k: v for k, v in fpi.items() if v >= SMALL}, "rmgr": dict(rmgr)}
+    kinds = {k: v for k, v in kind.items() if v >= SMALL}
+    if len(kinds) < len(kind):
+        kinds["-small -small"] = sum(v for v in kind.values() if v < SMALL)
+    return {"rel": out, "fpi": {k: v for k, v in fpi.items() if v >= SMALL}, "rmgr": dict(rmgr),
+            "kind": kinds}
 
 
 def _one(item: tuple[str, float, str, str]) -> dict[str, Any]:
@@ -104,6 +112,7 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
     """Scan lines -> totals per key and per hour (UTC), segments read and errors."""
     rel: collections.Counter = collections.Counter()
     fpi: collections.Counter = collections.Counter()
+    kind: collections.Counter = collections.Counter()
     hours: collections.Counter = collections.Counter()
     segs, errors, expected = 0, 0, None
     for line in lines:
@@ -117,9 +126,11 @@ def summarize(lines: Iterable[str]) -> dict[str, Any]:
         segs += 1
         rel.update(d["rel"])
         fpi.update(d["fpi"])
+        kind.update(d.get("kind") or {})   # a scan saved before 12-16 has none
         hours[dt.datetime.fromtimestamp(d["mtime"], dt.timezone.utc).strftime("%m-%d %H")] += \
             sum(d["rel"].values())
     return {"expected": expected, "segments": segs, "errors": errors, "rel": rel, "fpi": fpi,
+            "kind": kind,
             "hours": hours, "bytes": sum(rel.values()), "fpi_bytes": sum(fpi.values())}
 
 
@@ -152,6 +163,11 @@ def report(s: Mapping[str, Any], named: Mapping[str, str], top: int = 40) -> str
              f"full-page images; per day at this rate {s['bytes'] / 1e9 * 24 / hrs:.1f} GB"]
     for k, v in s["rel"].most_common(top):
         lines.append(f"{v / 1e6:9.0f} MB  fpi {s['fpi'].get(k, 0) / 1e6:7.0f}  {named.get(k, k)}")
+    if s.get("kind"):
+        lines.append("by relation and record kind:")
+        for k, v in s["kind"].most_common(top):
+            key, _, what = k.partition(" ")
+            lines.append(f"{v / 1e6:9.0f} MB  {what:28s} {named.get(key, key)}")
     lines.append("per hour (UTC): " + ", ".join(f"{h} {v / 1e9:.1f}" for h, v in
                                                  sorted(s["hours"].items())))
     return "\n".join(lines)
@@ -205,7 +221,9 @@ def main(argv: list[str] | None = None) -> int:
         if a.out:
             Path(a.out).write_text(run.stdout)
     s = summarize(lines)
-    print(report(s, names(k for k, _ in s["rel"].most_common(a.top)), a.top))
+    keys = {k for k, _ in s["rel"].most_common(a.top)} | {
+        k.partition(" ")[0] for k, _ in s["kind"].most_common(a.top)}
+    print(report(s, names(sorted(keys)), a.top))
     return 1 if s["errors"] else 0
 
 

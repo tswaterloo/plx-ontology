@@ -2490,6 +2490,17 @@ class SqlTool:
                 widened_notes.append(
                     "also records and meetings matching in full text (descriptions, "
                     "comments, SharePoint lists, tasks, and notes)")
+        elsewhere, named = None, []
+        if not off and moment is None:
+            # what recorded meetings settled (``operating.pg.meeting_notes``): the items this
+            # reader may read first, and only a count of the meetings they may not open
+            notes, elsewhere, named = self._meeting_notes(conn, scope, actor,
+                                                          str(args.get("query")),
+                                                   timeouts=timed_out_legs,
+                                                   failures=failed_legs)
+            if notes:
+                documents.extend(notes)
+                widened_notes.append("also what recorded meetings you may read settled")
         if widened_notes:
             searched["widened"] = "; ".join(widened_notes)
         out = {"documents": documents, "searched": searched, "gaps": [],
@@ -2497,9 +2508,114 @@ class SqlTool:
                                 "returned": len(rows),
                                 "next_cursor": f"r1:{off + limit}" if more and
                                 not capped else None}}
+        if elsewhere:
+            out["meetings_elsewhere"] = elsewhere
+            if named:
+                out["meetings_elsewhere_organizers"] = named
         if more:
             out["completeness"]["reason"] = "depth_cap" if capped else "page_cap"
         return self._apply_subleg_gaps(out, "records", timed_out_legs, failed_legs)
+
+    def _meeting_notes(self, conn: Any, scope: Any, actor: Any, query: str, *,
+                       timeouts: list[str], failures: list[str]
+                       ) -> tuple[list[dict[str, Any]], int, list[str]]:
+        """Every meeting item (``meeting_notes``) matching ``query`` that this reader may
+        read, through the guarded view with the reader's communications settings (the
+        transcript's door: provenance decides), newest meeting first, as hits citing the
+        transcript; and how many meetings the reader may NOT open hold a match
+        (``meeting_notes.elsewhere_sql``: a number only, never an hr/pii-marked meeting, 0
+        for a full reader), with their organizers' names only when the one switch
+        ``meeting_notes.POINTER_NAMES_ENV`` is on (default off). Not served here: none and 0.
+        A failure: none, said in ``failures`` (the other hits stand)."""
+        from operating import meeting_audience
+        from operating.pg import meeting_notes as mn
+        guarded = sql_views.guarded_schema()
+        settings = self._comms_settings(scope, actor)
+        cols = ("kind, text, quote, owner_name, owner_basis, due, status, meeting, "
+                "meeting_date, handle, at")
+
+        def work(pg: Any) -> Any:
+            if pg.execute("SELECT to_regclass(%s)", (f"{guarded}.{mn.VIEW}",)
+                          ).fetchone()[0] is None:
+                return [], 0, []
+            near = self._meeting_query_vector(query, failures)
+            rows = [(*r, "every word, in what a meeting settled") for r in pg.execute(
+                f"SELECT {cols} FROM {guarded}.{mn.VIEW} WHERE words @@ "
+                "websearch_to_tsquery('english', %(q)s) ORDER BY meeting_start DESC, kind",
+                {"q": query}).fetchall()]
+            if near is not None:
+                # items the words did not find, nearest in meaning first: as many as the
+                # other legs add by meaning (``MEANING_EXTRA``); the vector type and its
+                # operator named by their schema (the statement's path is the views')
+                rows += [(*r, "close in meaning, in what a meeting settled") for r in pg.execute(
+                    f"SELECT {cols} FROM {guarded}.{mn.VIEW} WHERE NOT (words @@ "
+                    "websearch_to_tsquery('english', %(q)s)) AND embed_model = %(m)s AND "
+                    "embedding IS NOT NULL ORDER BY embedding OPERATOR(public.<=>) "
+                    "%(v)s::public.halfvec LIMIT %(k)s",
+                    {"q": query, "m": near[0], "v": near[1], "k": MEANING_EXTRA}).fetchall()]
+            # no pointer while staff read no meeting (the one switch, off by default)
+            hidden = pg.execute(mn.elsewhere_sql(guarded, bv.SCHEMA), {"q": query}
+                                ).fetchone()[0] if meeting_audience.attendees_read() else 0
+            who = [r[0] for r in pg.execute(mn.elsewhere_organizers_sql(guarded, bv.SCHEMA),
+                                            {"q": query}).fetchall()] \
+                if hidden and mn.pointer_names_on() else []
+            return rows, int(hidden or 0), who
+        try:
+            rows, hidden, who = self._comms_scoped(conn, settings, work, actor)
+        except ToolError as exc:
+            (timeouts if exc.code == "timeout" else failures).append("meetings")
+            return [], 0, []
+        except Exception as exc:  # noqa: BLE001 - said as a failed sub-leg, logged
+            logging.getLogger("operating.ontology_tools_sql").warning(json.dumps(
+                {"meeting_notes_failed": type(exc).__name__}))
+            failures.append("meetings")
+            return [], 0, []
+        hits = []
+        for kind, text, quote, owner, basis, due, status, meeting, day, handle, at, how \
+                in rows:
+            said = text + (f' ("{quote}")' if quote else "") + (
+                f" Owner: {owner} ({basis})." if owner else
+                " Owner: unassigned." if kind == "action" else "") + (
+                f" Due {due}." if due else "") + (f" Status: {status}." if status else "") + (
+                f" Said at {at.partition('=')[2]} in the transcript." if at else "")
+            # the transcript's own handle (plx.open reads it; a fragment is no handle)
+            hits.append({"citation": handle, "kind": "record",
+                         "title": {"untrusted_text": f"Meeting {kind}: {meeting}"},
+                         "date": day.isoformat() if day else None,
+                         "snippet": {"untrusted_text": said},
+                         "match": how})
+        if who:   # the switch is on (``meeting_notes.POINTER_NAMES_ENV``): organizers named
+            from operating import meeting_audience
+            from integrations.capture_org import current_rows
+            names = {oid: row.get("display_name") for oid, row in
+                     current_rows(meeting_audience.org_db()).items()}
+            return hits, hidden, sorted({names[o] for o in who if names.get(o)})
+        return hits, hidden, []
+
+    @staticmethod
+    def _meeting_embedder() -> Any:
+        """The search's own query embedder (``operating.search.models.default_embedder``),
+        the one the meeting items were embedded with; None when none is available."""
+        from operating.search.models import default_embedder
+        return default_embedder()
+
+    def _meeting_query_vector(self, query: str, failures: list[str]
+                              ) -> tuple[str, str] | None:
+        """(the embedder's model, the question's vector) for the meaning match of meeting
+        items; None (said in ``failures``: the word match alone) when it cannot be had."""
+        from operating.pg import meeting_notes as mn
+        embedder = self._meeting_embedder()
+        try:
+            model = embedder.model if embedder is not None else None
+            vec = embedder.embed([query])[0] if model else None
+        except Exception as exc:  # noqa: BLE001 - the word match stands, said
+            logging.getLogger("operating.ontology_tools_sql").warning(json.dumps(
+                {"meeting_meaning_failed": type(exc).__name__}))
+            vec = None
+        if vec is None:
+            failures.append("meetings_meaning")
+            return None
+        return model, mn._vector(vec)
 
     def _typed_label_candidates(self, conn: Any, words: Sequence[str], bound: Mapping[str, Any],
                                 types: Sequence[str], cap: int, dated: Mapping[str, bool],

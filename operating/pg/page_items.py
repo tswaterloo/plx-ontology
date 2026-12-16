@@ -124,16 +124,24 @@ def apply(pg: Any, kind: str, stage_table: str, *, keys: Sequence[str] | None, c
         #    row's payload emptied by any column's excluded record (record_pages' rule)
         pg.execute(
             f"INSERT INTO {s}.lineage (view, handle, object_ids, read_ids, col_objects, cites, "
-            "systems, copies) SELECT %s, st.handle, "
-            "ARRAY(SELECT DISTINCT x FROM unnest(l.object_ids || st.lin_ids) x ORDER BY 1), "
+            "systems, copies) SELECT * FROM (SELECT %s::text AS view, st.handle, "
+            "ARRAY(SELECT DISTINCT x FROM unnest(l.object_ids || st.lin_ids) x ORDER BY 1) "
+            "AS object_ids, "
             "l.read_ids, CASE WHEN st.cellcol IS NOT NULL THEN COALESCE((SELECT "
             "jsonb_build_object('payload', l.col_objects -> st.cellcol) WHERE "
             "l.col_objects ? st.cellcol), '{}'::jsonb) ELSE COALESCE((SELECT "
             "jsonb_build_object('payload', jsonb_agg(DISTINCT v)) FROM jsonb_each("
             "l.col_objects) e, jsonb_array_elements_text(e.value) v WHERE jsonb_typeof(e.value) "
-            "= 'array' HAVING count(*) > 0), '{}'::jsonb) END, '{}'::jsonb, l.systems, l.copies "
+            "= 'array' HAVING count(*) > 0), '{}'::jsonb) END AS col_objects, '{}'::jsonb AS "
+            "cites, l.systems, l.copies "
             f"FROM {stage_table} st JOIN {s}.lineage l ON l.view = st.src_view AND "
-            "l.handle = st.src_handle "
+            "l.handle = st.src_handle) n "
+            # an unchanged lineage row never reaches the upsert (it would be locked all the
+            # same: a WAL record per row shipped to the standby off AWS)
+            f"WHERE NOT EXISTS (SELECT 1 FROM {s}.lineage k WHERE k.view = n.view AND "
+            "k.handle = n.handle AND (k.object_ids, k.read_ids, k.col_objects, k.systems, "
+            "k.copies) IS NOT DISTINCT FROM (n.object_ids, n.read_ids, n.col_objects, n.systems, "
+            "n.copies)) "
             "ON CONFLICT (view, handle) DO UPDATE SET object_ids = EXCLUDED.object_ids, "
             "read_ids = EXCLUDED.read_ids, col_objects = EXCLUDED.col_objects, "
             "systems = EXCLUDED.systems, copies = EXCLUDED.copies WHERE (lineage.object_ids, "
@@ -162,7 +170,15 @@ def apply(pg: Any, kind: str, stage_table: str, *, keys: Sequence[str] | None, c
         made = [r[0] for r in pg.execute(
             f"INSERT INTO {s}.{TABLE} AS t ({cols}) SELECT "
             + ", ".join(f"st.{c}" for c in COLS)
-            + f" FROM {stage_table} st ON CONFLICT (page_kind, page_key, section, seq) DO UPDATE "
+            + f" FROM {stage_table} st "
+            # an unchanged item never reaches the upsert: ON CONFLICT DO UPDATE locks every
+            # conflicting row before its WHERE skips it (a WAL record per kept item, shipped
+            # to the standby off AWS)
+            + f"WHERE NOT EXISTS (SELECT 1 FROM {s}.{TABLE} k WHERE k.page_kind = st.page_kind "
+            "AND k.page_key = st.page_key AND k.section = st.section AND k.seq = st.seq AND ("
+            + ", ".join(f"k.{c}" for c in cmp) + ", k.stale_since) IS NOT DISTINCT FROM ("
+            + ", ".join(f"st.{c}" for c in cmp) + ", NULL)) "
+            "ON CONFLICT (page_kind, page_key, section, seq) DO UPDATE "
             "SET " + ", ".join(f"{c} = EXCLUDED.{c}" for c in cmp) + ", stale_since = NULL "
             "WHERE (" + ", ".join(f"t.{c}" for c in cmp) + ", t.stale_since) IS DISTINCT FROM ("
             + ", ".join(f"EXCLUDED.{c}" for c in cmp) + ", NULL) RETURNING (t.xmax = 0)",
@@ -229,11 +245,19 @@ def state_view(kind: str) -> str:
     return f"{TABLE}:{kind}"
 
 
-def mark_stale(pg: Any, kind: str, keys: Sequence[str], schema: str | None = None) -> int:
-    """Items of these pages await their builder: ``stale_since`` set where it is not."""
+def mark_stale(pg: Any, kind: str, keys: Sequence[str], schema: str | None = None,
+               section: str | None = None) -> int:
+    """Items of these pages await their builder: ``stale_since`` set where it is not.
+    ``section``: only that section's items, for a page whose readers take its staleness from
+    one section (the History tab reads it off its head item alone): every item marked was
+    written twice, once to mark it and once more to clear it when the page was rebuilt
+    unchanged, and each write is WAL shipped to the standby off AWS (12-16: 109k items in 4
+    marks)."""
     s = schema or bv.SCHEMA
     return pg.execute(f"UPDATE {s}.{TABLE} SET stale_since = now() WHERE page_kind = %s AND "
-                      "page_key = ANY(%s) AND stale_since IS NULL", (kind, list(keys))).rowcount
+                      "page_key = ANY(%s) AND (%s::text IS NULL OR section = %s) "
+                      "AND stale_since IS NULL",
+                      (kind, list(keys), section, section)).rowcount
 
 
 def code_fp(*functions: tuple[str, str]) -> str:

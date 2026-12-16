@@ -872,8 +872,11 @@ class LinkMarks(unittest.TestCase):
 
     def test_a_fold_that_moves_no_end_rewrites_no_kept_row(self):
         def physical():
+            # xmax too: a kept key the fold only locked is a WAL record per key all the same
+            # (an upsert locks every conflicting row before its WHERE skips it; 12-16: 0.8 GB
+            # of Heap LOCK in 8 h shipped to the standby)
             return self.sql("SELECT link_type, markings, handle, until, xmin::text, "
-                            "ctid::text FROM ontology.link_marks ORDER BY 1, 2, 3")
+                            "xmax::text, ctid::text FROM ontology.link_marks ORDER BY 1, 2, 3")
 
         self.assertTrue(self.refresh()["readers_use_it"])
         moved = INSERT.replace("'a', 'b'", "'a2', 'b'")

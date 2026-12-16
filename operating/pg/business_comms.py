@@ -370,7 +370,10 @@ def _json_list(e: str, key: str | None) -> str:
 # naming an excluded person; the ``excluded`` flag holds the set as it grows. A transcript
 # is the item rule's (``CaseRuntime`` item gate, ``meeting_participants``): its unit AND one
 # of the reader's identities among its captured participants (organizer and the cleared
-# attendees, ``participants``), or a full reader's grant; never the unit alone.
+# attendees, ``participants``) or, by the department rule decided at read time
+# (``operating.meeting_audience.reader_side``, owner 2026-12-16), a person of the reader's
+# departments among them, or a full reader's grant; never the unit alone (every staff reader
+# holds the organizer units: ``staff_scope``).
 _START, _END = 'p."start"', 'p."end"'   # quoted: ``end`` is an SQL keyword
 MEETING = Spec(
     "meetings", ("CalendarEvent",),
@@ -1867,12 +1870,24 @@ def _where(v: Any, src: str, dst: str, *, ai: bool, a: str = "t", base: bool = F
         where.append(f"current_setting('{FILES_SETTING}', true) IN ('{FILES_SEARCH}', "
                      f"'{FILES_FULL}')")
     elif spec.scope == "participants":
-        # the item rule: a full reader, or one of the reader's identities a participant;
-        # an unset or malformed setting reads as neither (fail closed)
+        # the item rule: a full reader, or one of the reader's identities a participant, or
+        # (the department rule, ``operating.meeting_audience.reader_side``, decided at read
+        # time from the live org chart, as the item gate) a participant who is a person of
+        # the reader's departments in a meeting naming at least ``min`` persons; an unset
+        # or malformed setting reads as none of these (fail closed)
         me = "nullif(current_setting('plx.reader_self', true), '')::jsonb"
+
+        def listed(key: str) -> str:
+            return (f"ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof({me}->"
+                    f"'{key}') = 'array' THEN {me}->'{key}' ELSE '[]'::jsonb END))")
+        persons = (f"(SELECT count(DISTINCT pe.value) FROM jsonb_each_text(CASE WHEN "
+                   f"jsonb_typeof({me}->'person') = 'object' THEN {me}->'person' ELSE "
+                   f"'{{}}'::jsonb END) pe WHERE pe.key = ANY({a}.participants))")
+        least = (f"(CASE WHEN ({me}->>'min') ~ '^[0-9]{{1,6}}$' THEN ({me}->>'min')::int "
+                 "END)")
         where.append(f"(coalesce(({me}->>'full') = 'true', false) OR {a}.participants && "
-                     f"ARRAY(SELECT jsonb_array_elements_text(CASE WHEN jsonb_typeof({me}->"
-                     "'ids') = 'array' THEN " + me + "->'ids' ELSE '[]'::jsonb END)))")
+                     f"{listed('ids')} OR ({a}.participants && {listed('dept_ids')} AND "
+                     f"{persons} >= {least}))")
     elif spec.scope == "teams" and base:
         pass     # a chat's visible-history window is not the scope: not part of a hidden count
     elif spec.scope == "teams":
@@ -1965,7 +1980,8 @@ def transcript_reader(runtime: Any, actor: Any) -> dict[str, Any]:
     """The reader's side of the transcript item rule (``plx.reader_self``): ``full`` when
     their full-read grant covers transcripts (``FullReadAccess.covers``, usable now), and
     ``ids`` their own source identities (object id, addresses; lower-case), the
-    employee entitlement's (``item_acl_allows``). No entitlement: neither (no transcript)."""
+    employee entitlement's (``item_acl_allows``), with their department tokens
+    (``operating.meeting_audience``). No entitlement: neither (no transcript)."""
     gate = getattr(runtime, "employee_gate", None)
     entitlement = gate.entitlement(actor) if gate is not None else None
     if entitlement is None or getattr(entitlement, "actor", None) is None:
@@ -1973,9 +1989,13 @@ def transcript_reader(runtime: Any, actor: Any) -> dict[str, Any]:
     from operating.employee_permissions import _FULL_READ_SCHEME_SCOPE
     full = getattr(entitlement, "full_read", None)
     covered = full is not None and full.covers(_FULL_READ_SCHEME_SCOPE["meeting-transcript"])
-    ids = sorted({str(i).strip().lower() for i in entitlement.source_identities
-                  if isinstance(i, str) and i.strip()})
-    return {"full": bool(covered), "ids": ids}
+    own = {str(i).strip().lower() for i in entitlement.source_identities
+           if isinstance(i, str) and i.strip()}
+    # the one switch (``operating.meeting_audience``, owner 2026-12-16): no id while staff
+    # read no meeting (full readers only), the reader's own ids for the attendee rule, and
+    # their department tokens beside them for the department rule
+    from operating import meeting_audience
+    return {"full": bool(covered), **meeting_audience.reader_side(own)}
 
 
 def teams_windows(runtime: Any, actor: Any) -> dict[str, str]:

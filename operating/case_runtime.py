@@ -130,6 +130,7 @@ from ontology.core import Actor
 
 from .capture_age import capture_decides
 from .case_links import LinkContracts
+from . import meeting_audience
 from .case_mail_scope import OUTSIDE_SCOPE as MAIL_OUTSIDE_SCOPE, MailScope
 from .captured_originals import (FAILED, REFUSED, CapturedOriginals, SourceLookup, kind_of,
                                  refusal as gate_refusal, repository_resource)
@@ -538,7 +539,12 @@ class CaseRuntime:
         if scheme == "sharepoint" and not entitlement.file_class_allows(record):
             return EMPLOYEE_ACL_DENIED
         acl = record.get("source_acl") if isinstance(record, Mapping) else None
-        if entitlement.item_acl_allows(acl, statuses=_ITEM_ACL_STATUSES.get(scheme, ("read",))):
+        statuses = _ITEM_ACL_STATUSES.get(scheme, ("read",))
+        # a transcript: its people read it only while the one switch lets them
+        # (``meeting_audience``: off by default, full readers only)
+        if (meeting_audience.item_allows(entitlement, acl, statuses)
+                if scheme == "meeting-transcript"
+                else entitlement.item_acl_allows(acl, statuses=statuses)):
             return None
         if entitlement.full_read_allows(scheme, acl, record) and (
                 scheme != "graph-mail" or self._full_read_mailbox(entitlement, acl)):
@@ -577,7 +583,9 @@ class CaseRuntime:
         and pay, HR and confidential paths) whose permission list carries its library's and
         site's inherited permissions or more (``staff_site_baselines``; a unique, narrower
         list keeps the per-file check) and whose recorded creator and/or last modifier (at
-        least one) the people exclusion clears. The file class was checked before
+        least one) the people exclusion clears; a meeting transcript whose people share
+        a department with the employee (``operating.meeting_audience``, owner 2026-12-16).
+        The file class was checked before
         (Finance, Business Central, Staff Scratch). The exclusion must be usable; anything
         undecidable stays withheld.
         ``PLX_STAFF_SCOPE=off``: never."""
@@ -597,6 +605,15 @@ class CaseRuntime:
             named = {str(i).strip().lower() for i in identities if isinstance(i, str)}
             return bool(named & self.staff_shared_mailboxes()) \
                 and not people_excluded(guard, sorted(named))
+        if scheme == "meeting-transcript":
+            # the department rule (owner 2026-12-16, ``operating.meeting_audience``): a
+            # transcript opens to an employee in the same department as one of its people
+            identities = acl.get("identities")
+            if acl.get("status") != "derived" or acl.get("kind") != "meeting_participants" \
+                    or not isinstance(identities, (list, tuple)):
+                return False
+            return meeting_audience.department_allows(identities,
+                                                      entitlement.source_identities)
         if scheme == "planner-task":
             # Plans are business records every employee reads (decision 2026-11-17).
             identities = acl.get("identities")
@@ -2246,8 +2263,11 @@ class _EmployeeItemAcl:
             else frozenset()
 
     def item_visible(self, actor: Actor, resource: str, source_acl: Any) -> bool:
-        return self._audience.allows(actor, resource) and (
+        own = meeting_audience.item_allows(self._entitlement, source_acl, self._statuses) \
+            if self._scheme == "meeting-transcript" else \
             self._entitlement.item_acl_allows(source_acl, statuses=self._statuses)
+        return self._audience.allows(actor, resource) and (
+            own
             or self._entitlement.full_read_allows(self._scheme, source_acl)
             or (self._staff is not None and self._staff(source_acl) is True))
 

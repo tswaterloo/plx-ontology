@@ -35,6 +35,7 @@ from operating import staff_scope
 from operating.pg import business_staff as bs
 from operating.pg import business_views as bv
 from operating.pg import people_excluded, sql_views
+from operating.pg.migrate import MIGRATIONS_DIR
 from tests import test_ontology_tools_evidence as ev
 
 
@@ -304,6 +305,15 @@ class StaffThroughTheDoor(unittest.TestCase):
             self.policy = policy
 
 
+class _Embedder:
+    """The search's embedder as a test double: pallets and skids mean one thing."""
+    model = "test-embed"
+
+    def embed(self, texts):
+        return [[1.0, 0.0] if ("pallet" in t.lower() or "skid" in t.lower()) else [0.0, 1.0]
+                for t in texts]
+
+
 class MeetingsThroughTheDoor(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -351,7 +361,10 @@ class MeetingsThroughTheDoor(unittest.TestCase):
         cls.dsn = pg_store_mode._load(str(host.projection_path(cls.state)), cls.sqlite)
         from ontology import schema as schema_loader
         cls.compiled = schema_loader.load_schema()
-        cls.env = mock.patch.dict(os.environ, {"PLX_STATE_DIR": str(cls.state)})
+        # the department rule switched on, for this fixture's two-person meetings
+        cls.env = mock.patch.dict(os.environ, {"PLX_STATE_DIR": str(cls.state),
+                                               "PLX_MEETING_STAFF_ACCESS": "department",
+                                               "PLX_MEETING_DEPARTMENT_MIN_PEOPLE": "2"})
         cls.env.start()
         _migrate(cls.dsn)
         cls.tag = people_excluded.current_exclusion(tcm.ENV)
@@ -363,6 +376,16 @@ class MeetingsThroughTheDoor(unittest.TestCase):
             pg.execute("INSERT INTO ontology.people_excluded_state (exclusion, built_at, "
                        "objects, handles, covered_ver) SELECT %s, '2026-11-18T00:00:00Z', 0, "
                        "0, max(ver) FROM ontology.object_versions", (cls.tag,))
+        # the department rule (operating.meeting_audience, owner 2026-12-16): Bob is in the
+        # warehouse with Cara; Dan is in sales; Ann has no department in the directory
+        from operating import meeting_audience
+        cls.ma = meeting_audience
+        wh, sa = frozenset({"department:warehouse"}), frozenset({"department:sales"})
+        cls.people = {tcm.A: tcm.A_ID, tcm.A_ID: tcm.A_ID, tcm.B: tcm.B_ID, tcm.B_ID: tcm.B_ID,
+                      "cara@example-plx.com": "c", "dan@example-plx.com": "d"}
+        cls.depts = meeting_audience.Index(
+            {tcm.B: wh, tcm.B_ID: wh, "cara@example-plx.com": wh, "dan@example-plx.com": sa},
+            cls.people)
         bv.build(cls.dsn, ["meetings", "meeting_transcripts"], schema=cls.compiled)
         sql_views.install(cls.dsn)
         a, b = tcm.A_ID, tcm.B_ID
@@ -370,16 +393,32 @@ class MeetingsThroughTheDoor(unittest.TestCase):
         cls.bob = Actor("plx", frozenset({"staff:bob"}), "restricted")
         cls.delegate = Actor("plx", frozenset({"staff:delegate"}), "restricted")
         cls.owner = Actor("plx", frozenset({"staff:owner"}), "restricted")
+        # every employee holds the organizer units (``staff_scope``): the item rule decides
+        cls.bob_unit = Actor("plx", frozenset({"staff:bob2"}), "restricted")
+        cls.cara = Actor("plx", frozenset({"staff:cara"}), "restricted")
+        cls.dan = Actor("plx", frozenset({"staff:dan"}), "restricted")
+        every = {"staff:cara", "staff:dan", "staff:bob2"}
         cls.policy = ot.ReadPolicy(tenant="plx", audiences={
             f"meetings:calendar:{a}": {"staff:ann", "staff:owner"},
             f"meetings:calendar:{b}": {"staff:bob", "staff:owner"},
-            f"meetings:organizer:{a}": {"staff:ann", "staff:delegate", "staff:owner"},
-            f"meetings:organizer:{b}": {"staff:bob", "staff:owner"}})
+            f"meetings:organizer:{a}": {"staff:ann", "staff:delegate", "staff:owner"} | every,
+            f"meetings:organizer:{b}": {"staff:bob", "staff:owner"} | every})
         cls.self_of = {
             cls.ann: {"full": False, "ids": [a, tcm.A]},
             cls.bob: {"full": False, "ids": [b, tcm.B]},
+            # the reader's side as the switch decides it now (department; the fixture's
+            # meetings are two-person, so a minimum of 2) from the live index
+            cls.bob_unit: cls.side([b, tcm.B]),
+            cls.cara: cls.side(["cara@example-plx.com"]),
+            cls.dan: cls.side(["dan@example-plx.com"]),
             cls.delegate: {"full": False, "ids": ["delegate@example-plx.com"]},
             cls.owner: {"full": True, "ids": []}}
+
+    @classmethod
+    def side(cls, own, depts=None, least="2"):
+        return {"full": False, **cls.ma.reader_side(
+            own, {"PLX_MEETING_STAFF_ACCESS": "department",
+                  "PLX_MEETING_DEPARTMENT_MIN_PEOPLE": least}, depts or cls.depts)}
 
     @classmethod
     def tearDownClass(cls):
@@ -492,6 +531,122 @@ class MeetingsThroughTheDoor(unittest.TestCase):
         for me in ({"full": False, "ids": []}, {"ids": "x"}, {}):
             with self.subTest(me=me):
                 self.assertEqual(self.sql(self.ann, q, me=me), [])
+
+    def test_a_department_peer_of_an_attendee_reads_the_transcript_the_attendee_reads(self):
+        """Owner 2026-12-16: a meeting's people and anyone in the same department as one of
+        them read its transcript; anyone else nothing (a token the reader does not hold,
+        a department nobody in the meeting is in, or no department at all)."""
+        q = "SELECT subject FROM meeting_transcripts ORDER BY subject"
+        bob = self.sql(self.bob_unit, q)
+        self.assertTrue(bob)
+        self.assertLess(len(bob), len(self.sql(self.owner, q)))   # not every meeting
+        self.assertEqual(self.sql(self.cara, q), bob)
+        self.assertEqual(self.sql(self.dan, q), [])
+        self.assertEqual(self.sql(self.cara, q, me={"full": False, "ids": [
+            "cara@example-plx.com"]}), [])
+        # decided at read time from the live org chart: Cara moved to sales reads nothing
+        # now (no row was rebuilt), nor below the minimum of persons (3: these are 1:1s)
+        moved = self.ma.Index({**self.depts, "cara@example-plx.com": frozenset(
+            {"department:sales"})}, self.people)
+        self.assertEqual(self.sql(self.cara, q, me=self.side(["cara@example-plx.com"],
+                                                             moved)), [])
+        self.assertEqual(self.sql(self.cara, q, me=self.side(["cara@example-plx.com"],
+                                                             least="3")), [])
+        # the attendee rule alone (the switch at attendees): no department reading
+        me = {"full": False, **self.ma.reader_side(
+            ["cara@example-plx.com"], {"PLX_MEETING_STAFF_ACCESS": "attendees"}, self.depts)}
+        self.assertEqual(self.sql(self.cara, q, me=me), [])
+        self.assertEqual(self.sql(self.bob_unit, q, me={"full": False, **self.ma.reader_side(
+            [tcm_b for tcm_b in self.self_of[self.bob_unit]["ids"]],
+            {"PLX_MEETING_STAFF_ACCESS": "attendees"}, self.depts)}), bob)
+
+    def test_meeting_items_follow_their_transcript_and_a_pointer_carries_no_content(self):
+        import psycopg
+        from operating.pg import meeting_notes
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute((MIGRATIONS_DIR / "0150_meeting_items.sql").read_text())
+            handles = pg.execute("SELECT handle, subject FROM biz.meeting_transcripts "
+                                 "ORDER BY subject").fetchall()
+            records = []
+            for n, (handle, subject) in enumerate(handles):
+                records.append({
+                    "meeting": {"meeting_id": f"m{n}", "handle": handle, "title": subject,
+                                "start": "2026-11-02T14:00:00Z",
+                                "markings": ["hr", "meeting", "pii"] if n == 0 else ["meeting"]},
+                    "extraction": {"status": "read", "model": "test"},
+                    "summary_points": [{"text": f"Pallet labels for {subject}.",
+                                        "quote": "pallet labels", "citations": [handle + "#t=1"]}],
+                    "actions": [{"id": f"a_{n}", "kind": "action", "text": "Reprint the "
+                                 "pallet labels.", "quote": "reprint them",
+                                 "citations": [handle + "#t=2"], "status": "open"}]})
+            first = meeting_notes.publish(pg, records)          # no embedder: said, kept
+            self.assertEqual((first["written"], first["not_embedded"]),
+                             (len(handles), len(handles)))
+            self.assertEqual(meeting_notes.publish(pg, records, _Embedder())["written"],
+                             len(handles))                      # embedded at the next one
+            again = meeting_notes.publish(pg, records, _Embedder())
+            self.assertEqual((again["unchanged"], again["not_embedded"]), (len(handles), 0))
+            meeting_notes.create_view(pg)
+        hr_subject = handles[0][1]
+        q = "SELECT DISTINCT meeting FROM meeting_notes ORDER BY meeting"
+        for actor in (self.ann, self.bob_unit, self.cara, self.dan, self.delegate):
+            with self.subTest(actor=sorted(actor.principals)):
+                seen = {r[0] for r in self.sql(actor, "SELECT subject FROM "
+                                                      "meeting_transcripts")} - {hr_subject}
+                self.assertEqual({r[0] for r in self.sql(actor, q)}, seen)
+        self.assertEqual({r[0] for r in self.sql(self.owner, q)}, {h[1] for h in handles})
+        # the pointer: a count of the meetings the reader may not open, nothing of them
+        conn, tool = _tool(self.dsn, self.sqlite, self.compiled, self.policy)
+        self.addCleanup(conn.close)
+        for actor, opens in ((self.dan, set()), (self.cara, {r[0] for r in self.sql(
+                self.cara, "SELECT subject FROM meeting_transcripts")} - {hr_subject}),
+                (self.owner, {h[1] for h in handles})):
+            with self.subTest(pointer=sorted(actor.principals)), \
+                    mock.patch.object(ts.SqlTool, "_meeting_embedder",
+                                      staticmethod(lambda: None)), \
+                    mock.patch.object(ts, "_people_tag", return_value=self.tag), \
+                    mock.patch.object(ts, "_transcript_reader", return_value=self.self_of[actor]):
+                c, scope = tool._reader(actor)
+                hits, elsewhere, named = tool._meeting_notes(
+                    c, scope, actor, "pallet labels", timeouts=[], failures=[])
+                shown = {json.dumps(h) for h in hits}
+                self.assertEqual({h["title"]["untrusted_text"].split(": ", 1)[1]
+                                  for h in hits}, opens)
+                # hr-marked meetings are never pointed to; a full reader has nothing elsewhere
+                self.assertEqual(elsewhere, 0 if actor is self.owner
+                                 else len(handles) - 1 - len(opens))
+                self.assertEqual(named, [])   # the names switch is off
+                for subject in {h[1] for h in handles} - opens:
+                    self.assertFalse(any(subject in s for s in shown))
+                # other words, the same thing: found by meaning, behind the same door
+                with mock.patch.object(ts.SqlTool, "_meeting_embedder",
+                                       staticmethod(lambda: _Embedder())):
+                    near, _n, _w = tool._meeting_notes(c, scope, actor, "relabel the skids",
+                                                       timeouts=[], failures=[])
+                self.assertEqual({h["title"]["untrusted_text"].split(": ", 1)[1]
+                                  for h in near}, opens)
+                self.assertTrue(all(h["match"].startswith("close in meaning") for h in near))
+        # a meeting withheld for any reason but "not theirs" is never pointed to: the
+        # people exclusion's set holding it, or a set this reader cannot decide
+        c, scope = tool._reader(self.dan)
+        with psycopg.connect(self.dsn, autocommit=True) as pg:
+            pg.execute("UPDATE biz.meeting_transcripts SET excluded = true")
+            try:
+                with mock.patch.object(ts.SqlTool, "_meeting_embedder",
+                                       staticmethod(lambda: None)), \
+                        mock.patch.object(ts, "_people_tag", return_value=self.tag), \
+                        mock.patch.object(ts, "_transcript_reader",
+                                          return_value=self.self_of[self.dan]):
+                    got = tool._meeting_notes(c, scope, self.dan, "pallet labels",
+                                              timeouts=[], failures=[])
+            finally:
+                pg.execute("UPDATE biz.meeting_transcripts SET excluded = false")
+        self.assertEqual(got[:2], ([], 0))
+        with mock.patch.object(ts, "_people_tag", return_value=""), \
+                mock.patch.object(ts.SqlTool, "_meeting_embedder", staticmethod(lambda: None)), \
+                mock.patch.object(ts, "_transcript_reader", return_value=self.self_of[self.dan]):
+            self.assertEqual(tool._meeting_notes(c, scope, self.dan, "pallet labels",
+                                                 timeouts=[], failures=[])[:2], ([], 0))
 
 
 if __name__ == "__main__":

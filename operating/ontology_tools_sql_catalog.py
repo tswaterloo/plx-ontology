@@ -158,6 +158,37 @@ COMMS_DERIVED_ABOUT = {
             "customers": "text[]: handles of customers rows the message is about (join "
                          "customers ON handle = ANY(customers))",
             "suppliers": "text[]: handles of suppliers rows it is about"}),
+    "meeting_notes": (
+        "What recorded Teams meetings settled: one row per summary sentence, decision, action "
+        "item, open question and risk a model read out of a meeting transcript, each with the "
+        "exact words it rests on (quote). A row shows only when this reader may read the "
+        "transcript it came from (its attendees and organizer, people in the same department "
+        "as one of them, full readers). Search it for any question a meeting may have said "
+        "something useful about, not only questions about meetings: words @@ "
+        "websearch_to_tsquery('english', '<words>'). Cite and open the transcript with "
+        "plx.open on handle to read what was said around it (at: where in it).", {
+            "kind": "text: summary, decision, action, question or risk",
+            "text": "text: the item in one plain sentence (a model's reading; quote holds the "
+                    "transcript's own words)",
+            "quote": "text: the exact words of the transcript the item was read from",
+            "said_by": "text: the speaker of that line ('' or NULL: the transcript has no "
+                       "speaker names)",
+            "owner_name": "text: for an action, the person who owns it (NULL: unassigned)",
+            "owner_address": "text: that person's address",
+            "owner_basis": "text: how the owner is known: speaker (they said it), named (the "
+                           "words name them) or unassigned (the transcript does not show who)",
+            "due": "date: for an action, the date said for it (NULL: none said)",
+            "status": "text: for an action, open, overdue or done (done only with evidence: "
+                      "the card sent, the record changed, or a later meeting saying so)",
+            "records": "text[]: object ids of the records the item names (linked when one "
+                       "record answers the name)",
+            "meeting": "text: the meeting's subject", "meeting_start": "timestamptz",
+            "meeting_date": "date: its business date",
+            "ical_uid": "text: the meeting's id (join meetings / meeting_transcripts)",
+            "at": "text: the transcript line it cites (t=hh:mm:ss or line=n)",
+            "handle": "text: the transcript's handle (meeting_transcripts.handle): open it "
+                      "with plx.open",
+            "words": "tsvector: the item's words, for words @@ websearch_to_tsquery(...)"}),
     "teams_message_files": (
         "SharePoint files linked from Teams messages. One row per message and file (exact "
         "address match, no name guessing: a shared file not captured has no row). A row "
@@ -534,8 +565,9 @@ DOC_UNTIL_TRAIN: dict[tuple[str, str], str] = {
         'numeric: quantity remaining (net of the FileMaker raw-material ledger for the lot\'s '
         'lab ID); NULL = no source states it (packaging and bulk lots), NOT zero',
     ('meeting_transcripts', ''):
-        'Teams meeting transcripts. Currently 0 rows captured when Teams transcription '
-        'access is not captured: absence of rows here never means no meetings or promises occurred.',
+        'Teams meeting transcripts this reader may read (recorded meetings only: absence of '
+        'rows never means no meeting or promise occurred). What each meeting settled is in '
+        'meeting_notes; search the spoken words with plx.search and open the handle.',
     ('customers', 'source_systems'):
         'text: the systems holding a copy of this row, sorted and comma separated: bc (Bu'
         "siness Central), filemaker, portal (the Portal app), sage; e.g. 'bc,filemaker,po"

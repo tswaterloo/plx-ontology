@@ -272,6 +272,9 @@ def _comms_widened(then: Any, now: Any) -> bool:
         return False
     if n_self.get("full") is True:
         return True
+    if t_self.get("dept_ids") and any(t_self.get(k) != n_self.get(k)
+                                      for k in ("dept_ids", "person", "min")):
+        return False   # the department rule then read differently now: not known to be wider
     return t_self.get("full") is not True and {str(i) for i in t_self.get("ids") or ()} <= {
         str(i) for i in n_self.get("ids") or ()}
 

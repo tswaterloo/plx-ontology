@@ -157,8 +157,15 @@ def apply(pg: Any, schema: str | None = None, *, dry_run: bool = False) -> dict[
                 gone = pg.execute("SELECT count(*) " + gone_sql).fetchone()[0]
             else:
                 gone = pg.execute("DELETE " + gone_sql).rowcount
+                # only new or moved pairs reach the upsert: ON CONFLICT DO UPDATE locks every
+                # conflicting row before its WHERE skips it, and each lock is a WAL record that
+                # dirties the page (12-16: 10.3 GB of Heap LOCK in 8 h, the whole 1.3 GB table
+                # imaged after each checkpoint, all of it shipped to the standby off AWS)
                 made = pg.execute(
-                    f"INSERT INTO {s}.{TABLE} AS t SELECT * FROM rc_stage ON CONFLICT (record_id, "
+                    f"INSERT INTO {s}.{TABLE} AS t SELECT st.* FROM rc_stage st WHERE NOT EXISTS "
+                    f"(SELECT 1 FROM {s}.{TABLE} k WHERE k.record_id = st.record_id AND "
+                    "k.comm_view = st.comm_view AND k.comm_handle = st.comm_handle AND "
+                    "(k.at, k.via) IS NOT DISTINCT FROM (st.at, st.via)) ON CONFLICT (record_id, "
                     "comm_view, comm_handle) DO UPDATE SET at = EXCLUDED.at, via = EXCLUDED.via "
                     "WHERE (t.at, t.via) IS DISTINCT FROM (EXCLUDED.at, EXCLUDED.via) RETURNING "
                     "(xmax = 0)").fetchall()

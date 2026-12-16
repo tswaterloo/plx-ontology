@@ -10,6 +10,16 @@ for this run that is ALWAYS dropped. The plaintext dump is never written to the 
 counted are then read on the Spark and returned for the caller's comparison with the manifest.
 Never touches the live database. Any ssh failure raises ``SparkRestoreError`` (the test then
 fails: a restore that did not run is never a pass).
+
+``host = "local"`` (12-16, egress): the same restore on this box, into a throwaway cluster of
+its own (``PLX_RESTORE_LOCAL_HOME``, default ``/data2/plx-restore``: the 1 TB EBS volume, not
+``/data``), never the live cluster: the live cluster would log the restore's ~100 GB as WAL,
+and every WAL byte is shipped to the Spark standby off AWS. Streaming the dump to sb4ec sent
+8-11 GB a night out of AWS ($0.72-0.99, egress_budget.json); here nothing leaves the box. The
+cluster is made fresh for each run (initdb), runs without fsync or full-page writes and with
+minimal WAL (a throwaway restore: a crash only fails the test), socket only, at idle IO
+priority and nice 15 (the unit sets both too), and its whole directory is removed after the
+counts are read, so the disk is held only while the test runs.
 """
 from __future__ import annotations
 
@@ -17,6 +27,7 @@ import os
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -48,23 +59,68 @@ class SparkRestoreError(RuntimeError):
     pass
 
 
-def _env_prefix() -> str:
-    return (f'export PATH={PG_HOME}/pg/bin:$PATH PGHOST={RESTORE_HOME}/run PGPORT={RESTORE_PORT}; ')
+LOCAL = "local"   # the host name that restores on this box (module docstring)
+LOCAL_HOME = "/data2/plx-restore"
+LOCAL_PG_BIN = "/usr/lib/postgresql/17/bin"
+# a throwaway cluster on the box: nothing in it must survive a crash, and it must not cost the
+# box's disk the IO a durable restore would (the restored copy is read once, then removed)
+LOCAL_SETTINGS = ("-c fsync=off -c full_page_writes=off -c synchronous_commit=off "
+                  "-c wal_level=minimal -c max_wal_senders=0 -c shared_buffers=256MB "
+                  "-c maintenance_work_mem=512MB -c autovacuum=off")
 
 
-# make the restore's own cluster if it is missing (socket only, few connections) and start it
-START = (f"mkdir -p {RESTORE_HOME}/run; [ -f {RESTORE_HOME}/data/PG_VERSION ] || "
-         f"initdb -D {RESTORE_HOME}/data -A trust >/dev/null; "
-         f"pg_ctl -D {RESTORE_HOME}/data status >/dev/null 2>&1 || "
-         f"pg_ctl -D {RESTORE_HOME}/data -l {RESTORE_HOME}/pg.log -w -o "
-         f"'-p {RESTORE_PORT} -k {RESTORE_HOME}/run -c listen_addresses= -c max_connections=20' start >/dev/null; ")
+def _local_home() -> str:
+    """The local restore's directory: absolute, ending in a ``plx-restore`` folder (it is
+    removed whole after each run, so no other path is ever accepted)."""
+    home = os.environ.get("PLX_RESTORE_LOCAL_HOME", LOCAL_HOME)
+    if not re.fullmatch(r"(/[A-Za-z0-9._-]+)+/plx-restore", home) or "/../" in home + "/":
+        raise SparkRestoreError(f"bad PLX_RESTORE_LOCAL_HOME: {home!r}")
+    return home
+
+
+def _where(host: str) -> tuple[str, str, str]:
+    """(Postgres binaries, the restore's directory, the folder whose free disk is checked)."""
+    if host == LOCAL:
+        home = _local_home()
+        return os.environ.get("PLX_RESTORE_PG_BIN", LOCAL_PG_BIN), home, os.path.dirname(home)
+    return f"{PG_HOME}/pg/bin", RESTORE_HOME, PG_HOME
+
+
+def _env_prefix(host: str = "") -> str:
+    pg_bin, home, _ = _where(host)
+    return (f'export PATH={pg_bin}:$PATH PGHOST={home}/run PGPORT={RESTORE_PORT}; ')
+
+
+def _start(host: str) -> str:
+    """Make the restore's own cluster if it is missing (socket only, few connections) and start
+    it; on this box (``local``) always a fresh one with the throwaway settings."""
+    _, home, _ = _where(host)
+    extra = ""
+    fresh = ""
+    if host == LOCAL:
+        extra = " " + LOCAL_SETTINGS
+        fresh = (f"pg_ctl -D {home}/data -m immediate stop >/dev/null 2>&1; rm -rf {home}/data; ")
+    return (f"{fresh}mkdir -p {home}/run; [ -f {home}/data/PG_VERSION ] || "
+            f"initdb -D {home}/data -A trust >/dev/null; "
+            f"pg_ctl -D {home}/data status >/dev/null 2>&1 || "
+            f"pg_ctl -D {home}/data -l {home}/pg.log -w -o "
+            f"'-p {RESTORE_PORT} -k {home}/run -c listen_addresses= -c max_connections=20{extra}' "
+            "start >/dev/null; ")
+
+
+START = _start("")   # the Spark's (kept for readers of the old name)
 
 
 def _ssh(host: str, script: str, *, stdin: Any = None, runner: Runner = subprocess.run,
          timeout: int = 7200) -> subprocess.CompletedProcess:
-    cfg = os.environ.get("PLX_OFFBOX_SSH_CONFIG", SSH_CONFIG)
-    done = runner(["ssh", "-F", cfg, host, "bash -c " + shlex.quote(_env_prefix() + script)],
-                  stdin=stdin if stdin is not None else subprocess.DEVNULL,
+    """``script`` in bash on ``host`` over ssh; ``local``: on this box, at idle IO priority and
+    nice 15 (nothing crosses the network)."""
+    if host == LOCAL:
+        cmd = ["ionice", "-c", "3", "nice", "-n", "15", "bash", "-c", _env_prefix(host) + script]
+    else:
+        cfg = os.environ.get("PLX_OFFBOX_SSH_CONFIG", SSH_CONFIG)
+        cmd = ["ssh", "-F", cfg, host, "bash -c " + shlex.quote(_env_prefix(host) + script)]
+    done = runner(cmd, stdin=stdin if stdin is not None else subprocess.DEVNULL,
                   capture_output=True, text=True, timeout=timeout)
     if done.returncode != 0:
         # the step, the exit code and the FIRST line of pg_restore's own error (an object or
@@ -126,24 +182,29 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
     tables = sorted(t for t, n in want.items() if n is not None)
     if not all(_NAME.match(t) for t in tables):
         raise SparkRestoreError("unexpected table name in the manifest")
-    free = _ssh(host, f"df -BG --output=avail {PG_HOME} | tail -1", runner=runner).stdout
+    _, home, disk = _where(host)
+    if host == LOCAL:
+        _ssh(host, f"mkdir -p {home}", runner=runner)
+    free = _ssh(host, f"df -BG --output=avail {disk} | tail -1", runner=runner).stdout
     if int(re.sub(r"\D", "", free) or 0) < MIN_FREE_GB:
         raise SparkRestoreError(f"disk_guard:{free.strip()}<{MIN_FREE_GB}G")
-    _ssh(host, f"{START}dropdb --if-exists --force {db}; createdb {db}", runner=runner)
     if any(not _ROLE.match(r) for r in roles):
         raise SparkRestoreError("unexpected role name in the dump's policies")
-    for role in roles:   # NOLOGIN: only so the policies that name them restore
-        _ssh(host, "psql -X -q -d postgres -c " + shlex.quote(
-            f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
-            f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$"), runner=runner)
-    use = ""
-    if toc:
-        have = _ssh(host, "psql -X -At -d postgres -c 'SELECT name FROM pg_available_extensions'",
-                    runner=runner).stdout.split()
-        listing, _left = without_unavailable_extensions(toc, have)
-        _ssh(host, f"cat > $HOME/{db}.list", stdin=_Text(listing), runner=runner)
-        use = f"-L $HOME/{db}.list "
-    try:
+    listing_at = f"{home}/{db}.list" if host == LOCAL else f"$HOME/{db}.list"
+    try:   # from the start on, the finally below stops the cluster (and locally removes it)
+        _ssh(host, f"{_start(host)}dropdb --if-exists --force {db}; createdb {db}",
+             runner=runner)
+        for role in roles:   # NOLOGIN: only so the policies that name them restore
+            _ssh(host, "psql -X -q -d postgres -c " + shlex.quote(
+                f"DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') "
+                f"THEN CREATE ROLE {role} NOLOGIN; END IF; END $$"), runner=runner)
+        use = ""
+        if toc:
+            have = _ssh(host, "psql -X -At -d postgres -c 'SELECT name FROM "
+                        "pg_available_extensions'", runner=runner).stdout.split()
+            listing, _left = without_unavailable_extensions(toc, have)
+            _ssh(host, f"cat > {listing_at}", stdin=_Text(listing), runner=runner)
+            use = f"-L {listing_at} "
         with (opener() if opener else open(dump, "rb")) as f:
             _ssh(host, f"pg_restore --exit-on-error --no-owner --no-privileges --no-tablespaces {use}-d {db}",
                  stdin=f, runner=runner)
@@ -157,8 +218,13 @@ def restore_on(host: str, dump: Path, want: Mapping[str, Any], db: str, *, toc: 
         return counts
     finally:
         try:
-            _ssh(host, f"dropdb --if-exists --force {db}; rm -f $HOME/{db}.list; "
-                       f"pg_ctl -D {RESTORE_HOME}/data -m fast stop >/dev/null 2>&1; true",
+            _ssh(host, f"dropdb --if-exists --force {db}; rm -f {listing_at}; "
+                       f"pg_ctl -D {home}/data -m fast stop >/dev/null 2>&1; "
+                       # on this box the throwaway cluster goes whole: its disk is held only
+                       # while a test runs
+                       + (f"rm -rf {home}/data; " if host == LOCAL else "") + "true",
                  runner=runner, timeout=600)
-        except Exception:  # noqa: BLE001 - the next run drops a stale one first
-            pass
+        except Exception as exc:  # noqa: BLE001 - the next run drops a stale one first
+            # said, never silent: a local leftover holds its disk until the next run
+            print(f"spark_restore: cleanup on {host} failed: {type(exc).__name__}: "
+                  f"{str(exc)[:200]}", file=sys.stderr)

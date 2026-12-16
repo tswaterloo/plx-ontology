@@ -242,7 +242,15 @@ class HistoryFreshness(StoredConflicts):
         key = self.stored()
         fresh = served.history(self.backend(self.door(FULL)), object(), key)
         self.assertNotIn("stored", fresh.message or "")
-        self.assertGreaterEqual(self.marker(stale=[key])["stale"], 1)
+        # only the head is marked (the tab reads its staleness there): no line of the page is
+        # rewritten to mark it and rewritten again to clear it (WAL shipped off AWS, 12-16)
+        self.assertGreater(self.truth("SELECT count(*) FROM {biz}.page_items WHERE page_kind = "
+                                      "'history' AND page_key = %s AND section <> 'history_head'",
+                                      (key,))[0][0], 0)
+        self.assertEqual(self.marker(stale=[key])["stale"], 1)
+        self.assertEqual(self.truth("SELECT section FROM {biz}.page_items WHERE page_kind = "
+                                    "'history' AND page_key = %s AND stale_since IS NOT NULL",
+                                    (key,)), [("history_head",)])
         served.PENDING.set(None)
         late = served.history(self.backend(self.door(FULL)), object(), key)
         self.assertEqual([e.model_dump() for e in late.entries], [e.model_dump() for e in fresh.entries])

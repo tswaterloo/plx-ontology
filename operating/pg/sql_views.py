@@ -321,6 +321,8 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         findings = v.name in comms_findings.SOURCES
         mail = v.name == "emails"
         links = v.name in teams_file_links.SOURCES   # Teams message -> shared file view
+        from operating.pg import meeting_notes
+        notes = v.name == meeting_notes.SOURCE_VIEW   # the meetings' items read through it
         identity = v.name in comms_identity.COPIES   # the Ask's one row per message/meeting
         from operating.pg import comms_ranks, write_stamp
         business_comms.ensure_unit_op(write)   # the operator the view's unit rule reads
@@ -334,7 +336,7 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
         remade = put(write, f"{dst}.{door_name}",
                      business_comms.view_ddl(v, src, dst, stamp=stamp, name=door_name),
                      before=(lambda: _drop_dependents(write, v.name, schema))
-                     if findings or links or mail or identity else None)
+                     if findings or links or mail or identity or notes else None)
         made |= remade
         if identity:
             made |= put(write, f"{dst}.{v.name}", comms_identity.view_ddl(
@@ -353,6 +355,10 @@ def make(write: Any, v: bv.View, schema: str | None = None, *,
                 "SELECT to_regclass(%s) IS NULL",
                 (f"{dst}.{comms_findings.VIEW}",)).fetchone()[0]):
             _findings(write, schema)
+        if notes and (remade or write.execute(
+                "SELECT to_regclass(%s) IS NULL",
+                (f"{dst}.{meeting_notes.VIEW}",)).fetchone()[0]):
+            _notes(write, schema)
         person = person_schema(schema)
         if write.execute("SELECT to_regnamespace(%s)", (person,)).fetchone()[0] is not None:
             made |= put(write, f"{person}.{v.name}",
@@ -412,6 +418,9 @@ def _drop_dependents(write: Any, name: str, schema: str | None) -> None:
         _drop_attachments(write, schema)
     if name in comms_findings.SOURCES:
         comms_findings.drop_view(write, schema)
+    from operating.pg import meeting_notes
+    if name == meeting_notes.SOURCE_VIEW:   # the meetings' items are read through it
+        meeting_notes.drop_view(write, schema)
     if name == "emails":   # a PO's lifecycle steps are shown only where their mail is
         from operating import purchasing_events
         purchasing_events.drop_view(write, schema)
@@ -449,6 +458,17 @@ def _links(write: Any, schema: str | None) -> None:
             teams_file_links.create_view(write, schema)
     except Exception as exc:  # noqa: BLE001
         print(f"teams file links view not made: {type(exc).__name__}", file=sys.stderr)
+
+
+def _notes(write: Any, schema: str | None) -> None:
+    """The meetings' items view (``meeting_notes``) over the transcripts view made now. Its
+    failure never fails the swap: without it plx.sql reads no meeting item (fail closed)."""
+    from operating.pg import meeting_notes
+    try:
+        with write.transaction():
+            meeting_notes.create_view(write, schema)
+    except Exception as exc:  # noqa: BLE001 - no notes view; the swap goes on
+        print(f"meeting notes view not made: {type(exc).__name__}", file=sys.stderr)
 
 
 def _findings(write: Any, schema: str | None) -> None:

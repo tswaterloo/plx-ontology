@@ -6,7 +6,8 @@ Reads (``integrations/live_source_grammar.py`` operations, the one guarded Graph
 the mail application ``MICROSOFT_GRAPH`` by default, which holds ``User.Read.All``):
 
 * ``graph.users`` ``GET /users?$select=id,userType,accountEnabled,displayName,
-  userPrincipalName,mail,jobTitle,department,officeLocation,employeeType&$top=999``, every
+  userPrincipalName,mail,jobTitle,department,officeLocation,employeeType,proxyAddresses,
+  givenName,surname&$top=999``, every
   page (the listing the mail capture's directory scope also reads);
 * ``graph.user_manager`` ``GET /users/{oid}/manager?$select=id`` once per kept user (a
   404 is "no manager"; any other failure leaves that user's manager unread, its cause
@@ -29,7 +30,8 @@ kind ``org_user``, cited ``org-user://<object id>``, unit ``org:directory``, res
 ``mail:directory``). A run that listed every page and read every manager is
 ``complete`` (a user gone from the directory is then marked missing); anything else is
 ``partial`` and marks nothing missing. Rows: object id, UPN, display name, job title,
-department, office, account enabled, employee type, manager object id and
+department, office, account enabled, employee type, given name and surname, manager
+object id and
 ``manager_state`` (``listed`` | ``none`` | ``withheld`` | ``unread``).
 
 Consumer: the ``biz.staff`` business view (``operating.pg.business_staff``) reads the
@@ -74,7 +76,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DIRECTORY_SCOPE = REPO_ROOT / "integrations" / "mail_all_mailboxes_scope.json"
 GRAPH_PERMISSIONS = ("User.Read.All",)
 USER_SELECT = ("id,userType,accountEnabled,displayName,userPrincipalName,mail,jobTitle,"
-               "department,officeLocation,employeeType,proxyAddresses")
+               "department,officeLocation,employeeType,proxyAddresses,givenName,surname")
 MAX_PAGES, MAX_ITEMS = 50, 5000
 WORKERS = 4
 RETRY_BUDGET_SECONDS = 60   # the bounded GET retry's total wait per call (as the mail capture)
@@ -129,6 +131,10 @@ def user_row(user: Mapping[str, Any], manager: str | None, state: str,
             "department": _text(user.get("department")),
             "office": _text(user.get("officeLocation")),
             "employee_type": _text(user.get("employeeType")),
+            # a person's own name fields (a shared or service account carries none: the
+            # meeting department rule counts only accounts with one, operating.meeting_audience)
+            "given_name": _text(user.get("givenName")),
+            "surname": _text(user.get("surname")),
             "account_enabled": user.get("accountEnabled") is True,
             "manager_object_id": manager if state == "listed" else None,
             "manager_state": state}

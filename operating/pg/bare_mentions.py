@@ -538,8 +538,14 @@ def merge(conn: Any) -> dict[str, Any]:
         cols = ", ".join(COLUMNS)
         moved = ("link_type", "from_object", "to_object", "why_not", "evidence_handles",
                  "markings", "reason")
+        # only new or moved rows reach the upsert: ON CONFLICT DO UPDATE locks every
+        # conflicting row before its WHERE skips it, a WAL record per kept row that dirties
+        # its page (12-16: 3.6 GB of Heap LOCK in 8 h, shipped to the standby off AWS)
         upserted = conn.execute(
-            f"INSERT INTO {TABLE} ({cols}) SELECT {cols} FROM {NEXT} "
+            f"INSERT INTO {TABLE} ({cols}) SELECT {', '.join(f'n.{c}' for c in COLUMNS)} "
+            f"FROM {NEXT} n WHERE NOT EXISTS (SELECT 1 FROM {TABLE} k WHERE "
+            f"k.link_id = n.link_id AND ({', '.join(f'k.{c}' for c in moved)}) IS NOT DISTINCT "
+            f"FROM ({', '.join(f'n.{c}' for c in moved)})) "
             "ON CONFLICT (link_id) DO UPDATE SET "
             + ", ".join(f"{c} = EXCLUDED.{c}" for c in moved)
             + f" WHERE ({', '.join(f'{TABLE}.{c}' for c in moved)}) IS DISTINCT FROM "

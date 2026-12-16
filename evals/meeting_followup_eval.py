@@ -4,9 +4,11 @@ Circleback JSON and Teams WebVTT) against hand labels (``labels.json``: per meet
 lines that are true action items, their owner and the records they concern).
 
 * Action precision: extracted items that are a labelled item (cited line within one line
-  of it, the same owner) over all extracted; recall the other way.
-``heldout/`` holds 4 more meetings written after the rules were tuned on the 10 and never
-tuned on (reported apart).
+  of it, the same owner) over all extracted; recall the other way. The model reads each
+  transcript (``meeting_followup.ModelExtractor``, No phrase
+  rules), so a run is a paid model call per meeting.
+``heldout/`` holds 4 more meetings written after the old rules were tuned on the 10 and
+never tuned on (reported apart).
 
 * Linking precision: linked records that the labelled item names over all records linked
   on matched items.
@@ -111,9 +113,12 @@ def transcripts(directory: Path = HERE) -> list[Path]:
     return sorted(p for p in directory.iterdir() if p.is_file() and p.name != "labels.json")
 
 
-def measure(directory: Path = HERE) -> dict[str, Any]:
+def measure(directory: Path = HERE, model: Any = None) -> dict[str, Any]:
+    """The counts for one model (``meeting_followup.default_model()`` when None: the
+    Workbench's model call, a paid run of every transcript of the set)."""
     import tempfile
     from operating import meeting_followup as mf
+    model = model if model is not None else mf.default_model()
     labels = json.loads((directory / "labels.json").read_text())
     out = {"gold_records": 0, "meetings": 0, "extracted": 0, "correct": 0, "gold": 0, "found": 0,
            "linked": 0, "linked_correct": 0, "misses": [], "wrong": [], "wrong_links": []}
@@ -124,7 +129,7 @@ def measure(directory: Path = HERE) -> dict[str, Any]:
             src = "circleback" if "circleback" in path.name else "granola" \
                 if "granola" in path.name else "teams_vtt"
             raw = json.loads(path.read_text()) if path.suffix == ".json" else path.read_text()
-            result = store.ingest(raw, Guard(), World(), source=src)
+            result = store.ingest(raw, Guard(), World(), source=src, model=model)
             assert result["status"] == "kept", (path.name, result)
             record = store.get(result["meeting_id"])
             out["meetings"] += 1
