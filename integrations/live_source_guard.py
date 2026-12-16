@@ -276,6 +276,14 @@ DOCUMENT_ACCEPT: Mapping[str, str] = {"bc.metadata": "application/xml",
                                       "graph.channel_message_hosted": "image/*",
                                       "graph.channel_reply_hosted": "image/*"}
 DOCUMENT_OPERATIONS = frozenset(DOCUMENT_ACCEPT)
+# A document the tenant serves only in another form, asked again once in it: (Graph's inner
+# error code naming the refusal, the Accept it says to retry with). A tenant with speaker
+# attribution off refuses a transcript's WebVTT with 403 SpeakerAttributionNotAllowed and
+# serves the same cues without voices as ``transcript+text`` (12-16: every transcript read
+# 403, none ever captured; the cues parse as WebVTT, speakers unknown).
+DOCUMENT_FALLBACK: Mapping[str, tuple[bytes, str]] = {
+    "graph.online_meeting_transcript_content": (
+        b"SpeakerAttributionNotAllowed", "application/vnd.microsoft.graph.transcript+text")}
 # Only a single file-attachment GET may exceed MAX_RESPONSE_BYTES: Graph returns
 # the file as base64 contentBytes inside JSON (20 MB file -> < 28 MB response).
 MAX_ATTACHMENT_RESPONSE_BYTES = 28_000_000
@@ -806,8 +814,9 @@ class BoundedBackoff:
                 held = self._holds.get(scope)
                 if held is None or held[0] < end:
                     self._holds[scope] = (end, threading.get_ident())
-        self.slept_seconds += delay
-        self.retries += 1
+        with self._hold_lock:   # threads sharing this backoff count together
+            self.slept_seconds += delay
+            self.retries += 1
         self._sleep(delay)
         return delay
 
@@ -1678,6 +1687,7 @@ class GuardedTransport:
         self._environ = environ
         self._timeout = float(timeout_seconds)
         self._secrets: list[Secret] = []
+        self._secret_lock = threading.Lock()
         # Every request sent, and the GETs among them (never the OAuth token POST).
         self._count_lock = threading.Lock()
         self.requests_sent = 0
@@ -1706,18 +1716,22 @@ class GuardedTransport:
     def register_secret(self, secret: Secret) -> Secret:
         """Bounded: long-lived secrets (client secret, current token) plus the
         call-scoped download URL; callers ``forget_secret`` what they scoped."""
-        if any(s is secret for s in self._secrets):
+        with self._secret_lock:   # concurrent readers register download URLs at once
+            if any(s is secret for s in self._secrets):
+                return secret
+            if len(self._secrets) >= self.MAX_SECRETS:
+                raise RuntimeError("secret registry bound exceeded")
+            self._secrets.append(secret)
             return secret
-        if len(self._secrets) >= self.MAX_SECRETS:
-            raise RuntimeError("secret registry bound exceeded")
-        self._secrets.append(secret)
-        return secret
 
     def forget_secret(self, secret: Secret | None) -> None:
-        self._secrets = [s for s in self._secrets if s is not secret]
+        with self._secret_lock:
+            self._secrets = [s for s in self._secrets if s is not secret]
 
     def scrub(self, text: str) -> str:
-        for secret in self._secrets:
+        with self._secret_lock:
+            secrets = list(self._secrets)
+        for secret in secrets:
             value = secret.reveal()
             if value and value in text:
                 text = text.replace(value, "<redacted>")
@@ -1792,6 +1806,12 @@ class GuardedTransport:
             return (op or "other"), scope_of(url)
         except Exception:
             return "other", None
+
+    def throttled_total(self) -> int:
+        """Requests a source answered 429/503 so far (``integrations.read_width``'s
+        signal to read fewer at once)."""
+        with self._count_lock:
+            return sum(throttled for _sent, throttled in self._mix.values())
 
     def request_mix(self) -> dict[str, dict[str, int]]:
         """Requests this transport sent by operation: ``{label: {"sent", "throttled"}}``
@@ -2766,6 +2786,11 @@ class SourceApi:
         sent = {"Accept": DOCUMENT_ACCEPT[op],
                 "Authorization": "Bearer " + self._tokens.bearer()}
         status, _headers, raw = self._send_get(url, sent, max_bytes)
+        fallback = DOCUMENT_FALLBACK.get(op)
+        if (status == 403 and fallback is not None and isinstance(raw, (bytes, bytearray))
+                and fallback[0] in raw):
+            sent = {"Accept": fallback[1], "Authorization": "Bearer " + self._tokens.bearer()}
+            status, _headers, raw = self._send_get(url, sent, max_bytes)
         if status == 404:
             raise _http_failure(SourceNotFound(f"{self.source} GET returned HTTP 404"), 404, raw)
         if status != 200:

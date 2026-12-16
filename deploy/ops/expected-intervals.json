@@ -432,7 +432,7 @@
     },
     "plx-pg-upkeep.timer": {
      "late_h": 104,
-     "why": "twice-weekly (Wed, Sun 03:20 ET); a run a window holds exits 75, not a failure"
+     "why": "twice-weekly (Wed, Sun 04:20 ET, after the nightly backup); a run a window holds exits 75, not a failure"
     },
     "plx-storage-hygiene.timer": {
      "late_h": 28,

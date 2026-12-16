@@ -919,6 +919,58 @@ class InvoiceSubjects(unittest.TestCase):
         self.assertEqual(results["invoice.IN1.total"].status, "match")
 
 
+class StandbyReplayTests(unittest.TestCase):
+    """12-16: one figure said unreadable for a day after the standby's replay cancelled its
+    read once ("conflict with recovery"); the read is repeated (``standby_route.survive``)."""
+
+    def test_a_read_the_replay_cancelled_is_read_again(self) -> None:
+        import contextlib
+        from unittest import mock
+
+        class Cancelled(Exception):
+            sqlstate = "40001"
+
+        class Conn:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def transaction(self):
+                return contextlib.nullcontext()
+
+            def execute(self, sql, params=()):
+                self.calls += 1
+                if self.calls == 1:
+                    raise Cancelled("canceling statement due to conflict with recovery")
+                return mock.Mock(fetchall=lambda: [(7,)])
+
+        db = nc.Db("dbname=x")
+        db.conn = Conn()
+        with mock.patch("operating.pg.row_reads.resolve_on", lambda conn, sql, s: sql), \
+                mock.patch("time.sleep", lambda s: None):
+            self.assertEqual(db.q("SELECT 7"), [(7,)])
+        self.assertEqual(db.conn.calls, 2)
+
+    def test_any_other_error_is_said_at_once(self) -> None:
+        import contextlib
+        from unittest import mock
+
+        class Conn:
+            calls = 0
+
+            def transaction(self):
+                return contextlib.nullcontext()
+
+            def execute(self, sql, params=()):
+                Conn.calls += 1
+                raise ValueError("no such column")
+
+        db = nc.Db("dbname=x")
+        db.conn = Conn()
+        with mock.patch("operating.pg.row_reads.resolve_on", lambda conn, sql, s: sql):
+            with self.assertRaises(ValueError):
+                db.q("SELECT x")
+        self.assertEqual(Conn.calls, 1)
+
 if __name__ == "__main__":
     unittest.main()
 

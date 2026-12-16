@@ -1239,13 +1239,20 @@ def apply(args: Any, state: Path, *,
             report["stale"] = 1
             report["reason"] = "digest_changed"
             return report
-        cursor, _layers, indexed, partial, pass_done = _effective_cursor(
+        cursor, live_layers, indexed, partial, pass_done = _effective_cursor(
             state, cursor_path, now_served)
         if pass_done != export["after_pass"]:
             report["stale"] = 1
             report["reason"] = "after_pass_changed"
             return report
-        if indexed != export["base_layers"] or partial != (export.get("base_partial") or {}):
+        # A layer the pass started from may leave the pointer while the Spark computes
+        # (ontology.delta.release_applied drops layers Postgres holds at any time, a fold
+        # replaces the layers it read): that is no conflict. Only a change to the cursor
+        # over layers still published is (12-16: 3 of ~45 runs failed cursor_moved, each
+        # with CURRENT.json rewritten between prepare and apply).
+        live = set(live_layers)
+        base_live = [p for p in export["base_layers"] if p in live]
+        if indexed != base_live or partial != (export.get("base_partial") or {}):
             report["stale"] = 1
             report["reason"] = "cursor_moved"
             return report

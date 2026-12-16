@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from collections import deque
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -86,6 +87,7 @@ from ontology.core import Actor
 
 from . import live_source_grammar as grammar
 from . import people_exclusion
+from .read_width import ReadWidth
 from .live_source_guard import (GRAPH_HOST, GRAPH_SCOPE, BoundedBackoff, ClientCredentials,
                                 GuardedTransport, LiveSourceAudience, NotVisible,
                                 ReadOnlyGuardError, Secret, SourceApi, SourceNotFound,
@@ -1320,7 +1322,10 @@ class SharePointReader:
                     skip: Container[str] = frozenset(),
                     each: Callable[[dict[str, Any]], bool | None] | None = None,
                     folder_id: str | None = None,
-                    start: Mapping[str, Any] | None = None) -> dict[str, Any]:
+                    start: Mapping[str, Any] | None = None,
+                    reads: ReadWidth | None = None,
+                    prepare: Callable[[Mapping[str, Any]], Callable[..., Any] | None]
+                    | None = None) -> dict[str, Any]:
         """Children of the folder Graph resolves for ``path`` (or, with ``folder_id``, of
         that folder item wherever it is now: a renamed or moved folder keeps its
         identity), audience-checked on that folder's server-derived canonical path,
@@ -1343,7 +1348,18 @@ class SharePointReader:
         as ``start`` (with ``folder_id`` the listed folder's id) a later listing,
         another run's too, continues there through the same audience and permission
         checks; a ``start`` that is not a continuation of this folder's listing raises
-        ValueError before any page is read."""
+        ValueError before any page is read.
+
+        ``reads`` (``integrations.read_width``): how many children's permission reads
+        may be in flight at once (None: one at a time on this thread). The children are
+        still handed to ``each`` one by one in listing order, ``stop`` is still asked
+        before each child's permission read is started, and a child read ahead of a cut
+        is neither returned nor counted. ``prepare(raw)``, asked in order on this thread,
+        may return work for a reader thread: called there as ``work(record, held)``
+        (``held``: the child's raw item, canonical path and ACL, as :meth:`get_content`
+        takes it) once the child's ACL is read and it is visible; its value reaches
+        ``each`` as ``prepared``, and a value never handed on has its ``discard()``
+        called."""
         if not isinstance(page_size, int) or not 1 <= page_size <= 200:
             raise ValueError("page_size must be 1..200")
         if not isinstance(max_pages, int) or not 1 <= max_pages <= 50:
@@ -1385,12 +1401,41 @@ class SharePointReader:
         raws, where, completeness = self._children_pages(first, start, max_pages, max_items)
         records, withheld, dropped, acl_reads, acl_capped = [], 0, 0, 0, False
         unread = skipped = 0
-        for position, raw in enumerate(raws):
+        reads = reads or ReadWidth.inline()
+        # Each child in order: ("dropped" | "skipped" | "withheld", None) decided without
+        # I/O, or ("read", its permission read and ``prepare``'s work, in flight on the
+        # reader threads of ``reads``). A child counts only once it is taken in order, so a
+        # cut at an earlier child leaves every later one unread and uncounted.
+        pending: deque[tuple[int, str, Any]] = deque()
+        in_flight = 0
+        scanned = 0
+        stop_at: int | None = None   # the budget said stop before this child's read
+
+        def read(raw: Mapping[str, Any], item_path: str, keys: list[str], required: bool,
+                 capped: bool, work: Callable[..., Any] | None
+                 ) -> tuple[dict, dict | None, Any]:
+            # On a reader thread: the child's permissions, then (visible) its record and
+            # the caller's work on it. Nothing here touches the reader's own state.
+            acl = ({"status": "not_read_bound", "identities": []} if capped
+                   else self._permissions(raw["id"], required=required))
+            if not self._audience.visible_all(actor, keys, acl):
+                return acl, None, None
+            record = self._record(raw, item_path, acl)
+            return acl, record, (None if work is None
+                                 else work(record, (raw, item_path, acl)))
+
+        def scan() -> bool:
+            """Queue the next child; False once none is left or the budget stops it."""
+            nonlocal scanned, in_flight, acl_reads, acl_capped, stop_at
+            if stop_at is not None or scanned >= len(raws):
+                return False
+            position, raw = scanned, raws[scanned]
             parent = raw.get("parentReference") if isinstance(raw.get("parentReference"), Mapping) else {}
             if (parent.get("id") != folder["id"] or parent.get("driveId") != self.drive_id
                     or not grammar.TYPES["item_id"].valid(raw.get("id"))):
-                dropped += 1
-                continue
+                pending.append((position, "dropped", None))
+                scanned += 1
+                return True
             try:
                 if isinstance(parent.get("path"), str):
                     item_path = self._source_path(raw)
@@ -1402,41 +1447,87 @@ class SharePointReader:
                         raise NotVisible()
                     item_path = container + name_parts[0]
             except NotVisible:
-                dropped += 1
-                continue
+                pending.append((position, "dropped", None))
+                scanned += 1
+                return True
             if raw["id"] in skip:
-                skipped += 1
-                continue
+                pending.append((position, "skipped", None))
+                scanned += 1
+                return True
             keys = self.resources(item_path, self._is_folder(raw))
             if not self._audience.allows_all(actor, keys):
-                withheld += 1
-                continue
+                pending.append((position, "withheld", None))
+                scanned += 1
+                return True
             required = self._audience.source_acl_required_any(keys)
-            if (required or self._read_permissions) and stop is not None and stop():
-                unread = len(raws) - position
-                completeness["next"] = where[position]
-                break
-            if (required or self._read_permissions) and acl_reads >= self._max_acl_reads:
-                acl, acl_capped = {"status": "not_read_bound", "identities": []}, True
-            else:
-                if required or self._read_permissions:
-                    acl_reads += 1
-                acl = self._permissions(raw["id"], required=required)
-            if not self._audience.visible_all(actor, keys, acl):
-                withheld += 1
-                continue
-            records.append(self._record(raw, item_path, acl))
-            if each is not None:
-                self._in_hand = (raw, item_path, acl)
-                try:
-                    handled = each(records[-1])
-                finally:
-                    self._in_hand = None
-                if handled is False:
-                    records.pop()
-                    unread = len(raws) - position
-                    completeness["next"] = where[position]
+            needs = required or self._read_permissions
+            if needs and stop is not None and stop():
+                stop_at = position
+                return False
+            capped = needs and acl_reads >= self._max_acl_reads
+            acl_capped = acl_capped or capped
+            acl_reads += needs and not capped
+            work = prepare(raw) if prepare is not None else None
+            pending.append((position, "read", (raw, item_path, reads.submit(
+                lambda: read(raw, item_path, keys, required, capped, work)))))
+            in_flight += 1
+            scanned += 1
+            return True
+
+        def settle(job: Any) -> None:
+            # A child read but never handed on (a cut before it, a failure): its
+            # prepared work is given back (a streamed file removed).
+            try:
+                value = job.result()[2]
+            except BaseException:   # its failure is not this listing's outcome
+                return
+            if value is not None and hasattr(value, "discard"):
+                value.discard()
+
+        cut: int | None = None
+        try:
+            while True:
+                while in_flight < reads.width() and scan():
+                    pass   # children decided without I/O are queued in order too
+                if not pending:
                     break
+                position, kind, held = pending.popleft()
+                if kind == "dropped":
+                    dropped += 1
+                    continue
+                if kind == "skipped":
+                    skipped += 1
+                    continue
+                if kind == "withheld":
+                    withheld += 1
+                    continue
+                in_flight -= 1
+                raw, item_path, job = held
+                acl, record, prepared = job.result()
+                if record is None:
+                    withheld += 1
+                    continue
+                records.append(record)
+                if each is not None:
+                    self._in_hand = (raw, item_path, acl)
+                    try:
+                        handled = (each(record) if prepare is None
+                                   else each(record, prepared=prepared))
+                    finally:
+                        self._in_hand = None
+                    if handled is False:
+                        records.pop()
+                        cut = position
+                        break
+            if cut is None and stop_at is not None:
+                cut = stop_at
+        finally:
+            for _position, kind, held in pending:
+                if kind == "read":
+                    settle(held[2])
+        if cut is not None:
+            unread = len(raws) - cut
+            completeness["next"] = where[cut]
         result = completeness_with_withheld(completeness, withheld + dropped)
         result["items_returned"] -= unread + skipped
         result["items_skipped"] = skipped
@@ -1649,6 +1740,11 @@ class SharePointReader:
         held = self._in_hand
         if held is None or held[0].get("id") != item_id:
             return self._open_item(actor, item_id)
+        return self._check_held(actor, held)
+
+    def _check_held(self, actor: Actor, held: tuple[Mapping[str, Any], str, dict]
+                    ) -> tuple[Mapping[str, Any], str, dict]:
+        """A listed item's (raw, path, ACL) audience- and ACL-checked for ``actor``."""
         self._gate(actor)
         raw, path, acl = held
         keys = self.resources(path, self._is_folder(raw))
@@ -1662,14 +1758,21 @@ class SharePointReader:
                     may_retry: Callable[[], bool] | None = None,
                     from_listing: bool = False,
                     dest_path: str | Path | None = None,
-                    headroom: Any = None) -> dict[str, Any]:
+                    headroom: Any = None,
+                    held: tuple[Mapping[str, Any], str, dict] | None = None) -> dict[str, Any]:
         """Original bytes of one visible file, with a content-hash citation.
+
+        ``held``: the item as a listing handed it on (raw item, canonical path, ACL;
+        ``list_folder``'s ``prepare`` work gets it), checked for ``actor`` again without
+        I/O like ``from_listing``, so a reader thread needs no state of this reader.
 
         When ``dest_path`` is provided, streams directly to disk with chunked SHA-256 and
         QuickXorHash verification and ``operating.disk_guard.Headroom`` headroom checking (no
         whole-file RAM buffer and no fixed byte cap unless ``max_bytes`` is explicitly given).
         """
-        raw, path, acl = (self._held_item(actor, item_id) if from_listing
+        raw, path, acl = (self._check_held(actor, held) if held is not None
+                          and held[0].get("id") == item_id
+                          else self._held_item(actor, item_id) if from_listing
                           else self._open_item(actor, item_id))
         size = raw.get("size")
         if not isinstance(raw.get("file"), Mapping):

@@ -1,8 +1,10 @@
 [Unit]
-Description=PLX twice-weekly Postgres index & bloat upkeep (Wed, Sun 03:20 ET)
+Description=PLX twice-weekly Postgres index & bloat upkeep (Wed, Sun 04:20 ET)
 
 [Timer]
-OnCalendar=Wed,Sun *-*-* 03:20:00 America/New_York
+# an hour after the nightly backup starts (03:15 ET): run together, the backup's
+# snapshot held the reindex past its 1 h wait and the upkeep failed
+OnCalendar=Wed,Sun *-*-* 04:20:00 America/New_York
 Persistent=true
 RandomizedDelaySec=600
 

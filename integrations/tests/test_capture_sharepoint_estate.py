@@ -696,8 +696,9 @@ class EstateDiscoveryTests(EstateCase):
                          list(range(len(walked), 0, -1)))
         self.assertEqual(roots[new_drive]["status"], "complete")
         # A complete root its change feed forces to walk (a new folder under a walked
-        # one) counts itself and the planned walks after it.
+        # one that the follow cannot list) counts itself and the planned walks after it.
         self.drive.folder("01LATE", "Late")
+        self.drive.unreadable_once.add("01LATE")
         shares.clear()
         run = capture.run(estate_scope())
         roots = self.roots(run)
@@ -839,8 +840,9 @@ class EstateDiscoveryTests(EstateCase):
         # root is behind, unlike a due root that follows its feed: it walks on its own.
         self.capture().run(estate_scope())
         self.store._clock.now += dt.timedelta(hours=25)
-        self.drive.folder("01LATE", "Late", parent="01LOTS")   # the feed cannot settle it
+        self.drive.folder("01LATE", "Late", parent="01LOTS")
         self.drive.file("01LATEF", "late.txt", "01LATE", b"late", mime="text/plain")
+        self.drive.unreadable_once.add("01LATE")   # the follow cannot list it: walks
         self.store.expire_walk(PERSONAL_DRIVE, "/")   # its feed position is gone (410)
         capture = self.capture(budget_seconds=600, monotonic=lambda: 0.0)
         lanes, units = [], []

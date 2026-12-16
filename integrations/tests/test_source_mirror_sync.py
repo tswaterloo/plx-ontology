@@ -858,6 +858,152 @@ class AbsenceTests(SyncTestCase):
                     self.db().execute("SELECT COUNT(*) FROM absence_seen").fetchone()[0], 0)
                 mirror.close()
 
+    def test_a_close_reads_only_the_rows_that_can_change_and_marks_as_a_full_read(self):
+        # 12-16: reading every row of each close range cost 25 s per 100,000 keys on the live
+        # mirror (9 h of closes a rotation, more than a week of rotation seconds). By the key
+        # indexes a close reads the keys the scan missed and the absent keys it saw again,
+        # and marks exactly what reading every row marks (N = 1/10/60, deletions, returns).
+        import integrations.source_mirror_absence as sm
+        for n in (1, 10, 60):
+            for indexed in (True, False):
+                with self.subTest(n=n, indexed=indexed), patch.object(sm, "SCAN_FINISH_KEYS", 7):
+                    self.path.unlink(missing_ok=True)
+                    self.fake = ScriptedFake()
+                    generated_relation(self.fake, "public.big", n)
+                    mirror = self.mirror()
+                    mirror.sync(OPS, relations=["public.big"])
+                    rows = list(self.fake.tables["public.big"])
+                    first = {r["id"] for r in rows if r["id"] % 4 == 1 or r["id"] == n - 1}
+                    self.fake.tables["public.big"] = [r for r in rows if r["id"] not in first]
+                    self.clock.advance(5)
+                    self.assertEqual(mirror.scan_absence(OPS, "public.big")["keys_missing"],
+                                     len(first))
+                    # some come back, others go
+                    back = {i for i in first if i % 8 == 1}
+                    second = {r["id"] for r in rows if r["id"] % 5 == 2}
+                    self.fake.tables["public.big"] = [
+                        r for r in rows if (r["id"] not in first or r["id"] in back)
+                        and r["id"] not in second]
+                    self.clock.advance(5)
+                    read = []
+                    real = mirror._range_rows
+
+                    def counted(*a):
+                        got = real(*a[:-1], indexed)
+                        read.append(len(got))
+                        return got
+                    with patch.object(mirror, "_range_rows", side_effect=counted):
+                        scan = mirror.scan_absence(OPS, "public.big")
+                    self.assertTrue(mirror._absences_indexed("public.big"))
+                    self.assertEqual((scan["keys_missing"], scan["keys_returned"]),
+                                     (len(second - first), len(back - second)))
+                    absent_now = (first - back) | second
+                    # by the index: the new deletions and the returns, nothing held absent
+                    self.assertEqual(sum(read), len((second - first) | (back - second))
+                                     if indexed else n)
+                    left = set(self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600)))
+                    self.assertEqual(left, set(range(n)) - absent_now)   # none lost or kept
+                    state = self.db().execute(
+                        "SELECT row_count, absent_count FROM relation_state").fetchone()
+                    self.assertEqual(tuple(state), (n - len(absent_now), len(absent_now)))
+                    opened = {json.loads(k)["id"] for (k,) in self.db().execute(
+                        "SELECT key_json FROM row_removal WHERE until IS NULL")}
+                    self.assertEqual(opened, absent_now)
+                    mirror.close()
+
+    def test_a_mark_without_its_open_removal_closes_by_reading_every_row(self):
+        # The index path rests on every absent row having its open removal. A file that
+        # disagrees (a legacy mark) is detected and closed the old way, so a returned key
+        # is still lifted.
+        generated_relation(self.fake, "public.big", 12)
+        mirror = self.mirror()
+        mirror.sync(OPS, relations=["public.big"])
+        rows = list(self.fake.tables["public.big"])
+        self.fake.tables["public.big"] = [r for r in rows if r["id"] != 4]
+        self.clock.advance(5)
+        self.assertEqual(mirror.scan_absence(OPS, "public.big")["keys_missing"], 1)
+        db = self.db()
+        db.execute("DELETE FROM row_removal")
+        db.commit()
+        self.assertFalse(mirror._absences_indexed("public.big"))
+        self.fake.tables["public.big"] = rows
+        self.clock.advance(5)
+        self.assertEqual(mirror.scan_absence(OPS, "public.big")["keys_returned"], 1)
+        self.assertEqual(set(self.by_id(mirror.rows(OPS, "public.big", max_staleness=3600))),
+                         set(range(12)))
+        # unverified counts are not trusted either
+        db.execute("DELETE FROM count_mark")
+        db.commit()
+        self.assertFalse(mirror._absences_indexed("public.big"))
+
+    def test_the_rotation_scans_on_the_syncs_workers_oldest_first_and_loses_nothing(self):
+        # 12-16: one connection scanned while the service allows four, and the refreshes
+        # have released them by the time the rotation runs.
+        names = [f"public.r{i}" for i in range(6)]
+        for i, name in enumerate(names):
+            generated_relation(self.fake, name, 5 + i, start=100 * i)
+        mirror = self.mirror()
+        for name in reversed(names):   # r5 confirmed first: the oldest
+            mirror.sync(OPS, relations=[name])
+            self.clock.advance(5)
+        gone = {}
+        for i, name in enumerate(names):
+            gone[name] = {r["id"] for r in self.fake.tables[name][::2]}
+            self.fake.tables[name] = [r for r in self.fake.tables[name]
+                                      if r["id"] not in gone[name]]
+        self.clock.advance(60)
+        report = mirror.sync(OPS, relations=names, absence_rotation_seconds=300,
+                             workers=4)["absence_rotation"]
+        self.assertEqual(report["workers"], 4)
+        self.assertEqual(report["scans_complete"], 6, report)
+        self.assertEqual([s["relation"] for s in report["scans"]], list(reversed(names)))
+        for name in names:
+            left = set(self.by_id(mirror.rows(OPS, name, max_staleness=3600)))
+            self.assertEqual(left, {r["id"] for r in self.fake.tables[name]})
+        self.assertEqual(report["keys_missing"], sum(len(g) for g in gone.values()))
+        self.assertEqual(len({s["scan_id"] for s in report["scans"]}), 6)
+        self.assertEqual(self.db().execute("SELECT COUNT(*) FROM absence_seen").fetchone()[0], 0)
+        with self.assertRaises(MirrorError) as caught:
+            mirror.absence_rotation(OPS, budget_seconds=60, workers=5)
+        self.assertEqual(caught.exception.code, "invalid_workers")
+
+    def test_every_committed_step_of_a_scan_is_its_progress(self):
+        # A stalled rotation must show within hours (output_late:portal_absence_rotation
+        # reads absence_scan.progress_at), not only once a relation is a week unconfirmed.
+        generated_relation(self.fake, "public.big", 9)
+        mirror = self.mirror(page_size=3)
+        mirror.sync(OPS, relations=["public.big"])
+        self.clock.advance(5)
+        self.fake.fail_after["public.big"] = 1
+        with self.assertRaises(MirrorError):
+            mirror.scan_absence(OPS, "public.big")
+        first = self.db().execute("SELECT progress_at FROM absence_scan").fetchone()[0]
+        self.assertEqual(first, "2026-09-29T12:00:05.000000Z")
+        del self.fake.fail_after["public.big"]
+        self.clock.advance(30)
+        mirror.scan_absence(OPS, "public.big")
+        row = self.db().execute("SELECT state, progress_at FROM absence_scan").fetchone()
+        self.assertEqual(tuple(row), ("complete", "2026-09-29T12:00:35.000000Z"))
+
+    def test_the_alarm_table_reads_the_rotations_progress_from_the_hosts_mirror(self):
+        # the shipped output_late row, read from a mirror where the host keeps it: on time
+        # within 4 h of the last step, late after
+        from datetime import timedelta
+        from operating import ops_alarms_outputs as outputs
+        from operating.ingest_forever import portal_mirror
+        state = Path(self.directory.name) / "state"
+        self.path = portal_mirror(state)
+        generated_relation(self.fake, "public.big", 4)
+        mirror = self.mirror()
+        mirror.sync(OPS, relations=["public.big"])
+        mirror.scan_absence(OPS, "public.big")
+        mirror.close()
+        name = outputs.NAME + "portal_absence_rotation"
+        for hours, late in ((1, False), (5, True)):
+            found = {c["name"]: c for c in outputs.checks(
+                state, self.clock() + timedelta(hours=hours), None, {}, {})}[name]
+            self.assertEqual(found["state"], "breach" if late else "ok", found)
+
     def test_a_close_stopped_by_the_budget_resumes_and_counts_each_key_once(self):
         import integrations.source_mirror_absence as sm
         generated_relation(self.fake, "public.big", 30)
@@ -948,11 +1094,19 @@ class AbsenceTests(SyncTestCase):
                 patch.object(mirror, "_drop_scan_keys", side_effect=held_while_dropping):
             report = mirror.sync(OPS, relations=["public.big"], absence_rotation_seconds=300)
         rotation = report["absence_rotation"]
-        self.assertEqual(rotation["earlier_keys"], {"dropped": 0, "error_code": "mirror_store_busy"})
+        self.assertEqual({k: rotation["earlier_keys"][k] for k in ("dropped", "error_code")},
+                         {"dropped": 0, "error_code": "mirror_store_busy"})
         self.assertEqual(rotation["scans_complete"], 1, rotation)      # the scans still took their turns
-        rotation = mirror.sync(OPS, relations=["public.big"],
-                               absence_rotation_seconds=300)["absence_rotation"]
-        self.assertEqual(rotation["earlier_keys"], {"dropped": 0})
+        report = mirror.sync(OPS, relations=["public.big"], absence_rotation_seconds=300)
+        self.assertEqual(set(report["absence_rotation"]["earlier_keys"]), {"dropped", "seconds"})
+        self.assertEqual(report["absence_rotation"]["earlier_keys"]["dropped"], 0)
+        # the host keeps a report's whole numbers: what the rotation did is among them
+        from operating.ingest_forever import _numeric
+        kept = _numeric(report)
+        self.assertEqual({k for k in kept if k.startswith("rotation_")},
+                         {"rotation_scans_complete", "rotation_scans_failed",
+                          "rotation_keys_seen", "rotation_seconds", "rotation_drop_seconds"})
+        self.assertEqual((kept["rotation_scans_complete"], kept["rotation_keys_seen"]), (1, 10))
 
     def test_sync_without_a_budget_gives_the_rotation_its_seconds_after_the_refreshes(self):
         generated_relation(self.fake, "public.big", 5)

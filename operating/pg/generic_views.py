@@ -294,7 +294,9 @@ def catalog_rows(schema: Any, counts: Mapping[str, tuple[int, str | None, Sequen
 
 
 def counts_sql(ont: str = ONTOLOGY) -> str:
-    """Per type: how many records are still held, plus newest and bindings over all rows."""
+    """Per type: how many records are still held (as ``generic_records`` serves them: not
+    removed, not the people set's, not PLX's own issued documents), plus newest and bindings
+    over all rows."""
     from ontology.store import LATEST_SQL
 
     # As in generic_records.removed_sql, a missing mark applies only without
@@ -319,6 +321,11 @@ def counts_sql(ont: str = ONTOLOGY) -> str:
                              <= (SELECT jd FROM instant), true))
                 AND NOT EXISTS (SELECT 1 FROM {ont}.people_excluded_objects p
                                 WHERE p.object_id = o.object_id)
+                -- PLX's own issued documents are never records (generic_records: the
+                -- Sage record is the one; 12-16 a reading run found 98k of them filed as
+                -- supplier invoices and confirmations, and the catalog kept counting them)
+                AND NOT EXISTS (SELECT 1 FROM {ont}.own_issued_documents oi
+                                WHERE oi.object_id = o.object_id)
             ) AS held, max(o.first_recorded_at) AS newest
             FROM {ont}.objects o LEFT JOIN history h ON h.object_id = o.object_id
             GROUP BY o.object_type, o.binding_id

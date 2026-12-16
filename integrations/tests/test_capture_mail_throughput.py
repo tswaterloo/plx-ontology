@@ -206,7 +206,8 @@ class EveryFolderAndHistoryTests(ThroughputCase):
         self.graph.put(BOX_A, "IN-OLD-3", "CK-1", received="2025-11-01T09:00:00Z")
         self.graph.put(BOX_A, "CU-NEW", "CK-1", folder=CUSTOM)
         self.graph.put(BOX_A, "CH-OLD", "CK-1", folder=CHILD, received=OLD)
-        # An excluded person's mail, in the window and in the history: never stored.
+        # An excluded person's mail, in the window and in the history: stored like any
+        # other (owner 2026-12-13, "don't keep any mail out"; landing a08b51be0e).
         self.graph.put(BOX_A, "X-NEW", "CK-1", folder=CUSTOM, sender=EXCLUDED_MAIL)
         self.graph.put(BOX_A, "X-OLD", "CK-1", sender=EXCLUDED_MAIL, received=OLD)
         self.graph.put(BOX_B, "B-OLD", "CK-1", folder=CHILD, received=OLD)
@@ -214,17 +215,16 @@ class EveryFolderAndHistoryTests(ThroughputCase):
         self.assertTrue(run["complete"], run["incomplete_reasons"])
         stored = self.stored(BOX_A)
         self.assertEqual(sorted(m for m, _f in stored),
-                         ["CH-OLD", "CU-NEW", "IN-NEW", "IN-OLD-1", "IN-OLD-2", "IN-OLD-3"])
+                         ["CH-OLD", "CU-NEW", "IN-NEW", "IN-OLD-1", "IN-OLD-2", "IN-OLD-3",
+                          "X-NEW", "X-OLD"])
         self.assertEqual(self.stored(BOX_B), [("B-OLD", CHILD)])
         self.assertEqual(dict(stored)["CH-OLD"], CHILD)          # the child folder's own id
         # The window first, then the history newest first.
         inbox = [m for m, f in stored if f == "AAMkFOLDER-A="]
-        self.assertEqual(inbox, ["IN-NEW", "IN-OLD-2", "IN-OLD-1", "IN-OLD-3"])
+        self.assertEqual(inbox, ["IN-NEW", "IN-OLD-2", "X-OLD", "IN-OLD-1", "IN-OLD-3"])
         dropped = sum(f["counts"]["people_dropped"] for m in run["mailboxes"]
                       for f in m["folders"])
-        self.assertEqual(dropped, 2)
-        self.assertFalse(self.store.db.execute(
-            "SELECT 1 FROM messages WHERE message_id LIKE 'X-%'").fetchall())
+        self.assertEqual(dropped, 0)
         # The empty folder is never read; the mailbox's folders are each one unit.
         self.assertFalse([u for u in self.requested("/messages") if EMPTY in u])
         self.assertEqual(len(run["mailboxes"][0]["folders"]), 3)
@@ -235,7 +235,7 @@ class EveryFolderAndHistoryTests(ThroughputCase):
         self.assertTrue(again["complete"], again["incomplete_reasons"])
         self.assertIn(("CU-NEXT", CUSTOM), self.stored(BOX_A))
         self.assertEqual(len(self.requested("$orderby=receivedDateTime desc")), before)
-        self.assertEqual(len(self.stored()), 8)
+        self.assertEqual(len(self.stored()), 10)
 
     def test_a_history_cut_by_the_budget_resumes_from_its_cursor(self):
         for n in range(1, 8):

@@ -81,6 +81,10 @@ class Planned(unittest.TestCase):
             self.tool_cases.append(precedents)
             return answer
         counting = base.Counting(self.pg)
+        # the run's clock is the fixture's (NOW), never the wall clock: the queue's recency
+        # window counts from it (a 9-day-old matter fell out of a 30-day window read from
+        # the real date once 12-15 came, 30 days past the fixture's 11-14)
+        kw.setdefault("now", NOW)
         out = plan.run_plans(counting, call, lambda m: f"{m['title']} | {m['detail']}",
                              near or (lambda ms: {m["matter_id"]: ([precedent(1)], 5) for m in ms}),
                              model="stand-in", **kw)

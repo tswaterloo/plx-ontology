@@ -80,6 +80,8 @@ class FakeDrive:
         self.download_errors: dict[str, int] = {}  # item id -> downloads cut in transit
         self.extra_children: dict[str, list[dict]] = {}
         self.library_names: dict[str, str] = {}
+        # Items whose next metadata read answers 404 (gone when asked, back after).
+        self.unreadable_once: set[str] = set()
         for drive in (DRIVE, SITE_DRIVE):
             self.items[f"{drive}:{ROOT_ID}"] = {"id": ROOT_ID, "root": True, "name": "root",
                                                 "parent": None, "folder": True}
@@ -216,6 +218,9 @@ class FakeDrive:
                 return j(200, page)
             if len(segments) == 4 and segments[3] == "permissions":
                 return j(200, {"value": perms(*self.items[f"{drive}:{iid}"].get("acl", []))})
+            if iid in self.unreadable_once:
+                self.unreadable_once.discard(iid)
+                return j(404, {"error": {"code": "itemNotFound"}})
             body = self.raw(drive, iid)
             if "content.downloadUrl" in select:
                 body["@microsoft.graph.downloadUrl"] = (

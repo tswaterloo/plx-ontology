@@ -9,7 +9,7 @@ Writes numbers, statuses and booleans only (no text, no subject, no id) to ``--o
 of an excluded person's mailbox are not read and are counted (``skipped_excluded``).
 
 Run where the Graph read credential is (the app box today; GET only, read-only, small):
-    python3 tools/comms_live_compare.py --out <file.json> <run.json or dir>...
+    python3 -m scripts.comms_live_compare --out <file.json> <run.json or dir>...
 ``--runs-from <sample.json>`` takes the run paths of the 12-10 sample (35 mail questions).
 Exit 0 when every comparable item matched, 1 otherwise, 2 on bad input.
 

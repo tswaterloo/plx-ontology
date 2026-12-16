@@ -20,7 +20,7 @@ from integrations import document_understanding as du
 from integrations import graph_read
 from integrations.captured_text import capture_text, ocr_failure_cause, text_status_kind
 from integrations.tests import test_capture_mail as base
-from integrations.tests.test_capture_mail import (ATTACHMENT_BYTES, BOX_A, READER_A, SCOPE,
+from integrations.tests.test_capture_mail import (BOX_A, READER_A, SCOPE,
                                                   file_attachment, reader_audience)
 from ontology.core import ValidationError
 from ontology.types import Actor
@@ -280,10 +280,14 @@ class MailReextractionIsANewVersionTests(base.CaptureCase):
 
     def setUp(self):
         super().setUp()
-        self.graph.put(BOX_A, "MSG-1", "CK-1-1", attachments=[file_attachment("ATT-1")])
+        # a whole PDF with no text layer (a scan's shape): no extractor reads text from it,
+        # so its first reading truly has none (ATTACHMENT_BYTES is text that MarkItDown,
+        # installed with the product since 10-28, reads as a PDF's text)
+        self.graph.put(BOX_A, "MSG-1", "CK-1-1",
+                       attachments=[file_attachment("ATT-1", WHOLE_PDF)])
         self.audience = reader_audience()
         self.handle = (graph_read.mail_citation(BOX_A, "MSG-1", "CK-1-1") +
-                       f"#attachment=ATT-1&sha256={sha256(ATTACHMENT_BYTES).hexdigest()}")
+                       f"#attachment=ATT-1&sha256={sha256(WHOLE_PDF).hexdigest()}")
 
     def run_with(self, results):
         """One capture run whose attachment reading is ``results`` (status, text)."""

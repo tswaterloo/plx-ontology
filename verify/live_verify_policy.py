@@ -53,6 +53,9 @@ ALLOWED_MODULES = frozenset({
     # Outlook REST-id translation (translateExchangeIds, restImmutableEntryId -> restId,
     # changes nothing) into the local mail-links sidecar; counts and seconds only.
     "integrations.mail_links",
+    # Teams pictures (graph.teams_hosted): ``plan`` reads the host's hosted.sqlite store
+    # offline (no client, no request, writes nothing); counts and bytes only.
+    "integrations.teams_hosted",
     "operating.sharepoint_originals",
     # The Ask workspace's plx.live: one Portal page of a relation through the GET-only
     # Workbench read client (integrations.workbench_read_api); row count and "more" only.
@@ -123,6 +126,9 @@ ALLOWED_MODULES = frozenset({
     # Sage AP duty/freight actuals and HS proposals via the GET-only WorkbenchReadApiClient;
     # writes its artifacts to OUT_DIR / the host state, prints counts only.
     "scripts.duty_actual_report",
+    # Stored vs live mail/Teams text on recorded questions (comms_live.text): the GET-only
+    # Graph reader of integrations.comms_live plus Postgres reads; counts, statuses only.
+    "scripts.comms_live_compare",
     # Data-shape profiler (profile.* specs): reads through WorkbenchReadApiClient,
     # bc_read and graph_read only; prints a sanitized shape profile, never values.
     "devloop.data_profile",

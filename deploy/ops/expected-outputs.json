@@ -56,7 +56,7 @@
    "kind": "pg",
    "target": "memory.item",
    "time_col": "at",
-   "where": "kind = 'instruction'",
+   "where": "kind IN ('instruction', 'preference') AND source <> 'learn'",
    "late_h": 504,
    "upstream": {
     "target": "memory.log",
@@ -64,7 +64,7 @@
     "where": "kind = 'answer'",
     "min_rows": 20
    },
-   "why": "instructions people give Ask: kept by Memory.state when they ask it to keep one, and since 12-15 8:23 PM ET by the distill (source chat) when they state one in a turn; 7 rows ever, newest 11-19. Rare by nature: three weeks with 20+ answers and none is late."
+   "why": "instructions people give Ask: kept by Memory.state when they ask it to keep one, and since 12-15 8:23 PM ET by the distill (source chat) when they state one in a turn; 7 rows ever, newest 11-19. Rare by nature: three weeks with 20+ answers and none is late. What a person tells Ask to keep is filed by the model as an instruction or a preference (12-16: 'show money in CAD with no decimals' kept as a preference, source you); both count, never the learner's own inferences (source learn)."
   },
   {
    "producer": "memory_commitments",
@@ -155,10 +155,19 @@
    "kind": "pg",
    "target": "biz.source_checked",
    "group_by": "source",
+   "group_where": "checked_by <> 'not_stated'",
    "time_col": "checked_at",
    "where": "checked_by <> 'not_stated'",
    "late_h": 168,
    "why": "per binding, when the source last confirmed which records exist (deletions). The mirror states no rotation period; 7 days is the bound the 12-09 finding (Portal relations unchecked since Oct 28-30) needed. Bindings whose capture states nothing (not_stated, said in the table) are not judged."
+  },
+  {
+   "producer": "portal_absence_rotation",
+   "kind": "sqlite",
+   "target": "case-runtime/source-mirror.sqlite:absence_scan",
+   "time_col": "progress_at",
+   "late_h": 4,
+   "why": "the Portal deletion rotation's last committed step (a key scan's start, page, closed key range or end). Every Portal cycle (about 80 min apart) gives it seconds and it always has a relation to re-confirm, so 4 h without a step is a stalled rotation: 12-09 to 12-16 it did nothing for 7 days and only source_checked_relations (168 h) could say so."
   },
   {
    "producer": "embedding_gate",

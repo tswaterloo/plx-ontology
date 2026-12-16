@@ -57,6 +57,29 @@ class StalestFirstTests(SyncTestCase):
         report = mirror.sync(OPS)
         self.assertEqual(report["runs"][0]["relation"], "public.rel_z")
 
+    def test_an_interrupted_traversal_resumes_before_relations_captured_since(self):
+        # 12-16: each staged page stamps the capture's finished_at; read as its newest
+        # capture, an interrupted relation went last and held the delta's cursor for hours
+        self.fake.catalog["public.gen_c"] = {"columns": ["id", "code", "updated_at"],
+                                             "key": ["id"], "domain": "orders", "since": None}
+        self.fake.tables["public.gen_c"] = [
+            {"id": i, "code": f"C-{i}", "updated_at": "2026-09-28T00:00:00Z"} for i in range(40)]
+        for name in ("public.rel_a", "public.rel_b"):
+            small_relation(self.fake, name)
+        mirror = self.timed()
+        first = [r["relation"] for r in mirror.sync(OPS, budget_seconds=10_000)["runs"]]
+        # by name among the never captured: gen_c is captured before rel_a and rel_b
+        self.assertLess(first.index("public.gen_c"), first.index("public.rel_a"))
+        cut = mirror.sync(OPS, relations=["public.gen_c"], budget_seconds=30)["runs"][0]
+        self.assertEqual(cut["outcome"], "budget_exhausted")
+        report = mirror.sync(OPS, budget_seconds=10_000)
+        order = [r["relation"] for r in report["runs"]]
+        outcome = {r["relation"]: r["outcome"] for r in report["runs"]}
+        # its last completed capture is older than theirs: it goes before them
+        self.assertLess(order.index("public.gen_c"), order.index("public.rel_a"))
+        self.assertLess(order.index("public.gen_c"), order.index("public.rel_b"))
+        self.assertEqual(outcome["public.gen_c"], "captured")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -555,8 +555,14 @@ class Writes(Base):
                      if n["id"] == nid)
         self.assertEqual((shown["audit"]["writer_key"], shown["audit"]["versions"][0]["why"]),
                          ("staff:ana", "retired: superseded"))
+        # the page's read (GET /api/notebook) fits its model; the Ask's read carries its
+        # read_from besides (29c55d0ad5, 12-14), which only the model is told
         from operator_api import models as m
-        m.NotebookNote(**shown)
+        page = next(n for n in nb.readable(self.backend, owner(), None) if n["id"] == nid)
+        self.assertEqual(page["audit"]["writer_key"], "staff:ana")
+        m.NotebookNote(**page)
+        self.assertIn("read_from", shown)
+        self.assertNotIn("read_from", page)
         theirs = nb.tool(self.backend, reader("staff:ben", "Ben")).call({"action": "read"})
         self.assertNotIn("audit", theirs["notes"][0])
 

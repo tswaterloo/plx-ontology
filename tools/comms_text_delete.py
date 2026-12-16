@@ -23,7 +23,7 @@ Steps (each writes a journal line to ``--journal``; nothing is printed of any te
              except by restoring that backup.
 
 Preconditions (``check``; ``stage`` and ``confirm`` run it first):
-- ``comparison``: a ``tools/comms_live_compare.py`` result per named set, every item read
+- ``comparison``: a ``scripts/comms_live_compare.py`` result per named set, every item read
   live with the same text (0 changed, 0 failed) - the measured proof the owner saw;
 - ``owner_approved``: ``--owner-approved`` holds the plan's digest;
 - ``backup``: the off-box restore test (``deploy/backup/offbox_restic.py restore-test``)

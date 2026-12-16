@@ -1,4 +1,4 @@
-"""The stored-vs-live comparison of recorded questions (``tools/comms_live_compare.py``):
+"""The stored-vs-live comparison of recorded questions (``scripts/comms_live_compare.py``):
 each surfaced mail/Teams item read once, compared by digest and said, excluded mailboxes not
 read, a changed or failed item fails the run, and the output holds no text or ids.
 
@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from integrations import comms_live as cl
-from tools import comms_live_compare as cmp
+from scripts import comms_live_compare as cmp
 
 BOX = "99999999-8888-7777-6666-555555555555"
 H = [f"graph-mail://{BOX}/AAMkMSG{i}=@ck{i}" for i in range(4)]

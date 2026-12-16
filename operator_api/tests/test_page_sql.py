@@ -467,16 +467,22 @@ class PageDoor(unittest.TestCase):
         self.assertEqual(out["error"]["code"], "invalid_request")
 
     def test_an_undated_open_po_says_so_and_a_zero_total_is_never_a_dollar_amount(self):
-        row = self.truth("SELECT handle, status, requested_date, promised_date, total "
-                         "FROM {biz}.purchase_orders WHERE po_number = %s", ("PO-L01",))[0]
-        handle, status, requested, promised, total = row
+        row = self.truth("SELECT handle, status, requested_date, promised_date, portal_total, "
+                         "filemaker_total, bc_total FROM {biz}.purchase_orders "
+                         "WHERE po_number = %s", ("PO-L01",))[0]
+        handle, status, requested, promised, *totals = row
         screens, reader = self.screens(FULL)
         page = ps.order(screens, reader, "purchase_order", handle)
         labels = {f.label: f.value.text for f in page.facts}
         undated = status == "open" and requested is None and promised is None
         self.assertEqual("No date on record" in (labels.get("Needed by") or ""), undated)
-        if total is not None and total == 0:
-            self.assertIn("No price on record", labels.get("Total", ""))
+        # a system's header total of zero is said in words under that system's Total, never
+        # shown as an amount (be3013a121 12-16; each system's own figure since c3f67fdddf)
+        if any(t is not None and t == 0 for t in totals):
+            said = [f for f in page.facts if f.label.startswith("Total (")
+                    and f.value.text == ps.NO_HEADER_TOTAL]
+            self.assertEqual(len(said), 1, labels)
+            self.assertIsNone(said[0].value.money)
 
     def test_a_record_id_opens_its_rows_page_only_for_a_reader_who_may_read_it(self):
         """A link naming a record (the old record page's id) opens the page of the door's

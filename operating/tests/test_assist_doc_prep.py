@@ -590,6 +590,7 @@ class EndToEndAssistIntegrationTests(unittest.TestCase):
             lambda m: "Vince asks Ricardo for a count sheet of Dandylion packaging and finished goods",
             lambda ms: {m["matter_id"]: ([], 0) for m in ms},
             model="stand-in",
+            now=base.NOW,   # the fixture's clock, never the wall clock (the queue's recency window)
             state_dir=state_dir,
         )
         self.assertEqual(out["planned"], 1)

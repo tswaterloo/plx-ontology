@@ -6784,6 +6784,10 @@
      "property": "total_cost"
     },
     {
+     "object_type": "PurchaseOrder",
+     "property": "amount_before_tax"
+    },
+    {
      "object_type": "PurchaseOrderLine",
      "property": "unit_price"
     },

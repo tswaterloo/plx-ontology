@@ -146,7 +146,8 @@ class Prepared(unittest.TestCase):
         calls = []
         out = plan.run_plans(self.pg, lambda p: (calls.append(p), json.dumps(
             {"acts": [{"act": "reply"}], "why": "w"}))[1], lambda m: m["title"],
-            lambda ms: {m["matter_id"]: ([], 0) for m in ms}, model="x", prepared=[ANN])
+            lambda ms: {m["matter_id"]: ([], 0) for m in ms}, model="x", prepared=[ANN],
+            now=NOW)   # the fixture's clock, never the wall clock (the queue's recency window)
         self.assertEqual(out["matters"], 1, self.matters())                  # Bob's mail only
         self.assertEqual(sorted(r[0] for r in self.pg.execute(
             "SELECT subject_key FROM assist.matters WHERE plan_status = 'planned'").fetchall()), ["t-bob"])

@@ -70,7 +70,7 @@ class _FakeView:
 
 
 class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
-    def test_late_po_uses_lines_total_when_header_missing_or_zero(self):
+    def test_late_po_uses_lines_total_only_when_no_header_is_stated(self):
         row = {
             "handle": "bc://production/cid/purchaseOrders/po-106001",
             "po_number": "106001",
@@ -88,24 +88,25 @@ class Bug1LatePoValueAndChaseDraftTests(unittest.TestCase):
         self.assertEqual(got.amount.amount, "1993.33")
         self.assertEqual(got.amount.currency, "CAD")
 
-        # Zero header total also falls back to positive lines_total
+        # A stated zero total is the order's own statement, kept and named (never replaced
+        # by the lines' sum: a1867b7c62 12-09 "keep stated zeros", c3f67fdddf 12-10 "never a
+        # chosen value")
         row_zero = {**row, "total": Decimal("0.00"), "total_currency": "CAD"}
         got_zero = page_sql.late_po(row_zero, {})
-        self.assertIsNotNone(got_zero.amount)
-        self.assertEqual(got_zero.amount.amount, "1993.33")
-        self.assertEqual(got_zero.amount.currency, "CAD")
+        self.assertEqual((got_zero.amount.amount, got_zero.amount.currency), ("0.00", "CAD"))
 
-        # Header total with missing currency inherits lines_total_currency
-        row_no_ccy = {**row, "total": Decimal("1993.33"), "total_currency": None}
+        # A total stating no currency is no amount: the lines' sum in its own currency shows
+        row_no_ccy = {**row, "total": Decimal("1500.00"), "total_currency": None}
         got_no_ccy = page_sql.late_po(row_no_ccy, {})
-        self.assertIsNotNone(got_no_ccy.amount)
-        self.assertEqual(got_no_ccy.amount.amount, "1993.33")
-        self.assertEqual(got_no_ccy.amount.currency, "CAD")
+        self.assertEqual((got_no_ccy.amount.amount, got_no_ccy.amount.currency),
+                         ("1993.33", "CAD"))
 
-        # Column ACL: withheld total stays hidden
-        row_withheld = {**row, "withheld": ["total"]}
+        # Column ACL: a withheld total is never shown; only a column the reader may see is
+        row_withheld = {**row_zero, "withheld": ["total"]}
         got_withheld = page_sql.late_po(row_withheld, {})
-        self.assertIsNone(got_withheld.amount)
+        self.assertEqual(got_withheld.amount.amount, "1993.33")
+        every = {**row_zero, "withheld": ["subtotal", "total", "lines_total"]}
+        self.assertIsNone(page_sql.late_po(every, {}).amount)
 
     def test_late_family_sql_selects_lines_total_fallback(self):
         for name in ("late_po_list", "late_po_stale_list"):

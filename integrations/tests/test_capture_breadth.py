@@ -675,26 +675,165 @@ class SharePointFeedTests(BreadthCase):
         self.assertEqual((root["round"], root["counts"]["absent_after_resync"]),
                          ("incremental", 0))
 
-    def test_a_change_the_feed_cannot_settle_turns_the_run_into_a_full_walk(self):
+    def test_a_folder_change_is_settled_by_walking_only_the_folders_it_touched(self):
+        # Live 12-16: five libraries whose feeds met one folder change were 10-15 days
+        # behind while full walks re-read every file's permissions (up to 26,325), their
+        # feeds frozen. A follow now lists only the folders a change touched, reconciles
+        # only what lay there, and the root stays complete and current.
         self.cycle(sharepoint_scope=sp_scope())
-        # A walked folder renamed: a full walk, which re-keys its files.
+
+        def listed(mark):
+            return sorted({unquote(u).split("/items/")[1].split("/")[0]
+                           for _m, u in self.drive.calls[mark:] if "/children" in u})
+
+        def settled(run):
+            root = run["sharepoint"]["targets"][0]["roots"][0]
+            self.assertEqual((root["round"], root["full_walk_reason"], root["complete"],
+                              root["cursor"]), ("incremental", None, True, "drive_delta"))
+            return root
+
+        # A walked folder renamed: only it is listed again; its file is re-keyed there.
         self.drive.items[f"{ts.DRIVE}:01LOTS"]["name"] = "Lots 2026"
         self.drive._logged(ts.DRIVE, "01LOTS")
-        root = self.cycle(sharepoint_scope=sp_scope())["sharepoint"]["targets"][0]["roots"][0]
-        self.assertEqual((root["round"], root["full_walk_reason"]), ("full", "structural_change"))
-        # A populated folder moved in: the feed lists only the folder, so a walk must
-        # capture what it holds before the root can be complete.
+        mark = len(self.drive.calls)
+        settled(self.cycle(sharepoint_scope=sp_scope()))
+        self.assertEqual(listed(mark), ["01LOTS"])
+        # A populated folder moved in (the feed lists only the folder) and a captured file
+        # moved into it: the folder is walked, the file is captured where it is now.
         self.drive.folder("01ELSE", "Elsewhere")
         self.drive.file("01FILEX", "moved in.pdf", "01ELSE", b"%PDF-1.7 moved")
-        self.cycle(sharepoint_scope=sp_scope())
+        self.cycle(sharepoint_scope=sp_scope())   # outside the root: nothing of it read
         self.drive.move("01ELSE", "01AOS")
+        self.drive.move("01FILEA", "01ELSE")
+        mark = len(self.drive.calls)
+        root = settled(self.cycle(sharepoint_scope=sp_scope()))
+        self.assertEqual(listed(mark), ["01ELSE"])
+        self.assertEqual((root["counts"]["versions_new"], root["counts"]["moved"]), (1, 1))
+        # A walked folder deleted with what it held: absent, nothing listed.
+        ts.FakeDrive.delete(self.drive, "01FILEB")   # the feed lists only the folder
+        self.drive.delete("01LOTS")
+        mark = len(self.drive.calls)
+        root = settled(self.cycle(sharepoint_scope=sp_scope()))
+        self.assertEqual((listed(mark), root["counts"]["absent_after_resync"]), ([], 1))
+        # The walked folders are where the source has them: the next follow applies a
+        # change under the moved-in folder by its eTag alone.
+        self.drive.change("01FILEX", b"%PDF-1.7 moved, revised")
+        mark = len(self.drive.calls)
+        root = settled(self.cycle(sharepoint_scope=sp_scope()))
+        self.assertEqual((listed(mark), root["counts"]["feed_changes"]), ([], 1))
+        store = SharePointCaptureStore(self.state)
+        try:
+            where = {iid: (store.current(ts.DRIVE, iid) or {}).get("path")
+                     for iid in ("01FILEA", "01FILEB", "01FILEX")}
+            self.assertEqual(where, {
+                "01FILEA": ts.QUALITY_FOLDER + "/Elsewhere/packet.pdf",
+                "01FILEB": None,
+                "01FILEX": ts.QUALITY_FOLDER + "/Elsewhere/moved in.pdf"})
+            self.assertEqual(store.current(ts.DRIVE, "01FILEX")["etag"], '"{01FILEX},2"')
+            self.assertEqual(sorted(f["path"] for f in store.walked_folders(
+                ts.DRIVE, ts.QUALITY_FOLDER).values()),
+                [ts.QUALITY_FOLDER, ts.QUALITY_FOLDER + "/Elsewhere"])
+        finally:
+            store.close()
+
+    def test_a_settlement_killed_midway_is_found_again_and_reconciled(self):
+        # The walked folders a settlement forgot before listing were
+        # lost to a process killed mid-listing (its follow left open, its feed position
+        # kept), so the next follow no longer saw the deleted or renamed folder and the
+        # files under its old path stayed served. Nothing of the walked folders is
+        # written until every listing ended: the next follow finds the change again.
+        from integrations import capture_sharepoint_follow as follow_module
+        for case in ("renamed", "deleted"):
+            with self.subTest(case=case):
+                self.state = Path(self.tmp.name) / f"state-{case}"
+                self.drive = seeded_delta_drive()
+                self.drive.file("01FILEG", "gone.txt", "01LOTS", b"gone", mime="text/plain")
+                self.cycle(sharepoint_scope=sp_scope())
+                if case == "renamed":   # a file of it removed meanwhile, never in the feed
+                    self.drive.items[f"{ts.DRIVE}:01LOTS"]["name"] = "Lots 2026"
+                    self.drive._logged(ts.DRIVE, "01LOTS")
+                    ts.FakeDrive.delete(self.drive, "01FILEG")
+                else:   # the feed lists only the folder; a new one beside it is listed
+                    ts.FakeDrive.delete(self.drive, "01FILEB")
+                    ts.FakeDrive.delete(self.drive, "01FILEG")
+                    self.drive.delete("01LOTS")
+                    self.drive.folder("01NEW", "New", parent="01AOS")
+                with mock.patch.object(follow_module, "_depth_below",
+                                       side_effect=RuntimeError("killed")):
+                    with self.assertRaises(RuntimeError):
+                        self.cycle(sharepoint_scope=sp_scope())
+                root = self.cycle(sharepoint_scope=sp_scope()
+                                  )["sharepoint"]["targets"][0]["roots"][0]
+                self.assertEqual((root["round"], root["complete"], root["cursor"]),
+                                 ("incremental", True, "drive_delta"))
+                store = SharePointCaptureStore(self.state)
+                try:
+                    self.assertIsNone(store.current(ts.DRIVE, "01FILEG"))
+                    folders = sorted(f["path"] for f in store.walked_folders(
+                        ts.DRIVE, ts.QUALITY_FOLDER).values())
+                    if case == "renamed":
+                        self.assertEqual(store.current(ts.DRIVE, "01FILEB")["path"],
+                                         ts.QUALITY_FOLDER + "/Lots 2026/release.txt")
+                        self.assertEqual(folders, [ts.QUALITY_FOLDER,
+                                                   ts.QUALITY_FOLDER + "/Lots 2026"])
+                    else:
+                        self.assertIsNone(store.current(ts.DRIVE, "01FILEB"))
+                        self.assertEqual(folders, [ts.QUALITY_FOLDER,
+                                                   ts.QUALITY_FOLDER + "/New"])
+                finally:
+                    store.close()
+
+    def test_a_new_folder_of_any_size_converges_with_every_file_once(self):
+        # N=1/10/60 files in a new folder, three downloads a run: one that fits its share
+        # is settled by the follow; one larger than the run's budget makes the root walk
+        # in full from the next run (resumed until it ends), as before. Either way every
+        # file ends current exactly once and the root follows its feed again.
+        for size in (1, 10, 60):
+            with self.subTest(size=size):
+                self.state = Path(self.tmp.name) / f"state-{size}"
+                self.drive = seeded_delta_drive()
+                self.cycle(sharepoint_scope=sp_scope())
+                self.drive.folder("01NEW", "New", parent="01AOS")
+                ids = [f"01NEW{n:03d}" for n in range(size)]
+                for n, iid in enumerate(ids):
+                    self.drive.file(iid, f"n{n}.txt", "01NEW", b"new %d" % n,
+                                    mime="text/plain")
+                for _run in range(size + 3):
+                    root = self.cycle(sharepoint_scope=sp_scope(), budget_seconds=3,
+                                      monotonic=self.drive.downloads
+                                      )["sharepoint"]["targets"][0]["roots"][0]
+                    if root["complete"] and root["cursor"] == "drive_delta":
+                        break
+                if size == 1:
+                    self.assertEqual((root["round"], root["full_walk_reason"]),
+                                     ("incremental", None))
+                self.assertEqual((root["complete"], root["cursor"]), (True, "drive_delta"))
+                store = SharePointCaptureStore(self.state)
+                try:
+                    rows = dict(store.db.execute(
+                        "SELECT item_id, COUNT(*) FROM items WHERE item_id LIKE '01NEW%' "
+                        "GROUP BY item_id").fetchall())
+                    self.assertEqual(rows, {iid: 1 for iid in ids})
+                    for iid in ids:
+                        self.assertEqual(store.current(ts.DRIVE, iid)["path"],
+                                         f"{ts.QUALITY_FOLDER}/New/n{ids.index(iid)}.txt")
+                finally:
+                    store.close()
+
+    def test_a_folder_change_the_follow_cannot_settle_walks_the_root_in_full(self):
+        # A new folder the follow cannot list (gone when asked): nothing is reconciled
+        # and the root walks in full, which reconciles, as before.
+        self.cycle(sharepoint_scope=sp_scope())
+        self.drive.folder("01LATE", "Late", parent="01LOTS")
+        self.drive.file("01LATEF", "late.txt", "01LATE", b"late", mime="text/plain")
+        self.drive.unreadable_once.add("01LATE")
         root = self.cycle(sharepoint_scope=sp_scope())["sharepoint"]["targets"][0]["roots"][0]
         self.assertEqual((root["round"], root["full_walk_reason"], root["complete"]),
                          ("full", "structural_change", True))
         store = SharePointCaptureStore(self.state)
         try:
-            self.assertEqual(store.current(ts.DRIVE, "01FILEX")["path"],
-                             ts.QUALITY_FOLDER + "/Elsewhere/moved in.pdf")
+            self.assertEqual(store.current(ts.DRIVE, "01LATEF")["path"],
+                             ts.QUALITY_FOLDER + "/Lots/Late/late.txt")
         finally:
             store.close()
 
@@ -721,6 +860,7 @@ class SharePointFeedTests(BreadthCase):
         self.drive.folder("01BIG", "Big", parent="01AOS")
         for n in range(4):
             self.drive.file(f"01BIG{n}", f"b{n}.pdf", "01BIG", b"%%PDF-1.7 big %d" % n)
+        self.drive.unreadable_once.add("01BIG")   # the follow cannot list it: a full walk
         cut = self.cycle(sharepoint_scope=sp_scope(), budget_seconds=2,
                          monotonic=self.drive.downloads)
         self.assertEqual([(r["round"], r["state"], r["cursor"]) for r in self.roots(cut)],

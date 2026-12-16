@@ -118,12 +118,16 @@ class Mission1PoCarrierTotalTests(unittest.TestCase):
         )
         row = bvs._po_row(po, {}, {}, self.AS_OF, {ln1.object_id: ln1},
                           bv.Counter({ln1.object_id: 1}))
-        self.assertEqual(row.values["total"], Decimal("43800.00"))
-        self.assertEqual(row.values["total_currency"], "CAD")
-        self.assertEqual(row.values["total_basis"], "lines")
-        self.assertEqual(row.values["lines_total"], Decimal("43800.00"))
+        # Each system's own statement side by side, none chosen (c3f67fdddf, 12-10): the
+        # BC draft's header never stands for the order, nor overwrites the lines' sum.
+        self.assertEqual((row.values["portal_total"], row.values["bc_total"]),
+                         (Decimal("0"), Decimal("53.34")))
+        self.assertIsNone(row.values["total"])
+        self.assertEqual(row.disputes["total"][0], "total_cost")
+        self.assertEqual((row.values["lines_total"], row.values["lines_total_currency"]),
+                         (Decimal("43800.00"), "CAD"))
 
-    def test_non_carrier_header_fallback_applies_only_when_carrier_has_neither_header_nor_lines(self) -> None:
+    def test_a_non_carrier_header_is_its_own_systems_statement_never_the_orders(self) -> None:
         po_portal = _rec("PurchaseOrder:portal.app_purchase_order:102", "PurchaseOrder",
                          "portal.app_purchase_order", {
                              "po_number": _cell("PO-SYN-102"),
@@ -149,8 +153,12 @@ class Mission1PoCarrierTotalTests(unittest.TestCase):
         )
         row = bvs._po_row(po, {}, {}, self.AS_OF, {ln_unpriced.object_id: ln_unpriced},
                           bv.Counter({ln_unpriced.object_id: 1}))
-        self.assertEqual(row.values["total"], Decimal("500.00"))
-        self.assertEqual(row.values["total_basis"], "header")
+        # The Sage header is Sage's statement, the Portal's stated 0 the Portal's: neither
+        # stands for the other (c3f67fdddf, 12-10); unpriced lines sum to nothing.
+        self.assertEqual((row.values["portal_total"], row.values["sage_total"]),
+                         (Decimal("0"), Decimal("500.00")))
+        self.assertIsNone(row.values["total"])
+        self.assertEqual(row.disputes["total"][0], "total_cost")
         self.assertIsNone(row.values["lines_total"])
 
 
@@ -248,7 +256,8 @@ class Mission3ReceiptsPoHandleAlignmentTests(unittest.TestCase):
                 "ReceiptLine.line_of": {rl.object_id: [(rcp.object_id, "[]")]},
             },
         )
-        rd._memo["purchase_orders"] = {"orders": {po_bc.object_id: fake_po}}
+        # primed through the cache (ef68d14cdf: it holds (value, reads))
+        rd.memo("purchase_orders", lambda: {"orders": {po_bc.object_id: fake_po}})
 
         r_rows = list(bv.VIEWS["receipts"].build(rd, self.AS_OF))
         self.assertEqual(len(r_rows), 1)
@@ -414,7 +423,8 @@ class Mission5ClosedSageSalesOrderLinesTests(unittest.TestCase):
             lines=line_ids, carrier=so, reads={}, link_marks=set(), basis="sage",
             currency="CAD", ordered_on=dt.date(2026, 10, 1),
         )
-        rd._memo["sales_orders"] = {"orders": {so.object_id: order}, "lines": line_recs}
+        # primed through the cache (ef68d14cdf: it holds (value, reads))
+        rd.memo("sales_orders", lambda: {"orders": {so.object_id: order}, "lines": line_recs})
         return list(bv._sales_order_lines(rd, self.AS_OF))
 
     def test_closed_short_shipped_and_cancelled_lines_expose_shipped_amount_and_flag(self) -> None:

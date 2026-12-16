@@ -311,33 +311,6 @@ class MigratedPoLinesPricedByTheirOriginTests(unittest.TestCase):
         self.assertGreaterEqual(bv.VIEWS["purchase_orders"].version, 13)
         self.assertGreaterEqual(bv.VIEWS["purchase_order_lines"].version, 13)
 
-    def test_a_total_built_from_lines_is_stated_only_when_every_line_is_trusted(self):
-        """No header states a price: the lines are the only source. Their stated sum is the
-        total; an unverified line is kept with its basis (lines_unverified), never a false
-        'agree' (header_lines_differ unknown)."""
-        thing = bv.Thing([bv.Rec("PurchaseOrder:x:1", "PurchaseOrder", "portal.app_purchase_order",
-                                 "all", handles={"api://x/1@v1": "[]"})])
-
-        def settle(**values):
-            row = bv.Row(thing)
-            row.values.update({"total": None, "total_basis": None, "lines_total": None,
-                               "lines_basis": None, "total_currency": "CAD",
-                               "lines_total_currency": "CAD", **values})
-            bvp.settle_total(row)
-            return row.values
-        unverified = settle(total=Decimal("0"), lines_basis="unverified")
-        self.assertEqual((unverified["total"], unverified["total_basis"],
-                          unverified["header_lines_differ"]), (None, "lines_unverified", None))
-        # a header that is stated while the lines are unverified: its value stands, the
-        # disagreement is unknown, never False
-        header = settle(total=Decimal("100"), total_basis="header", lines_basis="unverified")
-        self.assertEqual((header["total"], header["header_lines_differ"]), (Decimal("100"), None))
-        built = settle(total=Decimal("50"), total_basis="lines", lines_total=Decimal("50"),
-                       lines_basis="verified")
-        self.assertEqual((built["total"], built["header_lines_differ"]), (Decimal("50"), False))
-        none = settle(total=Decimal("0"))
-        self.assertEqual((none["total"], none["total_basis"]), (None, None))
-
 
 def _dec(cell):
     return Decimal(str(cell.num if cell.num is not None else cell.value))

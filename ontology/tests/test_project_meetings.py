@@ -6,8 +6,8 @@ beside a Portal purchase order projects ``CalendarEvent``, ``Meeting``, ``Planne
 ``MeetingTranscript`` objects in the calendar's, plan's and organizer's audience units;
 each attendee's event links to the one meeting, the transcript to its meeting, and a PO
 number spoken in the transcript or written in a task becomes a lead mention link to that
-PO. The case runtime resolves a meetings handle for a granted reader only, and withholds
-it from every reader once a person it names is excluded.
+PO. The case runtime resolves a meetings handle for a granted reader only; a person's
+exclusion withholds nothing another took part in (owner 2026-12-13).
 """
 
 from __future__ import annotations
@@ -63,8 +63,10 @@ class MeetingsProjectionTests(unittest.TestCase):
         types = dict(self.conn.execute(
             "SELECT object_type, COUNT(*) FROM objects WHERE object_type IN ('CalendarEvent', "
             "'Meeting', 'PlannerTask', 'MeetingTranscript') GROUP BY object_type").fetchall())
-        self.assertEqual(types, {"CalendarEvent": 3, "Meeting": 1, "PlannerTask": 1,
-                                 "MeetingTranscript": 1})
+        # whoever took part, every event, task and transcript is kept (owner 2026-12-13;
+        # b66bb9a0f9 / 7d03223dd6): the excluded person's items are projected too
+        self.assertEqual(types, {"CalendarEvent": 5, "Meeting": 1, "PlannerTask": 3,
+                                 "MeetingTranscript": 2})
         keys = {r[0].split(":", 2)[1] for r in self.conn.execute(
             "SELECT audience_key FROM objects WHERE object_type IN ('CalendarEvent', 'Meeting', "
             "'PlannerTask', 'MeetingTranscript')")}
@@ -73,19 +75,23 @@ class MeetingsProjectionTests(unittest.TestCase):
         # transcript.
         self.assertEqual(len(self.links("CalendarEvent.of_meeting")), 2)
         self.assertEqual(len(self.links("MeetingTranscript.of_meeting")), 1)
-        for link_type in ("MeetingTranscript.mentions_purchase_order",
-                          "PlannerTask.mentions_purchase_order"):
+        # both transcripts speak the PO (the excluded organizer's meeting's too, kept since
+        # 12-13); one task names it
+        for link_type, n in (("MeetingTranscript.mentions_purchase_order", 2),
+                             ("PlannerTask.mentions_purchase_order", 1)):
             # The mention step's lead, and the corroborated twin the unique_mentions step
             # (ontology/mention_firm.py) writes beside an exact one-record mention.
-            [row] = [r for r in self.links(link_type) if r["tier"] == "lead"]
+            leads = [r for r in self.links(link_type) if r["tier"] == "lead"]
+            self.assertEqual(len(leads), n, link_type)
             self.assertLessEqual({r["tier"] for r in self.links(link_type)},
                                  {"lead", "corroborated"})
-            self.assertEqual(row["to_type"], "PurchaseOrder")
-            self.assertIn("identifier_mention", row["reason"])
+            for row in leads:
+                self.assertEqual(row["to_type"], "PurchaseOrder")
+                self.assertIn("identifier_mention", row["reason"])
         self.assertEqual(self.built["post_project"]["mentions"]["counts"]["undeclared_target"],
                          0)
-        # Nothing of what the capture withheld (an excluded organizer, attendee, assignee or
-        # creator) is anywhere in the projection, nor the excluded person's address.
+        # What the capture once withheld (an excluded organizer, attendee, assignee or
+        # creator) is kept and projected like anything else (owner 2026-12-13).
         everything = []
         for (table,) in self.conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' "
                                           "AND sql NOT LIKE 'CREATE VIRTUAL%'").fetchall():
@@ -94,9 +100,9 @@ class MeetingsProjectionTests(unittest.TestCase):
             except sqlite3.OperationalError:
                 continue   # a shadow table of a virtual one
         everything = "\n".join(everything)
-        for withheld in ("excluded organizer", "excluded attendee", "excluded assignee",
-                         "excluded creator", tcm.X, tcm.X_ID):
-            self.assertNotIn(withheld, everything)
+        for kept in ("excluded organizer", "excluded attendee", "excluded assignee",
+                     "excluded creator"):
+            self.assertIn(kept, everything)
         self.assertIn("Weekly PO review", everything)
 
     def test_handles_resolve_for_granted_readers_and_exclusion_wins(self) -> None:
@@ -118,15 +124,14 @@ class MeetingsProjectionTests(unittest.TestCase):
         self.assertEqual(view["row"]["subject"], "Weekly PO review")
         with self.assertRaises(CitationUnresolvable):
             runtime(tcm.X_ID).resolve_citation(handle, tcm.WITHHELD)
-        # Bob attends EvA1: once he is excluded, nobody reads it (his object id is named in
-        # the event's people only by address, so the transcript, whose audience names the
-        # organizer's object id, shows the rule on object ids too).
+        # The transcript of a meeting an excluded person organised is read like any
+        # meeting's (93101afb4e, business rule 12-13): only their own mailbox and calendar stay
+        # theirs alone.
         transcript = self.conn.execute(
             "SELECT v.l1_handle FROM object_versions v JOIN objects o ON o.object_id = "
             "v.object_id WHERE o.object_type = 'MeetingTranscript'").fetchone()[0]
         self.assertTrue(runtime(tcm.X_ID).resolve_citation(transcript, tcm.CAPTURE)["row"])
-        with self.assertRaises(CitationUnresolvable):
-            runtime(tcm.A_ID).resolve_citation(transcript, tcm.CAPTURE)
+        self.assertTrue(runtime(tcm.A_ID).resolve_citation(transcript, tcm.CAPTURE)["row"])
 
 
 if __name__ == "__main__":

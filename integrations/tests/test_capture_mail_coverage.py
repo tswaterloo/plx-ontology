@@ -88,7 +88,8 @@ class ShortFolderTests(CoverageCase):
         self.first_run()
         moved = [f"OLD-{n}" for n in range(6)]
         self.graph.moved_in(BOX_A, moved)
-        self.graph.moved_in(BOX_A, ["X-OLD"], sender=EXCLUDED_MAIL)   # never stored
+        # an excluded person's mail is stored like any other (owner 2026-12-13, a08b51be0e)
+        self.graph.moved_in(BOX_A, ["X-OLD"], sender=EXCLUDED_MAIL)
         self.graph.phantom[(BOX_A, CUSTOM)] = 10                     # never listed
         self.later()
         capture = self.capture()
@@ -106,19 +107,17 @@ class ShortFolderTests(CoverageCase):
         # rounds left them; the re-list keeps its own cursor.
         self.assertEqual(cursors["before"], cursors["after"])
         held = {m for m, f in self.stored(BOX_A) if f == CUSTOM}
-        self.assertEqual(held, {"CU-1", *moved})
-        self.assertFalse(self.store.db.execute(
-            "SELECT 1 FROM messages WHERE message_id='X-OLD'").fetchall())
+        self.assertEqual(held, {"CU-1", "X-OLD", *moved})
         row = self.coverage()
         detail = json.loads(row["detail"])
-        self.assertEqual((row["total"], row["captured"], row["short"]), (18, 7, 11))
+        self.assertEqual((row["total"], row["captured"], row["short"]), (18, 8, 10))
         self.assertEqual((row["status"], row["reason"]), ("explained", "not_listed_by_graph"))
         self.assertEqual((detail["recovered"], detail["people_excluded"],
-                          detail["not_listed_by_graph"], detail["unexplained"]), (6, 1, 10, 0))
+                          detail["not_listed_by_graph"], detail["unexplained"]), (7, 0, 10, 0))
         self.assertIsNotNone(row["last_relist_at"])
         self.assertIsNone(row["relist_next_url"])
         self.assertEqual((run["graph_coverage"]["recovered"],
-                          run["graph_coverage"]["relists_finished"]), (6, 1))
+                          run["graph_coverage"]["relists_finished"]), (7, 1))
         # Mailbox B was whole: never re-listed.
         self.assertEqual(self.relists(BOX_B), 0)
         self.assertEqual(self.coverage(BOX_B)["status"], "whole")
@@ -128,15 +127,15 @@ class ShortFolderTests(CoverageCase):
         self.assertEqual(box_a["mailbox"], BOX_A)
         cover = box_a["graph_coverage"]
         self.assertEqual((cover["graph_total"], cover["captured"], cover["short"]),
-                         (19, 8, 11))
+                         (19, 9, 10))
         (folder,) = cover["folders"]
         self.assertEqual((folder["status"], folder["short"], folder["relist"]["recovered"]),
-                         ("explained", 11, 6))
+                         ("explained", 10, 7))
         self.assertEqual(self.store.completeness(OUTSIDER, reader_audience())["mailboxes"],
                          [])
         check = ops_health.mail_coverage_check(self.state, self.clock.now,
                                                ops_health.targets({}))
-        self.assertEqual((check["state"], check["value"]), ("ok", 11))
+        self.assertEqual((check["state"], check["value"]), ("ok", 10))
         self.assertIn("1 folder(s) explained", check["detail"])
 
         # Explained and not grown: the next listing does not re-list it again.
@@ -150,7 +149,7 @@ class ShortFolderTests(CoverageCase):
         self.later()
         self.capture().run(scope())
         self.assertGreater(self.relists(BOX_A), sent)
-        self.assertEqual(self.coverage()["captured"], 13)
+        self.assertEqual(self.coverage()["captured"], 14)   # 8 + 6 (X-OLD kept since 12-13)
 
     def test_a_gap_nothing_explains_is_recorded_unexplained_and_breaches(self):
         self.first_run()
@@ -312,7 +311,7 @@ class TurnTests(CoverageCase):
         self.assertIsNotNone(row["relist_next_url"])
         self.assertEqual(run["graph_coverage"]["relist_stalled"], 1)
         # Every run still gives it a turn; once Graph answers in time it resumes from its
-        # own cursor: every message once, the excluded person's never.
+        # own cursor: every message once, the excluded person's too (owner 2026-12-13).
         self.graph.stuck = None
         for _ in range(5):
             if self.coverage(BOX_A)["status"] != "relisting":
@@ -321,13 +320,11 @@ class TurnTests(CoverageCase):
             self.capture().run(scope())
         row = self.coverage(BOX_A)
         self.assertEqual((row["status"], row["reason"]), ("whole", "recovered"))
-        self.assertEqual(self.held(BOX_A), sorted(["CU-1", *stuck]))
+        self.assertEqual(self.held(BOX_A), sorted(["CU-1", "X-OLD", *stuck]))
         self.assertEqual(len(self.stored(BOX_A)), len(set(self.stored(BOX_A))))
-        self.assertFalse(self.store.db.execute(
-            "SELECT 1 FROM messages WHERE message_id='X-OLD'").fetchall())
         detail = json.loads(row["detail"])
         self.assertEqual((detail["recovered"], detail["people_excluded"],
-                          detail["unexplained"]), (10, 1, 0))
+                          detail["unexplained"]), (11, 0, 0))
 
     def test_a_folder_whose_relist_fails_is_recorded_and_the_next_one_goes_on(self):
         self.first_run()

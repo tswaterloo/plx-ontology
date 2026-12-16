@@ -166,6 +166,9 @@ class MirrorSoftDeleteTests(unittest.TestCase):
         mirror.refresh(OPS, CUSTOMERS, full=True)                  # c2 missing at 13:00
         mirror.close()
         with contextlib.closing(sqlite3.connect(str(path))) as db:   # the file as it was
+            for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type = 'trigger' "
+                                      "AND name LIKE 'key_log_%'").fetchall():
+                db.execute(f"DROP TRIGGER {name}")   # a file that old had no key log (as 87fb08bb03)
             db.executescript("DROP TABLE row_removal; DROP TABLE relation_soft_delete; "
                              "ALTER TABLE row_current DROP COLUMN deleted_in_source; "
                              "ALTER TABLE row_current DROP COLUMN deleted_basis;")

@@ -1310,6 +1310,7 @@ class RefreshAtScale(Fixture, unittest.TestCase):
             c.execute("CREATE TEMP TABLE object_removals (object_id text, since text NOT NULL, "
                       "until text)")
             c.execute("CREATE TEMP TABLE people_excluded_objects (object_id text)")
+            c.execute("CREATE TEMP TABLE own_issued_documents (object_id text PRIMARY KEY)")
             c.execute("INSERT INTO pg_temp.objects SELECT n::text, 'case' || n, "
                       "CASE WHEN n IN (2,3) THEN '2025-01-01' WHEN n=8 THEN 'bad' END, "
                       "'2025-01-01', 'source' FROM generate_series(1,9) n")
@@ -1334,6 +1335,11 @@ class RefreshAtScale(Fixture, unittest.TestCase):
                 "(SELECT 1 FROM pg_temp.people_excluded_objects p WHERE p.object_id=o.object_id)"
             ).fetchall()
             self.assertEqual({t for t, n, _, _ in rows if n}, {t for t, in expected})
+            # PLX's own issued document is never a record: the catalog does not count it
+            c.execute("INSERT INTO pg_temp.own_issued_documents VALUES ('9')")
+            own = {t: n for t, n, _, _ in c.execute(gv.counts_sql("pg_temp")).fetchall()}
+            self.assertEqual((own["case9"], own["case1"]), (0, 1))
+            c.execute("DELETE FROM pg_temp.own_issued_documents")
 
             # Distinct bindings across repeated rows, even when no row of one
             # binding is held. That binding still supplies the newest timestamp.

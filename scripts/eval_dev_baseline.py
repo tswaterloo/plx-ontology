@@ -1512,12 +1512,18 @@ class VariantCut(Exception):
 # AUTOINCREMENT counters kept whole, and the per-capture / per-scan rows removed with the
 # capture or scan they belong to (``_forget_relations``). The change counters
 # (``relation_change``) are kept whole too: a counter never goes back, so a forgotten
-# relation's rows, moved by their own deletion, never read as an earlier mark.
+# relation's rows, moved by their own deletion, never read as an earlier mark; so is the
+# changed-key log (``key_log``, its ``key_log_meta`` token and prune floor; 98714950b8):
+# append-only, the deletion of the forgotten rows is logged by its own trigger.
 _MIRROR_WHOLE = frozenset({"mirror_meta", "upstream_catalog", "sqlite_sequence",
-                           "relation_change"})
+                           "relation_change", "key_log", "key_log_meta"})
 _MIRROR_BY_PARENT = {"capture_state": ("capture_id", "capture"),
                      "change_capture": ("capture_id", "capture"),
                      "absence_seen": ("scan_id", "absence_scan")}
+# Tables keyed by a name that ends with the relation: the writer's row-count checkpoints
+# (``count_mark``, 52216c3a22: moved out of mirror_meta), removed with their relation so
+# its counts are taken again from the cold capture, never trusted from the base's.
+_MIRROR_BY_NAME = {"count_mark": ("row-count-v1:", "row-recount-v1:")}
 
 
 def _forget_relations(path: Path, relations: Sequence[str]) -> None:
@@ -1535,8 +1541,14 @@ def _forget_relations(path: Path, relations: Sequence[str]) -> None:
                 if table in names:
                     db.execute(f"DELETE FROM {table} WHERE {column} IN (SELECT {column} "
                                f"FROM {parent} WHERE relation IN ({marks}))", list(relations))
+            for table, prefixes in _MIRROR_BY_NAME.items():
+                if table in names:
+                    keyed = [p + r for p in prefixes for r in relations]
+                    db.execute(f"DELETE FROM {table} WHERE name IN ({','.join('?' * len(keyed))})",
+                               keyed)
             for table in names:
-                if table in _MIRROR_WHOLE or table in _MIRROR_BY_PARENT:
+                if table in _MIRROR_WHOLE or table in _MIRROR_BY_PARENT \
+                        or table in _MIRROR_BY_NAME:
                     continue
                 columns = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
                 if "relation" not in columns:

@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from hashlib import sha256
 import json
 import sqlite3
+import threading
 from typing import Any, Iterator, Mapping, Sequence
 
 from ontology.types import Actor
@@ -46,6 +47,20 @@ def presence_confirmed(db: sqlite3.Connection) -> dict[str, dict[str, Any]]:
                          "basis": "key_scan" if by_scan else "full_traversal",
                          "last_refresh_at": refreshed, "scan_in_progress_since": open_since}
     return out
+
+
+def rotation_numbers(rotation: Mapping[str, Any] | None) -> dict[str, int]:
+    """The rotation's report (``_absence_rotation``) as the sync report's top-level whole
+    numbers, the only part the host's capture ledger keeps (``ingest_forever._numeric``;
+    12-16: what the rotation did each cycle was kept nowhere)."""
+    if rotation is None:
+        return {}
+    return {f"rotation_{name}": int(value) for name, value in (
+        ("scans_complete", rotation["scans_complete"]),
+        ("scans_failed", rotation["scans_failed"]),
+        ("keys_seen", rotation["keys_seen"]),
+        ("seconds", rotation["seconds"]),
+        ("drop_seconds", rotation["earlier_keys"]["seconds"]))}
 
 
 class AbsenceScans:
@@ -118,9 +133,10 @@ class AbsenceScans:
                         added = self._db.total_changes - before
                         self._db.execute(
                             """UPDATE absence_scan SET cursor = ?, page_size = ?,
-                               pages = pages + 1, keys_seen = keys_seen + ?
-                               WHERE scan_id = ?""",
-                            (page["next_cursor"], scan["page_size"], added, scan["scan_id"]))
+                               pages = pages + 1, keys_seen = keys_seen + ?,
+                               progress_at = ? WHERE scan_id = ?""",
+                            (page["next_cursor"], scan["page_size"], added,
+                             _iso(self._now()), scan["scan_id"]))
                     scan.update(cursor=page["next_cursor"], pages=scan["pages"] + 1)
                 break
             except MirrorError as exc:
@@ -139,7 +155,9 @@ class AbsenceScans:
         budget stops (``sync_budget_exhausted``, between ranges) or that is killed resumes
         at the next range. Each range is idempotent (a key this scan marked carries a mark
         later than the scan's start, so it is never lifted by it), so a range redone after
-        a kill counts its keys once: its counts are committed with it."""
+        a kill counts its keys once: its counts are committed with it. A range's rows are
+        read from the key indexes where the file's open removals name every absent row
+        (``_absences_indexed``, ``_range_rows``): only the keys that can change are read."""
         scan_id, started = scan["scan_id"], scan["started_at"]
         row = self._db.execute("SELECT finish_json, health_before_json FROM absence_scan "
                                "WHERE scan_id = ?", (scan_id,)).fetchone()
@@ -148,8 +166,7 @@ class AbsenceScans:
             "keys_missing", "keys_returned", "keys_unmirrored")}
         after = done.get("after")
         finish_at = done.get("at") or _iso(self._now())   # one mark time for every range
-        seen = ("EXISTS (SELECT 1 FROM absence_seen s WHERE s.scan_id = ? "
-                "AND s.key_json = row_current.key_json)")
+        indexed = self._absences_indexed(relation)
         while not done.get("complete"):
             if self._past(deadline):
                 raise MirrorError("sync_budget_exhausted",
@@ -162,15 +179,13 @@ class AbsenceScans:
             # (after, upper]: the range of row_current keys and of the scan's own keys
             span = "key_json > ?" + ("" if upper is None else " AND key_json <= ?")
             spanned = ("" if after is None else after,) + (() if upper is None else (upper,))
-            # One read of the range's rows, outside the write lock (they are wide: every
-            # extra pass over a 30M-row relation re-reads tens of gigabytes), then writes
-            # by key that check each key's state again under the lock.
+            # The range's rows are read outside the write lock, then written by key with
+            # each key's state checked again under the lock. By the key index (``indexed``)
+            # only the keys that can change are read: those the scan did not see and
+            # those it saw that have an open absence; else every row of the range.
             missing, returned = set(), set()
-            for key, absent, mark, seen_before, was_seen in self._db.execute(
-                    f"SELECT key_json, absent_since_capture IS NOT NULL, "
-                    f"COALESCE(missing_from_source_since, ''), {_SEEN_AT} < ?, {seen} "
-                    f"FROM row_current WHERE relation = ? AND {span}",
-                    (started, scan_id, relation, *spanned)):
+            for key, absent, mark, seen_before, was_seen in self._range_rows(
+                    relation, scan_id, started, span, spanned, indexed):
                 if absent:
                     # only a mark made before this scan started is lifted by it
                     if was_seen and mark < started:
@@ -247,20 +262,73 @@ class AbsenceScans:
                         (moved, moved, relation))
                 after = upper
                 done = {**totals, "at": finish_at, "after": after, "complete": upper is None}
-                self._db.execute("UPDATE absence_scan SET finish_json = ? WHERE scan_id = ?",
-                                 (_canonical(done), scan_id))
+                self._db.execute("UPDATE absence_scan SET finish_json = ?, progress_at = ? "
+                                 "WHERE scan_id = ?",
+                                 (_canonical(done), _iso(self._now()), scan_id))
         health_after = self._health()
         with self._write():
             self._pin_binding(tenant)
             self._db.execute(
                 """UPDATE absence_scan SET state = 'complete', finished_at = ?,
                    keys_missing = ?, keys_returned = ?, keys_unmirrored = ?,
-                   health_after_json = ? WHERE scan_id = ?""",
+                   health_after_json = ?, progress_at = ? WHERE scan_id = ?""",
                 (finish_at, totals["keys_missing"], totals["keys_returned"],
-                 totals["keys_unmirrored"], _canonical(health_after), scan_id))
+                 totals["keys_unmirrored"], _canonical(health_after), _iso(self._now()),
+                 scan_id))
         self._drop_scan_keys(deadline)
         return self._scan_dict(self._db.execute("SELECT * FROM absence_scan WHERE scan_id = ?",
                                                 (scan_id,)).fetchone())
+
+    def _absences_indexed(self, relation: str) -> bool:
+        """Whether ``relation``'s open ``missing_from_source`` removals name every absent
+        row, so a close finds the keys a scan saw again by that index instead of reading
+        every row. Every write that marks a row absent opens its removal in the same
+        transaction and every write that lifts the mark ends it; this checks that the file
+        agrees: one row per key and verified counts whose absent rows equal the open
+        removals. A file that does not (a legacy mark, unverified counts) closes by
+        reading every row of each range, as before."""
+        state = self._state(relation)
+        if state is None or not state["key_unique"] or not self._counts_current(state):
+            return False
+        opened = self._db.execute(
+            "SELECT COUNT(*) FROM row_removal WHERE relation = ? AND basis = ? "
+            "AND until IS NULL", (relation, MISSING_FROM_SOURCE)).fetchone()[0]
+        return opened == state["absent_count"]
+
+    def _range_rows(self, relation: str, scan_id: int, started: str, span: str,
+                    spanned: tuple[str, ...], indexed: bool) -> list[tuple[Any, ...]]:
+        """(key, absent, mark, seen before the scan started, seen by the scan) of the
+        ``row_current`` rows of one close range (``_finish_scan``) that may change.
+
+        ``indexed`` (``_absences_indexed``): the candidates come from the key indexes
+        alone, the range's keys the scan did not see that are not absent already (a
+        deletion) and the keys it saw that are absent (a row back upstream); only their
+        rows are read, so a close costs what changed, not what is held (12-16: the 2.6M and
+        6.6M absent rows of two small assembly-order relations took 4 and 9 minutes of
+        closes each time). Reading every row of a range cost 25 s per 100,000 keys of
+        sage.gl_pjd on the live mirror (12-16: the content precedes the columns the close
+        needs), so one rotation over the 54M keys of the incrementally refreshed relations
+        took about 9 hours of closes, more than a week of the cycles' rotation seconds."""
+        seen = ("EXISTS (SELECT 1 FROM absence_seen s WHERE s.scan_id = ? "
+                "AND s.key_json = row_current.key_json)")
+        read = (f"SELECT key_json, absent_since_capture IS NOT NULL, "
+                f"COALESCE(missing_from_source_since, ''), {_SEEN_AT} < ?, {seen} "
+                f"FROM row_current WHERE relation = ? AND {span}")
+        if not indexed:
+            return self._db.execute(read, (started, scan_id, relation, *spanned)).fetchall()
+        unseen = {key for (key,) in self._db.execute(
+            f"SELECT key_json FROM row_current WHERE relation = ? AND {span} AND NOT {seen}",
+            (relation, *spanned, scan_id))}
+        absent = {key for (key,) in self._db.execute(
+            f"SELECT key_json FROM row_removal WHERE relation = ? AND {span} AND basis = ? "
+            "AND until IS NULL", (relation, *spanned, MISSING_FROM_SOURCE))}
+        # not seen and not absent already: a deletion; seen and absent: back upstream
+        keys = (unseen - absent) | (absent - unseen)
+        if not keys:
+            return []
+        return self._db.execute(f"{read} AND key_json IN (SELECT value FROM json_each(?))",
+                                (started, scan_id, relation, *spanned,
+                                 json.dumps(sorted(keys)))).fetchall()
 
     def _drop_scan_keys(self, deadline: float | None) -> int:
         """Delete the seen keys of every scan that is no longer in progress (complete or
@@ -269,14 +337,19 @@ class AbsenceScans:
         dropped = 0
         while not self._past(deadline):
             with self._write():
+                ended = self._db.execute(
+                    "SELECT scan_id FROM absence_scan a WHERE state <> 'in_progress' AND "
+                    "EXISTS (SELECT 1 FROM absence_seen s WHERE s.scan_id = a.scan_id) "
+                    "ORDER BY scan_id LIMIT 1").fetchone()
+                if ended is None:
+                    break
+                # the scan's first keys in key order: one range of its primary key (a
+                # list of (scan, key) pairs drawn across scans cost 5x as long, 12-16)
                 gone = self._db.execute(
-                    "DELETE FROM absence_seen WHERE (scan_id, key_json) IN (SELECT s.scan_id, "
-                    "s.key_json FROM absence_seen s JOIN absence_scan a ON a.scan_id = "
-                    "s.scan_id WHERE a.state <> 'in_progress' LIMIT ?)",
-                    (SCAN_FINISH_KEYS,)).rowcount
+                    "DELETE FROM absence_seen WHERE scan_id = ? AND key_json IN (SELECT "
+                    "key_json FROM absence_seen WHERE scan_id = ? ORDER BY key_json LIMIT ?)",
+                    (ended[0], ended[0], SCAN_FINISH_KEYS)).rowcount
             dropped += max(gone, 0)
-            if gone < SCAN_FINISH_KEYS:
-                break
         return dropped
 
     def _absence_scan_progress(self, relation: str, revision: str) -> dict[str, Any]:
@@ -297,10 +370,10 @@ class AbsenceScans:
         with self._write():
             scan_id = self._db.execute(
                 """INSERT INTO absence_scan (relation, state, started_at, catalog_revision,
-                   page_size, pages, keys_seen, resumed, health_before_json)
-                   VALUES (?, 'in_progress', ?, ?, ?, 0, 0, 0, ?)""",
+                   page_size, pages, keys_seen, resumed, health_before_json, progress_at)
+                   VALUES (?, 'in_progress', ?, ?, ?, 0, 0, 0, ?, ?)""",
                 (relation, _iso(self._now()), revision, self._page_size,
-                 _canonical(health))).lastrowid
+                 _canonical(health), _iso(self._now()))).lastrowid
         return dict(self._db.execute("SELECT * FROM absence_scan WHERE scan_id = ?",
                                      (scan_id,)).fetchone())
 
@@ -321,10 +394,16 @@ class AbsenceScans:
                 "keys_unmirrored": row["keys_unmirrored"], "resumed": row["resumed"],
                 "columns": "key_only"}
 
-    def absence_rotation(self, actor: Actor, *, budget_seconds: float) -> dict[str, Any]:
+    def absence_rotation(self, actor: Actor, *, budget_seconds: float,
+                         workers: int = 1) -> dict[str, Any]:
         """The rotation of :meth:`sync` (``absence_rotation_seconds``) alone, no refresh:
         key scans of the served relations ``actor`` may see that the mirror holds, the
-        longest unconfirmed first, for ``budget_seconds``."""
+        longest unconfirmed first, for ``budget_seconds``, ``workers`` at a time."""
+        from .source_mirror_values import MAX_SYNC_WORKERS
+        if (isinstance(workers, bool) or not isinstance(workers, int) or
+                not 1 <= workers <= MAX_SYNC_WORKERS):
+            raise MirrorError("invalid_workers",
+                              f"workers must be an integer 1..{MAX_SYNC_WORKERS}")
         audience = self._audience()
         self._check_binding(audience.tenant)
         deadline = self._deadline(budget_seconds)
@@ -337,9 +416,91 @@ class AbsenceScans:
         # failed scan in the report, never left out of it
         names = [name for name in self.presence_confirmed() if audience.allows(actor, name)]
         report = self._absence_rotation(audience.tenant, names, catalog, deadline,
-                                        float(budget_seconds))
+                                        float(budget_seconds), workers)
         checkpoint(self._db)
         return {"schema": "plx-source-mirror-absence-rotation/v1", **report}
+
+    def _rotation_scans(self, tenant: str, order: Sequence[str],
+                        confirmed: Mapping[str, Mapping[str, Any]],
+                        catalog: Mapping[str, Any], deadline: float | None,
+                        workers: int) -> list[dict[str, Any]]:
+        """The rotation's scans of ``order`` until ``deadline``, in that order, on
+        ``workers`` threads (each its own connection to this file, ``_sibling``; one runs
+        here): a key scan is mostly waiting on the source's pages, and the service allows
+        ``MAX_SYNC_WORKERS`` connections, which the refreshes have released by now. The
+        scans' writes take the file's write lock in turn. A binding mismatch stops every
+        worker before its next relation and is raised; the items come back in ``order``."""
+        pending = list(enumerate(order))
+        done: dict[int, dict[str, Any]] = {}
+        guard = threading.Lock()
+        stop: list[BaseException] = []
+
+        def scan_with(mirror: Any) -> None:
+            while True:
+                with guard:
+                    if stop or not pending or mirror._past(deadline):
+                        return
+                    index, name = pending.pop(0)
+                item = mirror._rotation_scan(name, tenant, confirmed[name]["at"], catalog,
+                                             deadline)
+                with guard:
+                    done[index] = item
+
+        def work() -> None:
+            mirror = None
+            try:
+                mirror = self._sibling()
+                scan_with(mirror)
+            except BaseException as exc:  # noqa: BLE001 - re-raised by the caller
+                with guard:
+                    stop.append(exc)
+            finally:
+                if mirror is not None:
+                    with guard:
+                        self.throttle_waits.extend(mirror.throttle_waits)
+                    mirror.close()
+
+        threads = [threading.Thread(target=work, name=f"mirror-rotation-{n}", daemon=True)
+                   for n in range(1, max(1, workers))]
+        for thread in threads:
+            thread.start()
+        try:
+            scan_with(self)
+        except BaseException as exc:  # noqa: BLE001 - raised below, after the workers end
+            with guard:
+                stop.append(exc)
+        for thread in threads:
+            thread.join()
+        if stop:
+            raise stop[0]
+        return [done[index] for index in sorted(done)]
+
+    def _rotation_scan(self, name: str, tenant: str, before: Any,
+                       catalog: Mapping[str, Any], deadline: float | None) -> dict[str, Any]:
+        """One relation's scan in the rotation, as its report item: ``complete``,
+        ``in_progress`` (the deadline stopped it; it resumes first next time) or ``failed``
+        with its code. Only a binding mismatch is raised."""
+        started = self._monotonic()
+        item: dict[str, Any] = {"relation": name, "confirmed_before": before}
+        self._lock_wait = self._lock_credit = 0.0
+        self._lock_scope = (_LockCredit(LOCK_WAIT_RUN_CAP_SECONDS), deadline)
+        try:
+            scan = self._scan_absence(name, tenant, catalog=catalog, deadline=deadline)
+            item.update(outcome="complete", **{
+                k: scan.get(k) for k in ("scan_id", "keys_seen", "keys_missing",
+                                         "keys_returned", "keys_unmirrored")})
+        except MirrorError as exc:
+            if exc.code == "binding_mismatch":
+                raise
+            item.update(outcome=("in_progress" if exc.code == "sync_budget_exhausted"
+                                 else "failed"), error_code=exc.code)
+        except Exception as exc:  # noqa: BLE001 - reported; the next relation follows
+            item.update(outcome="failed", error_code="internal_error",
+                        exception_type=type(exc).__name__)
+        finally:
+            self._lock_scope = None
+        item["seconds"] = round(self._monotonic() - started, 3)
+        return item
 
     def presence_confirmed(self) -> dict[str, dict[str, Any]]:
         """:func:`presence_confirmed` of this mirror."""
@@ -347,13 +508,14 @@ class AbsenceScans:
 
     def _absence_rotation(self, tenant: str, names: Sequence[str],
                           catalog: Mapping[str, Any], deadline: float | None,
-                          seconds: float) -> dict[str, Any]:
+                          seconds: float, workers: int = 1) -> dict[str, Any]:
         """Key-only absence scans of ``names`` (the visible, served relations of this sync)
         that the mirror holds, until ``deadline``: a scan in progress first (it resumes),
         then the relation whose presence was confirmed longest ago (``presence_confirmed``),
         each scan to its end or the deadline. Every relation, small or large, takes its
         turn; one read whole by a refresh was confirmed then and so comes last. A failed
-        scan is reported and the next relation follows; only the deadline stops it."""
+        scan is reported and the next relation follows; only the deadline stops it.
+        ``workers`` scans run at once (``_rotation_scans``), each relation by one owner."""
         # what an earlier close left, under the same lock-wait rules as a scan: 12-15/16 a
         # write lock held past the plain 10 s busy timeout here raised an uncaught
         # "database is locked" after the refreshes, so the whole Portal sync ended
@@ -361,6 +523,7 @@ class AbsenceScans:
         # (output_late:source_checked_relations). A busy store is said in the report; the
         # leftover keys go at the next call and the scans still take their turns.
         leftover: dict[str, Any]
+        began = self._monotonic()
         self._lock_wait = self._lock_credit = 0.0
         self._lock_scope = (_LockCredit(LOCK_WAIT_RUN_CAP_SECONDS), deadline)
         try:
@@ -371,6 +534,7 @@ class AbsenceScans:
             leftover = {"dropped": 0, "error_code": exc.code}
         finally:
             self._lock_scope = None
+        leftover["seconds"] = round(self._monotonic() - began, 3)
         confirmed = self.presence_confirmed()
         wanted = set(names)
 
@@ -381,33 +545,11 @@ class AbsenceScans:
         order = sorted((name for name in confirmed if name in wanted), key=place)
         report: dict[str, Any] = {
             "seconds_reserved": seconds, "relations": len(order), "scans": [],
+            "workers": max(1, min(int(workers), len(order) or 1)),
             "earlier_keys": leftover,
             "oldest_confirmed_at": confirmed[order[0]]["at"] if order else None}
-        for name in order:
-            if self._past(deadline):
-                break
-            started = self._monotonic()
-            item: dict[str, Any] = {"relation": name,
-                                    "confirmed_before": confirmed[name]["at"]}
-            self._lock_wait = self._lock_credit = 0.0
-            self._lock_scope = (_LockCredit(LOCK_WAIT_RUN_CAP_SECONDS), deadline)
-            try:
-                scan = self._scan_absence(name, tenant, catalog=catalog, deadline=deadline)
-                item.update(outcome="complete", **{
-                    k: scan.get(k) for k in ("scan_id", "keys_seen", "keys_missing",
-                                             "keys_returned", "keys_unmirrored")})
-            except MirrorError as exc:
-                if exc.code == "binding_mismatch":
-                    raise
-                item.update(outcome=("in_progress" if exc.code == "sync_budget_exhausted"
-                                     else "failed"), error_code=exc.code)
-            except Exception as exc:  # noqa: BLE001 - reported; the next relation follows
-                item.update(outcome="failed", error_code="internal_error",
-                            exception_type=type(exc).__name__)
-            finally:
-                self._lock_scope = None
-            item["seconds"] = round(self._monotonic() - started, 3)
-            report["scans"].append(item)
+        report["scans"] = self._rotation_scans(tenant, order, confirmed, catalog, deadline,
+                                               report["workers"])
         after = self.presence_confirmed()
         report["oldest_confirmed_at"] = min(
             (after[name]["at"] or "" for name in order if name in after), default=None)
@@ -415,4 +557,6 @@ class AbsenceScans:
         report["keys_returned"] = sum(i.get("keys_returned") or 0 for i in report["scans"])
         report["scans_complete"] = sum(i["outcome"] == "complete" for i in report["scans"])
         report["scans_failed"] = sum(i["outcome"] == "failed" for i in report["scans"])
+        report["keys_seen"] = sum(i.get("keys_seen") or 0 for i in report["scans"])
+        report["seconds"] = round(self._monotonic() - began, 3)
         return report

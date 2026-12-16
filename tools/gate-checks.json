@@ -419,6 +419,7 @@
       "integrations.tests.test_bc_read_topup",
       "integrations.tests.test_bc_read_retry",
       "integrations.tests.test_capture_sharepoint",
+      "integrations.tests.test_sharepoint_read_width",
       "integrations.tests.test_capture_sharepoint_lists",
       "integrations.tests.test_capture_meetings",
       "tests.test_sharepoint_read_budget",

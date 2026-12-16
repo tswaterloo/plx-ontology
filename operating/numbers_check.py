@@ -296,11 +296,19 @@ class Db:
             self.conn = psycopg.connect(self.dsn, connect_timeout=10, autocommit=True,
                                         options="-c default_transaction_read_only=on "
                                                 "-c statement_timeout=120000")
-        # the statement and the catalog its whole-row reads resolve against, one transaction
-        with self.conn.transaction():
-            from operating.pg import row_reads
-            run = row_reads.resolve_on(self.conn, sql, "biz")
-            return [tuple(r) for r in self.conn.execute(run, params).fetchall()]
+        from operating import standby_route
+        from operating.pg import row_reads
+
+        def read() -> list[tuple]:
+            # the statement and the catalog its whole-row reads resolve against, one
+            # transaction (rolled back whole when the standby's replay cancels it)
+            with self.conn.transaction():
+                run = row_reads.resolve_on(self.conn, sql, "biz")
+                return [tuple(r) for r in self.conn.execute(run, params).fetchall()]
+
+        # a read the standby cancelled for replay is read again (12-16: one figure of 61
+        # said unreadable all day for one "conflict with recovery" at 1:31 AM)
+        return standby_route.survive(read, what="numbers check")
 
     def close(self) -> None:
         if self.conn is not None:

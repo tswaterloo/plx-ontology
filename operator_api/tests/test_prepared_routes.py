@@ -789,15 +789,17 @@ class PreparedRoutes(unittest.TestCase):
         tools = {t.spec["name"]: t for t in simple_ask.write_tools(b, reader)}
         self.assertEqual(sorted(tools),
                          ["plx.build_file", "plx.edit_document",
+                          "plx.file",   # the workspace's own (plx-file), never listed (d436297645)
                           "plx.give_files",   # the workspace's own (plx-give), never listed
                           "plx.hand_off",
                           "plx.look",   # sees what it made or may read (aacdfee292)
                           "plx.notes", "plx.prepare_write", "plx.quote",
                           "plx.read_document", "plx.read_web_link", "plx.remember",
                           "plx.skill",   # Anthropic's public file skills (12-14)
-                          "plx.template"])
-        self.assertEqual([n for n, t in tools.items() if getattr(t, "shell_only", False)],
-                         ["plx.give_files"])
+                          "plx.template",
+                          "plx.who"])   # who does what, the RACI store (71e786229c, 12-15)
+        self.assertEqual(sorted(n for n, t in tools.items() if getattr(t, "shell_only", False)),
+                         ["plx.file", "plx.give_files"])
         # the app gives the backend its work log (``create_app``): still no work-log tool
         b.work_log = wl.WorkLog(None, guard=lambda: None)
         self.assertEqual(sorted(t.spec["name"] for t in simple_ask.write_tools(b, reader)),

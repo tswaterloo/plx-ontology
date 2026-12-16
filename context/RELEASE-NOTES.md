@@ -438,6 +438,17 @@ Changed:
 - Ask documents inline as living docs (TipTap editor, select-and-Ask, comments, versions, Word open and save-back) and sharing (view/comment/edit, live co-editing, mentions, versions) with every viewer's access re-checked
 - Artifacts Library with previews
 
+## Update 2026-12-16
+Changed:
+- Portal mirror: an interrupted traversal resumes first
+- Catalog counts exclude PLX's own issued documents
+- page_items.ensure replays every runner read grant
+- Numbers check: a read the standby's replay cancelled is read again
+- Meeting transcripts read in transcript+text when speaker attribution is off
+- Portal deletion checks: indexed scan finish, parallel rotation, stall alarm
+- Memory alarm counts stated instructions filed as preferences
+- SharePoint: changed folders re-walked alone, parallel reads with backoff
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

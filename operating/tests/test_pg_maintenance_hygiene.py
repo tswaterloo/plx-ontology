@@ -207,7 +207,9 @@ class ScheduleAndDiskGuardrailTests(unittest.TestCase):
     def test_pg_upkeep_timer_runs_wed_and_sun(self) -> None:
         tmr = (ROOT / "deploy/systemd/plx-pg-upkeep.timer").read_text()
         svc = (ROOT / "deploy/systemd/plx-pg-upkeep.service").read_text()
-        self.assertIn("OnCalendar=Wed,Sun *-*-* 03:20:00 America/New_York", tmr)
+        self.assertIn("OnCalendar=Wed,Sun *-*-* 04:20:00 America/New_York", tmr)
+        # it waits for a running (or retrying) nightly backup, whose snapshot blocks the reindex
+        self.assertIn("plx-backup.service)\" in activating|deactivating|reloading) sleep 30", svc)
         self.assertIn("operating.pg.maintenance:autovacuum_tuning --workers 1 --disk-floor-gb 0 --budget-minutes 10", svc)
         self.assertIn("operating.pg.maintenance:reindex --workers 1 --budget-minutes 210", svc)
         self.assertIn("operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60", svc)

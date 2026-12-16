@@ -137,12 +137,11 @@ follow resumes cheaply, its root still complete. A new or changed file is read a
 item id (``get_item``: canonical path, audience, item permissions) and captured like a
 listed one. A captured file the feed lists as deleted is gone from where it was
 (``absent_after_resync``, as a walk's reconcile says) and the rest of the feed applies. A
-change the feed cannot settle (a moved-out file, a renamed, moved, deleted or re-shared
-walked folder, a new folder under a walked one: a folder moved in is listed without its
-descendants, so only a walk sees what it holds; an item the capture actor may not read)
-turns that root's run into a full walk, which reconciles; that walk is the root's own,
-never a turn in the refreshes' one shared share, even when its refresh is due too
-(Scheduling). A
+change to the folders themselves is settled by the follow too (Folder changes). A change
+the feed cannot settle (a changed file the capture actor may not read or that left the
+root, or a folder change that could not be settled) turns that root's run into a full
+walk, which reconciles; that walk is the root's own, never a turn in the refreshes' one
+shared share, even when its refresh is due too (Scheduling). A
 feed that fails (HTTP 410 for a stale position, or unreadable) makes every root that
 followed it walk (``feed_unavailable``; one deferred is made due, ``expire_walk``);
 the round is then ``full`` with the reason recorded, never silently skipped. A legacy
@@ -150,6 +149,15 @@ drive cursor seeds the position of every walked root of its drive (read time unk
 the oldest). The full walk every ``full_walk_hours`` also re-reads every item's
 permissions (the feed reports sharing changes only where Graph honours ``Prefer:
 deltashowsharingchanges``).
+
+Folder changes (``integrations.capture_sharepoint_follow``): a new, moved, renamed,
+re-shared or deleted folder and a file moved out of the walked folders are settled by
+walking only the folders they touched; the root stays complete and follows on.
+
+Reading ahead (``integrations.read_width``): a listing reads several children's
+permissions and new files' bytes at once on reader threads, as many as Graph's own
+throttling allows, still recording and counting them one by one in listing order; a child
+read ahead of a cut is neither recorded nor counted.
 
 Permission re-reads (``permission_reread_hours``). The eTag
 shortcut skips ``get_item``, which is also the item's permission re-read, so a
@@ -410,6 +418,7 @@ from operating import doc_metadata_taxonomy as taxonomy
 
 from . import live_source_grammar as grammar
 from . import people_exclusion
+from .read_width import MOST as MOST_READS, START as START_READS, ReadWidth
 from .capture_mail import (DROP_ORIGINALS_ABOVE, MailCaptureStore,
                            budget_cut_block, keep_store_modes, private_mode)
 from .capture_mail_scope import CaptureError, assert_outside_git, check_state_dir
@@ -537,6 +546,8 @@ FOLLOW_PASS_SHARE = 0.5
 # The reason a root carries while its follow runs: a root still marked so at the next run
 # was killed in its follow, and follows again (``_full_walk_due``).
 FOLLOW_OPEN = "follow_open"
+# A follow's folder changes, settled as a walk of the run (capture_sharepoint_follow).
+FOLDER_CHANGE = "folder_change"
 # A resumed walk's least slice on the run's later passes (every root visited by then).
 ROOT_SLICE_MIN_SECONDS = 20.0
 # The run's passes over the roots its slices cut (the first pass over every root aside).
@@ -747,6 +758,13 @@ PERSONAL_DRIVE_TYPES = ("business", "documentLibrary")
 # tenant's OneDrive (``-my``) host, the two download hosts the guard admits; the guard's one
 # derivation (``GuardedTransport.download_hosts`` uses it too), never a second copy.
 estate_hosts = tenant_download_hosts
+
+
+def _depth_below(path: str, root: str) -> int:
+    """How many folders ``path`` lies below ``root`` (the root itself: 0), as a walk
+    counts a folder's depth."""
+    parts = [p for p in path.split("/") if p]
+    return len(parts) - len([p for p in root.split("/") if p])
 
 
 def store_exists(state_dir: str | Path) -> bool:
@@ -1276,6 +1294,14 @@ class SharePointCaptureStore:
             self.db.execute("DELETE FROM walked_folders WHERE drive_id=? AND root_path=?",
                             (drive_id, root_path))
 
+    def _folders_under(self, drive_id: str, root_path: str, paths: Sequence[str]
+                       ) -> list[str]:
+        """The root's walked folders at or under any of ``paths`` (as the walk compares
+        paths, :func:`_in_root`), by item id."""
+        return [r[0] for r in self.db.execute(
+            "SELECT folder_id, path FROM walked_folders WHERE drive_id=? AND root_path=?",
+            (drive_id, root_path)) if any(_in_root(r[1], path) for path in paths)]
+
     def note_folder(self, drive_id: str, folder_id: str, root_path: str, path: str,
                     name: str | None, parent_id: str | None, depth: int) -> None:
         with self.db:
@@ -1386,9 +1412,7 @@ class SharePointCaptureStore:
         its bytes were pruned (:meth:`prune_superseded`; its bytes are read again)."""
         handle = version_handle(record["drive_id"], record["id"], record["etag"])
         latest = self._latest(handle)
-        if latest is None or (latest["superseded_at"] is not None
-                              and latest["content_status"] == PRUNED):
-            # Never captured, or back after its bytes were pruned: read from the source.
+        if self._needs_bytes(latest):
             return "new"
         now = self.now()
         with self.db:
@@ -1409,6 +1433,16 @@ class SharePointCaptureStore:
                          {c: latest[c] for c in _CONTENT_COLUMNS}, now)
             self.db.execute("INSERT INTO item_events VALUES (?,?,?)", (handle, outcome, now))
         return outcome
+
+    @staticmethod
+    def _needs_bytes(latest: Mapping[str, Any] | None) -> bool:
+        """Never captured, or back after its bytes were pruned: read from the source."""
+        return latest is None or (latest["superseded_at"] is not None
+                                  and latest["content_status"] == PRUNED)
+
+    def version_new(self, drive_id: str, item_id: str, etag: str) -> bool:
+        """Whether :meth:`observe` would call this version ``new`` (its bytes read)."""
+        return self._needs_bytes(self._latest(version_handle(drive_id, item_id, etag)))
 
     def add_version(self, record: Mapping[str, Any], root_path: str, resources: Sequence[str],
                     acl: Mapping[str, Any], content: Mapping[str, Any]) -> int:
@@ -1605,7 +1639,9 @@ class SharePointCaptureStore:
              EXCEEDS_CAP if read_content else CONTENT_SKIPPED)).fetchone()[0]
 
     def reconcile_root(self, drive_id: str, root_path: str, started_at: str, *,
-                       where_now: Callable[[str], Mapping[str, Any] | None] | None = None
+                       where_now: Callable[[str], Mapping[str, Any] | None] | None = None,
+                       under: Sequence[str] | None = None,
+                       folders: tuple[Sequence[str], Sequence[tuple]] | None = None
                        ) -> tuple[dict[str, int], list[Mapping[str, Any]]]:
         """After a walk that listed everything under a root: every current version of the
         drive under the root's path that the walk did not see is gone from where it was
@@ -1619,11 +1655,17 @@ class SharePointCaptureStore:
         ``moved_out_of_scope``, re-gated there; ``None`` or not asked ->
         ``absent_after_resync``, hidden from every reader (:meth:`_row_visible`). Paths
         compare as the walk does (:func:`_in_root`). Returns the versions superseded per
-        reason and the records of the files still under the root."""
+        reason and the records of the files still under the root. ``under``: only what
+        lay at or under these paths of the root (a follow that walked the folders a folder
+        change touched, module docstring, Folder changes), the rest of the root unread.
+        ``folders``: (paths, rows): in the same transaction, the root's walked folders at
+        or under those paths are forgotten and these ``walked_folders`` rows recorded, so
+        a process killed before it leaves every walked folder where it was."""
         rows = [row for row in self.db.execute(
             "SELECT DISTINCT item_id, path FROM items WHERE drive_id=? AND "
             "superseded_at IS NULL AND last_seen_at < ?",
-            (drive_id, started_at)).fetchall() if _in_root(row["path"], root_path)]
+            (drive_id, started_at)).fetchall() if _in_root(row["path"], root_path)
+            and (under is None or any(_in_root(row["path"], path) for path in under))]
         located = {}
         if where_now is not None:
             for row in rows[:REPAIRS_PER_ROOT]:   # source reads outside the transaction
@@ -1632,7 +1674,16 @@ class SharePointCaptureStore:
                   and place.get("kind") == "file" and _in_root(place["path"], root_path)}
         now = self.now()
         gone = {ABSENT: 0, MOVED_OUT: 0}
+        forget = ([] if folders is None
+                  else self._folders_under(drive_id, root_path, folders[0]))
         with self.db:
+            if folders is not None:
+                self.db.executemany(
+                    "DELETE FROM walked_folders WHERE drive_id=? AND folder_id=?",
+                    [(drive_id, folder_id) for folder_id in forget])
+                self.db.executemany(
+                    "INSERT OR REPLACE INTO walked_folders VALUES (?,?,?,?,?,?,?)",
+                    list(folders[1]))
             for row in rows:
                 place = located.get(row["item_id"])
                 if place is None:
@@ -2640,6 +2691,26 @@ def _refetch_failure(exc: BaseException) -> str:
     return "file"
 
 
+# Each streamed download's own temporary file (reader threads stream at once).
+_STREAMS = itertools.count()
+
+
+class _Fetched:
+    """One file's bytes as :meth:`SharePointCapture._download` read them: the reader's
+    answer, or the refusal it raised, and the temporary file streamed to (removed by
+    :meth:`discard` when the bytes are not taken)."""
+
+    __slots__ = ("read", "error", "tmp")
+
+    def __init__(self, read: Mapping[str, Any] | None, error: BaseException | None,
+                 tmp: Path | None) -> None:
+        self.read, self.error, self.tmp = read, error, tmp
+
+    def discard(self) -> None:
+        if self.tmp is not None:
+            self.tmp.unlink(missing_ok=True)
+
+
 class _Extraction:
     """The text extraction of one walk's new files on ``workers`` threads while the walk
     reads the next files (OCR is local CPU work, no source read). At most ``workers``
@@ -2737,7 +2808,8 @@ class SharePointCapture:
                  monotonic: Callable[[], float] = time.monotonic,
                  sleep: Callable[[float], None] = time.sleep,
                  extract_workers: int = EXTRACT_WORKERS,
-                 read_content: bool = True, extraction_processes: bool = False) -> None:
+                 read_content: bool = True, extraction_processes: bool = False,
+                 reads: ReadWidth | None = None) -> None:
         if not isinstance(read_content, bool):
             raise CaptureError("read_content_invalid")
         # INT-010: each file's text read in a killable extraction process (mail's
@@ -2756,6 +2828,9 @@ class SharePointCapture:
             raise CaptureError("budget_seconds_invalid")
         self.store, self.readers, self.actor = store, readers, actor
         self.site_drive, self.estate = site_drive, estate
+        # How many of a walk's listed children are read at once (module docstring,
+        # Reading ahead); None: one at a time.
+        self.reads = reads or ReadWidth.inline()
         self.max_content_bytes = max_content_bytes
         self.list_item_columns: tuple[str, ...] = ()
         self.permission_reread_hours = PERMISSION_REREAD_HOURS
@@ -2793,6 +2868,7 @@ class SharePointCapture:
         self._extraction = _Extraction(1, self._read_text)   # the walking root's
         # The source's own Retry-After waits honoured (:meth:`_throttled`): count, seconds.
         self.retry_after_waits, self.retry_after_seconds = 0, 0.0
+        self._waits_lock = threading.Lock()
         self.throttle_hold = False   # Graph held the app past a read's wait (``_note_hold``)
         self._discovery_waits = 0   # this run's discovery listing waits (:meth:`_listing`)
         # Drives whose source failed as a whole on a re-read refetch this run; whether a
@@ -2854,8 +2930,9 @@ class SharePointCapture:
                     or not 0 <= wait <= self._wait_left()):
                 raise
         self._sleep(wait)
-        self.retry_after_waits += 1
-        self.retry_after_seconds += wait
+        with self._waits_lock:   # reader threads wait too
+            self.retry_after_waits += 1
+            self.retry_after_seconds += wait
         return call()
 
     def _listing(self, call: Callable[[], Any]) -> Any:
@@ -3018,59 +3095,52 @@ class SharePointCapture:
             return EXTRACTABLE_DOC_MAX_CONTENT_BYTES
         return cap
 
-    def _bytes(self, reader: Any, record: Mapping[str, Any], counts: dict[str, int],
-               listed: bool = False) -> tuple[dict[str, Any], Mapping[str, Any], bytes | Path | None]:
-        """(content columns but the text's, the record the bytes belong to, the bytes or
-        streamed file path captured or None). When ``max_content_bytes`` is None (default),
-        non-text binary kinds get typed status ``not_text`` without downloading, and all
-        text-bearing files stream to disk under ``operating.disk_guard.Headroom`` with no
-        size cap."""
+    def _without_download(self, record: Mapping[str, Any]
+                          ) -> tuple[dict[str, Any], str] | None:
+        """(content columns, the count it adds) of a file whose bytes are not read at
+        all: a metadata-only capture, a file over the cap, a non-text kind; else None.
+        Decided from the record alone, so a reader thread decides it the same way."""
         if not self.read_content:
-            counts["contents_skipped"] += 1
-            return {"content_status": CONTENT_SKIPPED, "text_status": "not_read"}, record, None
+            return {"content_status": CONTENT_SKIPPED, "text_status": "not_read"}, \
+                "contents_skipped"
         effective_cap = self._effective_max_bytes(record)
         size = record.get("size")
         if effective_cap is not None and isinstance(size, int) \
                 and size > effective_cap:
-            counts["contents_exceeds_cap"] += 1
-            return {"content_status": EXCEEDS_CAP, "text_status": "not_read"}, record, None
+            return {"content_status": EXCEEDS_CAP, "text_status": "not_read"}, \
+                "contents_exceeds_cap"
         if self.max_content_bytes is None and is_non_text_file(record):
-            counts["contents_not_text"] += 1
-            return {"content_status": NOT_TEXT, "text_status": TEXT_BINARY}, record, None
+            return {"content_status": NOT_TEXT, "text_status": TEXT_BINARY}, \
+                "contents_not_text"
+        return None
+
+    def _download(self, reader: Any, record: Mapping[str, Any], *, listed: bool = False,
+                  held: tuple | None = None) -> "_Fetched":
+        """One file's bytes read from the source (streamed to a temporary file of its
+        own when the reader streams), or the read's refusal, kept for :meth:`_bytes`.
+        Safe on a reader thread (``held``: the listing's item, ``list_folder``'s
+        ``prepare``): it touches no count and no store row."""
         import inspect
         sig = inspect.signature(reader.get_content)
         stream_to_disk = "dest_path" in sig.parameters
         tmp_path: Path | None = None
         headroom: _DiskHeadroom | None = None
+        extra: dict[str, Any] = {} if held is None else {"held": held}
         if stream_to_disk:
             self.store.blobs.mkdir(parents=True, exist_ok=True, mode=0o750)
             os.chmod(self.store.blobs, blob_dir_mode(self.store.blobs))
-            tmp_path = self.store.blobs / f".stream.{os.getpid()}.{threading.get_ident()}.tmp"
+            tmp_path = self.store.blobs / (f".stream.{os.getpid()}.{threading.get_ident()}."
+                                           f"{next(_STREAMS)}.tmp")
             headroom = _DiskHeadroom(self.store.blobs)
+            extra.update(dest_path=tmp_path, headroom=headroom)
         try:
-            if stream_to_disk:
-                read = self._throttled(lambda: reader.get_content(
-                    self.actor, record["id"], max_bytes=effective_cap,
-                    may_retry=lambda: not self._run_spent(), from_listing=listed,
-                    dest_path=tmp_path, headroom=headroom))
-            else:
-                read = self._throttled(lambda: reader.get_content(
-                    self.actor, record["id"], max_bytes=effective_cap,
-                    may_retry=lambda: not self._run_spent(), from_listing=listed))
-        except NotVisible:
+            read = self._throttled(lambda: reader.get_content(
+                self.actor, record["id"], max_bytes=self._effective_max_bytes(record),
+                may_retry=lambda: not self._run_spent(), from_listing=listed, **extra))
+        except (NotVisible, SourceUnavailable) as exc:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
-            counts["contents_unavailable"] += 1
-            return {"content_status": _UNAVAILABLE + "not_visible",
-                    "text_status": "not_read"}, record, None
-        except SourceUnavailable as exc:
-            if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
-            self._note_hold(exc)
-            counts["contents_unavailable"] += 1
-            self.failed_reads.add(str(record.get("id")))
-            return {"content_status": _UNAVAILABLE + (unavailable_detail(exc) or "unclassified"),
-                    "text_status": "not_read"}, record, None
+            return _Fetched(None, exc, None)
         except BaseException:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
@@ -3078,13 +3148,68 @@ class SharePointCapture:
         finally:
             if headroom is not None:
                 headroom.release()
+        return _Fetched(read, None, tmp_path)
+
+    def _read_ahead_bytes(self, reader: Any, drive_id: str, raw: Mapping[str, Any]
+                          ) -> Callable[[Mapping[str, Any], tuple], _Fetched | None] | None:
+        """The bytes a walk's listing reads ahead on a reader thread with the child's
+        permissions (``list_folder``'s ``prepare``, asked on this thread): only a file
+        whose listed version :meth:`SharePointCaptureStore.observe` will call ``new``
+        (a version already captured reads no bytes), only when :meth:`_bytes` would read
+        them, and not once the walk is cut (:meth:`_cut_now`)."""
+        etag = raw.get("eTag")
+        if (not isinstance(raw.get("file"), Mapping) or not isinstance(etag, str)
+                or not self.store.version_new(drive_id, str(raw.get("id")), etag)):
+            return None
+
+        def work(record: Mapping[str, Any], held: tuple) -> _Fetched | None:
+            if self._without_download(record) is not None or self._cut_now():
+                return None
+            return self._download(reader, record, listed=True, held=held)
+        return work
+
+    def _cut_now(self) -> bool:
+        """:meth:`_spent` as a reader thread may ask it (it moves no state)."""
+        now = self._monotonic()
+        return (self._slice is not None and self._slice_moved and now >= self._slice
+                ) or self._run_spent(now)
+
+    def _bytes(self, reader: Any, record: Mapping[str, Any], counts: dict[str, int],
+               listed: bool = False, fetched: "_Fetched | None" = None
+               ) -> tuple[dict[str, Any], Mapping[str, Any], bytes | Path | None]:
+        """(content columns but the text's, the record the bytes belong to, the bytes or
+        streamed file path captured or None). When ``max_content_bytes`` is None (default),
+        non-text binary kinds get typed status ``not_text`` without downloading, and all
+        text-bearing files stream to disk under ``operating.disk_guard.Headroom`` with no
+        size cap. ``fetched``: the bytes a reader thread read ahead for this record
+        (:meth:`_download`), else they are read here."""
+        skip = self._without_download(record)
+        if skip is not None:
+            if fetched is not None:
+                fetched.discard()
+            counts[skip[1]] += 1
+            return skip[0], record, None
+        if fetched is None:
+            fetched = self._download(reader, record, listed=listed)
+        read, tmp_path = fetched.read, fetched.tmp
+        if isinstance(fetched.error, NotVisible):
+            counts["contents_unavailable"] += 1
+            return {"content_status": _UNAVAILABLE + "not_visible",
+                    "text_status": "not_read"}, record, None
+        if fetched.error is not None:
+            exc = fetched.error
+            self._note_hold(exc)
+            counts["contents_unavailable"] += 1
+            self.failed_reads.add(str(record.get("id")))
+            return {"content_status": _UNAVAILABLE + (unavailable_detail(exc) or "unclassified"),
+                    "text_status": "not_read"}, record, None
         if read.get("content_status") != "read":
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             counts["contents_exceeds_cap"] += 1
             return ({"content_status": EXCEEDS_CAP, "text_status": "not_read"},
                     read["record"], None)
-        if stream_to_disk and read.get("content_path") is not None:
+        if tmp_path is not None and read.get("content_path") is not None:
             digest = str(read["content_sha256"])
             written = int(read.get("content_bytes") or 0)
             self._downloaded()
@@ -3110,7 +3235,9 @@ class SharePointCapture:
         return {key: record.get(key) for key in RECORD_FIELDS}
 
     def _capture_file(self, reader: Any, drive_id: str, root: str, listed: Mapping[str, Any],
-                      counts: dict[str, int]) -> None:
+                      counts: dict[str, int], fetched: _Fetched | None = None) -> None:
+        """One listed file recorded; ``fetched``: its bytes a reader thread read ahead
+        (``list_folder``'s ``prepare``; given back when the version needs none)."""
         counts["files_seen"] += 1
         record = self._kept(listed)
         extraction = self._extraction
@@ -3119,9 +3246,12 @@ class SharePointCapture:
         keys = _keys(drive_id, record["path"], False)
         outcome = self.store.observe(record, root, keys, listed.get("source_acl") or {})
         if outcome != "new":
+            if fetched is not None:
+                fetched.discard()
             counts["unchanged" if outcome == "seen" else outcome] += 1
             return
-        columns, source, content = self._bytes(reader, record, counts, listed=True)
+        columns, source, content = self._bytes(reader, record, counts, listed=True,
+                                               fetched=fetched)
         if source is not listed and source.get("etag") != record["etag"]:
             # The file changed between the listing and the content read: the bytes belong
             # to the newer version, which is the one recorded.
@@ -3777,17 +3907,25 @@ class SharePointCapture:
                 subfolders: list[tuple[str, str]] = []
 
                 def each(item: dict[str, Any], held: set[str] = held,
-                         subfolders: list[tuple[str, str]] = subfolders) -> bool | None:
+                         subfolders: list[tuple[str, str]] = subfolders, *,
+                         prepared: _Fetched | None = None) -> bool | None:
                     # Each child as soon as its permissions are read (never without them);
                     # a folder that left the root since it was queued holds none of it.
                     if not _in_root(item["path"], root):
+                        if prepared is not None:
+                            prepared.discard()
                         return None
                     if item.get("kind") == "folder":
                         subfolders.append((item["id"], item["path"]))
                     elif item.get("kind") == "file":
-                        if self._spent():
-                            return False   # unread: the resumed listing starts at it
-                        self._capture_file(reader, drive_id, root, item, counts)
+                        # Unread: the resumed listing starts at it. A file whose bytes
+                        # were read ahead already is recorded: nothing more is read.
+                        if self._spent() and prepared is None:
+                            return False
+                        self._capture_file(reader, drive_id, root, item, counts,
+                                           fetched=prepared)
+                    elif prepared is not None:
+                        prepared.discard()
                     held.add(item["id"])
                     self._slice_moved = True
                     return None
@@ -3801,7 +3939,8 @@ class SharePointCapture:
                         self.actor, folder["path"], page_size=LIST_PAGE_SIZE,
                         max_pages=LIST_MAX_PAGES, max_items=LIST_MAX_ITEMS, stop=self._spent,
                         skip=frozenset(held), each=each, folder_id=folder.get("id"),
-                        start=folder.get("next")))
+                        start=folder.get("next"), reads=self.reads,
+                        prepare=lambda raw: self._read_ahead_bytes(reader, drive_id, raw)))
                 except NotVisible:
                     reasons.add("not_visible")
                     queue.pop(0)
@@ -3903,125 +4042,11 @@ class SharePointCapture:
             walk["cursor_read_at"] = cursor_read_at or started
         return walk
 
-    def _follow(self, reader: Any, drive_id: str, root: str, changes: Sequence[Mapping], *,
-                reread_since: str | None = None, during_refresh: bool = False
-                ) -> dict[str, Any] | None:
-        """Apply the drive's change-feed entries to one root whose last full walk was
-        complete (module docstring, Incremental). ``reread_since``: its permission
-        position is older than the bound, so an entry whose version is captured already is
-        read again too, unless its permissions were read at or after this time (the first
-        run of the re-read), after the changed entries (module docstring, Permission
-        re-reads). ``None`` when an entry needs a full walk instead; nothing is reconciled
-        here. ``during_refresh``: the root's refresh is open (module docstring, Refresh
-        walks): only new or changed files under the folders the refresh listed again are
-        captured; whatever needs a walk is left to the refresh, and the root's state and
-        feed position stay as they are (the replay after the refresh applies the rest)."""
-        store = self.store
-        folders = store.walked_folders(drive_id, root)
-        files: list[Mapping[str, Any]] = []
-        rereads: list[Mapping[str, Any]] = []
-        deleted: list[str] = []   # captured files of the root the feed says were deleted
-        for change in changes:
-            known = folders.get(change["id"])
-            if known is not None:
-                if (change["deleted"] or change["shared_changed"]
-                        or (known["parent_id"] is not None
-                            and change["parent_id"] != known["parent_id"])
-                        or (change["name"] is not None and known["name"] is not None
-                            and change["name"] != known["name"])):
-                    if during_refresh:
-                        continue
-                    return None   # a walked folder renamed, moved, deleted or re-shared
-                continue
-            current = store.current(drive_id, change["id"])
-            in_root = current is not None and current["root_path"] == root
-            if change["deleted"]:
-                if in_root and not during_refresh:
-                    # A captured file deleted: items holds files only, and a walked
-                    # folder was settled above (a deleted entry may lack its file facet,
-                    # and a stored record keeps no kind: it is known by its item id). It
-                    # is gone from where it was, as the walk's
-                    # reconcile would say, hidden from every reader; the rest of the
-                    # feed still applies (live 12-01..16: one deletion froze a library's
-                    # feed until a full walk).
-                    deleted.append(change["id"])
-                continue
-            if change["kind"] == "folder" and change["parent_id"] in folders:
-                if during_refresh:
-                    continue
-                return None       # a folder new under a walked one (created or moved in)
-            if change["kind"] != "file":
-                continue
-            if change["parent_id"] in folders:
-                parent = folders[change["parent_id"]]["path"]
-                if (in_root and change["etag"] is not None
-                        and change["etag"] == current["etag"]
-                        and not change["shared_changed"]
-                        and change["name"] in (None, current["path"].rsplit("/", 1)[1])
-                        and current["path"].rsplit("/", 1)[0] == parent.rstrip("/")):
-                    if (reread_since is None
-                            or current["last_seen_at"] >= reread_since):
-                        continue  # applied already: this version is captured where it is
-                    rereads.append(change)   # its permissions may have changed unannotated
-                    continue
-                files.append(change)
-            elif in_root and not during_refresh:
-                return None       # moved out of the walked folders
-        counts = _new_counts()
-        counts["permissions_reread"] = len(rereads)
-        files += rereads
-        started = store.now()
-        before = store.root_state(drive_id, root) or {}
-
-        def walk_instead() -> None:
-            # the feed cannot settle it after all: the root's state back as it was
-            if not during_refresh:
-                store.save_root(drive_id, root, status=before.get("status", "complete"),
-                                reason=before.get("reason"))
-
-        if not during_refresh:
-            store.save_root(drive_id, root, status="in_progress", reason=FOLLOW_OPEN,
-                            round_started_at=started)
-        reasons: set[str] = set()
-        cut = False
-        try:
-            for item_id in deleted:   # local writes, no source read: never cut
-                counts[ABSENT] += store.remove_deleted(drive_id, item_id)
-            for change in files:
-                if self._spent():
-                    # The root stays complete: its position is kept, and the next follow
-                    # passes over the entries applied here (their eTags are captured).
-                    cut = True
-                    break
-                try:
-                    record = reader.get_item(self.actor, change["id"])
-                except (NotVisible, SourceNotFound, SourceUnavailable):
-                    if during_refresh:
-                        continue
-                    walk_instead()
-                    return None   # withheld or gone since: the full walk records which
-                if record.get("kind") != "file" or not _under(record["path"], root):
-                    if during_refresh:
-                        continue
-                    walk_instead()
-                    return None
-                counts["feed_changes"] += 1
-                self._capture_file(reader, drive_id, root, record, counts)
-                self._slice_moved = True   # its slice may cut it from here on
-            if not cut and not self._spent():
-                # Versions an earlier reader could not read: a followed root is walked in
-                # full only every ``full_walk_hours``, so they are read again here too.
-                self._reread_stale(drive_id, root, counts, reader=reader)
-        except CaptureError as exc:
-            if exc.code != "store_full":
-                raise
-            return {"reader": reader, "drive_id": drive_id, "root": root, "started": started,
-                    "reasons": {"store_full"}, "counts": counts, "round": "incremental",
-                    "why": None}
-        return {"reader": reader, "drive_id": drive_id, "root": root, "started": started,
-                "reasons": reasons, "counts": counts, "round": "incremental", "why": None,
-                "cut": cut, "reread": reread_since is not None,
-                "during_refresh": during_refresh}
+    def _follow(self, reader: Any, drive_id: str, root: str, changes: Sequence[Mapping],
+                **kwargs: Any) -> dict[str, Any] | None:
+        """:func:`capture_sharepoint_follow.follow` (module docstring, Incremental)."""
+        from .capture_sharepoint_follow import follow
+        return follow(self, reader, drive_id, root, changes, **kwargs)
 
     def _full_walk_due(self, drive_id: str, root: str, hours: int) -> str | None:
         """Why this root's run must be a full walk, or ``None`` when its drive's change
@@ -4305,10 +4330,32 @@ class SharePointCapture:
 
     def run(self, scope: CaptureScope) -> dict[str, Any]:
         """:meth:`_run`, its extraction processes ended after it."""
+        self._sweep_streams()
         try:
             return self._run(scope)
         finally:
             self.close_extractors()
+            self.reads.close()   # its reader threads end with the run
+
+    def _sweep_streams(self) -> int:
+        """Remove the temporary stream files (``.stream.<pid>.<thread>.<n>.tmp``) a
+        killed capture left in the blob directory: only those of a process no longer
+        running, never this one's or a live one's. Returns how many."""
+        removed = 0
+        for leftover in self.store.blobs.glob(".stream.*.tmp"):
+            pid = leftover.name.split(".")[2]
+            if not pid.isdigit() or int(pid) == os.getpid():
+                continue
+            try:
+                os.kill(int(pid), 0)
+                continue   # its process still runs
+            except ProcessLookupError:
+                pass
+            except OSError:
+                continue   # another user's live process
+            leftover.unlink(missing_ok=True)
+            removed += 1
+        return removed
 
     def _run(self, scope: CaptureScope) -> dict[str, Any]:
         """One capture run over the scope; per-target and per-root outcomes plus
@@ -4386,6 +4433,7 @@ class SharePointCapture:
         # 2026-12-15-sharepoint-follow-until-refresh): a follow reads only what changed,
         # so no walk, however long, holds back another library's new changes.
         planned: list[tuple[tuple, str]] = []   # (plan, why) of each root that walks
+        settling: dict[tuple[int, str], int] = {}   # follows whose folders wait: their walk
 
         def follows(plan: tuple) -> bool:
             drive_id, root = plan[2], plan[3]
@@ -4421,7 +4469,7 @@ class SharePointCapture:
             followed += 1
             try:
                 return self._follow(reader, drive_id, root, feeds[drive_id]["changes"],
-                                    **kwargs)
+                                    max_depth=_target.max_depth, **kwargs)
             finally:
                 self._slice, self._slice_moved = None, True
 
@@ -4448,6 +4496,13 @@ class SharePointCapture:
                 if walk is not None:
                     walks.append((entry, walk))
                     bounds.append(_target)
+                    if walk.get("folders") is not None:
+                        # Its folder changes: a walk of their own (rank 1), settled with
+                        # a walk's share below (capture_sharepoint_follow); a refresh due
+                        # too waits for a run that settled them.
+                        settling[(entry["index"], root)] = len(walks) - 1
+                        planned.append((plan, FOLDER_CHANGE))
+                        continue
                     if why is None:
                         continue
                 else:
@@ -4497,6 +4552,35 @@ class SharePointCapture:
             results[(entry["index"], root)] = self._deferred(drive_id, root, hours)
             waiting[(entry["index"], root)] = why
 
+        def settle_one(pair: tuple, roots_left: int, least: float, res: float) -> None:
+            # A follow's folder changes in this walk's share (capture_sharepoint_follow):
+            # settled, the follow moves its root to the run's cursor; else the root walks
+            # in full, now, or (the budget spent) from the next run.
+            from .capture_sharepoint_follow import settle_folders
+            (entry, reader, drive_id, root, target), _why = pair
+            walk = walks[settling[(entry["index"], root)]][1]
+            folders = walk.pop("folders")
+            if self._deadline is not None:
+                now = self._monotonic()
+                left = max(0.0, self._deadline - now)
+                self._slice_length = max(least, (left - res if left > res else left)
+                                         / max(1, roots_left))
+                self._slice, self._slice_moved = now + self._slice_length, False
+            try:
+                settled = settle_folders(self, reader, drive_id, root, folders["subtrees"],
+                                         folders["moved"], folders["dropped"],
+                                         walk["started"], walk["counts"],
+                                         max_depth=folders["max_depth"])
+            finally:
+                self._slice, self._slice_moved, self._slice_length = None, True, 0.0
+            if settled:
+                walk["cut"] = False
+            elif self._spent():
+                walk["reasons"].add(TIME_BUDGET)   # incomplete: it walks next run
+            else:
+                walk_one(((entry, reader, drive_id, root, target), "structural_change"),
+                         roots_left, least, res=res)
+
         def walk_one(pair: tuple, roots_left: int, least: float, *, res: float = 0.0,
                      until: float | None = None) -> dict[str, Any]:
             (entry, reader, drive_id, root, target), why = pair
@@ -4541,6 +4625,9 @@ class SharePointCapture:
             (entry, _reader, drive_id, root, _target), why = unit
             if self._spent():
                 defer(entry, drive_id, root, why)
+                continue
+            if why == FOLDER_CHANGE:
+                settle_one(unit, len(units) - number, 0.0, reserve)
                 continue
             floor = why == "resumed" and not oldest_floored
             oldest_floored = oldest_floored or floor
@@ -4956,6 +5043,11 @@ def add_cli_arguments(parser: argparse.ArgumentParser) -> None:
                         help="plx-source-registry/v1 file: an estate run names every site its "
                              "sharepoint site entries name, by outcome, with the typed reason "
                              "of each one not captured (registry_sites)")
+    parser.add_argument("--read-width", type=int, default=None,
+                        help="most listed children a walk reads at once (1..8); default: "
+                             "set by the source's own throttling up to 8 on the live "
+                             "transport (integrations.read_width), one at a time on an "
+                             "injected one")
     parser.add_argument("--named-originals", action="store_true",
                         help="each run first captures every SharePoint item a case original "
                              "under <state-dir>/case-originals names (named items first; "
@@ -5275,13 +5367,18 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
 
         actor = Actor(audience.tenant, frozenset({args.principal}), "restricted")
         withheld = Actor(audience.tenant, frozenset({args.withheld_principal}), "restricted")
+        most = getattr(args, "read_width", None)
+        if most is None:
+            most = 1 if transport.sender_injected else MOST_READS
+        reads = (ReadWidth.inline() if most == 1 else ReadWidth(
+            most=most, start=min(most, START_READS), throttled=transport.throttled_total))
         capture = SharePointCapture(store, reader_for, actor, site_drive=site_drive,
                                     estate=None if host is None else SharePointSites(api, host),
                                     max_content_bytes=scope.max_content_bytes,
                                     budget_seconds=getattr(args, "budget_seconds", None),
                                     monotonic=monotonic, sleep=sleep or time.sleep,
                                     read_content=getattr(args, "read_content", True),
-                                    extraction_processes=True)
+                                    extraction_processes=True, reads=reads)
         capture.retry_first = retry_first
         if getattr(args, "named_originals", False):
             from integrations.case_original_receipts import sharepoint_items
@@ -5320,6 +5417,8 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
                           is not False),
                       "requests_sent": transport.requests_sent,
                       "request_mix": transport.request_mix(),
+            "read_width": {"most": reads.most, "widest": reads.widest,
+                           "narrowed": reads.narrowed},
                       "throttle_hold": capture.throttle_hold,
                       "retry_after_waits": capture.retry_after_waits,
                       "retry_after_seconds": round(capture.retry_after_seconds, 1),
@@ -5459,6 +5558,8 @@ def run_cli(args: argparse.Namespace, *, environ: Mapping[str, str] | None = Non
                           if counts["files_current"] else {}),
             "requests_sent": transport.requests_sent,
             "request_mix": transport.request_mix(),
+            "read_width": {"most": reads.most, "widest": reads.widest,
+                           "narrowed": reads.narrowed},
             "throttle_hold": capture.throttle_hold,
             # Throttled reads read again once after the source's own Retry-After wait.
             "retry_after_waits": capture.retry_after_waits,

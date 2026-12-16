@@ -61,8 +61,10 @@ class MailReadSince(unittest.TestCase):
         self.addCleanup(state.conn.close)
         delta.mail_changes(self.dir / "capture.db", self.base, state, _NoOne())
         keys = self.changed(state)
+        # an excluded person's own mailbox is projected too (owner 2026-12-13, a08b51be0e:
+        # the exclusion decides no mailbox out; the people set keeps it the owner's)
         self.assertEqual(sorted(keys), ['["box", "after-build"]', '["box", "between"]',
-                                       '["box", "in-margin"]'])
+                                       '["box", "in-margin"]', '["excluded-box", "between"]'])
         self.assertEqual(state.get("mail_event_basis"), delta.MAIL_EVENT_BASIS)
 
     def test_a_state_counted_from_the_build_scans_once_again_from_the_read(self):

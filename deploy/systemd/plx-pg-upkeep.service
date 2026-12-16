@@ -37,6 +37,9 @@ Environment=PLX_ONTOLOGY_PG=only
 Environment=PATH=/data/venv/bin:/usr/local/bin:/usr/bin:/bin
 Environment=PGAPPNAME=%N
 SuccessExitStatus=3 75
+# After= only orders jobs started together; a backup already running (or waiting to retry)
+# holds a snapshot the reindex must wait out, so the upkeep waits for it to end (at most 3 h)
+ExecStartPre=/bin/bash -c 'for i in $(seq 360); do case "$(systemctl show -p ActiveState --value plx-backup.service)" in activating|deactivating|reloading) sleep 30;; *) exit 0;; esac; done; echo "plx-backup still running after 3 h" >&2; exit 0'
 ExecStart=/data/venv/bin/python3 -m ontology.window_lock guard-exec --exit-code pg-upkeep -- /bin/bash -c 'set -u; py=/data/venv/bin/python3; $py -m operating.pg.chunked run operating.pg.maintenance:autovacuum_tuning --workers 1 --disk-floor-gb 0 --budget-minutes 10 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || exit $rc; $py -m operating.pg.chunked run operating.pg.maintenance:reindex --workers 1 --budget-minutes 210 --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 3 ] || exit $rc; first=$rc; $py -m operating.pg.chunked run operating.pg.maintenance:bloat_repack --workers 1 --budget-minutes 120 --disk-floor-gb 60 --disk-path /data --yield-to pg-upkeep; rc=$?; [ $rc -eq 0 ] && [ $first -eq 3 ] && rc=3; exit $rc'
 Slice=plx-bg.slice
 Nice=10

@@ -283,6 +283,7 @@ class CensusTest(unittest.TestCase):
         "operator_api.briefs": "one handle and exclusion check (no comms column)",
         "operating.autopilot_decide": "handles with the is_bulk / author_kind flags only",
         "operating.known_domains": "sender_domain and domains (not comms columns) only",
+        "operating.mail_layout": "the layout measure: attachment handles and records arrays only",
     }
 
     def test_every_direct_reader_of_the_message_tables_opens_them_or_is_listed(self):

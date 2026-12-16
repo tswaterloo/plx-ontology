@@ -608,6 +608,33 @@ class MeetingsCaptureTest(unittest.TestCase):
         self.assertEqual(rows["TranscriptOne"]["speakers"], ["Ann Test", "Bob Test", "Stranger"])
         self.assertIn("Stranger: hi", rows["TranscriptOne"]["content_text"])
 
+    def test_a_tenant_without_speaker_attribution_serves_the_cues_as_text(self) -> None:
+        # 12-16 live: Graph refuses a transcript's WebVTT with 403 SpeakerAttributionNotAllowed
+        # and serves the same cues, no voices, as transcript+text; read once more in that form
+        class NoVoices(FakeGraph):
+            def __call__(self, method, url, headers, body, timeout, max_bytes):
+                if re.search(r"/transcripts/[^/]+/content$", unquote(urlsplit(url).path)):
+                    self.calls.append((method, url))
+                    accept = {k.lower(): v for k, v in headers.items()}.get("accept")
+                    if accept != "application/vnd.microsoft.graph.transcript+text":
+                        return j(403, {"error": {"code": "Forbidden", "innerError": {
+                            "code": "SpeakerAttributionNotAllowed"}}})
+                    return 200, {"Content-Type": "text/plain"}, (
+                        "00:00:01.000 --> 00:00:04.000\nShipping PO PO100235 today.\n\n"
+                        "00:00:05.000 --> 00:00:07.500\nVendor Acme confirmed.\n").encode()
+                return super().__call__(method, url, headers, body, timeout, max_bytes)
+        self.graph = NoVoices()
+        report, _ = self.capture()
+        rows = {v["row"]["id"]: v["row"] for v in self.rows(cm.TRANSCRIPT_KIND).values()}
+        self.assertIn("TranscriptOne", rows)
+        row = rows["TranscriptOne"]
+        self.assertEqual(row["speakers"], [])
+        self.assertEqual(row["cues"][0], {"start": "00:00:01.000", "end": "00:00:04.000",
+                                          "speaker": None,
+                                          "text": "Shipping PO PO100235 today."})
+        self.assertFalse(any(r.startswith("blocked:") for r in report["reasons"]),
+                         report["reasons"])
+
     def test_an_event_unread_before_a_pause_is_never_marked_missing_by_the_resume(
             self) -> None:
         # CAPTURE-002: the count of events whose content read failed is kept with the

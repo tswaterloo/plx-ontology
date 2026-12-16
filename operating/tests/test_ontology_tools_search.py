@@ -580,6 +580,7 @@ class RoutingTest(unittest.TestCase):
         reader.batch.side_effect = nullcontext
         reader.originals.return_value = []
         reader.captured_originals.return_value = {"found": []}
+        reader.derived_dir.return_value = None   # no kept derivations (2a434d3032 reads it)
         tools = EvidenceTools(NS(store=None, contracts={"limits": {}}), traverse=Mock(),
                               reader=reader)
         tools._with_gate = Mock(side_effect=lambda who, run: run("gate"))

@@ -234,11 +234,12 @@ class Wave27CUnitTests(unittest.TestCase):
             reads={}, link_marks=set(), basis="sage", currency="CAD",
             ordered_on=dt.date(2026, 11, 20),
         )
-        rd._memo["sales_orders"] = {
+        # primed through the cache (ef68d14cdf: it holds (value, reads))
+        rd.memo("sales_orders", lambda: {
             "orders": {so.object_id: fake_order},
             "lines": {sol_linked.object_id: sol_linked, sol_unlinked.object_id: sol_unlinked},
             "settle_days": 30,
-        }
+        })
 
         sol_rows = {r.objects[0]: r for r in bv._sales_order_lines(rd, self.AS_OF)}
         stock_rows = list(bvs._stock(rd, self.AS_OF))
@@ -441,13 +442,14 @@ class Wave27CUnitTests(unittest.TestCase):
                 "PurchaseOrderLine.for_item": {},
             },
         )
-        rd._memo["purchase_orders"] = {
+        # primed through the cache (ef68d14cdf: it holds (value, reads))
+        rd.memo("purchase_orders", lambda: {
             "orders": {
                 po_migrated.object_id: p_mig,
                 po_bc_pilot.object_id: p_bc,
                 po_native.object_id: p_nat,
             }
-        }
+        })
 
         po_rows = {r.objects[0]: r for r in bv.VIEWS["purchase_orders"].build(rd, self.AS_OF)}
         mig_row = po_rows[po_migrated.object_id]
@@ -463,8 +465,10 @@ class Wave27CUnitTests(unittest.TestCase):
         self.assertEqual(bc_row.values["po_number"], "PO100083")
         self.assertIsNone(bc_row.values["portal_po_number"])
 
+        # a native Portal order: its own number, and the Portal's statement of it beside it
+        # (each system's number side by side since c3f67fdddf, 12-10)
         self.assertEqual(nat_row.values["po_number"], "PO200900")
-        self.assertIsNone(nat_row.values["portal_po_number"])
+        self.assertEqual(nat_row.values["portal_po_number"], "PO200900")
 
         # purchase_order_lines inherits both canonical po_number and portal_po_number
         line_rows = list(bv.VIEWS["purchase_order_lines"].build(rd, self.AS_OF))
@@ -594,7 +598,9 @@ class Wave27CUnitTests(unittest.TestCase):
         self.assertEqual(so_rows["OR-X"].copies, 1)
         self.assertEqual(so_rows["OR-Y"].copies, 1)
 
-        # Nit #1: FM-migrated Portal PO where po_number == fm_po_number sets portal_po_number = None
+        # Nit #1: FM-migrated Portal PO where po_number == fm_po_number: the canonical number is
+        # FileMaker's, and the Portal's own statement stays beside it in portal_po_number (each
+        # system's statement side by side since c3f67fdddf, 12-10; no longer blanked when equal)
         po_same = _rec(
             "PurchaseOrder:portal.app_purchase_order:555", "PurchaseOrder",
             "portal.app_purchase_order",
@@ -612,7 +618,7 @@ class Wave27CUnitTests(unittest.TestCase):
                               carrier=po_same.object_id, pilot=False)
         row_same = bvs._po_row(p_same, {}, {}, self.AS_OF, {}, bv.Counter())
         self.assertEqual(row_same.values["po_number"], "PO5555")
-        self.assertIsNone(row_same.values["portal_po_number"])
+        self.assertEqual(row_same.values["portal_po_number"], "PO5555")
 
 
 class Wave27CPostgresDoorV2Tests(unittest.TestCase):

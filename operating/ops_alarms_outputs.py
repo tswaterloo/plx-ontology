@@ -12,7 +12,9 @@ A row is ``{producer, kind, target, why, late_h}`` plus what its kind needs:
   - ``time_col`` (the default reading): the newest ``time_col`` of the rows matching
     ``where`` is within ``late_h``; with ``min_rows`` at least that many rows in the window;
     with ``group_by`` the newest per group, every group judged (the line names each late
-    group); with ``upstream`` (``{target, time_col, where, min_rows}``, the same database)
+    group; a group whose rows all fail ``where`` is late, "never"); ``group_where`` (with
+    ``group_by``) names the rows that form groups at all, so a group made only of rows outside
+    it is not judged (source_checked: a binding whose capture states nothing); with ``upstream`` (``{target, time_col, where, min_rows}``, the same database)
     late only while the upstream wrote ``min_rows`` rows in the window (the producer had
     work and wrote nothing), said as quiet otherwise.
   - ``exists: true``: bad while any row matches ``where``; late once bad for ``late_h``,
@@ -72,10 +74,10 @@ _PG_TARGET = re.compile(r"^[a-z_][a-z0-9_]*\.[a-z_][a-z0-9_]*$")
 _PRODUCER = re.compile(r"^[a-z0-9_]{1,64}$")
 _COMMON = {"producer", "kind", "target", "why", "late_h", "level", "held", "watch"}
 _FIELDS = {
-    "pg": _COMMON | {"database", "time_col", "where", "min_rows", "group_by", "upstream",
-                     "exists", "since_col", "value", "pending"},
-    "sqlite": _COMMON | {"time_col", "where", "min_rows", "group_by", "upstream", "exists",
-                         "since_col", "value", "pending"},
+    "pg": _COMMON | {"database", "time_col", "where", "min_rows", "group_by", "group_where",
+                     "upstream", "exists", "since_col", "value", "pending"},
+    "sqlite": _COMMON | {"time_col", "where", "min_rows", "group_by", "group_where",
+                         "upstream", "exists", "since_col", "value", "pending"},
     "file": set(_COMMON),
     "json_field": _COMMON | {"time_field", "expect", "since_field", "missing_ok", "say_field"},
 }
@@ -156,6 +158,8 @@ def _check_row(row: Any, at: str) -> None:
             raise ValueError(f"{at}: min_rows must be a whole number >= 1")
         if "group_by" in row and "min_rows" in row:
             raise ValueError(f"{at}: group_by judges each group's newest; no min_rows")
+        if "group_where" in row and "group_by" not in row:
+            raise ValueError(f"{at}: group_where goes with group_by")
         up = row.get("upstream")
         if up is not None:
             if (not isinstance(up, dict) or set(up) - _UPSTREAM
@@ -166,7 +170,7 @@ def _check_row(row: Any, at: str) -> None:
                 raise ValueError(f"{at}: upstream target is schema.table")
             if kind == "sqlite" and not _IDENT.match(up["target"]):
                 raise ValueError(f"{at}: a sqlite upstream target is a table of the same file")
-        for sql in ("where", "value", "pending"):
+        for sql in ("where", "group_where", "value", "pending"):
             if sql in row and (not isinstance(row[sql], str) or ";" in row[sql]):
                 raise ValueError(f"{at}: {sql} must be one SQL expression")
     if kind == "json_field":
@@ -315,8 +319,9 @@ def _sql_reading(row: Mapping[str, Any], db: Db, now: datetime, mine: dict[str, 
     window = now - timedelta(hours=late_h)
     if "time_col" in row and "group_by" in row:
         g, col = row["group_by"], row["time_col"]
+        groups = f"({row['group_where']})" if row.get("group_where") else "TRUE"
         found = db.rows(f"SELECT {g}, max(CASE WHEN {where} THEN {col} END) FROM {table} "
-                        f"GROUP BY {g} ORDER BY {g}")
+                        f"WHERE {groups} GROUP BY {g} ORDER BY {g}")
         if not found:
             return True, None, f"{table}: no rows at all"
         late = []

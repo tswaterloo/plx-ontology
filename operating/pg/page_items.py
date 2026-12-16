@@ -43,16 +43,20 @@ LOCK_TIMEOUT, STATEMENT_TIMEOUT = "5s", "600s"
 _KIND = re.compile(r"[a-z][a-z0-9_:]{0,40}")
 
 
-GRANTS = Path(__file__).with_name("migrations") / "0078_page_items_read_grants.sql"
+# the runners' read grants, replayed after 0064 (which revokes them): 0078 page_items, 0147
+# page_requests (the resident History builders' first read on the standby; 12-16 an ensure
+# replay revoked it again and every shard failed InsufficientPrivilege for hours)
+GRANTS = tuple(Path(__file__).with_name("migrations") / name for name in (
+    "0078_page_items_read_grants.sql", "0147_history_requests_eval_read.sql"))
 
 
 def ensure(pg: Any, schema: str | None = None) -> None:
     """The store and its request table (migration 0064's text: one definition), in ``schema``,
-    then the runners' read grant (migration 0078's text: plx_eval only; the API reads through the
-    guarded view): 0064 revokes it, so replaying it alone left every batch runner without
-    SELECT (KNOWN-GAPS O3)."""
+    then the runners' read grants (``GRANTS``: plx_eval only; the API reads through the guarded
+    view): 0064 revokes them, so replaying it alone left every batch runner without SELECT
+    (KNOWN-GAPS O3; 12-16 the History builders without page_requests)."""
     s = schema or bv.SCHEMA
-    for path in (MIGRATION, GRANTS):
+    for path in (MIGRATION, *GRANTS):
         pg.execute(path.read_text(encoding="utf-8").replace("biz_page", f"{s}_page")
                    .replace("biz.", f"{s}.").replace("pg_catalog, biz", f"pg_catalog, {s}"))
 

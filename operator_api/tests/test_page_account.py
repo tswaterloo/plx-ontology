@@ -863,14 +863,19 @@ class Pages(unittest.TestCase):
                          "Supplier (blocked) · BC")
 
     def test_a_zeroed_po_header_shows_its_lines_total_and_a_differing_header_both(self):
+        # Each system's own total, named by it; a header total of zero is said in words,
+        # the lines' sum beside it as its own figure, neither promoted to the order's total
+        # (c3f67fdddf 12-10, be3013a121 12-16)
         def facts(number):
             page = self.page("purchase_order", handle=self.handle(
                 "purchase_orders", "po_number", number))
-            return {f.label: (f.value.money.amount if f.value.money else None)
+            return {f.label: (f.value.money.amount if f.value.money else f.value.text)
                     for f in page.facts if "otal" in f.label}
-        self.assertEqual(facts("PO-LN"), {"Total (sum of lines)": "112.50"})
-        self.assertEqual(facts("PO-HL"), {"Total": "130", "Lines total": "100.00"})
-        self.assertEqual(facts("PO-NP"), {"Total": None})
+        self.assertEqual(facts("PO-LN"), {"Total (Portal)": ps.NO_HEADER_TOTAL,
+                                          "Lines total (before tax)": "112.50"})
+        self.assertEqual(facts("PO-HL"), {"Total (Portal)": "130",
+                                          "Lines total (before tax)": "100.00"})
+        self.assertEqual(facts("PO-NP"), {"Total (Portal)": ps.NO_HEADER_TOTAL})
 
     # ---- Freightcom: a person sees it, the AI's path never does ------------------------
 

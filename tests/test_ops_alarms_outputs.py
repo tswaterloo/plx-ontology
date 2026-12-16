@@ -83,7 +83,8 @@ class RatchetTest(unittest.TestCase):
                          "alert_judge_judged_nothing", "alert_judge_cursor", "meeting_transcripts",
                          "record_history", "record_comms", "source_checked_relations",
                          "embedding_gate", "landed_actuals", "bc_unit_reads", "people_map",
-                         "document_readings", "jobq_events", "employee_policy", "link_judge"):
+                         "document_readings", "jobq_events", "employee_policy", "link_judge",
+                         "portal_absence_rotation"):
             self.assertIn(producer, watched)
 
 
@@ -229,6 +230,25 @@ class ReadingTest(unittest.TestCase):
                 self.assertIn(g + " (", c["detail"])
             self.assertIn(f"{len(late)} of {n + 1} grp values", c["detail"])
             self.assertNotIn("u01 (", c["detail"])
+
+    def test_group_where_leaves_out_groups_made_only_of_unjudged_rows(self) -> None:
+        # source_checked: a binding whose capture states nothing is not judged, while one
+        # whose every check is old (or that never had one among judged rows) still is
+        row = {"producer": "checks", "kind": "pg", "target": "biz.log", "group_by": "grp",
+               "group_where": "kind <> 'unstated'", "time_col": "at",
+               "where": "kind <> 'unstated'", "late_h": 6, "why": "w"}
+        self.add("unstated", NOW, grp="silent")
+        self.add("checked", NOW - timedelta(hours=1), grp="fresh")
+        self.add("checked", NOW - timedelta(hours=10), grp="old")
+        self.add("unstated", NOW, grp="old")
+        c = self.run_rows([row])["output_late:checks"]
+        self.assertEqual((c["state"], c["value"]), ("breach", 1.0))
+        self.assertIn("old (", c["detail"])
+        self.assertNotIn("silent", c["detail"])
+        self.assertIn("1 of 2 grp values", c["detail"])
+        with self.assertRaisesRegex(ValueError, "group_where goes with group_by"):
+            outputs.load_table(write_table(
+                self.dir, [{k: v for k, v in row.items() if k != "group_by"}]))
 
     def test_a_state_held_too_long_from_its_own_column_and_from_the_alarm_state(self) -> None:
         own = {"producer": "stale", "kind": "pg", "target": "biz.log", "exists": True,

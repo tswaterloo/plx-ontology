@@ -48,7 +48,7 @@ class RecordSummary(unittest.TestCase):
                 pg.execute(f"CREATE TABLE biz.{v} ({', '.join(f'{c} {kinds[c]}' for c in cols)}"
                            + (", handle text" if "handle" not in cols else "") + ")")
             pg.execute("INSERT INTO biz.purchase_orders (po_number, supplier, supplier_handle, status, "
-                       "order_date, total, total_currency, handle) VALUES "
+                       "order_date, portal_total, portal_total_currency, handle) VALUES "
                        "('PO5447', 'Ningbo Packaging', %s, 'open', '2026-09-14', '37600', 'USD', %s)",
                        (SUPP, PO))
             for i in (2, 1):
@@ -126,7 +126,8 @@ class RecordSummary(unittest.TestCase):
                 self.assertEqual(got.party_url, "/source?handle=" + "bc%3A%2F%2Fproduction%2Fco%2Fvendors%2Fv1%40v1")
                 facts = {f.label: f.value for f in got.facts}
                 self.assertEqual(facts["Ordered"], "14 Sep 2026")
-                self.assertEqual(facts["Total"], "37,600.00 USD")
+                # each system's own total, named by it (c3f67fdddf 12-10: no one value chosen)
+                self.assertEqual(facts["Portal total"], "37,600.00 USD")
                 self.assertEqual([l.cells[0] for l in got.lines], ["P-02451", "P-02452"])
                 self.assertEqual(got.lines[0].cells[got.line_columns.index("Line total")], "9,400.00 USD")
 

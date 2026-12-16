@@ -669,8 +669,9 @@ _ADDED_COLUMNS = {
     # when it finished: a row it saw unchanged is not written (``_sighting_sql``).
     "relation_state": ("seen_through_capture INTEGER", "seen_through_at TEXT"),
     # A key scan's close in progress (``_finish_scan``): the last key range closed, the
-    # mark time and the counts so far.
-    "absence_scan": ("finish_json TEXT",),
+    # mark time and the counts so far; ``progress_at`` its last committed step (a stalled
+    # rotation alarms as ``output_late:portal_absence_rotation`` within hours).
+    "absence_scan": ("finish_json TEXT", "progress_at TEXT"),
 }
 _ADDED_COLUMNS["row_current"] += (
     # The ``seen_through_capture`` in force when a key scan lifted the row's absence:
@@ -679,7 +680,7 @@ _ADDED_COLUMNS["row_current"] += (
 
 
 from .source_mirror_absence import (  # noqa: E402 - its methods read this module
-    SCAN_FINISH_KEYS, AbsenceScans, presence_confirmed)
+    SCAN_FINISH_KEYS, AbsenceScans, presence_confirmed, rotation_numbers)
 
 
 class SourceMirror(AbsenceScans):
@@ -3310,7 +3311,7 @@ class SourceMirror(AbsenceScans):
         keeps its committed pages and resumes first on the next call, so every relation is
         confirmed in turn however large: the period is the sum of the scans' times over
         the seconds each call gives them, and ``absence_rotation.oldest_confirmed_at``
-        reports where the rotation stands.
+        reports where the rotation stands. Its scans run on ``workers`` connections too.
 
         ``workers`` (1..4) relations are read at the same time, each by its own
         connection to this mirror file and its own fenced traversal; pages of one
@@ -3449,7 +3450,8 @@ class SourceMirror(AbsenceScans):
             if budget_seconds is None:   # no budget: its seconds start after the refreshes
                 rotation_deadline = self._deadline(absence_rotation_seconds)
             rotation = self._absence_rotation(audience.tenant, names, catalog,
-                                              rotation_deadline, absence_rotation_seconds)
+                                              rotation_deadline, absence_rotation_seconds,
+                                              workers)
         waits = self.throttle_waits[waits_before:]
         for run in runs:
             if "record_error" not in run:
@@ -3479,16 +3481,22 @@ class SourceMirror(AbsenceScans):
                 "not_served": not_served,
                 "full_below_rows": full_below_rows, "read_whole": len(whole),
                 "absence_rotation": rotation,
+                **rotation_numbers(rotation),
                 "throttle_waits": {"count": len(waits), "seconds": round(sum(waits), 3)},
                 "coverage": self._coverage(actor, audience, catalog, fetched_at, None)
                 if coverage else None}
 
     def _last_captured(self) -> dict[str, int]:
-        """relation -> the id of its last finished capture (``sync`` reads the stalest
-        first; ids only grow, so equal clock readings never tie)."""
+        """relation -> the id of its last completed capture (``sync`` reads the stalest
+        first; ids only grow, so equal clock readings never tie). A traversal in progress
+        or abandoned is no capture: each staged page stamps its ``finished_at``, and read
+        as the newest capture it sent an interrupted relation to the back of the order,
+        where it waited hours while its capture in progress held the delta's Portal
+        cursor (12-16: public.assembly_order_item from 5:28 AM ET, served_lag:portal)."""
         return {row[0]: int(row[1]) for row in self._db.execute(
-            "SELECT relation, MAX(capture_id) FROM capture WHERE finished_at IS NOT NULL "
-            "GROUP BY relation")}
+            "SELECT c.relation, MAX(c.capture_id) FROM capture c LEFT JOIN capture_state s "
+            "ON s.capture_id = c.capture_id WHERE c.finished_at IS NOT NULL "
+            "AND coalesce(s.state, 'complete') = 'complete' GROUP BY c.relation")}
 
     def _overdue(self) -> dict[str, float]:
         """relation -> seconds its content is older than ``REFRESH_BOUND_SECONDS`` (its
@@ -5463,6 +5471,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     rotate = commands.add_parser("rotate-absence", help="key-only absence scans of the "
                                  "relations confirmed longest ago, no refresh")
     rotate.add_argument("--budget-seconds", type=float, required=True)
+    rotate.add_argument("--workers", type=int, default=1,
+                        help=f"key scans at once (1..{MAX_SYNC_WORKERS})")
     scan = commands.add_parser("scan-absence", help="key-only absence scan of one relation")
     scan.add_argument("relation")
     scan.add_argument("--budget-seconds", type=float)
@@ -5584,7 +5594,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      full_below_rows=args.full_below_rows,
                                      absence_rotation_seconds=args.absence_rotation_seconds)
             elif args.command == "rotate-absence":
-                result = mirror.absence_rotation(actor, budget_seconds=args.budget_seconds)
+                result = mirror.absence_rotation(actor, budget_seconds=args.budget_seconds,
+                                                 workers=args.workers)
             elif args.command == "coverage":
                 result = mirror.coverage(actor)
             else:

@@ -44,7 +44,7 @@ BACKGROUND_UNITS = frozenset({
     "plx-business-views", "plx-generic-records", "plx-comm-text", "plx-assist-readings", "plx-comms-indexes", "plx-daily-changes",
     "plx-assist-routines", "plx-assist-plan", "plx-assist-precedents",
     "plx-plan-pull", "plx-history-pull",
-    "plx-proactive", "plx-proactive-inc", "plx-proactive-whole", "plx-proactive-nightly",
+    "plx-proactive-inc", "plx-proactive-whole",
     "plx-search-follow", "plx-search-generation", "plx-search-dedup", "plx-rag-backfill",
     "plx-answer-bank", "plx-people-excluded", "plx-document-readings", "plx-bare-mentions",
     "plx-work-graph", "plx-team-activity", "plx-system-activity", "plx-source-coverage",

@@ -242,6 +242,46 @@ class SearchFollowSplitTests(unittest.TestCase):
         finally:
             src.close()
 
+    def test_a_layer_released_from_the_pointer_mid_pass_is_no_conflict(self):
+        from operating.embed import follow as fl
+        env = self._base_env()
+        args = ["--state", str(self.state), "--mode", "layers", "--embed-seconds", "0"]
+
+        def one_pass(tag: str, before_apply=None) -> tuple[int, dict]:
+            ship, back = self.tmp / f"ship-{tag}", self.tmp / f"back-{tag}"
+            self._run_cli(args + ["--prepare-dir", str(ship)], env)
+            self._run_cli(args + ["--context-dir", str(ship), "--export-dir", str(back)], env)
+            if before_apply:
+                before_apply()
+            return self._run_cli(args + ["--apply-dir", str(back)], env)
+
+        first = self._seed_layer("delta-20261216T120000000000.sqlite")
+        self._write_pointer([first])
+        code, _ = one_pass("a")
+        self.assertEqual(code, 0)
+        second = self._seed_layer("delta-20261216T121000000000.sqlite")
+        self._write_pointer([first, second])
+        # Postgres holds the first layer: the delta drops it from the pointer while the
+        # second pass computes
+        code, report = one_pass("b", before_apply=lambda: self._write_pointer([second]))
+        self.assertEqual(code, 0, report)
+        self.assertNotIn("stale", report)
+        cursor = fl.load_cursor(self.state / fl.CURSOR_NAME)
+        self.assertIn(str(second), cursor["layers"])
+
+        # a cursor moved over a layer still published is a conflict
+        third = self._seed_layer("delta-20261216T122000000000.sqlite")
+        self._write_pointer([second, third])
+
+        def concurrent_apply() -> None:
+            moved = fl.load_cursor(self.state / fl.CURSOR_NAME)
+            moved["layers"] = list(moved.get("layers") or []) + [str(third)]
+            fl.save_cursor(self.state / fl.CURSOR_NAME, moved)
+
+        code, report = one_pass("c", before_apply=concurrent_apply)
+        self.assertEqual(code, 1)
+        self.assertEqual(report.get("reason"), "cursor_moved")
+
     def _seed_layer(self, name: str, *, include_excluded_sender: bool = False) -> Path:
         layer = self.state / "projection" / "delta" / name
         fx = _Fixture(layer)

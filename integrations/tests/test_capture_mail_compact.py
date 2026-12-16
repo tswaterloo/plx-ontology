@@ -652,22 +652,19 @@ class DeferredAttachmentsTests(CompactCase):
         self.assertFalse([c for c in self.graph.calls[before:]
                           if tm.BOX_B in c[1].lower() or tm.UPN_B in c[1].lower()])
 
-    def test_a_message_the_exclusion_refuses_is_marked_and_not_requested_again(self):
-        # An excluded person on Cc of a message in a mailbox no one excludes.
+    def test_a_message_naming_an_excluded_person_is_read_like_any_other(self):
+        # An excluded person on Cc of a message in a mailbox no one excludes: no participant
+        # decides a message any more (owner 2026-12-13, "don't keep any mail out";
+        # a08b51be0e removed the reader's participant rule).
         self.graph.messages[tm.BOX_A]["MSG-1"]["ccRecipients"] = [
             {"emailAddress": {"address": tm.UPN_B}}]
         reader = self.reader_with({**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B})
-        before = len(self.graph.calls)
         counts = self.run_pass(reader)
-        self.assertEqual((counts["excluded_messages"], counts["captured"]), (2, 0), counts)
-        self.assertEqual({self.rows()[a][0] for a in ("ATT-1", "ATT-2")},
-                         {capture_mail.ATTACHMENT_EXCLUDED})
-        self.assertFalse([c for c in self.graph.calls[before:] if "/attachments/" in c[1]])
-        # The next pass selects neither, so requests nothing for that message.
-        again = len(self.graph.calls)
-        counts = self.run_pass(reader)
-        self.assertEqual((counts["selected"], counts["remaining"]), (0, 1), counts)
-        self.assertFalse([c for c in self.graph.calls[again:] if "MSG-1" in c[1]])
+        self.assertEqual((counts["excluded_messages"], counts["captured"]), (0, 2), counts)
+        self.assertEqual({self.rows()[a][0] for a in ("ATT-1", "ATT-2")}, {"captured"})
+        # mailbox B itself is the excluded person's own: this (non-capture) reader still
+        # never opens it
+        self.assertEqual(self.rows()["ATT-3"][0], capture_mail.ATTACHMENT_DEFERRED)
 
     def test_an_unexpected_failure_reading_one_row_skips_only_that_row(self):
         real = capture_mail.MailCapture._extract
@@ -847,16 +844,13 @@ class DeferredAttachmentsTests(CompactCase):
                      "--host-child", *bad], environ=tm.ENV, sender=self.graph)
             self.assertEqual((code, json.loads(out[0])["ok"]), (2, False), bad)
         self.assertEqual(len(self.graph.calls), before)   # refused before any request
-        # A mailbox the exclusion names is never read by the deferred pass either.
+        # The capture's deferred pass keeps every mailbox, the excluded person's own too
+        # (owner 2026-12-13: the capture guard excludes no one, a08b51be0e / b66bb9a0f9).
         report = self.run_backlog("--deferred-attachments-seconds", "60",
                                   "--deferred-min-free-gb", "0", environ=excluding_b)
         done = report["passes"]["deferred_attachments"]
-        self.assertEqual((done["selected"], done["captured"]), (2, 2), done)
-        # mailbox B's message is the exclusion's: never read (the capture withholds it
-        # and the pass skips it), and no attachment of it is requested
-        self.assertNotEqual(self.rows().get("ATT-3", ("gone",))[0], "captured")
-        self.assertFalse([c for c in self.graph.calls[before:] if "/attachments/" in c[1]
-                          and (tm.BOX_B in c[1].lower() or tm.UPN_B in c[1].lower())])
+        self.assertEqual((done["selected"], done["captured"], done["excluded"]), (3, 3, 0), done)
+        self.assertEqual(self.rows()["ATT-3"][0], "captured")
         # An exclusion that cannot say which mailboxes it withholds reads no image.
         reader = mock.Mock()
         reader.prepare_people.side_effect = capture_mail.ExclusionUnavailable(
@@ -895,8 +889,9 @@ class DeferredAttachmentsTests(CompactCase):
                 environ={**tm.ENV, "PLX_EXCLUDED_PEOPLE_OIDS": tm.BOX_B}, sender=self.graph)
         self.store = MailCaptureStore(self.state, clock=tm.Clock())
         self.assertEqual(code, 0, out)
+        # the capture guard withholds no mailbox (owner 2026-12-13, a08b51be0e)
         self.assertEqual(json.loads(out[0]), {"ok": True, "dry_run": True, "deferred": 3,
-                                              "excluded": 1})
+                                              "excluded": 0})
         self.assertEqual(len(self.graph.calls), before)
 
 

@@ -810,8 +810,10 @@ class AggregateTests(_Base):
         # the agent fell back to one system's vendor number and lost last year's POs).
         out = self.agg(STAFF, [PO1], {"property": "total_amount", "op": "sum"})
         hint = out["error"]["hint"]
+        # the closest by name lead (difflib): tax_amount, then total_cost since the PO's own
+        # tax and amount before tax are properties (c3f67fdddf, 12-10)
         self.assertTrue(hint.startswith("use as measure one of PurchaseOrder's properties: "
-                                        "total_cost"), hint)
+                                        "tax_amount, total_cost, "), hint)
         self.assertNotIn("status", hint.split(";")[0])   # text is no measure
         out = self.call("plx.aggregate", {"object_type": "Supplier", "filters": [
             {"property": "vendor", "op": "eq", "value": "x"}], "measure": {"op": "count"}})
