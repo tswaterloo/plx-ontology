@@ -41,11 +41,16 @@ OPEN_SQL = (
 
 
 def targets(dsn: str, schema: str = "biz") -> tuple[list[str], dict[str, str]]:
-    """The records to run and the stamps of what they are computed from."""
+    """The records to run and the stamps of what they are computed from; read again whole on a
+    new session when the standby's replay cancelled a read (``standby_route.survive``)."""
     import psycopg
-    with psycopg.connect(dsn, autocommit=True) as pg:
-        ids = [r[0] for r in pg.execute(OPEN_SQL.format(s=schema))]
-        return ids, stamps_of(pg, schema)
+    from operating.standby_route import survive
+
+    def read() -> tuple[list[str], dict[str, str]]:
+        with psycopg.connect(dsn, autocommit=True) as pg:
+            ids = [r[0] for r in pg.execute(OPEN_SQL.format(s=schema))]
+            return ids, stamps_of(pg, schema)
+    return survive(read, what="plan batch: the open records")
 
 
 def verdict_of(ran: Any) -> dict[str, Any] | None:

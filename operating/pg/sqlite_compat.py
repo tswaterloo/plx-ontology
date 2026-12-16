@@ -39,7 +39,11 @@ the server went away, opened again with the same session; a read-only statement
 (``read_only``) that failed because the connection was lost under it runs once more on
 the new one. A write, or any statement inside a transaction the caller opened, is never
 run again: its error is raised and the next statement gets the new connection. Each loss
-is logged once.
+is logged once. On a hot standby a statement outside a transaction that the standby's WAL
+replay cancelled ("conflict with recovery", ``standby_route.recovery_conflict``) is run
+again under ``standby_route.survive`` (its session opened again when the replay ended it);
+still cancelled after its tries it is raised, never answered empty. A streamed read
+(``stream``) is not repeated: its rows were already handed on, so a cancel mid-way raises.
 """
 
 from __future__ import annotations
@@ -1527,37 +1531,62 @@ class PgCompatConnection:
     # -- sqlite3.Connection surface ------------------------------------------------
     def execute(self, sql: str, parameters: Any = ()) -> Cursor:
         """Run ``sql``; a read-only statement whose connection was lost under it runs
-        once more on a new one (module docstring)."""
-        import psycopg
-
+        once more on a new one, and on a hot standby a statement its WAL replay cancelled
+        is run again (module docstring)."""
         with self._lock:
             if self._trace is not None:
                 self._trace(sql)
             if _server_has_nothing(sql):   # no rows, no round trip, no new login (_reap)
                 return Cursor(("?column?",), [], 0, self.row_factory is None)
-            retried = False
-            while True:
-                conn = self.live()
-                status = conn.pgconn.transaction_status
-                try:
-                    # the request this read serves gone: the statement is cancelled on
-                    # the server (``call_limits.on_cancel``), raising "interrupted"
-                    with call_limits.on_cancel(
-                            lambda conn=conn: _cancel(conn),
-                            lambda made, conn=conn: self._settle_cancel(conn, made)):
-                        return self._execute(sql, parameters)
-                except sqlite3.OperationalError as exc:
-                    cause = exc.__cause__
-                    if not isinstance(cause, (psycopg.OperationalError,
-                                              psycopg.InterfaceError)) or not self._lost():
-                        raise
-                    again = (not retried and read_only(sql)
-                             and status == psycopg.pq.TransactionStatus.IDLE)
-                    # the next statement gets a new connection either way
-                    self._reconnect("lost during a statement", retry=again)
-                    if not again:
-                        raise
-                    retried = True
+            if self._recovery and not self._in_transaction():
+                # a hot standby cancels a statement (or ends its session) that holds its WAL
+                # replay back: outside a transaction of the caller's the statement is run
+                # again (a standby takes no write, so it is a read), on a new session when
+                # the old one was ended (``live``); still cancelled after the tries, it is
+                # raised (``standby_route.survive``), never an empty answer
+                from operating import standby_route
+                return standby_route.survive(lambda: self._execute_once(sql, parameters),
+                                             what="an ontology read on the standby")
+            return self._execute_once(sql, parameters)
+
+    def _in_transaction(self) -> bool:
+        """Whether the held connection is inside a transaction (its own or the caller's);
+        a released or lost one is not (the next statement opens a new session)."""
+        import psycopg
+        conn = self._conn
+        if self._released or conn.closed:
+            return False
+        return conn.pgconn.transaction_status in (psycopg.pq.TransactionStatus.INTRANS,
+                                                  psycopg.pq.TransactionStatus.INERROR)
+
+    def _execute_once(self, sql: str, parameters: Any) -> Cursor:
+        """``sql`` once (the lock held); a read-only statement whose connection was lost
+        under it runs once more on a new one."""
+        import psycopg
+
+        retried = False
+        while True:
+            conn = self.live()
+            status = conn.pgconn.transaction_status
+            try:
+                # the request this read serves gone: the statement is cancelled on
+                # the server (``call_limits.on_cancel``), raising "interrupted"
+                with call_limits.on_cancel(
+                        lambda conn=conn: _cancel(conn),
+                        lambda made, conn=conn: self._settle_cancel(conn, made)):
+                    return self._execute(sql, parameters)
+            except sqlite3.OperationalError as exc:
+                cause = exc.__cause__
+                if not isinstance(cause, (psycopg.OperationalError,
+                                          psycopg.InterfaceError)) or not self._lost():
+                    raise
+                again = (not retried and read_only(sql)
+                         and status == psycopg.pq.TransactionStatus.IDLE)
+                # the next statement gets a new connection either way
+                self._reconnect("lost during a statement", retry=again)
+                if not again:
+                    raise
+                retried = True
 
     def _settle_cancel(self, conn: Any, made: bool) -> None:
         """After a cancel was made for this connection's statement (``on_cancel``), still

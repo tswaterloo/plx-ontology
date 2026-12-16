@@ -251,18 +251,23 @@ def compute(dsn: str, out_path: str, *, log: Any = print) -> dict[str, Any]:
     Spark's hot standby carries the scan and aggregation. Writes one gzip JSON-lines file:
     a header per view (the covered window and the field mark the pass saw, so the apply's
     state write matches what the compute read, never the box's newer tail) and one line per
-    row the fused upsert would have inserted. Nothing here writes."""
+    row the fused upsert would have inserted. Nothing here writes. Each statement is its
+    own autocommit read, run again when the standby's replay cancelled it
+    (``standby_route.survive``): still cancelled after the tries, the pass fails."""
     import gzip
     import psycopg
+    from operating.standby_route import survive
     out: dict[str, Any] = {}
     with psycopg.connect(dsn, autocommit=True) as pg, gzip.open(out_path, "wt",
                                                                 encoding="utf-8") as fh:
         pg.execute("SET statement_timeout = 0")
         pg.execute("SET default_transaction_read_only = on")
-        for view, st in state(pg).items():
+        for view, st in survive(lambda: state(pg), what="comm_text: the sidecar's state"
+                                ).items():
             when = VIEWS[view]
-            top = pg.execute("SELECT coalesce(max(field_id), 0) FROM ontology.text_fields"
-                             ).fetchone()[0]
+            top = survive(lambda: pg.execute(
+                "SELECT coalesce(max(field_id), 0) FROM ontology.text_fields").fetchone()[0],
+                what="comm_text: the newest text field")
             where_tail = (f"b.{when} >= %(cov)s AND b.handle IN (SELECT fd2.version_handle FROM "
                           "ontology.text_fields fd2 WHERE fd2.field_id > %(mark)s)")
             where_miss = (f"b.{when} >= %(cov)s AND NOT EXISTS (SELECT 1 FROM biz.comm_text t "
@@ -273,10 +278,12 @@ def compute(dsn: str, out_path: str, *, log: Any = print) -> dict[str, Any]:
                                  "top": top}) + "\n")
             n = 0
             for where in (where_tail, where_miss):
-                params = {"cov": st["covered_from"], "mark": st["built_field_id"]}
-                for handle, at, field_id, part, whole, tsv in pg.execute(
-                        COMPUTE.format(view=view, when=when, where=where),
-                        {**params, "piece": PIECE_BYTES}):
+                params = {"cov": st["covered_from"], "mark": st["built_field_id"],
+                          "piece": PIECE_BYTES}
+                sql = COMPUTE.format(view=view, when=when, where=where)
+                rows = survive(lambda: pg.execute(sql, params).fetchall(),
+                               what=f"comm_text: the {view} rows")
+                for handle, at, field_id, part, whole, tsv in rows:
                     fh.write(json.dumps([handle, at.isoformat(), field_id, part, whole, tsv])
                              + "\n")
                     n += 1
@@ -298,20 +305,24 @@ def compute_range(dsn: str, out_path: str, *, view: str, since: dt.datetime,
         raise CommTextError(f"unknown view {view!r}")
     if since >= until:
         raise CommTextError("compute range: since must be before until")
+    from operating.standby_route import survive
     when, n = VIEWS[view], 0
     with psycopg.connect(dsn, autocommit=True) as pg, gzip.open(out_path, "wt",
                                                                 encoding="utf-8") as fh:
         pg.execute("SET statement_timeout = 0")
         pg.execute("SET default_transaction_read_only = on")
-        top = pg.execute("SELECT coalesce(max(field_id), 0) FROM ontology.text_fields"
-                         ).fetchone()[0]
+        top = survive(lambda: pg.execute(
+            "SELECT coalesce(max(field_id), 0) FROM ontology.text_fields").fetchone()[0],
+            what="comm_text: the newest text field")
         fh.write(json.dumps({"header": True, "view": view, "range": True, "since": str(since),
                              "until": str(until), "top": top}) + "\n")
         where = f"b.{when} >= %(lo)s AND b.{when} < %(hi)s"
+        sql = COMPUTE.format(view=view, when=when, where=where)
         for start, end in _ranges(since, until, RANGE_DAYS[view]):
-            for handle, at, field_id, part, whole, tsv in pg.execute(
-                    COMPUTE.format(view=view, when=when, where=where),
-                    {"lo": start, "hi": end, "piece": PIECE_BYTES}):
+            params = {"lo": start, "hi": end, "piece": PIECE_BYTES}
+            rows = survive(lambda: pg.execute(sql, params).fetchall(),
+                           what=f"comm_text: the {view} rows from {start:%Y-%m-%d}")
+            for handle, at, field_id, part, whole, tsv in rows:
                 fh.write(json.dumps([handle, at.isoformat(), field_id, part, whole, tsv])
                          + "\n")
                 n += 1

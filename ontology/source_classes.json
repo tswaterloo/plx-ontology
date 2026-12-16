@@ -2417,6 +2417,11 @@
    "class": "full_readers",
    "why": "Planner tasks are gated by plan membership, read per item by plx.search/plx.open",
    "status": "proposed"
+  },
+  "meetings-capture/meeting_transcript": {
+   "class": "owner",
+   "why": "meeting transcripts: what was said in others' meetings, the partners' among them (read per item by the participants through the communications views)",
+   "status": "proposed"
   }
  },
  "files": {

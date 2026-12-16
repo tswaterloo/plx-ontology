@@ -336,20 +336,24 @@ def family_whole(may_read: Callable[[str], bool], state_dir: Path | str,
 def excluded_handles(dsn: Optional[str] = None) -> frozenset[str]:
     """The people rule's handles of raw rows (``api://`` and ``bc://``, without their
     ``@version``) from ``ontology.people_excluded_objects``, read on the Ask's standby when it
-    is current (``standby_route``), else the primary. Raises when it cannot be read."""
+    is current (``standby_route``), else the primary. Raises when it cannot be read; a read
+    the standby's replay cancelled is read again on a new session (``standby_route.survive``)."""
     from operating import standby_route
     from operating.pg import config, pool
     primary = dsn or config.dsn()
     where, _why = standby_route.route(primary)
-    conn = pool.connect(where, attach_keys=False)
-    try:
-        conn.execute("SET statement_timeout = '60s'")   # system protection only
-        rows = conn.execute(
-            "SELECT l1_handle FROM ontology.people_excluded_objects WHERE "
-            "(l1_handle >= 'api://' AND l1_handle < 'api:/0') OR "
-            "(l1_handle >= 'bc://' AND l1_handle < 'bc:/0')").fetchall()
-    finally:
-        conn.close()
+
+    def read() -> list[Any]:
+        conn = pool.connect(where, attach_keys=False)
+        try:
+            conn.execute("SET statement_timeout = '60s'")   # system protection only
+            return conn.execute(
+                "SELECT l1_handle FROM ontology.people_excluded_objects WHERE "
+                "(l1_handle >= 'api://' AND l1_handle < 'api:/0') OR "
+                "(l1_handle >= 'bc://' AND l1_handle < 'bc:/0')").fetchall()
+        finally:
+            conn.close()
+    rows = standby_route.survive(read, what="the people rule's raw handles")
     return frozenset(_stem(r[0]) for r in rows)
 
 

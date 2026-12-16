@@ -449,6 +449,11 @@ Changed:
 - Memory alarm counts stated instructions filed as preferences
 - SharePoint: changed folders re-walked alone, parallel reads with backoff
 
+## Update 2026-12-16
+Changed:
+- Link marks: incremental merge in index-sized chunks per type, parallel (no 4 GB temp spill)
+- Every standby reader survives a replay cancel (shared survive)
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

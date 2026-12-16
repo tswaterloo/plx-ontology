@@ -312,24 +312,27 @@ def gather(pg: Any, docs: Sequence[Doc], *, covered: int, ours: Sequence[str]) -
                    if h.startswith("graph-mail://")})
     files = sorted({_carrier_handle(h) for d in docs for _o, _t, h in d.objects
                     if h.startswith("sharepoint://")})
+    from operating.standby_route import survive
     found: dict[str, dict[str, Any]] = {}
     if mail:
-        for h, present, sender, to, cc, subject, sent, door in pg.execute(
+        for h, present, sender, to, cc, subject, sent, door in survive(lambda: pg.execute(
                 "SELECT w.h, e.handle IS NOT NULL, e.sender, e.to_addresses, e.cc_addresses, "
                 f"e.subject, e.sent_at, ({_rule('e')}) FROM unnest(%(h)s::text[]) w(h) "
                 f"LEFT JOIN {relation('emails')} e ON e.handle = w.h",
-                {"h": mail, "covered": covered}).fetchall():
+                {"h": mail, "covered": covered}).fetchall(),
+                what="document readings: the mail carriers"):
             if not present:
                 continue
             found[h] = {"via": "mail", "sender": sender, "to": list(to or ()),
                         "cc": list(cc or ()), "subject": subject,
                         "sent": str(sent or ""), "door": bool(door)}
     if files:
-        for h, present, name, path, modified, door in pg.execute(
+        for h, present, name, path, modified, door in survive(lambda: pg.execute(
                 f"SELECT w.h, f.handle IS NOT NULL, f.name, f.path, f.modified_at, "
                 f"({_rule('f')}) FROM unnest(%(h)s::text[]) w(h) LEFT JOIN "
                 f"{relation('sharepoint_files')} f ON f.handle = w.h",
-                {"h": files, "covered": covered}).fetchall():
+                {"h": files, "covered": covered}).fetchall(),
+                what="document readings: the SharePoint carriers"):
             if not present:
                 continue
             found[h] = {"via": "sharepoint", "name": name, "path": path,
@@ -356,7 +359,8 @@ def gather(pg: Any, docs: Sequence[Doc], *, covered: int, ours: Sequence[str]) -
     # every object holding the document is asked for its text (a SharePoint member's
     # object may hold none where its mail copy does); a marked field anywhere withholds it
     wanted = [(h, o) for d in docs if d.withheld is None for o, _t, h in d.objects]
-    texts = message_texts(pg, wanted) if wanted else {}
+    texts = survive(lambda: message_texts(pg, wanted),
+                    what="document readings: the texts") if wanted else {}
     for d in docs:
         if d.withheld is not None:
             continue
@@ -988,23 +992,29 @@ def export(dsn: str, out_dir: Path, *, local: Optional[Read], local_model: str,
             if row.get("status") == "ok":
                 done.add(row["doc_key"])
     started = clock()
+    # every read below is an autocommit read of the standby, run again when its WAL replay
+    # cancelled it (``standby_route.survive``); still cancelled after the tries, it raises
+    from operating.standby_route import survive
     with psycopg.connect(dsn, autocommit=True) as pg:
-        covered = _covered(pg, environ)
+        covered = survive(lambda: _covered(pg, environ), what="document readings: the exclusion")
         if covered is None:
             return _receipt(out_dir, {"status": "blocked", "reason": "the people exclusion is not decided here"})
         from operating.assist_readings import staff_of
         from operating.pg import business_views as bv
-        ours = staff_of(pg, bv.SCHEMA).domains
+        ours = survive(lambda: staff_of(pg, bv.SCHEMA),
+                       what="document readings: the staff domains").domains
         if not ours:
             return _receipt(out_dir, {"status": "blocked", "reason": "no staff mail domains: own side unknown"})
         # ``types``: the documents held as these types (an order, never a limit: a later
         # export of the other types reads the rest; the unit reads every stage in turn)
-        docs = documents(pg, types=types, keys=keys, share=share, shard=shard)
+        docs = survive(lambda: documents(pg, types=types, keys=keys, share=share, shard=shard),
+                       what="document readings: the documents")
         stored = 0
         if unread:
-            if pg.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0] is None:
+            if survive(lambda: pg.execute("SELECT to_regclass(%s)", (TABLE,)).fetchone()[0],
+                       what="document readings: the readings table") is None:
                 return _receipt(out_dir, {"status": "blocked", "reason": f"{TABLE} is missing (migration 0126)"})
-            have = read_before(pg)
+            have = survive(lambda: read_before(pg), what="document readings: read before")
             stored = len(have.intersection(docs))
             done |= have
         todo = [d for k, d in sorted(docs.items()) if k not in done]

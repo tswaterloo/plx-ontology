@@ -536,7 +536,8 @@ class _Conflict(Exception):
 
 class RecordsPartOnTheStandbyTests(unittest.TestCase):
     """The records part reads the standby: a read the standby cancelled to replay WAL is read
-    again once (said in the status); any other error fails the part at once."""
+    again (``standby_route.survive``, said in the status); still cancelled after its tries, or
+    any other error at once, the part fails."""
 
     RESULT = {"all": {"n": 2, "pass": 2, "pct": 100.0}, "kinds": {"po": {"n": 2, "pct": 100.0}}}
 
@@ -544,13 +545,14 @@ class RecordsPartOnTheStandbyTests(unittest.TestCase):
         from evals.watch import nightly
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(nightly.rq, "run", side_effect=side_effect) as run, \
-                mock.patch.object(nightly.rq, "write_status"):
+                mock.patch.object(nightly.rq, "write_status"), \
+                mock.patch("operating.standby_route.time.sleep"):
             rec = nightly.run(Path(tmp), people_file=None, n=0, holdout_k=0, pool=0, needs_n=0,
                               recall_m=0, days=1, only={"records"}, conc=1,
                               now=dt.datetime(2026, 12, 10, 10, tzinfo=dt.timezone.utc))
         return rec, run
 
-    def test_a_recovery_conflict_is_read_again_once_and_said(self):
+    def test_a_recovery_conflict_is_read_again_and_said(self):
         conflict = _Conflict("terminating connection due to conflict with recovery")
         rec, run = self._run([conflict, self.RESULT])
         self.assertEqual(run.call_count, 2)
@@ -559,10 +561,11 @@ class RecordsPartOnTheStandbyTests(unittest.TestCase):
         self.assertEqual(part["status"], "ok")
         self.assertIn("conflict with recovery", part["retried_after"])
 
-    def test_a_second_conflict_fails_the_part(self):
+    def test_a_conflict_past_the_tries_fails_the_part(self):
+        from operating.standby_route import CONFLICT_TRIES
         conflict = _Conflict("terminating connection due to conflict with recovery")
-        rec, run = self._run([conflict, conflict])
-        self.assertEqual(run.call_count, 2)
+        rec, run = self._run([conflict] * CONFLICT_TRIES)
+        self.assertEqual(run.call_count, CONFLICT_TRIES)
         self.assertEqual(rec["parts"]["records"]["status"], "failed")
 
     def test_any_other_error_is_not_retried(self):

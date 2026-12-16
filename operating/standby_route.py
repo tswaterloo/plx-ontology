@@ -235,15 +235,26 @@ PAGE_ROWS = 5000             # 12-16 on the Ask standby: a 5,000-row page of biz
 
 
 def recovery_conflict(exc: BaseException) -> bool:
-    """A read the standby cancelled to replay WAL: SQLSTATE 40001 with "conflict with recovery"
-    (one definition: the quality watch, the link judge and every standby reader use it)."""
-    return (getattr(exc, "sqlstate", None) == "40001"
-            or getattr(getattr(exc, "diag", None), "sqlstate", None) == "40001") \
-        and "conflict with recovery" in str(exc)
+    """A read the standby cancelled (or whose session it ended) to replay WAL: Postgres's
+    "conflict with recovery" with SQLSTATE 40001, or with no SQLSTATE where the client could
+    not read one (a login refused while its first statement was cancelled, ``psql``'s text);
+    also when ``exc`` was raised from one (``raise ... from``, or while handling one: the
+    compat layer's ``sqlite3.OperationalError``, a cursor's cleanup on the ended session).
+    One definition: every standby reader, ``survive`` and ``keyed_pages`` use it."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        state = getattr(cur, "sqlstate", None) or getattr(getattr(cur, "diag", None),
+                                                           "sqlstate", None)
+        if state in ("40001", None) and "conflict with recovery" in str(cur):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
 
 
 def survive(read: Any, *, what: str = "a standby read", tries: int = CONFLICT_TRIES,
-            backoff_s: float = CONFLICT_BACKOFF_S, sleep: Any = time.sleep) -> Any:
+            backoff_s: float = CONFLICT_BACKOFF_S, sleep: Any = None) -> Any:
     """``read()``, repeated when the standby cancelled it for replay (logged each time); any
     other error, and the last cancel after ``tries``, is raised. ``read`` must be one short
     statement on an autocommit connection (a transaction the cancel aborted is not reusable)."""
@@ -259,13 +270,13 @@ def survive(read: Any, *, what: str = "a standby read", tries: int = CONFLICT_TR
             wait = backoff_s * (2 ** (attempt - 1))
             LOG.warning("%s: cancelled by the standby's replay (try %d of %d); again in %.0f s",
                         what, attempt, tries, wait)
-            sleep(wait)
+            (sleep or time.sleep)(wait)
     raise AssertionError("unreachable")
 
 
 def keyed_pages(conn: Any, select: str, key: str, *, params: Optional[Mapping[str, Any]] = None,
                 page_rows: int = PAGE_ROWS, what: str = "a keyed standby read",
-                sleep: Any = time.sleep):
+                sleep: Any = None):
     """Every row of ``select`` (a SELECT whose FIRST column is named ``key``, e.g.
     ``t.object_ids[1] AS k``: an indexed expression, never NULL, unique per row; parameters by
     name only), in ``key`` order, read in
@@ -297,7 +308,7 @@ def keyed_pages(conn: Any, select: str, key: str, *, params: Optional[Mapping[st
 
 def key_ranges(conn: Any, select: str, key: str, *, params: Optional[Mapping[str, Any]] = None,
                page_rows: int = PAGE_ROWS * 10, what: str = "a keyed standby read",
-               sleep: Any = time.sleep):
+               sleep: Any = None):
     """The key ranges ``(after, upto)`` that cover every row of ``select`` (its first column
     named ``key``, as ``keyed_pages``) in ``page_rows`` rows each: ``after`` None for the first,
     a range holds ``key > after AND key <= upto``. For a read that aggregates on the standby

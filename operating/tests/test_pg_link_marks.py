@@ -923,28 +923,129 @@ class LinkMarks(unittest.TestCase):
         self.assertBuilt(self.refresh(full=True), "full")
         self.assertEqual(self.marks_rows(), exact)
 
-    def test_merge_groups_staged_duplicates_and_rollback_keeps_the_previous_snapshot(self):
-        import psycopg
+    def staged(self, rows, kept=()):
+        """A staging table as an incremental build leaves it (keyed), holding ``rows``,
+        beside a kept table of the fixture's full build plus ``kept``."""
+        from operating.pg import link_marks
+        self.addCleanup(self.sql, f"DROP TABLE IF EXISTS {link_marks.PARTS}")
+        self.sql(link_marks.PARTS_SQL, link_marks.PARTS_KEY_SQL)
+        for table, values in ((link_marks.PARTS, rows), ("ontology.link_marks", kept)):
+            if values:
+                self.sql((f"INSERT INTO {table} (link_type, markings, handle, until) "
+                          "SELECT * FROM unnest(%s::text[], %s::text[], %s::text[], %s::text[])",
+                          tuple(list(col) for col in zip(*values))))
+
+    def test_merge_groups_staged_duplicates_and_writes_only_differences_at_any_chunk_size(self):
         from operating.pg import link_marks
 
         self.assertBuilt(self.refresh(), "full")
         before = self.marks_rows()
+        others = [r for r in before if r[0] != "A.b"]
+        # 60 keys: some kept as staged, some with a moved end, some new, some gone; a
+        # staged key twice (a full build's ranges); a type not logged left as it is
+        kept = [("A.b", f"m{i:02d}", "", "2026-01-01") for i in range(40)]
+        staged = ([("A.b", f"m{i:02d}", "", "2026-01-01") for i in range(10)] +
+                  [("A.b", f"m{i:02d}", "", "~") for i in range(10, 20)] +
+                  [("A.b", f"n{i:02d}", "h", "2026-02-02") for i in range(40)] +
+                  [("A.b", "n00", "h", "2026-03-03"), ("C.d", "unlogged", "", "~")])
+        want = sorted([("A.b", f"m{i:02d}", "", "2026-01-01") for i in range(10)] +
+                      [("A.b", f"m{i:02d}", "", "~") for i in range(10, 20)] +
+                      [("A.b", "n00", "h", "2026-03-03")] +
+                      [("A.b", f"n{i:02d}", "h", "2026-02-02") for i in range(1, 40)] + others)
+        self.staged(staged, kept)
+        old_ab = sum(r[0] == "A.b" for r in before)
+        for n in (1, 10, 60, None):
+            with self.subTest(chunk=n):
+                self.sql("DELETE FROM ontology.link_marks WHERE link_type = 'A.b'")
+                self.sql(("INSERT INTO ontology.link_marks SELECT * FROM unnest("
+                          "%s::text[], %s::text[], %s::text[], %s::text[])",
+                          tuple(list(col) for col in zip(*[r for r in before if r[0] == "A.b"]
+                                                         + kept))))
+                with mock.patch.object(link_marks, "_chunk_rows", return_value=n) if n \
+                        else __import__("contextlib").nullcontext():
+                    removed, written, chunks = link_marks._merge_changed_types(
+                        self.dsn, ["A.b", "N.none"], workers=3)
+                    self.assertEqual(self.marks_rows(), want, "no row lost or doubled")
+                    self.assertEqual(removed, 20 + old_ab)
+                    self.assertEqual(written, 10 + 40)
+                    if n:   # at most n keys of either table a chunk, both types walked
+                        self.assertGreaterEqual(chunks, -(-50 // n) + 1)
+                    # a replay finds nothing to write
+                    self.assertEqual(link_marks._merge_changed_types(
+                        self.dsn, ["A.b"], workers=2)[:2], (0, 0))
+        self.assertEqual(link_marks._merge_changed_types(self.dsn, []), (0, 0, 0))
+
+    def test_a_large_change_set_merges_in_chunks_under_a_temp_file_limit_it_used_to_pass(self):
+        """12-16 8:04 and 8:31 AM ET: the merge of 43 logged types (10.7M kept marks) was
+        one statement, a hash full join and a delete hashing the whole kept table, and
+        spilled past ``temp_file_limit`` (4 GB). Here the same shape at a small scale: under
+        a work_mem and temp file limit the old statement fails, the chunked merge writes
+        every row."""
+        import psycopg
+        from operating.pg import link_marks
+        name = self.sql("SELECT current_database()")[0][0]
+        made = self.as_superuser(f"ALTER DATABASE {name} SET work_mem = '64kB'",
+                                 f"ALTER DATABASE {name} SET temp_file_limit = '512kB'")
+        if made is None:
+            self.skipTest("no superuser login on this cluster to set temp_file_limit")
+        self.assertBuilt(self.refresh(), "full")
+        n = 20000
+        kept = [("A.b", f"k{i:06d}", f"graph-mail://m/{i:06d}", "2026-01-01")
+                for i in range(n)]
+        staged = ([("A.b", f"k{i:06d}", f"graph-mail://m/{i:06d}", "~")
+                   for i in range(0, n, 2)] +
+                  [("A.b", f"s{i:06d}", f"graph-mail://m/{i:06d}", "2026-02-02")
+                   for i in range(n)])
+        self.staged(staged, kept)
+        whole = ("SELECT count(*) FROM (SELECT link_type, markings, handle, until FROM "
+                 "ontology.link_marks WHERE link_type = 'A.b') kept FULL JOIN (SELECT "
+                 "link_type, markings, handle, max(until) AS until FROM "
+                 f"{link_marks.PARTS} WHERE link_type = 'A.b' GROUP BY 1, 2, 3) staged "
+                 "USING (link_type, markings, handle) WHERE kept.until IS DISTINCT FROM "
+                 "staged.until")
         with psycopg.connect(self.dsn, autocommit=True) as pg:
-            with pg.transaction(force_rollback=True), pg.cursor() as cur:
-                cur.execute("CREATE TEMP TABLE staging (LIKE ontology.link_marks INCLUDING DEFAULTS)")
-                cur.execute("INSERT INTO staging VALUES ('A.b', 'new', '', '~'), "
-                            "('A.b', 'new', '', '2026-05-01'), ('C.d', 'unlogged', '', '~')")
-                with mock.patch.object(link_marks, "PARTS", "staging"):
-                    removed, written = link_marks._merge_changed_types(cur, ["A.b"])
-                    self.assertEqual(removed, sum(row[0] == "A.b" for row in before))
-                    self.assertEqual(written, 1)
-                    self.assertEqual(link_marks._merge_changed_types(cur, ["A.b"]), (0, 0))
-                    self.assertEqual(link_marks._merge_changed_types(cur, []), (0, 0))
-                cur.execute("SELECT * FROM ontology.link_marks WHERE link_type = 'A.b' "
-                            "OR markings = 'unlogged'")
-                self.assertEqual(cur.fetchall(), [("A.b", "new", "", "~")])
-                self.assertEqual(before, self.marks_rows(), "another reader sees no partial merge")
-        self.assertEqual(before, self.marks_rows())
+            pg.execute("SET enable_mergejoin = off")
+            with self.assertRaises(psycopg.errors.ConfigurationLimitExceeded):
+                pg.execute(whole)
+        rows = self.marks_rows()
+        others = [r for r in rows if r[0] != "A.b"]
+        built_ab = len(rows) - len(others) - n   # the fixture's own A.b marks: not staged
+        removed, written, chunks = link_marks._merge_changed_types(self.dsn, ["A.b"], 4)
+        self.assertGreater(chunks, 10)
+        self.assertEqual((removed, written), (n // 2 + built_ab, n // 2 + n))
+        self.assertEqual(self.marks_rows(), sorted(
+            others + [("A.b", f"k{i:06d}", f"graph-mail://m/{i:06d}", "~")
+                      for i in range(0, n, 2)] +
+            [("A.b", f"s{i:06d}", f"graph-mail://m/{i:06d}", "2026-02-02") for i in range(n)]))
+
+    def test_a_merge_that_stops_part_way_is_never_read_and_the_next_build_is_exact(self):
+        from operating.pg import link_marks
+        self.assertBuilt(self.refresh(), "full")
+        self.sql((INSERT, ("N1", "N.new", '["n"]', 9101, 2, [9001, 9004], None, None)),
+                 "UPDATE ontology.link_rows SET superseded_at = '2026-03-03' "
+                 "WHERE link_id IN ('L1', 'L4')")
+        real = link_marks._merge_chunk_sql
+        calls = []
+
+        def second_fails(lo, hi):
+            calls.append((lo, hi))
+            if len(calls) == 2:
+                return "SELECT 1 / (length(%(t)s) * 0), 0"
+            return real(lo, hi)
+
+        with mock.patch.object(link_marks, "_chunk_rows", return_value=1), \
+                mock.patch.object(link_marks, "_merge_chunk_sql", side_effect=second_fails):
+            out = self.refresh()
+        self.assertFalse(out["readers_use_it"], out)
+        self.assertIn("DivisionByZero", out["build"]["why"])
+        self.assertIsNone(self.reader().link_marks(sorted(link_marks._schemes())),
+                          "a part-written kept table is never read")
+        self.assertEqual(self.dirty_types(), ["A.b", "C.d", "N.new"], "still logged")
+        with mock.patch.object(link_marks, "_chunk_rows", return_value=2):
+            self.assertBuilt(self.refresh(), "incremental")
+        incremental = self.marks_rows()
+        self.assertBuilt(self.refresh(full=True), "full")
+        self.assertEqual(incremental, self.marks_rows(), "row for row the full build's")
 
     def test_an_incremental_build_reads_only_logged_types_and_equals_a_full_one(self):
         self.assertBuilt(self.refresh(), "full")   # never built; the log's start

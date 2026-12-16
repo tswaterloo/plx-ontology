@@ -479,11 +479,22 @@ class Db:
         self.dsn, self.psql = dsn, psql
 
     def rows(self, query: str) -> list[list[str]]:
+        """The rows of ``query``; a statement a hot standby's WAL replay cancelled is run
+        again (``standby_route.survive``: one statement, its own session each time), still
+        cancelled after the tries or any other failure: CoverageError."""
+        from operating.standby_route import survive
+        return survive(lambda: self._rows_once(query), what="plaintext coverage: a count")
+
+    def _rows_once(self, query: str) -> list[list[str]]:
         env = dict(os.environ, PGOPTIONS="-c statement_timeout=600s -c default_transaction_read_only=on")
         done = subprocess.run([self.psql, "-X", "-d", self.dsn, "-v", "ON_ERROR_STOP=1", "-At",
                                "-F", "\x1f", "-c", query], capture_output=True, text=True, env=env)
         if done.returncode != 0:
-            raise CoverageError(f"psql failed: {(done.stderr.strip().splitlines() or ['?'])[-1][:300]}")
+            lines = done.stderr.strip().splitlines() or ["?"]
+            # the server's own ERROR/FATAL line (its DETAIL follows it): what failed and why
+            said = next((ln for ln in lines if ln.startswith(("ERROR:", "FATAL:", "psql: error:"))),
+                        lines[-1])
+            raise CoverageError(f"psql failed: {said[:300]}")
         return [line.split("\x1f") for line in done.stdout.splitlines() if line != ""]
 
 

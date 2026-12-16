@@ -887,30 +887,37 @@ def _st_fill(conn: sqlite3.Connection, schema: str | None, *, source: str = "mai
                               " UNION ".join(parts) + ") WHERE object_id IS NOT NULL"
                               ).fetchone()[0] or "[]"
     import psycopg
-    with psycopg.connect(ontology_reader.dsn(), connect_timeout=5) as pg:
-        meta = dict(pg.execute("SELECT key, value FROM ontology.store_meta WHERE key IN "
-                               "('format', 'content_digest')").fetchall())
-        # the data Postgres holds now, changed by every delta layer and migration (a
-        # generation's digest no longer changes): what the inbox's runs are compared with
-        stamp = ontology_reader.change_stamp()
-        if stamp is not None:
-            meta["content_digest"] = stamp
-            # said: the digest is the data version, so a reader's counts may be kept by it
-            meta["changes_stamp"] = "1"
-        # the distinct keys by their index, one probe per key
-        keys = [r[0] for r in pg.execute(
-            "WITH RECURSIVE k (key) AS (SELECT min(audience_key) FROM ontology.objects "
-            "UNION ALL SELECT (SELECT min(audience_key) FROM ontology.objects "
-            "WHERE audience_key > k.key) FROM k WHERE k.key IS NOT NULL) "
-            "SELECT key FROM k WHERE key IS NOT NULL ORDER BY key")]
-        # the ids go to Postgres as one JSON text, not a 200k-element array parameter
-        # (psycopg dumped that in Python, ~1 s each, holding the interpreter lock)
-        ids = "ANY(ARRAY(SELECT jsonb_array_elements_text(%s::jsonb)))"
-        objects = pg.execute("SELECT object_id, audience_key FROM ontology.objects "
-                             f"WHERE object_id = {ids}", (listed,)).fetchall()
-        versions = pg.execute("SELECT object_id, superseded_at, markings FROM "
-                              f"ontology.object_versions WHERE object_id = {ids} "
-                              "AND superseded_at IS NULL", (listed,)).fetchall()
+    from operating.standby_route import survive
+
+    def read() -> tuple[dict, list, list, list]:
+        # one transaction (one snapshot for the four reads); on a hot standby a read its WAL
+        # replay cancelled is read again whole on a new session (``standby_route.survive``)
+        with psycopg.connect(ontology_reader.dsn(), connect_timeout=5) as pg:
+            meta = dict(pg.execute("SELECT key, value FROM ontology.store_meta WHERE key IN "
+                                   "('format', 'content_digest')").fetchall())
+            # the data Postgres holds now, changed by every delta layer and migration (a
+            # generation's digest no longer changes): what the inbox's runs are compared with
+            stamp = ontology_reader.change_stamp()
+            if stamp is not None:
+                meta["content_digest"] = stamp
+                # said: the digest is the data version, so a reader's counts may be kept by it
+                meta["changes_stamp"] = "1"
+            # the distinct keys by their index, one probe per key
+            keys = [r[0] for r in pg.execute(
+                "WITH RECURSIVE k (key) AS (SELECT min(audience_key) FROM ontology.objects "
+                "UNION ALL SELECT (SELECT min(audience_key) FROM ontology.objects "
+                "WHERE audience_key > k.key) FROM k WHERE k.key IS NOT NULL) "
+                "SELECT key FROM k WHERE key IS NOT NULL ORDER BY key")]
+            # the ids go to Postgres as one JSON text, not a 200k-element array parameter
+            # (psycopg dumped that in Python, ~1 s each, holding the interpreter lock)
+            ids = "ANY(ARRAY(SELECT jsonb_array_elements_text(%s::jsonb)))"
+            objects = pg.execute("SELECT object_id, audience_key FROM ontology.objects "
+                                 f"WHERE object_id = {ids}", (listed,)).fetchall()
+            versions = pg.execute("SELECT object_id, superseded_at, markings FROM "
+                                  f"ontology.object_versions WHERE object_id = {ids} "
+                                  "AND superseded_at IS NULL", (listed,)).fetchall()
+        return meta, keys, objects, versions
+    meta, keys, objects, versions = survive(read, what="proactive inbox: the store rows")
     query_only = conn.execute("PRAGMA query_only").fetchone()[0]
     conn.execute("PRAGMA query_only = OFF")   # the copy in memory only; restored below
     if schema is None:

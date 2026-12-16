@@ -433,10 +433,13 @@ def _applied(store: Path) -> set[str] | None:
     if not ontology_reader.serves(store):
         return None
     import psycopg
+    from operating.standby_route import survive
 
-    with psycopg.connect(ontology_reader.dsn(), connect_timeout=10) as conn:
-        return {row[0] for row in conn.execute(
-            "SELECT substr(name, 7) FROM ontology.load_state WHERE name LIKE 'delta:%'")}
+    def read() -> set[str]:
+        with psycopg.connect(ontology_reader.dsn(), connect_timeout=10) as conn:
+            return {row[0] for row in conn.execute(
+                "SELECT substr(name, 7) FROM ontology.load_state WHERE name LIKE 'delta:%'")}
+    return survive(read, what="proactive: the applied layers")
 
 
 def generation_digest(stamp: str | None) -> str | None:
@@ -570,14 +573,19 @@ def _pg_neighbors(ids: Sequence[str], out: dict[str, set[str]],
     indexes. Raises when it cannot be read or holds no loaded links (a load in progress)."""
     import psycopg
     from operating.pg import ontology_reader
+    from operating.standby_route import survive
 
-    with psycopg.connect(target or ontology_reader.dsn(), connect_timeout=10) as conn:
-        if conn.execute("SELECT 1 FROM ontology.load_state WHERE name = 'table:link_rows'"
-                        ).fetchone() is None:
-            raise BaseUnreadable("postgres_links_not_loaded")
-        _neighbors_sql(conn, ids, "SELECT {end}, {other} FROM ontology.link_rows WHERE "
-                       "superseded_at IS NULL AND {end} = ANY(%s)",
-                       " AND link_type = ANY(%s)", list, out, types)
+    def read() -> None:
+        # a set per id: a read the standby's replay cancelled part way is read again whole
+        # on a new session (``standby_route.survive``), adding the same links again
+        with psycopg.connect(target or ontology_reader.dsn(), connect_timeout=10) as conn:
+            if conn.execute("SELECT 1 FROM ontology.load_state WHERE name = 'table:link_rows'"
+                            ).fetchone() is None:
+                raise BaseUnreadable("postgres_links_not_loaded")
+            _neighbors_sql(conn, ids, "SELECT {end}, {other} FROM ontology.link_rows WHERE "
+                           "superseded_at IS NULL AND {end} = ANY(%s)",
+                           " AND link_type = ANY(%s)", list, out, types)
+    survive(read, what="proactive: the base links")
 
 
 def _base_neighbors(base: Path | None, ids: Sequence[str], *,

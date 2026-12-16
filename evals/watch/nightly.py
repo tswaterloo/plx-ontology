@@ -460,18 +460,25 @@ def run(state: Path, *, people_file: Optional[Path], n: int, holdout_k: int, poo
     if "records" in only:
         retried = None
         try:
-            try:
-                res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
-                             seed=day.isoformat())
-            except Exception as exc:  # noqa: BLE001 - only a replay conflict is retried
-                if not _recovery_conflict(exc):
-                    raise
+            from operating.standby_route import survive
+            cancels: list[str] = []
+
+            def read_records() -> Any:
                 # the standby cancelled the read to replay WAL (12-10: the whole part failed
                 # on it); Postgres's own hint is to repeat, and the day's seed reads the same
-                # records again: one retry, said in the part's status
-                retried = f"{type(exc).__name__}: {exc}"[:300]
-                res = rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
-                             seed=day.isoformat())
+                # records again: repeated under ``standby_route.survive`` (its tries and
+                # backoff), the last cancel said in the part's status
+                try:
+                    return rq.run(os.environ.get("PLX_RECORD_QUALITY_DSN", rq.DEFAULT_DSN),
+                                  seed=day.isoformat())
+                except Exception as exc:  # noqa: BLE001 - noted, raised: survive decides
+                    if _recovery_conflict(exc):
+                        cancels.append(f"{type(exc).__name__}: {exc}"[:300])
+                    raise
+            try:
+                res = survive(read_records, what="quality watch: records")
+            finally:
+                retried = cancels[-1] if cancels else None
             rq.write_status(state, res)
             _write(out / "records.json", res)
             record["records"] = {"all": res["all"], **{k: {"n": v["n"], "pct": v["pct"]}

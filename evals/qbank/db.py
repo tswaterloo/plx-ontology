@@ -50,32 +50,46 @@ def connect() -> Any:
 
 
 def query(sql: str, params: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    """The truth rows of ``sql``. A read the hot standby's WAL replay cancelled (or whose
+    session it ended) is read again in a new transaction, on a new session when needed
+    (``standby_route.survive``); still cancelled after the tries, or any other failure:
+    TruthError (the item is unanswerable now, said), never an empty truth."""
+    from operating.standby_route import survive
     with _slots:
         try:
-            conn = _idle.get_nowait()
+            held = [_idle.get_nowait()]
         except queue.Empty:
-            conn = None
-        if conn is None or conn.closed:
+            held = [None]
+
+        def once() -> list[dict[str, Any]]:
+            conn = held[0]
+            if conn is None or conn.closed:
+                try:
+                    conn = held[0] = connect()
+                except Exception as exc:  # noqa: BLE001 - no slot or no server: unanswerable now
+                    raise TruthError(f"connect: {type(exc).__name__}: {str(exc)[:200]}") from exc
             try:
-                conn = connect()
-            except Exception as exc:  # noqa: BLE001 - no slot or no server: unanswerable now
-                raise TruthError(f"connect: {type(exc).__name__}: {str(exc)[:200]}") from exc
-        try:
-            with conn.cursor() as cur:
-                cur.execute(sql, dict(params or {}))
-                cols = [d.name for d in cur.description or ()]
-                rows = [dict(zip(cols, r)) for r in cur.fetchall()]
-            conn.rollback()
-            return rows
-        except Exception as exc:  # noqa: BLE001 - any failure makes the item unanswerable
-            try:
+                with conn.cursor() as cur:
+                    cur.execute(sql, dict(params or {}))
+                    cols = [d.name for d in cur.description or ()]
+                    rows = [dict(zip(cols, r)) for r in cur.fetchall()]
                 conn.rollback()
-            except Exception:  # noqa: BLE001
-                conn.close()
+                return rows
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    conn.close()
+                raise
+        try:
+            return survive(once, what="qbank: a truth query")
+        except TruthError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any failure makes the item unanswerable
             raise TruthError(f"{type(exc).__name__}: {str(exc)[:300]}") from exc
         finally:
-            if not conn.closed:
-                _idle.put(conn)
+            if held[0] is not None and not held[0].closed:
+                _idle.put(held[0])
 
 
 def jsonable(value: Any) -> Any:

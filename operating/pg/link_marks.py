@@ -44,8 +44,9 @@ lock, ``_incremental_plan`` reads that log: when the kept table is the last kept
 functions composing the facts; the same gated schemes, partitions and files) and every
 logged row names a type, only those types are read (step 2 with ``link_type = ANY``, by
 their partitions' type index; the same query, so a type's facts are the full build's),
-then, still under no lock, only missing, changed and obsolete marks written in one transaction
-(readers do not take it while the state is ``building``) and the catch-up folded in; the
+then, still under no lock, only missing, changed and obsolete marks written, one key range
+of a type per statement and transaction on ``workers`` connections (readers do not take it
+while the state is ``building``; ``_merge_changed_types``) and the catch-up folded in; the
 swap only moves the state. Else a full build, its reason on the build record
 (``full_why``). A kept build takes the log rows it started from off; a delta layer whose
 links the slice carried takes its own off (``fold_layer``); a build that failed after
@@ -110,10 +111,15 @@ BUILD = "ontology.link_marks_build"
 # table still never wait on one another (one key from two ranges is two rows there)
 WORK_ID = "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY"
 PARTS = "ontology.link_marks_parts"
+PARTS_SQL = (f"CREATE UNLOGGED TABLE {PARTS} ({WORK_ID}, LIKE ontology.link_marks "
+             "INCLUDING DEFAULTS)")
 NEXT = "ontology.link_marks_next"
 CATCHUP = "ontology.link_marks_catchup"
 RANGES = "ontology.link_marks_ranges"
 SKEL = "ontology.link_marks_skel"
+# an incremental build's staging table keyed as the kept table is, so its merge reads both by
+# key range (``_merge_changed_types``)
+PARTS_KEY_SQL = f"CREATE INDEX link_marks_parts_key ON {PARTS} (link_type, markings, handle)"
 # migration 0109: the link types each write changed, logged by Postgres (``_incremental_plan``)
 DIRTY = "ontology.link_marks_dirty"
 
@@ -215,44 +221,147 @@ _STAGE = (f"INSERT INTO {PARTS} (link_type, markings, handle, until) " + _GROUPE
 _STAGE_DEFAULT = _STAGE
 
 
-def _merge_changed_types(cur: Any, types: Sequence[str]) -> tuple[int, int]:
-    """Reconcile just the logged types with the full build's grouped result.
+def _chunk_rows(cur: Any) -> int:
+    """The rows of each side one merge statement may read (``_merge_changed_types``): as
+    many as its hash table, grouped staged rows and materialized differences hold in the
+    session's ``work_mem`` (the unit's), from the widest rows of the two tables now (a
+    sample of each), so no merge statement writes a temporary file however many rows the
+    logged types hold."""
+    cur.execute("SELECT pg_size_bytes(current_setting('work_mem')), greatest("
+                "(SELECT avg(pg_column_size(k.*)) FROM (SELECT link_type, markings, handle, "
+                "until FROM ontology.link_marks LIMIT 1000) k), "
+                f"(SELECT avg(pg_column_size(s.*)) FROM (SELECT link_type, markings, handle, "
+                f"until FROM {PARTS} LIMIT 1000) s))")
+    work_mem, width = cur.fetchone()
+    # per row: the tuple, its hash entry and header (~64 bytes); both sides of a chunk may
+    # sit in the materialized differences at once
+    return max(1, int(work_mem) // (2 * (int(width or 0) + 64)))
 
-    Only the refresher writes the kept table while building. Compare both sides in
-    one snapshot, including types with no staged rows left. Filter before the
-    upsert so replaying an unchanged key doesn't even lock its tuple for update.
-    Only differences are materialized, in Postgres where the join can spill.
-    Unlike the additive layer fold, an exact refresh can shorten a mark's end.
-    """
+
+def _key_range(alias: str, lo: bool, hi: bool) -> str:
+    """The keys of one link type (``%(t)s``) from ``%(lo_m)s, %(lo_h)s`` (inclusive) up to
+    ``%(hi_m)s, %(hi_h)s`` (exclusive), each end only when given: one range of the
+    ``(link_type, markings, handle)`` index both tables have, never an ``OR`` that a plan
+    could not take as index bounds."""
+    out = [f"{alias}.link_type = %(t)s"]
+    key = f"({alias}.link_type, {alias}.markings, {alias}.handle)"
+    if lo:
+        out.append(f"{key} >= (%(t)s, %(lo_m)s, %(lo_h)s)")
+    if hi:
+        out.append(f"{key} < (%(t)s, %(hi_m)s, %(hi_h)s)")
+    return " AND ".join(out)
+
+
+def _next_bound_sql(lo: bool) -> str:
+    """The first key past ``%(n)s`` distinct keys of the type from ``lo`` in either table
+    (no row: fewer are left), the next chunk's end, read off the two indexes in their
+    order. A staged key may repeat (a full build's ranges): DISTINCT, so the end is always
+    past ``lo`` and a chunk always moves on."""
+    where = _key_range("x", lo, False)
+    keys = "x.link_type, x.markings, x.handle"
+    return ("SELECT markings, handle FROM ("
+            f"(SELECT x.markings, x.handle FROM ontology.link_marks x WHERE {where} "
+            f"ORDER BY {keys} OFFSET %(n)s LIMIT 1) UNION ALL "
+            f"(SELECT x.markings, x.handle FROM (SELECT DISTINCT {keys} FROM {PARTS} x "
+            f"WHERE {where}) x ORDER BY {keys} OFFSET %(n)s LIMIT 1)"
+            ") b ORDER BY markings, handle LIMIT 1")
+
+
+def _merge_chunk_sql(lo: bool, hi: bool) -> str:
+    """One chunk of one type reconciled with its staged rows, written in its own
+    transaction: the kept marks missing, changed or gone written, nothing else (an
+    unchanged key is not even locked). Every read is the chunk's index range."""
+    k = _key_range("x", lo, hi)
+    return (
+        f"WITH kept AS (SELECT x.markings, x.handle, x.until FROM ontology.link_marks x "
+        f"WHERE {k}), "
+        f"staged AS (SELECT x.markings, x.handle, max(x.until) AS until FROM {PARTS} x "
+        f"WHERE {k} GROUP BY 1, 2), "
+        "changes AS MATERIALIZED (SELECT markings, handle, staged.until, "
+        "staged.markings IS NULL AS gone FROM kept FULL JOIN staged USING (markings, handle) "
+        "WHERE kept.markings IS NULL OR staged.markings IS NULL "
+        "OR kept.until IS DISTINCT FROM staged.until), "
+        f"removed AS (DELETE FROM ontology.link_marks x USING changes c WHERE c.gone AND {k} "
+        "AND x.markings = c.markings AND x.handle = c.handle RETURNING 1), "
+        "written AS (INSERT INTO ontology.link_marks (link_type, markings, handle, until) "
+        "SELECT %(t)s, markings, handle, until FROM changes WHERE NOT gone "
+        "ON CONFLICT (link_type, markings, handle) DO UPDATE SET until = EXCLUDED.until "
+        "RETURNING 1) "
+        "SELECT (SELECT count(*) FROM removed), (SELECT count(*) FROM written)")
+
+
+def _merge_changed_types(dsn: str, types: Sequence[str], workers: int = 1,
+                         stop: threading.Event | None = None) -> tuple[int, int, int]:
+    """Reconcile the logged types' kept marks with the full build's grouped result (the
+    staging table, keyed by ``(link_type, markings, handle)`` in an incremental build):
+    ``(deleted, inserted or updated, chunks)``.
+
+    Bounded per chunk, never per change set: each type walked in key ranges of at most
+    ``_chunk_rows`` keys of either table (each cut read off the two indexes, then that
+    range reconciled by its own statement on the index range while its pages are still
+    in memory), so no statement holds more than a chunk however many rows the types
+    carry. 12-16 8:04 AM ET: one statement joined all 43 types (10.7M kept marks, 92% of
+    the table) with a hash full join, then hashed the whole table again for its delete,
+    past ``temp_file_limit`` (4 GB). The types run on ``workers`` connections, the
+    largest first (the kept table's statistics: an order only); no two write the same
+    key. Each chunk commits on its own: readers do not take the kept table while the
+    state is ``building``, and a merge that stops part way leaves the types logged, so
+    the next build reconciles them again (exactly: a chunk writes only differences).
+    Unlike the additive layer fold, an exact refresh can shorten a mark's end."""
+    import psycopg
     if not types:
-        return 0, 0
-    cur.execute(f"ANALYZE {PARTS}")
-    cur.execute(f"""
-        WITH changes AS MATERIALIZED (
-            SELECT link_type, markings, handle, staged.until,
-                   staged.link_type IS NULL AS gone
-            FROM (SELECT link_type, markings, handle, until FROM ontology.link_marks
-                  WHERE link_type = ANY(%(types)s::text[])) AS kept
-            FULL JOIN (SELECT link_type, markings, handle, max(until) AS until
-                       FROM {PARTS} WHERE link_type = ANY(%(types)s::text[])
-                       GROUP BY 1, 2, 3) AS staged
-            USING (link_type, markings, handle)
-            WHERE kept.link_type IS NULL OR staged.link_type IS NULL
-               OR kept.until IS DISTINCT FROM staged.until
-        ), removed AS (
-            DELETE FROM ontology.link_marks AS k USING changes AS c
-            WHERE c.gone AND (k.link_type, k.markings, k.handle) =
-                             (c.link_type, c.markings, c.handle)
-            RETURNING 1
-        ), written AS (
-            INSERT INTO ontology.link_marks (link_type, markings, handle, until)
-            SELECT link_type, markings, handle, until FROM changes WHERE NOT gone
-            ON CONFLICT (link_type, markings, handle) DO UPDATE SET until = EXCLUDED.until
-            RETURNING 1
-        )
-        SELECT (SELECT count(*) FROM removed), (SELECT count(*) FROM written)
-    """, {"types": list(types)})
-    return cur.fetchone()
+        return 0, 0, 0
+    stop = stop or threading.Event()
+    with psycopg.connect(dsn, autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(f"ANALYZE {PARTS}")
+        n = _chunk_rows(cur)
+        cur.execute("SELECT v, f FROM pg_stats s, unnest(s.most_common_vals::text::text[], "
+                    "s.most_common_freqs) u(v, f) WHERE s.schemaname = 'ontology' "
+                    "AND s.tablename = 'link_marks' AND s.attname = 'link_type'")
+        share = dict(cur.fetchall())
+    order = sorted(types, key=lambda t: -share.get(t, 0.0))
+
+    def merge_type(link_type: str) -> tuple[int, int, int]:
+        if stop.is_set():
+            return 0, 0, 0
+        removed = written = chunks = 0
+        try:
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.prepare_threshold = None   # each chunk planned on its own bounds
+                # the index ranges in their order, never a scan of the table or a hash of
+                # a whole type for one chunk (a DISTINCT or GROUP BY streams off the index)
+                conn.execute("SET enable_seqscan = off")
+                conn.execute("SET enable_hashagg = off")
+                lo = None
+                while not stop.is_set():
+                    params: dict[str, Any] = {"t": link_type, "n": n}
+                    if lo is not None:
+                        params.update(lo_m=lo[0], lo_h=lo[1])
+                    hi = conn.execute(_next_bound_sql(lo is not None), params).fetchone()
+                    if hi is not None:
+                        params.update(hi_m=hi[0], hi_h=hi[1])
+                    with conn.transaction():
+                        r, w = conn.execute(_merge_chunk_sql(lo is not None, hi is not None),
+                                            params).fetchone()
+                    removed, written, chunks = removed + int(r), written + int(w), chunks + 1
+                    if hi is None:
+                        break
+                    lo = hi
+        except BaseException:
+            stop.set()
+            raise
+        return removed, written, chunks
+
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(order)))) as pool:
+        futures = [pool.submit(merge_type, t) for t in order]
+        try:
+            counts = [future.result() for future in futures]
+        except BaseException:
+            stop.set()
+            raise
+    if stop.is_set():
+        raise _Failed("the merge stopped before every chunk was written")
+    return tuple(sum(c[i] for c in counts) for i in range(3))  # type: ignore[return-value]
 
 
 def _range_where(c: str) -> str:
@@ -708,8 +817,7 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
                 cur.execute(f"SELECT pg_advisory_unlock({WRITERS_LOCK})")
         if not resumed:
             _drop_work(cur)   # a killed or invalidated build's leftovers
-            cur.execute(f"CREATE UNLOGGED TABLE {PARTS} ({WORK_ID}, LIKE ontology.link_marks "
-                        "INCLUDING DEFAULTS)")
+            cur.execute(PARTS_SQL)
             cur.execute(f"CREATE UNLOGGED TABLE {CATCHUP} ({WORK_ID}, object_id text NOT NULL)")
             cur.execute(f"CREATE UNLOGGED TABLE {RANGES} ("
                         "span_idx integer PRIMARY KEY, lo text, hi text, "
@@ -777,6 +885,9 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         total_ranges = len(remaining)
         with conn.cursor() as cur:
             cur.execute(f"DROP TABLE IF EXISTS {RANGES}")   # nothing to resume
+            # the merge reads the staged rows by key range (``_merge_changed_types``): the
+            # index grows with the appends (never a sort of them all afterwards)
+            cur.execute(PARTS_KEY_SQL)
     elif not resumed:
         cuts = _bounds(conn, workers * 4)
         spans = list(zip(cuts, cuts[1:]))
@@ -850,15 +961,14 @@ def _build(conn: Any, dsn: str, schemes: list[str], workers: int, settle: float,
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
     if types is not None:
-        # 3. Readers fall back to link_rows while building. Layers use the catch-up
-        # table, so the comparison and all the writes share one stable set of marks.
+        # 3. Readers fall back to link_rows while building; the layers use the catch-up
+        # table, so only this merge writes the kept marks, chunk by chunk
+        removed, written, chunks = _merge_changed_types(dsn, types, workers)
         with conn.transaction(), conn.cursor() as cur:
-            cur.execute("SET LOCAL work_mem = '256MB'")
-            removed, written = _merge_changed_types(cur, types)
             cur.execute(f"DROP TABLE {PARTS}")
             cur.execute(f"DROP TABLE IF EXISTS {SKEL}")
-        say(f"merged {len(types)} link types ({removed} deleted, {written} inserted or updated), "
-            f"{time.monotonic() - began:.0f} s")
+        say(f"merged {len(types)} link types in {chunks} chunks ({removed} deleted, "
+            f"{written} inserted or updated), {time.monotonic() - began:.0f} s")
         _catch_up(conn, schemes, "ontology.link_marks")
     else:
         # 3. merge, no lock: one keyed table, then the layers' records so far

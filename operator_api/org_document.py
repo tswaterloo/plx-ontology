@@ -749,7 +749,9 @@ def _directory(dsn: Optional[str]) -> tuple[Directory, str]:
         dsn, route = config.dsn(), "fallback: the configured database (no standby named)"
     with psycopg.connect(dsn, autocommit=True, application_name="plx-org-document") as conn:
         conn.execute("SET default_transaction_read_only = on")
-        return Directory(people_map.staff(conn)), route
+        # read again when the standby's replay cancelled it (one autocommit statement)
+        return Directory(standby_route.survive(lambda: people_map.staff(conn),
+                                               what="org document: staff")), route
 
 
 def _keep_copy(state: Path, data: bytes, suffix: str) -> str:
