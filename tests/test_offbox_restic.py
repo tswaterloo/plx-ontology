@@ -218,13 +218,16 @@ class Copy(unittest.TestCase):
     def test_upload_is_limited_by_default_and_the_limit_comes_from_the_egress_budget(self):
         code, out = r.copy(r.Settings())
         backup = [c for c in FakeRepo.last.calls if c[0] == "backup"][0]
-        self.assertEqual(backup[backup.index("--limit-upload") + 1], "439")   # $3.50/day / $0.09 per GB
-        self.assertEqual(out["limit_kib"], 439)
-        self.assertLessEqual(439 * 1024 * 86400 / 1e9, 38.9 + 0.1)
+        # $3.50/day / $0.09 per GB = 38.9 GB, which may arrive within the 6 h window: an
+        # ordinary night's ~10 GB is sent in ~1.6 h, not 6.5 h (12-16: past 8 h, into the test)
+        self.assertEqual(backup[backup.index("--limit-upload") + 1], "1758")
+        self.assertEqual(out["limit_kib"], 1758)
+        self.assertLessEqual(1758 * 1024 * r.COPY_WINDOW_HOURS * 3600 / 1e9, 38.9 + 0.1)
+        self.assertLess(10e9 / (1758 * 1024) / 3600, 2.0)
         st = self.d / "egress.json"
         st.write_text(json.dumps({"price_usd_per_gb": 0.18}))
         with mock.patch.dict(os.environ, {"PLX_OFFBOX_EGRESS_STATUS": str(st)}):
-            self.assertEqual(r.Settings().limit_kib, 219)   # double the price, half the rate
+            self.assertEqual(r.Settings().limit_kib, 879)   # double the price, half the rate
         with mock.patch.dict(os.environ, {"PLX_OFFBOX_LIMIT_KIB": "100"}):
             self.assertEqual(r.Settings().limit_kib, 100)
         with mock.patch.dict(os.environ, {"PLX_OFFBOX_LIMIT_KIB": "fast"}):
@@ -921,18 +924,27 @@ class CopyCarriesOneSetToCompletion(unittest.TestCase):
         held = json.loads((state / "held.json").read_text())
         self.assertEqual((held["pg_set"], held["snapshot"]), ("20261213T084247Z", "b" * 64))
 
-    def test_restore_test_clears_only_stale_locks_and_never_waits_on_a_running_copy(self):
+    def test_restore_test_never_runs_beside_a_copy_and_clears_only_stale_locks(self):
+        """12-16: a restore test beside an 8 h+ copy was stopped at its 3 h limit (exit 143).
+        While a copy runs the test leaves the last result standing (its age is the alarm's)
+        and ends; the copy's unit starts it when the copy ends well."""
         import fcntl
         state = self.d / "state"
         state.mkdir()
+        (state / "restore-status.json").write_text('{"status": "green", "finished_at": "x"}')
         copy_lock = os.open(state / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(copy_lock, fcntl.LOCK_EX)          # a copy is running
-        self.addCleanup(os.close, copy_lock)
         ran = []
         with mock.patch.object(r, "restore_test", lambda cfg: (ran.append(1), (0, {"status": "green"}))[1]):
             self.assertEqual(r.main(["restore-test"]), 0)
             self.assertEqual(r.main(["copy"]), 1)        # a second copy still refuses
+            self.assertEqual(ran, [])
+            self.assertEqual(json.loads((state / "restore-status.json").read_text())["finished_at"], "x")
+            os.close(copy_lock)                          # the copy ended
+            self.assertEqual(r.main(["restore-test"]), 0)
         self.assertEqual(len(ran), 1)
+        unit = (ROOT / "deploy/backup/plx-offbox-restic.service").read_text()
+        self.assertIn("OnSuccess=plx-offbox-restore-test.service", unit)
 
         calls = []
 

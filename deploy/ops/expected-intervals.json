@@ -80,9 +80,9 @@
      "watch": false,
      "why": "operating system housekeeping (Ubuntu), not part of the Workbench"
     },
-    "plx-mc-dispatcher-live.timer": {
+    "uat-queue.timer": {
      "late_h": 1,
-     "why": "every 2 min after the last run: the MC dispatcher LIVE for place workbench-box-uat only (starts claude-cli sessions for BKT-UAT tasks above the place's cutoff; enabled 12-10 2:51 PM ET after the PLX_MC liveStart merge); hand-installed, its unit has no source in deploy/ yet"
+     "why": "every 2 min: the UAT work queue tick (PLX_MC tools/uat-queue, deployed from /data/plx-mc-uat by its cutover.sh; host.d holds its units): AI workers fix UAT tickets on the Sparks and open the PRs. Replaced plx-mc-dispatcher-live (retired; its units archived in the cutover's undo folder)"
     },
     "plx-svc-config-drift.timer": {
      "late_h": 1,

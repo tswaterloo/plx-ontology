@@ -62,13 +62,20 @@ Fail = oc.Fail
 # The owner's target is under $5/day of AWS data transfer for the whole box; the box's other
 # traffic is normally ~$1-2/day (egress meter, /data/plx-state/egress/status.json), so this
 # copy gets $5.00 - $1.50 = $3.50/day. At the meter's price (status.json price_usd_per_gb,
-# $0.09/GB): $3.50 / 0.09 = 38.9 GB/day = 450 KB/s = 439 KiB/s. The first seed (~83 GB at most)
-# then takes ~2.1 days (restic compresses and dedups, so less in practice); steady nights send
-# a few GB. 12-10 unlimited: 8.6 GB/h (2.4 MB/s) = $25/day and a full disk on the Spark.
+# $0.09/GB): $3.50 / 0.09 = 38.9 GB/day. A copy's cost is the GB it sends, whatever the rate;
+# the rate only decides WHEN they arrive. Until 12-16 the day's budget was spread over the
+# whole 24 h (439 KiB/s), so a night's ~10 GB took ~6.5 h (12-15: 10.2 GB added, 6 h 28 min)
+# and a 15 GB night ran past 8 h, into the restore test, which then hit its 3 h limit. Now the
+# day's budget may arrive within COPY_WINDOW_HOURS: 38.9 GB / 6 h = 1.8 MB/s = 1,759 KiB/s, so
+# an ordinary night is sent in ~1.6 h and the heaviest measured (12-13, ~30 GB new) in ~4.7 h.
+# A day sending more than the budget is the egress meter's day judgement (budget_gb_day 40 in
+# deploy/spark/egress_budget.json: alarmed), never cut here. 12-10 unlimited: 8.6 GB/h (2.4
+# MB/s) and a full disk on the Spark (a first seed; the Spark's disk is checked since).
 EGRESS_TARGET_USD_DAY = 5.0
 EGRESS_OTHER_USD_DAY = 1.5
 EGRESS_STATUS = "/data/plx-state/egress/status.json"
 PRICE_FALLBACK_USD_GB = 0.09          # the meter's own price (deploy/spark/egress_budget.json)
+COPY_WINDOW_HOURS = 6.0               # the day's budget may arrive within this (above)
 # A run copies ONE pinned set until it is complete. Until 12-13 a 20 h cap (32 GB at 439
 # KiB/s) ended every run since 12-10 short of its set and the next run started over on a newer
 # set: the blob shards were tarred in sorted order, so each day's new blobs landed mid-archive
@@ -85,7 +92,7 @@ PROGRESS_EVERY = 600.0                # seconds between progress lines
 
 def default_limit_kib(price: float) -> int:
     gb_day = (EGRESS_TARGET_USD_DAY - EGRESS_OTHER_USD_DAY) / price
-    return int(gb_day * 1e9 / 86400 / 1024)
+    return int(gb_day * 1e9 / (COPY_WINDOW_HOURS * 3600) / 1024)
 
 
 def egress_price(path: str) -> float:
@@ -782,6 +789,18 @@ def _restore_test(cfg: Settings) -> tuple[int, dict[str, Any]]:
     return (0 if out["status"] == "green" else 1), out
 
 
+def _copy_running(state: Path) -> bool:
+    """Whether a copy holds its run lock now (a probe: taken and given back at once)."""
+    fd = os.open(state / "run.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+    return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1 or args[0] not in ("copy", "restore-test", "init-key"):
@@ -794,8 +813,17 @@ def main(argv: list[str] | None = None) -> int:
         if args[0] == "init-key":
             print(json.dumps({"key": init_key(cfg.password), "path": str(cfg.password)}))
             return 0
-        # one copy at a time, and one restore test at a time; a restore test runs beside a
-        # long copy (they meet only on the maintenance lock: publish, prune, the test)
+        # one copy at a time, and one restore test at a time. A restore test never runs
+        # beside a copy: the copy's unit starts the test when it ends well (OnSuccess=), so a
+        # test its timer starts while a copy runs leaves the last result as it is (its age is
+        # the alarm's to judge) and ends. 12-16: a test beside an 8 h+ copy shared the link,
+        # read 2% of the repository too slowly and was stopped at its 3 h limit (exit 143).
+        if args[0] == "restore-test" and _copy_running(oc.private_dir(cfg.state)):
+            print(json.dumps({"status": "deferred", "why": "a copy is running; its unit "
+                              "starts the restore test when it completes"}, sort_keys=True))
+            print("offbox_restic: a copy is running: the restore test runs when it completes "
+                  "(the last result stands)", file=sys.stderr)
+            return 0
         name = "run.lock" if args[0] == "copy" else "restore.lock"
         lock = os.open(oc.private_dir(cfg.state) / name, os.O_RDWR | os.O_CREAT, 0o600)
         try:

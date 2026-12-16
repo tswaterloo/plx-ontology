@@ -154,18 +154,20 @@ def capture_check(now: datetime, bound: float, environ: Mapping[str, str]) -> li
     return [_check("backup_capture", worst, bound, bool(reasons), "h", "; ".join(reasons))]
 
 
-# The off-box restore test (plx-offbox-restore-test.timer, daily 12:30 PM ET, TimeoutStartSec
-# 3 h) writes restore-status.json every run, failed or green: 24 h + 3 h run + 1 h slack = 28 h
-# without a new result is a missing test, never a pass.
+# The off-box restore test (plx-offbox-restore-test.timer, daily 12:30 PM ET, and started by the
+# copy's unit when a copy ends well; TimeoutStartSec 3 h) writes restore-status.json every run,
+# failed or green (a timer start while a copy runs leaves it as it is): 24 h + 3 h run + 1 h
+# slack = 28 h without a new result is a missing test, never a pass.
 RESTORE_STATUS_MAX_HOURS = 28.0
 # How old the set the copy HOLDS may be (judged at the restore test's own finish time for its
 # verdict, and at now for the copy's line). One copy run carries one set to completion
 # (deploy/backup/offbox_restic.py): sets are made 3:15 AM ET, the copy starts 6:45 AM ET
-# (+3.5 h) and sends what the repository lacks at its egress-budget rate, 439 KiB/s = 1.62
-# GB/h. The heaviest day it is sized for is the measured 12-13 set, ~30 GB new, ~18.5 h: that
-# set is complete ~22 h after it was made and the next one ~24 h later, so the held set is at
-# most 22 + 24 = 46 h old -> 48 h (an ordinary day, ~9 GB, ~5.5 h, peaks at ~33 h). A copy
-# that stopped carrying sets holds an older one every day (72 h, 96 h ...): an alarm.
+# (+3.5 h) and sends what the repository lacks at its egress-budget rate (the day's 38.9 GB
+# within 6 h: 1,759 KiB/s = 6.5 GB/h since 12-16; 439 KiB/s = 1.62 GB/h before). The bound was
+# sized at the old rate for the heaviest measured day, the 12-13 set, ~30 GB new, ~18.5 h then
+# (~4.7 h now): complete ~22 h after it was made and the next one ~24 h later, so 46 h -> 48 h.
+# It is kept, not narrowed: a copy that stopped carrying sets holds an older one every day
+# (72 h, 96 h ...): an alarm.
 HELD_SET_MAX_HOURS = 48.0
 # The running copy records its progress every 10 minutes (PROGRESS_EVERY); three missed
 # records means it stopped reporting. Once uploaded it records "finishing" and publishes and

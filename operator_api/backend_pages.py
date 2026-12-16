@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import logging
 import contextvars
+from collections import OrderedDict
 import hashlib
 import json
+import threading
 from typing import Any, Iterable, Optional
 
 from . import models as m
@@ -247,6 +249,160 @@ def same_access(now: Any, held: Any) -> bool:
     if now == held or _reader_match(now, held):
         return True
     return legacy is not None and _reader_match(_rule_only(legacy), held)
+
+
+# the parts of a reader's policy (``permissions.policy_parts``) drawn from the audience map
+# and its units: they grow with the data's source keys (a new chat, mailbox, site or meeting
+# key), not only with a grant. A full reader's state leaves them out (``_access_job``); a
+# staff reader's keeps them, and a kept page under other values of them is the reader's
+# only while what they may read has not narrowed (``kept_verdict``). One definition.
+MOVING_PARTS = ("audiences", "audiences_held", "audiences_keys", "audiences_reach", "units")
+MARKS_PART = 3   # the withheld documents' stamp (``_marks_stamp``)
+
+# (actor, held, reach digests) -> (the patterns held, the denied patterns within reach):
+# the values behind a state's digests (``permissions.PolicyReach``), so a later state can be
+# compared with a kept page's by set, not only by digest. In memory (bounded) and, for a
+# page kept on disk, beside it in the page store (``keep_reach``): the page another process
+# kept is compared too.
+_REACH: "OrderedDict[tuple, tuple[frozenset, frozenset]]" = OrderedDict()
+_REACH_KEPT: set = set()   # those this process put on disk
+_REACH_LOCK = threading.Lock()
+REACH_MOST = 512
+
+
+def _reach_key(parts: Any) -> Optional[tuple]:
+    try:
+        named = dict(parts)
+        key = ("access-reach", named["actor"], named["audiences_held"],
+               named["audiences_reach"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return key if all(isinstance(k, str) for k in key) else None
+
+
+def note_reach(parts: Any, reach: Any) -> None:
+    """Remember the values (``permissions.PolicyReach``) behind ``parts``' digests."""
+    key = _reach_key(parts)
+    if key is None:
+        return
+    with _REACH_LOCK:
+        if key in _REACH:
+            _REACH.move_to_end(key)
+            return
+        _REACH[key] = (frozenset(reach.held), frozenset(reach.denied))
+        while len(_REACH) > REACH_MOST:
+            _REACH.popitem(last=False)
+
+
+def keep_reach(state: Any, store: Any, seconds: float) -> None:
+    """Keep on disk (``store``: the page store) the values behind ``state``'s digests, for
+    ``seconds`` (the kept page's own time), once per process; nothing when unknown."""
+    parts = state[0] if isinstance(state, tuple) and state else None
+    key = _reach_key(parts) if isinstance(parts, tuple) else None
+    if key is None or store is None:
+        return
+    with _REACH_LOCK:
+        got = _REACH.get(key)
+        if got is None or key in _REACH_KEPT:
+            return
+        _REACH_KEPT.add(key)
+        if len(_REACH_KEPT) > 4 * REACH_MOST:
+            _REACH_KEPT.clear()
+    from .page_store import kept_code
+    store.put(key, (sorted(got[0]), sorted(got[1])), seconds, code=kept_code())
+
+
+def _reach_then(parts: Any, store: Any) -> Optional[tuple[frozenset, frozenset]]:
+    key = _reach_key(parts)
+    if key is None:
+        return None
+    with _REACH_LOCK:
+        got = _REACH.get(key)
+    if got is not None or store is None:
+        return got
+    from .page_store import kept_code
+    found = store.get(key, code=kept_code())
+    value = found[1] if found is not None else None
+    if not (isinstance(value, tuple) and len(value) == 2
+            and all(isinstance(v, list) and all(isinstance(p, str) for p in v)
+                    for v in value)):
+        return None   # unknown or not of this shape: undecidable, the page is refused
+    got = (frozenset(value[0]), frozenset(value[1]))
+    with _REACH_LOCK:
+        _REACH[key] = got
+        while len(_REACH) > REACH_MOST:
+            _REACH.popitem(last=False)
+    return got
+
+
+def _widened(then: tuple[frozenset, frozenset], now: Any) -> bool:
+    """Whether the reader may read now everything they could read under ``then`` (the
+    patterns held, the denied patterns within reach), ``now`` a ``PolicyReach``: every
+    pattern held then is held now, unless it is an exact key the audience map no longer
+    names at all (no record carries it now: nothing to read under it); and no entry within
+    the reader's reach denies now what was not denied then (a deny inside a held wildcard,
+    or a key that was held now denied: a grant revoked). A wildcard held then and not now
+    is always a narrowing."""
+    held_then, denied_then = then
+    held_now, keys_now = frozenset(now.held), now.keys
+    for pattern in held_then - held_now:
+        if pattern.endswith("*") or pattern in keys_now:
+            return False
+    return frozenset(now.denied) <= denied_then
+
+
+def kept_verdict(now: Any, held: Any, reach_now: Any = None, store: Any = None) -> str:
+    """How a kept page's access state ``held`` stands against the reader's state ``now``:
+    ``same`` (``same_access``); ``widened``: only the parts that grow with the data moved
+    (``MOVING_PARTS``) and what the reader may read now holds everything they could read
+    then (``_widened``, the values behind ``held``'s digests from ``note_reach`` /
+    ``keep_reach``; ``reach_now``: ``permissions.policy_reach`` of the policy now);
+    ``records``: as ``widened``, but the withheld documents' stamp moved too, so the page
+    is the reader's only once every record it shows is decided again (as a page another
+    code read, ``_ReadByOtherCode``; the documents re-marked are withheld by that
+    decision); ``changed``: anything else (a marking, the actor, the exclusion's rule, a
+    full reader's flag, the screen's own state, a narrowing, or values not known)."""
+    if same_access(now, held):
+        return "same"
+    a, b = _rule_only(now), _rule_only(held)
+    if not (isinstance(a, tuple) and isinstance(b, tuple)) or len(a) != len(b) \
+            or len(a) <= MARKS_PART:
+        return "changed"
+    if any(x != y for i, (x, y) in enumerate(zip(a, b)) if i not in (0, MARKS_PART)):
+        return "changed"
+    pa, pb = _parts_of(a), _parts_of(b)
+    if pa is None or pb is None or set(pa) != set(pb):
+        return "changed"
+    if any(pa[k] != pb[k] for k in pa if k not in MOVING_PARTS):
+        return "changed"
+    if any(pa[k] != pb[k] for k in MOVING_PARTS if k in pa):
+        then = _reach_then(b[0], store)
+        if then is None or reach_now is None or not _widened(then, reach_now):
+            return "changed"
+    if a[MARKS_PART] == b[MARKS_PART]:
+        return "widened"
+    if a[MARKS_PART] == "unreadable":
+        return "changed"   # the withheld set unreadable now: nothing kept is decided
+    return "records"
+
+
+class AccessAnswer(tuple):
+    """An access check's answer (access state, everything shown opens) with ``serves``:
+    the kept page's state (the very object) it was checked against and found to serve
+    although not the same (``kept_verdict``: widened, or records decided again), else
+    None."""
+
+    serves: Any = None
+    verdict: Optional[str] = None   # ``kept_verdict``'s, when a kept state was named
+
+
+def serves_kept(now: Optional[tuple], held: Any) -> bool:
+    """Whether an access check's answer ``now`` lets the kept page read under ``held``
+    (its access state) be served: everything shown opens, and the state is the same
+    (``same_access``) or the check found it serves that very page (``AccessAnswer``)."""
+    if now is None or now[1] is not True:
+        return False
+    return same_access(now[0], held) or getattr(now, "serves", None) is held
 
 
 def same_answer_access(now: Any, held: Any) -> bool:

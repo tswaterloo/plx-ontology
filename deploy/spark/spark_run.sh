@@ -38,6 +38,8 @@
 #   Spark) maps the same binds, refuses writes under read-only ones, TMPDIR is the run's own tmp, and
 #   Postgres is the same standby as plx_eval.
 #   --no-sandbox forces that mode; --sandbox fails instead of running without one.
+# --fallback-host H (or SPARK_FALLBACK_HOST): a job that may run on either Spark runs on H when --host cannot
+#   be reached (after spark_ssh.sh's tries); without it the run ends 96.
 # Output streams back; exit code = the job's (94 = no usable standby, 96 = no Spark reachable, 97 = setup failed).
 # Example (an Ask bench as the owner, 4 workers):
 #   deploy/spark/spark_run.sh --sha HEAD --ship /data/scratch/my-job/bench.py --out /data/scratch/my-job/out \
@@ -45,11 +47,11 @@
 set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
-host=${SPARK_HOST:-s7d3d} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=() pg_sessions=${SPARK_PG_SESSIONS:-}
+host=${SPARK_HOST:-s7d3d} fallback=${SPARK_FALLBACK_HOST:-} sha="" state=copy stale_ok=0 pg=${SPARK_PG:-standby} name="" sandbox=auto cleanup_ship=0 ships=() outs=() envs=() sparkouts=() pg_sessions=${SPARK_PG_SESSIONS:-}
 mem_high_percent=85
 mem_cap=${SPARK_MEM_CAP_GB:-} cpu_weight=${SPARK_CPU_WEIGHT:-100} swap_max=${SPARK_SWAP_MAX:-512M}
 while [ $# -gt 0 ]; do case "$1" in
-  --host) host=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
+  --host) host=$2; shift 2 ;; --fallback-host) fallback=$2; shift 2 ;; --sha) sha=$2; shift 2 ;; --ship) ships+=("$2"); shift 2 ;;
   --out) outs+=("$2"); shift 2 ;; --env) envs+=("$2"); shift 2 ;; --state) state=$2; shift 2 ;;
   --pg) pg=$2; shift 2 ;; --pg-sessions) pg_sessions=$2; shift 2 ;; --spark-out) sparkouts+=("$2"); shift 2 ;;
   --mem-cap) mem_cap=$2; shift 2 ;; --cpu-weight) cpu_weight=$2; shift 2 ;;
@@ -59,6 +61,7 @@ while [ $# -gt 0 ]; do case "$1" in
   *) echo "spark_run: unknown option $1 (the command goes after --)" >&2; exit 2 ;; esac; done
 [ $# -gt 0 ] || { echo "usage: spark_run.sh [options] -- <command> [args...]" >&2; exit 2; }
 case "$host" in s7d3d|sb4ec) ;; *) echo "spark_run: --host is s7d3d or sb4ec" >&2; exit 2 ;; esac
+case "$fallback" in ""|s7d3d|sb4ec) ;; *) echo "spark_run: --fallback-host is s7d3d or sb4ec" >&2; exit 2 ;; esac
 case "$state" in copy|none) ;; *) echo "spark_run: --state is copy or none" >&2; exit 2 ;; esac
 [ -z "$pg_sessions" ] || { [[ "$pg_sessions" =~ ^[1-9][0-9]{0,2}$ ]] && [ "$pg_sessions" -le 128 ]; } || { echo "spark_run: --pg-sessions must be an integer 1..128" >&2; exit 2; }
 case "$pg" in standby) ;; *) echo "spark_run: --pg is standby only: Spark runs never read the box's Postgres (AWS egress)" >&2; exit 2 ;; esac
@@ -66,13 +69,18 @@ case "$pg" in standby) ;; *) echo "spark_run: --pg is standby only: Spark runs n
 case "$mem_high_percent" in 85|90) ;; *) echo "spark_run: --mem-high-percent must be 85 or 90" >&2; exit 2 ;; esac
 [[ "$cpu_weight" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "spark_run: --cpu-weight must be 1..9999" >&2; exit 2; }
 [[ "$swap_max" =~ ^[0-9]+[KMG]?$ ]] || swap_max=512M
-if [ -n "${SPARK_MEM_RESERVE_GB:-}" ] && [[ "$SPARK_MEM_RESERVE_GB" =~ ^[0-9]+$ ]]; then
-  mem_reserve=$SPARK_MEM_RESERVE_GB
-elif [ "$host" = sb4ec ]; then
-  mem_reserve=24   # sb4ec: protect unified GPU LLM + standby PG + WAL archive + oldmail-store
-else
-  mem_reserve=20   # s7d3d: protect unified GPU LLM + standby PG
-fi
+# the memory a run leaves the Spark's own services (one definition: the host chosen, and
+# its fallback when that one is reached instead)
+mem_reserve_of() {
+  if [ -n "${SPARK_MEM_RESERVE_GB:-}" ] && [[ "$SPARK_MEM_RESERVE_GB" =~ ^[0-9]+$ ]]; then
+    echo "$SPARK_MEM_RESERVE_GB"
+  elif [ "$1" = sb4ec ]; then
+    echo 24   # sb4ec: protect unified GPU LLM + standby PG + WAL archive + oldmail-store
+  else
+    echo 20   # s7d3d: protect unified GPU LLM + standby PG
+  fi
+}
+mem_reserve=$(mem_reserve_of "$host")
 top=$(git rev-parse --show-toplevel 2>/dev/null || echo /data/OntologyProject)
 sha=$(git -C "$top" rev-parse --verify -q "${sha:-HEAD}^{commit}") || { echo "spark_run: unknown commit ${sha:-HEAD}" >&2; exit 2; }
 [[ "$PWD" == "$top" || "$PWD" == "$top"/* ]] && cwd=$PWD || cwd=$top
@@ -90,8 +98,21 @@ for p in "${outs[@]+"${outs[@]}"}"; do out_paths+=("$(norm "$p")"); done
 spark_out_paths=(); for p in "${sparkouts[@]+"${sparkouts[@]}"}"; do spark_out_paths+=("$(norm "$p")"); done
 for o in "${outs[@]+"${outs[@]}"}"; do mkdir -p "$(norm "$o")"; done
 for p in "${ships[@]+"${ships[@]}"}"; do [ -e "$p" ] || refuse "$p" "does not exist"; done
-R="ssh -F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=15 $host"
-$R true 2>/dev/null || { echo "spark_run: $host unreachable (exit 96)" >&2; exit 96; }
+# one shared connection for the whole run, tried again with backoff (spark_ssh.sh); the job's
+# own other Spark (--fallback-host / SPARK_FALLBACK_HOST, a job that may run on either) when it
+# cannot be reached
+. "$here/spark_ssh.sh"
+trap spark_ssh_close EXIT   # (the run's own cleanup below takes over, and ends it too)
+if ! spark_ssh_open "$host"; then
+  if [ -n "$fallback" ] && [ "$fallback" != "$host" ] && spark_ssh_open "$fallback"; then
+    echo "spark_run: $host unreachable: running on $fallback (its fallback)" >&2
+    host=$fallback
+  else
+    spark_ssh_close; echo "spark_run: $host unreachable (exit 96)" >&2; exit 96
+  fi
+fi
+mem_reserve=$(mem_reserve_of "$host")   # again for the host the run lands on (its fallback)
+R="ssh -F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=15 $spark_ssh_mux $host"
 # The Spark's Claude login (spark_cred_sync.sh's copy) must be present and not about to run
 # out, else every Claude call of the job answers "Not logged in": stop here, loudly, instead of
 # producing those results. SPARK_SKIP_LOGIN_CHECK=1 for a job that makes no Claude call.
@@ -146,13 +167,13 @@ PY
   ) || { echo "spark_run: the Claude login on $host is not valid ($login_msg); run the login sync (systemctl start plx-spark-cred-sync) or set SPARK_SKIP_LOGIN_CHECK=1 for a job without Claude calls (exit 95)" >&2; exit 95; }
 fi
 # the commit's objects only (as spark_test.sh): no data, no secrets
-GIT_SSH_COMMAND="ssh -F $ssh_cfg" git -C "$top" push -q "$host:plx-tests/repo.git" "$sha:refs/plx/$sha" \
+GIT_SSH_COMMAND="ssh -F $ssh_cfg $spark_ssh_mux" git -C "$top" push -q "$host:plx-tests/repo.git" "$sha:refs/plx/$sha" \
   || { echo "spark_run: push to $host failed" >&2; exit 97; }
 rh=$(cat "$here/spark_run_remote.py" "$here/standby_guard.py" "$here/pathmap.c" | sha256sum | cut -c1-12)
 $R "test -s ~/plx-run/r-$rh/spark_run_remote.py" 2>/dev/null || {
-  $R "mkdir -p ~/plx-run/r-$rh" && scp -q -F "$ssh_cfg" "$here/standby_guard.py" "$host:plx-run/r-$rh/.guard.$$" \
-    && scp -q -F "$ssh_cfg" "$here/pathmap.c" "$host:plx-run/r-$rh/.pathmap.$$" \
-    && scp -q -F "$ssh_cfg" "$here/spark_run_remote.py" "$host:plx-run/r-$rh/.remote.$$" \
+  $R "mkdir -p ~/plx-run/r-$rh" && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/standby_guard.py" "$host:plx-run/r-$rh/.guard.$$" \
+    && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/pathmap.c" "$host:plx-run/r-$rh/.pathmap.$$" \
+    && scp -q -F "$ssh_cfg" $spark_ssh_mux "$here/spark_run_remote.py" "$host:plx-run/r-$rh/.remote.$$" \
     && $R "mv -f ~/plx-run/r-$rh/.pathmap.$$ ~/plx-run/r-$rh/pathmap.c && mv -f ~/plx-run/r-$rh/.guard.$$ ~/plx-run/r-$rh/standby_guard.py && mv -f ~/plx-run/r-$rh/.remote.$$ ~/plx-run/r-$rh/spark_run_remote.py"; } || { echo "spark_run: copy to $host failed" >&2; exit 97; }
 shipped_clean=()
 errlog=""
@@ -176,6 +197,7 @@ cleanup() {
     done
     $R "rm -rf --$q" 2>/dev/null || true
   fi
+  spark_ssh_close
 }
 trap cleanup EXIT
 trap 'exit 143' TERM INT HUP
@@ -187,7 +209,7 @@ for r in "${paths[@]+"${paths[@]}"}"; do
     done
   fi
   $R "mkdir -p -m 700 ~/plx-run/files$(dirname "$r")" && \
-  rsync -a --delete -e "ssh -F $ssh_cfg -o BatchMode=yes" "$r" "$host:plx-run/files$(dirname "$r")/" \
+  rsync -a --delete -e "ssh -F $ssh_cfg -o BatchMode=yes $spark_ssh_mux" "$r" "$host:plx-run/files$(dirname "$r")/" \
     || { echo "spark_run: shipping $r failed" >&2; exit 97; }
 done
 for r in "${spark_out_paths[@]+"${spark_out_paths[@]}"}"; do
@@ -222,7 +244,7 @@ rm -f "$errlog"
 errlog=""
 for o in "${outs[@]+"${outs[@]}"}"; do
   r=$(norm "$o")
-  mkdir -p "$r" && rsync -a -e "ssh -F $ssh_cfg -o BatchMode=yes" "$host:plx-run/files$r/" "$r/" || { echo "spark_run: copying $r back failed" >&2; [ $rc != 0 ] || rc=97; }
+  mkdir -p "$r" && rsync -a -e "ssh -F $ssh_cfg -o BatchMode=yes $spark_ssh_mux" "$host:plx-run/files$r/" "$r/" || { echo "spark_run: copying $r back failed" >&2; [ $rc != 0 ] || rc=97; }
 done
 echo "spark_run ${sha:0:10} on $host exit $rc ($(( $(date +%s) - started )) s)" >&2
 exit $rc

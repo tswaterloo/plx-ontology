@@ -415,7 +415,20 @@ def _fingerprint(policy: ReadPolicy, actor: Actor) -> str:
     return out
 
 
-_PARTS: OrderedDict[tuple, tuple[ReadPolicy, tuple]] = OrderedDict()
+_PARTS: OrderedDict[tuple, tuple[ReadPolicy, tuple, "PolicyReach"]] = OrderedDict()
+
+
+@dataclass(frozen=True)
+class PolicyReach:
+    """The values behind three of ``policy_parts``' digests, for a comparison a digest
+    cannot make (``operator_api.backend_pages.kept_verdict``: did what the reader may read
+    only grow?): ``held``, the patterns the actor holds (``audiences_held``); ``denied``,
+    the entries within its reach it does not hold (``audiences_reach`` less ``held``:
+    a deny or another person's entry inside a held wildcard); ``keys``, every pattern's
+    name (``audiences_keys``)."""
+    held: tuple[str, ...]
+    denied: tuple[str, ...]
+    keys: frozenset[str]
 
 
 def policy_parts(policy: ReadPolicy, actor: Actor) -> tuple[tuple[str, str], ...]:
@@ -424,11 +437,22 @@ def policy_parts(policy: ReadPolicy, actor: Actor) -> tuple[tuple[str, str], ...
     fingerprints are; a kept page's access state holds it, so a refusal can say which part
     changed (never a value), also for a page another process kept. Memoized per policy
     object as ``_fingerprint``."""
+    return _parts_and_reach(policy, actor)[0]
+
+
+def policy_reach(policy: ReadPolicy, actor: Actor) -> PolicyReach:
+    """``PolicyReach`` of the same policy and actor as ``policy_parts`` (one computation,
+    memoized with it)."""
+    return _parts_and_reach(policy, actor)[1]
+
+
+def _parts_and_reach(policy: ReadPolicy, actor: Actor
+                     ) -> tuple[tuple[tuple[str, str], ...], PolicyReach]:
     key = (id(policy), actor)
     with _FINGERPRINTS_LOCK:
         hit = _PARTS.get(key)
     if hit is not None and hit[0] is policy:
-        return hit[1]
+        return hit[1], hit[2]
     body = _body(policy, actor)
     # two finer views of ``audiences`` (each changes only when it does, so a state holding
     # them refuses nothing more): the patterns this actor holds, and every pattern's name;
@@ -447,11 +471,15 @@ def policy_parts(policy: ReadPolicy, actor: Actor) -> tuple[tuple[str, str], ...
     body["audiences_reach"] = sorted([p, v] for p, v in body["audiences"].items() if reaches(p))
     out = tuple((name, hashlib.sha256(json.dumps(part, sort_keys=True).encode()).hexdigest())
                 for name, part in sorted(body.items()))
+    reach = PolicyReach(
+        held=tuple(body["audiences_held"]),
+        denied=tuple(p for p, v in body["audiences_reach"] if not held & set(v)),
+        keys=frozenset(body["audiences_keys"]))
     with _FINGERPRINTS_LOCK:
-        _PARTS[key] = (policy, out)
+        _PARTS[key] = (policy, out, reach)
         while len(_PARTS) > 64:
             _PARTS.popitem(last=False)
-    return out
+    return out, reach
 
 
 def _reach_test(held: list[str]) -> Callable[[str], bool]:

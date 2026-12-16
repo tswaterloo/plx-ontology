@@ -43,7 +43,7 @@ import logging
 import os
 import sys
 import time
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from operating.pg import business_views as bv
 from operating.pg import page_items
@@ -423,6 +423,7 @@ def load(dsn: str, files: Sequence[str], schema: str | None = None, *,
     refused: dict[str, str] = {}
     errors: dict[str, str] = {}     # a record the builder could not read: its error, said
     stale: list[str] = []           # stored histories whose sources moved: shown with their age
+    seen: dict[str, Any] = {}       # the head (its watermarks) each stale verdict was made on
     reset: list[str] = []           # whose audience moved: taken out until rebuilt (fail closed)
     for path in files:
         with open(path, encoding="utf-8") as fh:
@@ -432,6 +433,7 @@ def load(dsn: str, files: Sequence[str], schema: str | None = None, *,
                     continue
                 if "sweep" in line or "stale" in line or "reset" in line:   # the resident's sweep
                     stale += [k for k in line.get("stale") or ()]
+                    seen.update(line.get("stale_deps") or {})
                     reset += [k for k in line.get("reset") or ()]
                     continue
                 if "error" in line:
@@ -453,12 +455,12 @@ def load(dsn: str, files: Sequence[str], schema: str | None = None, *,
         size = sum(os.path.getsize(f) for f in files)
         with page_items.room(pg, max(0.1, 1.5 * size / 1e9), job):
             return {**_load(pg, s, rows, corr, keys, failed, refused, started, ensure,
-                            stale=stale, reset=reset), "errors": errors}
+                            stale=stale, reset=reset, seen=seen), "errors": errors}
 
 
 def _load(pg: Any, s: str, rows: list, corr: list, keys: list, failed: list, refused: dict,
-          started: float, ensure: bool, stale: Sequence[str] = (), reset: Sequence[str] = ()
-          ) -> dict[str, Any]:
+          started: float, ensure: bool, stale: Sequence[str] = (), reset: Sequence[str] = (),
+          seen: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """Stage and apply ``rows`` for ``keys``; ``reset``: pages whose audience moved and that have
     no new line yet: their items are taken out (nothing a narrowed reader could still read stays)
     and the page is requested again; ``stale``: pages whose sources moved are marked (``stale_since``)."""
@@ -498,8 +500,23 @@ def _load(pg: Any, s: str, rows: list, corr: list, keys: list, failed: list, ref
         stamp_audience(pg, s, keys)
     # the tab reads a page's staleness off its head item alone (``operator_api.served``
     # HISTORY_HEAD_SQL): only the head is marked, never every line of the page
-    marked = page_items.mark_stale(pg, KIND, [k for k in stale if k not in set(keys + gone)], s,
-                                   section=HEAD) if stale else 0
+    # ``seen``: a sweep judged the head holding these watermarks; a head the box has replaced
+    # since (the standby it read was behind the box's put) is not marked: that verdict is about
+    # the old head, and the new one, judged by the next sweep, may well be current (12-16: 343
+    # pages put at 04:4x UTC were marked a minute later from a standby ~100 s behind, never
+    # read again since nothing moved, and stayed stale 16 h). A line without them (a resident
+    # of an earlier release) is marked as before.
+    left = [k for k in dict.fromkeys(stale) if k not in set(keys + gone)]
+    judged = [k for k in left if seen is not None and k in seen]
+    marked = page_items.mark_stale(pg, KIND, [k for k in left if k not in set(judged)], s,
+                                   section=HEAD) if left else 0
+    if judged:
+        marked += pg.execute(
+            f"UPDATE {s}.page_items h SET stale_since = now() FROM (SELECT unnest(%s::text[]) AS "
+            "k, unnest(%s::jsonb[]) AS d) j WHERE h.page_kind = %s AND h.section = %s AND "
+            "h.page_key = j.k AND COALESCE(h.payload -> 'deps', 'null'::jsonb) = j.d AND "
+            "h.stale_since IS NULL",
+            (judged, [json.dumps(seen[k]) for k in judged], KIND, HEAD)).rowcount
     if gone:
         pg.execute(f"INSERT INTO {s}.page_requests (page_kind, page_key) SELECT %s, unnest(%s::text[]) "
                    "ON CONFLICT DO NOTHING", (KIND, gone))
@@ -551,7 +568,12 @@ def pull_once(dsn: str, transport: Any, schema: str | None = None) -> dict[str, 
     total: dict[str, Any] = {"files": 0, "records": 0, "failed": 0, "bad": 0, "inserted": 0,
                              "updated": 0, "deleted": 0}
     names = transport.names()
+    # the markers in these files were all written by then: a shard is judged at this listing,
+    # however long the loads below take (12-16: a 17 min pull of 143 files failed the unit for
+    # "no sweep marker" while every shard's markers waited unlisted in the folder)
+    total["listed_at"] = time.monotonic()
     sweeps: list[str] = []      # the shards whose sweep marker these files carry
+    total["sweeps"] = sweeps    # (an early return below says the ones seen so far)
 
     def one(group: Sequence[str], texts: dict[str, str]) -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="plx-history-") as d:
@@ -585,13 +607,33 @@ def pull_once(dsn: str, transport: Any, schema: str | None = None) -> dict[str, 
             continue
         for n in group:
             for raw in texts[n].splitlines():
-                if raw.startswith("{") and '"sweep"' in raw:
-                    try:
-                        sweeps.append(json.loads(raw)["sweep"]["shard"])
-                    except (ValueError, KeyError, TypeError):
-                        LOG.warning("history: %s has a sweep line that is not readable", n)
+                if not (raw.startswith("{") and '"sweep"' in raw):
+                    continue
+                try:
+                    line = json.loads(raw)
+                except ValueError:
+                    LOG.warning("history: %s has a sweep line that is not readable", n)
+                    continue
+                if "sweep" not in line:   # the stamps line ({"stamps": {"why": "sweep"}})
+                    continue
+                try:
+                    sweeps.append(str(line["sweep"]["shard"]))
+                except (KeyError, TypeError):
+                    LOG.warning("history: %s has a sweep line that is not readable", n)
         try:
-            add(one(group, texts), group)
+            try:
+                add(one(group, texts), group)
+            except (disk_budget.Refused, psycopg.errors.LockNotAvailable):
+                raise
+            except Exception as exc:  # noqa: BLE001 - staged again once, whole, said
+                # a record's handle carries its version: a refresh committed between the stage
+                # (which read the record's handle) and the apply's lineage check leaves those
+                # items naming a handle the lineage no longer holds ("N items staged but M with
+                # a lineage": 12-16, 2 in 2 days). Staged again the batch reads the new ones; the
+                # file-by-file path below took 10+ min for 40 files.
+                LOG.warning("history: a batch of %d files failed (%s: %s); staged again once",
+                            len(group), type(exc).__name__, exc)
+                add(one(group, texts), group)
         except disk_budget.Refused as exc:
             LOG.error("history: %s; %d files wait on the Spark", exc, len(names) - at)
             total["disk_refused"] = str(exc)
@@ -614,7 +656,6 @@ def pull_once(dsn: str, transport: Any, schema: str | None = None) -> dict[str, 
                     LOG.error("history: %s set aside (%s: %s)", n, type(err).__name__, err)
                     transport.drop([n], bad=True)
                     total["bad"] += 1
-    total["sweeps"] = sweeps
     return total
 
 
@@ -632,16 +673,19 @@ def pull(dsn: str, host: str, folder: str, every: float, once: bool) -> int:
         failing_since: float | None = None
         watch = SweepWatch(time.monotonic())
         while True:
+            listed = time.monotonic()
             try:
                 got = pull_once(dsn, transport)
+                listed = float(got.pop("listed_at", listed))
             except Exception as exc:  # noqa: BLE001 - the Spark or the database is away: again
                 LOG.warning("history pull failed: %s: %s", type(exc).__name__, exc)
                 got = None
             if got and (got["files"] or got.get("disk_refused") or got["bad"]):
                 LOG.info("history put: %s", json.dumps(got))
             if got:
-                watch.note(got.get("sweeps") or (), time.monotonic())
-            late = watch.stale(time.monotonic())
+                watch.note(got.get("sweeps") or (), listed)
+            # judged at the listing the markers were looked for in (a failed pull: now)
+            late = watch.stale(listed if got else time.monotonic())
             if late:
                 # an unswept shard: narrowed readers keep seeing old items without bound
                 LOG.error("history pull: no sweep marker from %s for over %d s; failing",

@@ -35,7 +35,7 @@ from .freshness import (
     documents_pending, search_lagging, with_delta_freshness, with_search_coverage
 )
 from .briefing_view import BRIEFING_ITEMS_PAGE
-from .page_parts import inbox_state, shown_handles
+from .page_parts import inbox_state, shown_handles, shown_objects
 
 # a freshness reading older than the 10 s ttl but younger than this is served at once while the
 # next is read behind it
@@ -959,7 +959,8 @@ class WarmMixin:
                 if held is None:
                     continue
                 job = self._access_job(shown_handles(held[1]), name,
-                                       getattr(held, "objects", None))
+                                       getattr(held, "objects", None),
+                                       page=(held[0], shown_objects(held[1])), kept=held[2])
                 with page_scope():
                     job(view)
                 ran += 1

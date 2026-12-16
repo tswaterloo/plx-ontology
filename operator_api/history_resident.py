@@ -40,6 +40,12 @@ from operator_api import history_batch, plan_resident as pr
 MISSING_EVERY = 60.0       # seconds between two looks for member records with no history
 SWEEP_EVERY = 120.0       # seconds between two exact decisions of EVERY stored head: an audience
                           # is changed in place with no new version, so only the sweep finds it
+SWEEP_KEYS = 100          # heads decided per statement: ~47 ms a head with a cold cache on
+                          # s7d3d (12-16: 1000 heads, 47 s), so ~5 s a statement, well inside the
+                          # standby's 30 s replay delay (deploy/spark/standby/postgresql.conf).
+                          # One statement over every head ran 66 s+ and was cancelled by the
+                          # replay on every try, so no shard ever swept (every head is still
+                          # decided: the keys are walked in turn, none left out)
 WHY_ORDER = {"requested": 0, "moved": 1, "missing": 2}
 
 
@@ -64,13 +70,24 @@ def moved_sql(schema: str, keys: bool) -> str:
             f"h.section = 'history_head' {among}AND {rh.moved_sql(schema)} ORDER BY h.page_key")
 
 
+def heads_sql(schema: str) -> str:
+    """Every stored head's key (one index-only walk of ``page_items``' key, ~0.15 s for 10k):
+    each shard keeps its own and decides only those (``sweep_sql``)."""
+    return (f"SELECT h.page_key FROM {schema}.page_items h WHERE h.page_kind = 'history' AND "
+            "h.section = 'history_head' ORDER BY h.page_key")
+
+
 def sweep_sql(schema: str) -> str:
-    """Every stored head decided exactly: (key, audience moved). The audience stamp is the part
-    no watermark can find; the box takes a page whose audience moved OUT until it is read again."""
+    """The stored heads among ``%(keys)s`` decided exactly: (key, audience moved, the head's
+    watermarks as read here). The audience stamp is the part no watermark can find; the box
+    takes a page whose audience moved OUT until it is read again, and marks a page whose content
+    moved stale only while its head still holds the watermarks this sweep judged (a standby
+    behind the box judges the head the box has since replaced)."""
     from operating.pg import record_history as rh
     content, aud = rh.moved_parts(schema)
-    return (f"SELECT h.page_key, {aud} FROM {schema}.page_items h WHERE h.page_kind = 'history' "
-            f"AND h.section = 'history_head' AND ({content} OR {aud}) ORDER BY h.page_key")
+    return (f"SELECT h.page_key, {aud}, h.payload -> 'deps' FROM {schema}.page_items h WHERE "
+            "h.page_kind = 'history' AND h.section = 'history_head' AND h.page_key = "
+            f"ANY(%(keys)s) AND ({content} OR {aud}) ORDER BY h.page_key")
 
 
 def candidates_sql(schema: str) -> str:
@@ -106,7 +123,8 @@ class Finder:
         self.marks: tuple[int, int] | None = None     # (ver, link) looked through
         self.missing_at = -MISSING_EVERY
         self.swept_at: float | None = None
-        self.moved_marks: list[tuple[str, bool]] = []     # the last sweep's (key, audience moved)
+        # the last sweep's (key, audience moved, the head's watermarks as read)
+        self.moved_marks: list[tuple[str, bool, Any]] = []
         self.swept = False                # a sweep was made by the last ``discover``
         self.memo: dict[str, tuple[float, dict[str, int] | None]] = {}
 
@@ -126,11 +144,21 @@ class Finder:
         link = int(pg.execute(ps.LINK_SQL).fetchone()[0])
         sweep = self.marks is None or self.swept_at is None or at - self.swept_at >= SWEEP_EVERY
         self.swept = sweep
-        if sweep:                     # every stored head, decided exactly (the first look, then
-            got = pg.execute(sweep_sql(s)).fetchall()        # every SWEEP_EVERY: audiences)
-            self.moved_marks = [(r[0], bool(r[1])) for r in got]
+        if sweep:                     # every stored head of this shard, decided exactly (the
+            # first look, then every SWEEP_EVERY: audiences), SWEEP_KEYS heads a statement, each
+            # repeated alone when the standby's replay cancels it
+            from operating.standby_route import survive
+            heads = [r[0] for r in survive(lambda: pg.execute(heads_sql(s)).fetchall(),
+                                           what="history sweep: the stored heads")
+                     if pr._hash(r[0]) % shard[1] == shard[0]]
+            got: list[Any] = []
+            for i in range(0, len(heads), SWEEP_KEYS):
+                part = heads[i:i + SWEEP_KEYS]
+                got += survive(lambda part=part: pg.execute(sweep_sql(s), {"keys": part}).fetchall(),
+                               what="history sweep: a run of heads")
+            self.moved_marks = [(r[0], bool(r[1]), r[2]) for r in got]
             self.swept_at = at
-            add([k for k, _ in self.moved_marks], "moved")
+            add([m[0] for m in self.moved_marks], "moved")
         if not sweep:
             cands = [r[0] for r in pg.execute(candidates_sql(s), {
                 "v": self.marks[0] - ps.MARKS_OVERLAP, "l": self.marks[1] - ps.MARKS_OVERLAP})]
@@ -188,15 +216,16 @@ def loop(view: Any, args: argparse.Namespace, pg_dsn: str, shard: tuple[int, int
                     return 0
                 todo = finder.discover(pg, shard)
                 if finder.swept:     # said to the box on EVERY sweep, moved pages or none: shown
-                    mine = [(k, a) for k, a in finder.moved_marks   # with their age / taken out;
-                            if pr._hash(k) % shard[1] == shard[0]]  # and the sweep itself, so the
-                    finder.moved_marks = []                         # box can tell a silent shard
+                    mine = finder.moved_marks        # with their age / taken out; and the sweep
+                    finder.moved_marks = []          # itself, so the box can tell a silent shard
                     counter += 1
                     pr.write_atomic(args.out, f"{worker}-{int(time.time())}-{counter}", [
                         {"stamps": {"why": "sweep"}, "worker": worker},
                         {"sweep": {"shard": f"{shard[0]}/{shard[1]}", "moved": len(mine)},
-                         "stale": [k for k, a in mine if not a],
-                         "reset": [k for k, a in mine if a]}])
+                         "stale": [k for k, a, _ in mine if not a],
+                         # the head each stale verdict is about (the box marks only that head)
+                         "stale_deps": {k: d for k, a, d in mine if not a},
+                         "reset": [k for k, a, _ in mine if a]}])
                 for key in pr.forced(args.queue):
                     if pr._hash(key) % shard[1] == shard[0] and all(k != key for k, _ in todo):
                         todo.insert(0, (key, "forced"))

@@ -950,6 +950,10 @@ class ServingMixin:
             store.put(("last-good",) + key,
                       (held[0], _portable_model(held[1]), held[2], store.code),
                       LAST_GOOD_SECONDS, code=kept_code())
+            # the values behind its state's digests beside it, so the process serving it
+            # later compares a moved state by set (``backend_pages.kept_verdict``)
+            from .backend_pages import keep_reach
+            keep_reach(held[2], store, LAST_GOOD_SECONDS)
 
     def _refresh_over(self, key: tuple) -> None:
         """The screen's background read ended (kept or failed): a request waiting on it

@@ -458,6 +458,11 @@ Changed:
 Changed:
 - Meeting intelligence: model-only reading of each transcript, items behind the transcript's door, staff access switch (default off)
 
+## Update 2026-12-16
+Changed:
+- Kept pages: a staff reader's page is served (marked stale, re-read behind) when only data-driven access parts moved and nothing they could read was taken away
+- a real narrowing still refuses
+
 ## v0.22 (2026-11-19)
 Changed:
 - Autopilot drafts by default with question cards, looks things up as the person, learns from edits and applies saved preferences; chat drafts read the chat and the person's own replies as style.

@@ -331,18 +331,44 @@ class LastGoodPageAccess(_LastGoodPageBase):
         with self.assertRaises(TimeoutError):
             self.serve(full, busy)
 
-    def test_a_staff_readers_changed_audiences_refuse_the_kept_page(self):
+    def test_a_staff_readers_audiences_refuse_the_kept_page_only_when_they_narrow(self):
+        """12-16 live: ~250 kept pages an hour refused, every one a staff reader's whose
+        own audience slice moved with the data (a new chat or key of theirs). What they may
+        read only grew: the kept page is served (stale, read again). A grant revoked, a
+        deny inside a held wildcard, a wildcard dropped, a marking revoked or a full
+        reader's flag still refuse it."""
         staff = reader("grp-a")
+        base = {"teams:chat-1": ["grp-a"], "teams:chat-2": ["grp-a"], "api:*": ["grp-a"],
+                "mail:other": ["grp-x"]}
+
+        def under(audiences, *markings, unrestricted=False):
+            moved = policy(*markings, unrestricted=unrestricted)
+            moved.audiences = dict(audiences)
+            return moved
+
+        self.reads.policy = under(base, "finance")
         self.serve(staff, lambda: page(5))
-        moved = policy("finance")
-        moved.audiences = {"mail:new-box": ["grp-a"]}
-        self.reads.policy = moved
-        with self.assertRaises(TimeoutError):
-            self.serve(staff, busy)
-        full = policy("finance", unrestricted=True)       # became a full reader: refused
-        self.reads.policy = full
-        with self.assertRaises(TimeoutError):
-            self.serve(staff, busy)
+        grown = (dict(base, **{"teams:chat-3": ["grp-a"]}),          # a new chat of theirs
+                 dict(base, **{"teams:chat-3": ["grp-a"], "mail:new": ["grp-y"]}),
+                 # a key of theirs no record carries any more: nothing read under it
+                 {k: v for k, v in base.items() if k != "teams:chat-2"})
+        for audiences in grown:
+            self.reads.policy = under(audiences, "finance")
+            got = self.serve(staff, busy)
+            self.assertEqual((got.total, got.stale_since is not None), (5, True), audiences)
+            self.wait_over()
+        narrowed = (under(dict(base, **{"teams:chat-2": []}), "finance"),   # revoked
+                    under(dict(base, **{"api:secret": []}), "finance"),     # carved out
+                    under({k: v for k, v in base.items() if k != "api:*"}, "finance"),
+                    under(dict(base, **{"teams:chat-3": ["grp-a"]})),       # marking gone
+                    under(base, "finance", unrestricted=True))              # full reader
+        for moved in narrowed:
+            self.reads.policy = moved
+            with self.assertRaises(TimeoutError):
+                self.serve(staff, busy)
+            self.wait_over()
+        self.reads.policy = under(base, "finance")   # the state it was read under again
+        self.assertEqual(self.serve(staff, busy).total, 5)
 
     def test_a_revoked_marking_with_the_same_principals_refuses_the_kept_page(self):
         who = reader("grp-a")
@@ -549,15 +575,94 @@ class NeverServedCold(_NeverServedColdBase):
                                   "access_changed", "a_source_no_longer_opens")
                             for r in reasons), reasons)
 
-    def test_a_document_re_marked_beyond_the_reader_refuses_the_kept_page(self):
+    def test_a_document_re_marked_beyond_the_reader_refuses_the_pages_that_show_it(self):
+        """A document re-marked beyond the reader moves the withheld set's stamp for every
+        page of theirs. A kept page is then served only once every record it shows is
+        decided again for the reader (one batched read, whatever the count): one now
+        withheld refuses it, as does a page whose records cannot all be named or a
+        withheld set that cannot be read."""
         who = reader("grp-a")
-        self.serve(who, lambda: page(3))
-        self.marks = "re-marked"
-        got = self.serve(who, slow(page(6), 0.3))
-        self.assertEqual((got.total, got.stale_since), (6, None))
-        self.marks = None   # the page kept under the mark is not this state's either
+        for n in (1, 10, 60):
+            many = [f"PurchaseOrder:bc:{n}-{i}" for i in range(n)]
+            self.marks = f"m-{n}"
+            self.backend._serving(who, ("late", 0, 25), lambda: self.late_page(*many))
+            self.marks = f"m-{n}-re-marked"
+            self.reads.looked_up = []
+            got = self.serve(who, busy)
+            self.assertEqual((got.total, got.stale_since is not None), (n, True))
+            self.assertEqual(self.reads.looked_up, [sorted(many)])
+            self.wait_finished()
+            self.reads.hidden = {many[-1]}    # the re-marked document is one it shows
+            self.marks = f"m-{n}-re-marked-again"
+            with self.assertRaises(TimeoutError):
+                self.serve(who, busy)
+            self.wait_finished()
+            self.reads.hidden = set()
+        self.marks = "m-1"
+        unnamed = self.late_page("PurchaseOrder:bc:x").model_copy(update={"items": [
+            m.LatePo(object_id="PurchaseOrder:bc:x", label="x", reason="late",
+                     open_url="/object/")]})
+        self.backend._serving(who, ("late", 0, 25), lambda: unnamed)
+        self.marks = "m-2"
         with self.assertRaises(TimeoutError):
             self.serve(who, busy)
+        self.wait_finished()
+        self.marks = "m-1"
+        self.backend._serving(who, ("late", 0, 25), lambda: self.late_page("PurchaseOrder:bc:y"))
+        self.marks = "unreadable"
+        with self.assertRaises(TimeoutError):
+            self.serve(who, busy)
+
+    def test_a_moved_state_is_compared_by_the_values_kept_beside_the_page_on_disk(self):
+        """The warm-up process keeps most pages; the API serves them. The values behind a
+        kept state's digests are kept beside the page, so the serving process compares a
+        moved state by set too; values it cannot find refuse the page (never guessed)."""
+        import tempfile
+        from operator_api import backend_pages as bp
+        from operator_api.page_store import PageStore, kept_code
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.backend.page_cache = SimpleNamespace(store=PageStore(Path(folder.name), "c1"))
+        who = reader("grp-a")
+        moved = policy("finance")
+        moved.audiences = {"teams:chat-1": ["grp-a"]}
+        self.reads.policy = moved
+        self.serve(who, lambda: page(4))
+        grown = policy("finance")
+        grown.audiences = {"teams:chat-1": ["grp-a"], "teams:chat-2": ["grp-a"]}
+        for drop_disk in (False, True):
+            self.backend._good.clear()                         # another process serves it
+            with bp._REACH_LOCK:
+                bp._REACH.clear()
+                bp._REACH_KEPT.clear()
+            if drop_disk:
+                key = bp._reach_key(self.backend.page_cache.store.get(
+                    ("last-good", who.key, who.mode, ("late", 0, 25)),
+                    code=kept_code())[1][2][0])
+                self.backend.page_cache.store.pop(key, code=kept_code())
+            self.reads.policy = grown
+            if drop_disk:
+                with self.assertRaises(TimeoutError):
+                    self.serve(who, busy)
+            else:
+                got = self.serve(who, busy)
+                self.assertEqual((got.total, got.stale_since is not None), (4, True))
+            self.wait_finished()
+
+    def test_an_unknown_state_shape_is_never_served(self):
+        from operator_api import backend_pages as bp
+        held = ((("actor", "a"), ("audiences_held", "h1"), ("audiences_reach", "r1")),
+                False, ("rule", None), None, None)
+        for now in (None, "x", (), (1, 2), held[:3], ((("actor", "a"),),) + held[1:],
+                    ((("actor", "b"), ("audiences_held", "h1"), ("audiences_reach", "r1")),)
+                    + held[1:], held[:1] + (True,) + held[2:]):
+            self.assertEqual(bp.kept_verdict(now, held), "changed", now)
+        moved = ((("actor", "a"), ("audiences_held", "h2"), ("audiences_reach", "r1")),) \
+            + held[1:]
+        self.assertEqual(bp.kept_verdict(moved, held), "changed")   # values not known
+        self.assertEqual(bp.kept_verdict(held, held), "same")
+        self.assertFalse(bp.serves_kept(None, held))
+        self.assertFalse(bp.serves_kept((held, False), held))
 
     def test_the_last_page_is_kept_on_disk_for_a_restart_under_the_same_rules(self):
         import tempfile
@@ -921,7 +1026,7 @@ class NeverServedColdWorkers(_NeverServedColdBase):
         def worker(name):
             return SimpleNamespace(stopped=SimpleNamespace(is_set=lambda: False), jobs=None,
                                    submit=lambda who, job, **k: sent.append(name) or name)
-        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None: (
+        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None, kept=None: (
             lambda v: (("state",), True))
         who = reader("grp-a")
         self.backend.check_worker, self.backend.access_worker = worker("check"), None
@@ -1051,7 +1156,7 @@ class NeverServedColdWorkers(_NeverServedColdBase):
 
         reads = [self.backend.access_worker.submit(who, door_read) for _ in range(4)]
         time.sleep(0.05)   # both access workers held, two door reads queued
-        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None: (
+        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None, kept=None: (
             lambda v: (("state",), True))
         started = time.monotonic()
         decided = self.backend._access_later(who, (), screen=("home",))
@@ -1125,7 +1230,7 @@ class NeverServedColdWorkers(_NeverServedColdBase):
         held = threading.Event()
         gate = check.submit(a, lambda v: held.wait(5), priority=-2)
         time.sleep(0.05)   # the one check worker is held
-        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None: (
+        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None, kept=None: (
             lambda v: ((screen[0] if screen else None, tuple(handles)), True))
         mine = [self.backend._access_later(a, (), screen=(name,)) for name in ("home", "team", "my_work")]
         theirs = self.backend._access_later(b, (), screen=("home",))
@@ -1144,7 +1249,7 @@ class NeverServedColdWorkers(_NeverServedColdBase):
         self.assertEqual(later.result(timeout=2), (("insights", ()), True))
         self.assertEqual(len(scopes), 3)
         # a check that fails fails alone
-        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None: (
+        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None, kept=None: (
             lambda v: 1 / 0 if screen == ("bad",) else "ok")
         bad = self.backend._access_later(a, (), screen=("bad",))
         good = self.backend._access_later(a, (), screen=("good",))
@@ -1168,7 +1273,7 @@ class NeverServedColdWorkers(_NeverServedColdBase):
         self.backend._lock = threading.Lock()   # the backend's own (not this fixture's RLock)
         self.backend.state_worker = self.backend.check_worker = self.backend.access_worker = None
         self.backend.reads = worker
-        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None: (
+        self.backend._access_job = lambda handles=(), screen=None, objects=None, who=None, page=None, kept=None: (
             lambda v: ((screen[0] if screen else None, tuple(handles)), True))
         a = reader("grp-a")
         a.session = SimpleNamespace(principals=[a.key])
@@ -1953,11 +2058,13 @@ class SnapshotFirst(LastGoodPage.__base__):
                 "PLX_EXCLUDED_PEOPLE_OIDS": "22222222-2222-4222-8222-222222222222"}):
             read, calls = self.counted(page(8))
             self.assertEqual((self.serve(who, read).total, calls), (8, [1]))
-        # a document re-marked beyond the reader
+        # a document re-marked beyond the reader that the page shows
         self.serve(who, lambda: shown)
         self.marks = "re-marked"
+        self.reads.hidden = {"po-1"}
         read, calls = self.counted(page(2))
         self.assertEqual((self.serve(who, read).total, calls), (2, [1]))
+        self.reads.hidden = set()
         # an access state that cannot be read: no snapshot either
         self.marks = None
         self.serve(who, lambda: shown)

@@ -6,9 +6,10 @@
 # the unit (alarm). Reads come from the Spark into the box (AWS ingress, no egress).
 [Unit]
 Description=PLX off-box copy restore test (restic, newest snapshot against the newest backup)
-# Never ordered after the copy: a oneshot copy runs most of a day and an After= start job
-# waited behind it for ~14 h, then started seconds after the copy ended, into its stale
-# lock. The test runs beside a copy; they share only the maintenance lock.
+# Never ordered after the copy (an After= start job waited behind a running copy ~14 h). The
+# copy's unit starts this test when it ends well (OnSuccess=); a test its timer starts while a
+# copy runs leaves the last result standing and ends at once (offbox_restic.py): a test
+# beside an 8 h+ copy shared the link and was stopped at its 3 h limit.
 After=network-online.target
 Wants=network-online.target
 # never against an unmounted /data2 (it holds the capture backup)
@@ -28,7 +29,8 @@ Environment=PLX_OFFBOX_HOSTS=sb4ec
 Environment=PLX_OFFBOX_ESCROW_HOSTS=s7d3d
 ExecStart=/usr/bin/python3 -I /usr/local/lib/plx/offbox_restic.py restore-test
 Nice=15
-IOSchedulingClass=idle
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 CPUWeight=20
 MemoryMax=2G
 TimeoutStartSec=3h

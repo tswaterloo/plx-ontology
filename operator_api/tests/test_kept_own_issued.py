@@ -82,7 +82,8 @@ class OwnIssued(unittest.TestCase):
         refused every page kept before it (the marks part read differently), so every
         record page was read again cold. A page kept under the older form is served while
         the withheld set and the PLX-issued set are both the ones it was read under; a
-        moved PLX-issued set still refuses it."""
+        moved PLX-issued set refuses it when a record it shows is in it (every record it
+        shows decided again, ``kept_verdict`` "records")."""
         import pickle
         from operator_api import backend as be
         stamps = {True: "older", False: "older"}   # code before 11-22: one form
@@ -97,6 +98,7 @@ class OwnIssued(unittest.TestCase):
             self.assertEqual((got.total, got.stale_since, calls), (1, None, []))   # served
             key = next(k for k in self.backend._good if k[0] == a.key)
             stamps[True] = "older-moved"                            # a new PLX-issued set
+            self.own[0] = frozenset({"PurchaseOrder:p1"})           # naming a record shown
             got = self.serve(a, read)
             self.assertEqual((got.total, calls), (9, [1]))          # read again
             self.assertEqual(self.backend._good[key][2][3], "withheld-only")   # kept anew

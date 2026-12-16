@@ -517,7 +517,7 @@ class LoginPreflight(unittest.TestCase):
         bin_ = home / "bin"
         bin_.mkdir()
         (bin_ / "ssh").write_text(
-            '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in true) exit 0;; python3) exec "$@";; esac; shift; '
+            '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in true|-N) exit 0;; python3) exec "$@";; esac; shift; '
             'done\nexit 1\n')
         (bin_ / "ssh").chmod(0o755)
         env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
@@ -1044,3 +1044,77 @@ class CallerEndsFirst(unittest.TestCase):
              "--", "true"], cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(got.returncode, 0, got.stderr)
         self.assertFalse([l for l in log.read_text().splitlines() if "systemctl --user stop" in l])
+
+
+class SparkReach(unittest.TestCase):
+    """12-16: ~35 ssh calls to the Sparks timed out in the banner exchange in 3 hours; a run
+    whose reach check had passed failed on its push seconds later (exit 97), and plx-suite saw
+    both Sparks "unreachable" from one failed check each (exit 96). A run now opens ONE
+    connection per Spark, tried again with backoff, and every later call rides it; a job that
+    may run on either Spark runs on its fallback when its own cannot be reached."""
+
+    def launch(self, *args, down=(), fail_first=0, tries=None):
+        work = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)]))
+        bin_ = work / "bin"
+        bin_.mkdir()
+        log = work / "ssh.log"
+        count = work / "opens"
+        # a stand-in ssh: the shared connection's open (-N) fails for a host that is down and
+        # for the first FAIL_FIRST opens; every other call succeeds (the run itself reads stdin)
+        (bin_ / "ssh").write_text(
+            '#!/bin/bash\n{ printf "%q " "$@"; echo; } >> "' + str(log) + '"\n'
+            'host="${@: -1}"\n'
+            'case " $* " in *" -N "*)\n'
+            '  n=$(( $(cat "' + str(count) + '" 2>/dev/null || echo 0) + 1 )); echo $n > "' + str(count) + '"\n'
+            '  for d in ' + " ".join(down) + '; do [ "$host" = "$d" ] && { echo "Connection timed out during banner exchange" >&2; exit 255; }; done\n'
+            '  [ $n -le ' + str(fail_first) + ' ] && { echo "Connection timed out during banner exchange" >&2; exit 255; }\n'
+            '  exit 0;;\n'
+            'esac\n'
+            'case "$*" in *systemd-run*) cat > /dev/null;; esac\nexit 0\n')
+        real_git = subprocess.run(["bash", "-c", "command -v git"], capture_output=True,
+                                  text=True).stdout.strip()
+        (bin_ / "git").write_text(
+            '#!/bin/bash\nfor a in "$@"; do [ "$a" = push ] && { printf "git %s\\n" "$GIT_SSH_COMMAND" >> "'
+            + str(log) + f'"; exit 0; }}; done\nexec {real_git} "$@"\n')
+        for f in ("ssh", "git"):
+            (bin_ / f).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if not spec.SECRET.search(k)}
+        env.update(PATH=f"{bin_}:{env['PATH']}", PLX_SPARK_SSH_CONFIG="/dev/null",
+                   SPARK_SKIP_LOGIN_CHECK="1", TMPDIR=str(work))
+        env.pop("PLX_MODEL_ACCOUNT_REQUIRED", None)
+        env.pop("SPARK_FALLBACK_HOST", None)
+        if tries:
+            env["SPARK_SSH_TRIES"] = str(tries)
+        got = subprocess.run(["bash", str(ROOT / "deploy/spark/spark_run.sh"), "--state", "none",
+                              *args, "--", "true"], cwd=ROOT, env=env, capture_output=True,
+                             text=True, timeout=120)
+        return got, (log.read_text().splitlines() if log.exists() else []), work
+
+    def test_a_spark_missed_twice_is_reached_and_every_later_call_rides_one_connection(self):
+        got, lines, work = self.launch("--host", "sb4ec", fail_first=2)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertEqual(sum(" -N " in f" {l} " for l in lines), 3)
+        self.assertIn("reached on try 3", got.stderr)
+        later = [l for l in lines if " -N " not in f" {l} "]
+        self.assertTrue(later and all("ControlPath=" in l for l in later), later)
+        self.assertTrue(any(l.startswith("git ") for l in later))           # the push too
+        self.assertFalse([p for p in work.iterdir() if p.name.startswith("plx-ssh.")])   # cleaned
+
+    def test_an_unreached_spark_ends_96_or_runs_on_the_jobs_fallback(self):
+        got, lines, _ = self.launch("--host", "sb4ec", down=("sb4ec",), tries=2)
+        self.assertEqual(got.returncode, 96, got.stderr)
+        self.assertIn("not reached after 2 tries", got.stderr)
+        self.assertFalse([l for l in lines if "systemd-run" in l])
+        got, lines, _ = self.launch("--host", "sb4ec", "--fallback-host", "s7d3d",
+                                    down=("sb4ec",), tries=2)
+        self.assertEqual(got.returncode, 0, got.stderr)
+        self.assertIn("running on s7d3d", got.stderr)
+        run = next(l for l in lines if "systemd-run" in l)
+        self.assertIn(" s7d3d ", f" {run} ")
+        self.assertIn("on s7d3d exit 0", got.stderr)
+        got, _, _ = self.launch("--host", "sb4ec", "--fallback-host", "s7d3d",
+                                down=("sb4ec", "s7d3d"), tries=1)
+        self.assertEqual(got.returncode, 96, got.stderr)
+        got, _, _ = self.launch("--host", "sb4ec", "--fallback-host", "box")
+        self.assertEqual(got.returncode, 2)

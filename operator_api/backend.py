@@ -198,7 +198,8 @@ from .backend_trails import (
     _batched_words, _person, answer_trail, customer_names, quicker_answer,
     why_answer_trail)
 from .backend_pages import (
-    _count, _marks_stamp, AccessState, own_shown, same_access, PAGE_SPREAD, PAGE_SPREAD_PRIORITY, plan_families, _ReadByOtherCode,
+    _count, _marks_stamp, AccessAnswer, AccessState, own_shown, same_access, serves_kept,
+    kept_verdict, note_reach, MOVING_PARTS, PAGE_SPREAD, PAGE_SPREAD_PRIORITY, plan_families, _ReadByOtherCode,
     on_slots)
 from .page_core import CorePageMixin
 from .backend_run import (
@@ -222,8 +223,7 @@ def warm_timed(name: str, job: Callable[[Any], Any]) -> Callable[[Any], Any]:
 # the parts of a full reader's policy (``policy_parts``) left out of a kept page's access
 # state (``_access_job``): they grow with the data's source keys, never with what that
 # reader may read; a staff reader's stay whole (a new specific grant can narrow a family)
-FULL_READER_MOVING_PARTS = ("audiences", "audiences_held", "audiences_keys",
-                            "audiences_reach", "units")
+FULL_READER_MOVING_PARTS = MOVING_PARTS   # one definition (``backend_pages``)
 
 
 def shared_key(reader: Any) -> Any:
@@ -1115,7 +1115,8 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         held = self._held_good(key)
         before = self._access_later(reader, shown_handles(held[1]) if held else (),
                                     screen=key[2], objects=getattr(held, "objects", None),
-                                    page=(held[0], shown_objects(held[1])) if held else None)
+                                    page=(held[0], shown_objects(held[1])) if held else None,
+                                    kept=held[2] if held else None)
         snapshot = self._snapshot(key, held, before, inputs)
         if snapshot is not None:
             if getattr(snapshot, "stale_since", None) is not None:
@@ -1262,9 +1263,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         now = self._access_result(self._access_later(
             reader, shown_handles(got[1]), screen=key[2],
             objects=shown_objects(got[1]),
-            page=(time.time() - (time.monotonic() - got[0]), shown_objects(got[1]))),
-            ACCESS_WAIT_SECONDS)
-        if now is None or not same_access(now[0], got[2]) or now[1] is not True:
+            page=(time.time() - (time.monotonic() - got[0]), shown_objects(got[1])),
+            kept=got[2]), ACCESS_WAIT_SECONDS)
+        if not serves_kept(now, got[2]):
             return None
         return got[1].model_copy(deep=True)
 
@@ -1292,12 +1293,12 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
             return None
         current = read_under == inputs and time.time() - held[0] < SNAPSHOT_FRESH_SECONDS
         now = self._access_result(before, ACCESS_WAIT_SECONDS)
-        if now is None or not same_access(now[0], held[2]) or now[1] is not True:
+        if not serves_kept(now, held[2]):
             if miss is not None:
                 miss("kept page not served: %s %s", screen,
                      "access_not_decided_in_time" if now is None
-                     else "access_changed" if not same_access(now[0], held[2])
-                     else "a_source_no_longer_opens")
+                     else "a_source_no_longer_opens" if now[1] is not True
+                     else "access_changed")
             return None
         if current:
             # served as read then: a screen that shows other people's decisions or actions
@@ -1400,15 +1401,18 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         if held is None or time.time() - held[0] > LAST_GOOD_SECONDS:
             return None
         now = self._access_result(before, ACCESS_WAIT_SECONDS)
-        if now is None or not same_access(now[0], held[2]) or now[1] is not True:
+        if not serves_kept(now, held[2]):
             # why a kept page was not served (the reader then waits the whole read): the
             # screen and which check said no, never the reader or a value
             logging.getLogger("operator_api.kept").info(json.dumps({
                 "kept_page_not_served": str(key[2][0]) if isinstance(key[2], tuple)
                 and key[2] else str(key[2]),
                 "why": "access_not_decided" if now is None
-                else "access_state_changed" if not same_access(now[0], held[2])
-                else "source_closed",
+                else "source_closed" if same_access(now[0], held[2])
+                or getattr(now, "verdict", None) in ("widened", "records")
+                else "access_state_changed",
+                # what the check found of the state against the kept one (``kept_verdict``)
+                "verdict": getattr(now, "verdict", None),
                 "other_code": isinstance(held, _ReadByOtherCode),
                 "parts_changed": None if now is None or not isinstance(now[0], tuple)
                 or not isinstance(held[2], tuple) or len(now[0]) != len(held[2])
@@ -1475,7 +1479,7 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
 
     def _access_later(self, reader: Reader, handles: Iterable[str] = (),
                       screen: Any = None, objects: Optional[Iterable[str]] = None,
-                      page: Optional[tuple] = None) -> Future:
+                      page: Optional[tuple] = None, kept: Any = None) -> Future:
         """(the reader's access state, every one of ``handles`` still opens for them),
         asked of the read worker ahead of the screen's own read (it runs before it, or the
         worker is stuck and it never does). The state: policy fingerprint, unrestricted,
@@ -1487,10 +1491,18 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
         each also be readable by the reader now, decided by this code's tools as a fresh
         read decides them (``visible_objects``: the reader's audiences with the people
         exclusion, markings, the time and every item permission, in one batched read); an
-        access without that decision opens none."""
+        access without that decision opens none.
+
+        ``kept``: the access state the kept page (``page``) was read under. When the state
+        now is not the same, the check says whether it still serves that page
+        (``AccessAnswer.serves``, ``backend_pages.kept_verdict``): only the parts that
+        grow with the data moved and what the reader may read did not narrow; with the
+        withheld documents moved too, only once every record the page shows is decided
+        open for the reader now (``page``'s records, as ``objects``)."""
         handles = tuple(handles)
         objects = None if objects is None else tuple(objects)
-        job = self._access_job(handles, screen, objects, who=shared_key(reader), page=page)
+        job = self._access_job(handles, screen, objects, who=shared_key(reader), page=page,
+                               kept=kept)
         # (the PLX-issued check of ``page`` is a set lookup: no record read, batched too)
         worker = getattr(self, "state_worker", None) if not handles and not objects else None
         if worker is None or worker.stopped.is_set():
@@ -1584,11 +1596,13 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
 
     def _access_job(self, handles: Iterable[str] = (), screen: Any = None,
                     objects: Optional[Iterable[str]] = None, who: Any = None,
-                    page: Optional[tuple] = None) -> Callable[[Any], tuple]:
-        """The job ``_access_later`` runs on a view of the reader (its answer: (access
-        state, everything shown opens))."""
+                    page: Optional[tuple] = None, kept: Any = None
+                    ) -> Callable[[Any], tuple]:
+        """The job ``_access_later`` runs on a view of the reader (its answer: an
+        ``AccessAnswer`` (access state, everything shown opens), with whether it serves the
+        page kept under ``kept``)."""
         from operating.pg.permissions import (exclusion_rule_stamp, exclusion_set_version,
-                                              policy_parts)
+                                              policy_parts, policy_reach)
         listed = sorted(set(handles))
         records = None if objects is None else sorted(set(objects))
         screen_state = self._screen_access(screen)
@@ -1612,6 +1626,9 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                 gated, policy = view.access.reader_policy()
                 full = getattr(policy, "unrestricted", False) is True
                 parts = policy_parts(policy, gated)
+                reach = policy_reach(policy, gated)
+                if not full:   # the values behind the digests, for a later comparison
+                    note_reach(parts, reach)
                 if full:
                     # a full reader's audiences and units list every source key the data
                     # names (a new mailbox or meeting key moved them on each delta, so every
@@ -1652,32 +1669,48 @@ class WorkspaceBackend(WarmMixin, AskMixin, ServingMixin, ScreensMixin,
                     decided = view.access.decide(listed) if listed else {}
                 opens = isinstance(decided, dict) and all(
                     h in decided and decided[h] is None for h in listed)
-                if opens and records is not None:
+
+                def all_readable(ids: list[str]) -> bool:
                     visible = getattr(view.access, "visible_objects", None)
                     if not callable(visible):
-                        opens = False
-                    else:
-                        # the same records as seen by the page's other checks of this reader
-                        # are decided once (``decision_memo``); a record not readable is a
-                        # decision too (False)
-                        def readable(ids: list[str]) -> dict[str, bool]:
-                            got = visible(ids)
-                            if not isinstance(got, (set, frozenset)):
-                                raise LookupError("objects_unread")
-                            return {i: i in got for i in ids}
-                        object_key = None if who is None else (who, "objects", state[:4])
-                        try:
-                            hash(object_key)
-                        except TypeError:
-                            object_key = None
-                        try:
-                            seen = self._decisions.decide(object_key, records, readable)
-                            opens = all(seen.get(i) is True for i in records)
-                        except LookupError:
-                            opens = False
+                        return False
+                    # the same records as seen by the page's other checks of this reader
+                    # are decided once (``decision_memo``); a record not readable is a
+                    # decision too (False)
+                    def readable(asked: list[str]) -> dict[str, bool]:
+                        got = visible(asked)
+                        if not isinstance(got, (set, frozenset)):
+                            raise LookupError("objects_unread")
+                        return {i: i in got for i in asked}
+                    object_key = None if who is None else (who, "objects", state[:4])
+                    try:
+                        hash(object_key)
+                    except TypeError:
+                        object_key = None
+                    try:
+                        seen = self._decisions.decide(object_key, ids, readable)
+                        return all(seen.get(i) is True for i in ids)
+                    except LookupError:
+                        return False
+
+                if opens and records is not None:
+                    opens = all_readable(records)
                 if opens and page is not None and own_shown(page[1], page[0]):
                     opens = False   # it shows (or may show) a PLX-issued document
-                return state, opens
+                answer = AccessAnswer((state, opens))
+                if kept is not None:
+                    store = getattr(getattr(self, "page_cache", None), "store", None)
+                    verdict = kept_verdict(state, kept, reach, store)
+                    answer.verdict = verdict
+                    if verdict == "records" and opens and records is None:
+                        # the withheld documents moved: every record the page shows decided
+                        # again for the reader now; one it cannot name serves nothing
+                        shown = None if page is None else page[1]
+                        if shown is None or not all_readable(sorted(shown)):
+                            verdict = answer.verdict = "records_closed"
+                    if opens and verdict in ("widened", "records"):
+                        answer.serves = kept
+                return answer
         return job
 
     @property

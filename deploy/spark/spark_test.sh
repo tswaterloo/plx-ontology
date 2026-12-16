@@ -53,11 +53,15 @@ log="$logs/${sha:0:10}-$(date +%Y%m%d-%H%M%S).log"
 ssh_cfg=${PLX_SPARK_SSH_CONFIG:-/data/plx-state/ts-petra/ssh_config}
 # spark-capacity-1210: every ssh/scp/git push to a Spark has a connect timeout and a keepalive (a dead link ends the
 # call in ~1 min with exit 255; 12-10 a hung ssh to sb4ec with neither held a landing for hours)
-ssh_o="-F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+# 12-16: one shared connection per Spark for the whole run, opened with backoff (spark_ssh.sh): single
+# checks and pushes timed out in the banner exchange (plx-suite exit 96 with both Sparks up minutes later)
+. "$here/spark_ssh.sh"
+trap spark_ssh_close EXIT
+ssh_o="-F $ssh_cfg -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4 $spark_ssh_mux"
 if [ -n "$app" ]; then   # the app's typecheck + vitest on a Spark: nothing runs on this box
   h=${SPARK_HOST:-sb4ec}; [ "$h" != both ] || h=sb4ec; [[ "$h" == s7d3d || "$h" == sb4ec ]] || { echo "SPARK_HOST must be s7d3d|sb4ec" >&2; exit 2; }
   R="ssh $ssh_o $h"
-  $R true 2>/dev/null || { echo "spark_test --app ${sha:0:10} exit 96: $h unreachable"; exit 96; }
+  spark_ssh_open "$h" || { echo "spark_test --app ${sha:0:10} exit 96: $h unreachable"; exit 96; }
   GIT_SSH_COMMAND="ssh $ssh_o" git -C "$repo" push -q -f $h:plx-tests/repo.git "$sha:refs/plx/$sha" || { echo "push to $h failed" >&2; exit 96; }
   f="$here/spark_app_remote.sh"; rh=$(sha256sum "$f" | cut -c1-12)
   scp -q $ssh_o "$f" $h:plx-tests/.spark_app_remote.$rh.$$ && $R "mv -f ~/plx-tests/.spark_app_remote.$rh.$$ ~/plx-tests/spark_app_remote.$rh.sh" || { echo "copy to $h failed" >&2; exit 96; }
@@ -69,7 +73,7 @@ tmpd=$(mktemp -d); run_file=""
 # also ends a scope whose ssh session is gone); units are named per run, stopped by exact name
 stop_remote() { local f h u; for f in "$tmpd"/unit.*; do [ -f "$f" ] || continue; read -r h u < "$f"
   timeout 30 ssh $ssh_o "$h" "systemctl --user stop $u" >/dev/null 2>&1; done; }
-trap 'stop_remote; rm -rf "$tmpd"; [ -z "$run_file" ] || rm -f "$run_file"' EXIT
+trap 'stop_remote; spark_ssh_close; rm -rf "$tmpd"; [ -z "$run_file" ] || rm -f "$run_file"' EXIT
 trap 'exit 143' TERM INT HUP
 if [ -n "$affected" ]; then
   python3 "$cache_py" affected --repo "$repo" --sha "$sha" --base "$affected" > "$tmpd/affected.txt" 2> "$tmpd/affected.err" \
@@ -116,7 +120,7 @@ case "$SPARK_HOST" in both) hosts=(s7d3d sb4ec) ;; s7d3d|sb4ec) hosts=("$SPARK_H
 skip="$tmpd/passed.txt"; : > "$skip"
 if [ "${SPARK_CACHE:-1}" != 0 ]; then python3 "$cache_py" passed --tree "$tree" --env spark > "$skip" 2>/dev/null || : > "$skip"; fi
 # keep only reachable hosts
-up=(); for h in "${hosts[@]}"; do ssh $ssh_o $h true 2>/dev/null && up+=("$h") || echo "host $h unreachable" >> "$log"; done
+up=(); for h in "${hosts[@]}"; do spark_ssh_open "$h" 2>> "$log" && up+=("$h") || echo "host $h unreachable" >> "$log"; done
 [ ${#up[@]} -gt 0 ] || { echo "spark_test ${sha:0:10} exit 96: no spark reachable; log $log"; exit 96; }
 # A host's test workers from its capacity probe (spark_capacity.sh probe): sets cores load mem scope rsv budget memw
 # w cw in the caller (run_host's locals; the split's speed pass below).

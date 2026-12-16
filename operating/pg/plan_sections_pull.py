@@ -34,6 +34,8 @@ SSH_CONFIG = "/data/plx-state/ts-petra/ssh_config"
 BATCH = 60                             # files put in one transaction
 LEASE = ".lease"                       # ``operator_api.plan_resident.LEASE``
 MAX_BYTES = 2_000_000
+SSH_TRIES = 4                          # an operation whose connection failed: tried again (2, 4, 8 s)
+_sleep = time.sleep                    # (the waits between those tries; a test replaces it alone)
 LOCK_KEY = "plx_plan_sections_pull"
 MARKS_STALL_S = 60                     # under ``plan_sections.MARKS_FRESH_S``                  # a file bigger than this is not a record's answers
 
@@ -72,6 +74,8 @@ class DirTransport:
                     os.replace(os.path.join(self.folder, n), os.path.join(self.folder, "bad", n))
                 else:
                     os.remove(os.path.join(self.folder, n))
+        with open(os.path.join(self.folder, LEASE), "a"):   # the lease again, as SshTransport
+            os.utime(os.path.join(self.folder, LEASE))
 
 
 class SshTransport:
@@ -85,12 +89,59 @@ class SshTransport:
             raise ValueError("host and folder are plain names")
         self.host, self.folder = host, folder
         self.config = config or os.environ.get("PLX_SPARK_SSH_CONFIG", SSH_CONFIG)
+        self._mux: str | None = None
         self._run = run or self._ssh
 
+    def _master(self) -> None:
+        """This process's one connection to the Spark (OpenSSH sharing), opened when it is not
+        up: every operation rides it, so the puller (an operation every few seconds) stops
+        making a fresh handshake each time. Not opened: the operation connects on its own."""
+        import tempfile
+        if self._mux is None:
+            import atexit
+            import shutil
+            from operating import tmp
+            self._mux = tmp.mkdtemp(prefix="plx-ssh-")
+            atexit.register(shutil.rmtree, self._mux, True)
+        sock = os.path.join(self._mux, self.host)
+        base = ["ssh", "-F", self.config, "-o", f"ControlPath={sock}"]
+        if os.path.exists(sock) and subprocess.run(
+                [*base, "-O", "check", self.host], stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0:
+            return
+        # the background master keeps the stdio it was given: files, never this process's pipes
+        with tempfile.TemporaryFile() as err:
+            got = subprocess.run([*base, "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o",
+                                  "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o",
+                                  "ControlMaster=yes", "-o", "ControlPersist=300", "-N", "-f",
+                                  self.host], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=err, timeout=90)
+            if got.returncode:
+                err.seek(0)
+                LOG.warning("ssh %s: the shared connection did not open (%s)", self.host,
+                            err.read().decode(errors="replace").strip()[-200:])
+
     def _ssh(self, script: str) -> str:
-        got = subprocess.run(["ssh", "-F", self.config, "-o", "BatchMode=yes", "-o",
-                              "ConnectTimeout=10", self.host, script], capture_output=True,
-                             text=True, timeout=120)
+        """``script`` on the Spark. Every operation here is idempotent (list, read, remove, a
+        whole-file write), so one whose CONNECTION failed (ssh's own exit 255: 12-16, banner
+        exchange timeouts through the tailnet proxy) is tried again after 2, 4, 8 s."""
+        wait = 2.0
+        for attempt in range(1, SSH_TRIES + 1):
+            try:
+                self._master()
+            except (OSError, subprocess.SubprocessError) as exc:
+                LOG.warning("ssh %s: the shared connection: %s", self.host, exc)
+            got = subprocess.run(["ssh", "-F", self.config, "-o", "BatchMode=yes", "-o",
+                                  "ConnectTimeout=10", "-o",
+                                  f"ControlPath={os.path.join(self._mux or '/nonexistent', self.host)}",
+                                  self.host, script], capture_output=True, text=True,
+                                 timeout=120)
+            if got.returncode != 255 or attempt == SSH_TRIES:
+                break
+            LOG.warning("ssh %s: not reached (try %d of %d: %s); again in %.0f s", self.host,
+                        attempt, SSH_TRIES, got.stderr.strip()[-200:], wait)
+            _sleep(wait)
+            wait *= 2
         if got.returncode:
             raise RuntimeError(f"ssh {self.host}: {got.stderr.strip()[-200:]}")
         return got.stdout
@@ -136,7 +187,10 @@ class SshTransport:
             return
         quoted = " ".join(shlex.quote(n) for n in names)
         move = f"mkdir -p bad && mv -f {quoted} bad/" if bad else f"rm -f {quoted}"
-        self._run(f"cd {shlex.quote(self.folder)} && {move}")
+        # the lease again (as ``names``): a long pull's loads keep the runner going, which ends
+        # itself when nobody fetched for its lease (12-16: History residents ended "nobody has
+        # fetched the answers for 300 s" while the box was storing their files for 17 min)
+        self._run(f"cd {shlex.quote(self.folder)} && {move} && touch {LEASE}")
 
 
 PLAN_ENV = "/etc/plx/plan-resident.env"
